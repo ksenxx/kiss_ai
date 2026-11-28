@@ -62,7 +62,7 @@ test('an IME Enter in the sign-in paste box sends nothing', () => {
 test('an IME Enter in the folder picker path box lists nothing', () => {
   const {win, posted} = h.makePage();
   h.openExplorer(win, posted, []);
-  h.click(win, h.byId(win, 'explorer-add-folder'));
+  h.runMenuItem(win, h.explorerRow(win, h.WD), 'Add Folder to Explorer...');
   const picker = h.byId(win, 'folder-picker');
   assert.ok(picker && !picker.hidden, 'the folder picker is open');
   const input = picker.querySelector('.folder-picker-input');

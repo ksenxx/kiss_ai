@@ -38,10 +38,12 @@ LOGIN = "synthetic@unused.invalid"
 READER = f"ssh-tunnel-output {LOGIN}"
 # A ProxyCommand that writes its pid and then never speaks the ssh
 # protocol: the forward can never come up and ssh never exits on its own
-# before the tunnel's deadline.
+# before the tunnel's deadline.  The pid file is renamed into place with
+# the pid in it: a test that polls for the file never reads it empty.
 PROXY = (
     "import os, pathlib, sys, time\n"
-    "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+    "pathlib.Path(sys.argv[1] + '.new').write_text(str(os.getpid()))\n"
+    "os.replace(sys.argv[1] + '.new', sys.argv[1])\n"
     "time.sleep(120)\n"
 )
 # A ProxyCommand that leaves a helper behind and exits at once: the
@@ -51,7 +53,8 @@ PROXY = (
 EXITING_PROXY = (
     "import os, pathlib, sys, time\n"
     "if os.fork() == 0:\n"
-    "    pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+    "    pathlib.Path(sys.argv[1] + '.new').write_text(str(os.getpid()))\n"
+    "    os.replace(sys.argv[1] + '.new', sys.argv[1])\n"
     "    os.close(0)\n"
     "    os.close(1)\n"
     "    time.sleep(120)\n"
@@ -60,13 +63,20 @@ EXITING_PROXY = (
 
 
 def _gone(pid: int) -> bool:
-    """Whether *pid* is dead: no such process, or a zombie its new parent has yet to reap."""
+    """Whether *pid* is dead: no such process, or a zombie its new parent has yet to reap.
+
+    That parent may reap it between the two probes here (the signal,
+    then ``/proc``): the read then fails for a process that is gone,
+    so the signal decides again.  A zombie being reaped shows as
+    ``X (dead)`` for a moment.
+    """
     if not pid_alive(pid):
         return True
     try:
-        return "State:\tZ" in Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
-    except OSError:
-        return False
+        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    except OSError:  # reaped since the probe above, or no ``/proc`` (macOS)
+        return not pid_alive(pid)
+    return "State:\tZ" in status or "State:\tX" in status
 
 
 def _reader_threads() -> list[threading.Thread]:

@@ -62,7 +62,8 @@ from kiss.tests.server.conftest import (
     redirect_persistence,
     restore_persistence,
 )
-from kiss.tests.server.test_voice_dual_check import CannedOpenAiServer, _tone_pcm
+from kiss.tests.server.test_dictation import _grown, _until, use_speech_api
+from kiss.tests.server.test_voice_dual_check import _tone_pcm
 
 HAVE_MAC_TTS = bool(shutil.which("say")) and bool(shutil.which("afconvert"))
 HAVE_OPENAI_KEY = bool(os.environ.get("OPENAI_API_KEY"))
@@ -95,14 +96,6 @@ def _tts_pcm(directory: Path, name: str, text: str) -> bytes:
     )
     with wave.open(str(wav), "rb") as wf:
         return wf.readframes(wf.getnframes())
-
-
-def _restore_env(key: str, value: str | None) -> None:
-    """Put the environment variable *key* back to *value* (``None``: unset)."""
-    if value is None:
-        os.environ.pop(key, None)
-    else:
-        os.environ[key] = value
 
 
 class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
@@ -290,21 +283,44 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
         word that sounds like the name ("Soccer") is the user's and must
         come back; it used to be cut.  No speaker is looked for either:
         the page types the words for the user, and the speaker model is
-        a download no dictation should wait for.  The transcription API
-        is a local stand-in with a fixed reply.
+        a download no dictation should wait for.
+
+        The page sends such an utterance in pieces while it records it
+        (``voiceStream``) and is told the words made out so far
+        (``voicePartial``); a piece that names no utterance or carries
+        no audio is dropped.  The speech API is a local stand-in.
         """
-        canned = CannedOpenAiServer("en\nSoccer practice is at five.")
-        self.addCleanup(canned.close)
-        for key, value in (
-            ("OPENAI_BASE_URL", f"http://127.0.0.1:{canned.port}/v1"),
-            ("OPENAI_API_KEY", "sk-kiss-dictation-test"),
-        ):
-            self.addCleanup(_restore_env, key, os.environ.get(key))
-            os.environ[key] = value
+        api = use_speech_api(
+            self,
+            heard={"text": "Soccer practice is at five.", "languages": [{"code": "en"}]},
+            words=("Soccer", " practice"),
+        )
         ws = await self._connect_ok()
+        spoken = _tone_pcm(1.0)
+        audio = base64.b64encode(spoken).decode("ascii")
+        half = base64.b64encode(spoken[:len(spoken) // 2]).decode("ascii")
+        rest = base64.b64encode(spoken[len(spoken) // 2:]).decode("ascii")
+        for piece in (
+            {"round": "3", "audio": audio},
+            {"round": True, "audio": audio},
+            {"round": 3, "audio": 7},
+            {"round": 3, "audio": ""},
+            {"round": 3, "audio": "!!!not-base64$$$"},
+            {"round": 3, "audio": half},
+            {"round": 3, "audio": rest},
+        ):
+            await ws.send(json.dumps({"type": "voiceStream", **piece}))
+        partials: list[dict[str, Any]] = []
+        while len(partials) < 2:
+            told = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+            if told.get("type") == "voicePartial":
+                partials.append(told)
+        self.assertEqual(partials, [
+            {"type": "voicePartial", "round": 3, "text": "Soccer"},
+            {"type": "voicePartial", "round": 3, "text": "Soccer practice"},
+        ])
         msg = await self._voice_speech_reply(
-            ws, base64.b64encode(_tone_pcm(1.0)).decode("ascii"), timeout=60,
-            extra={"dictation": True, "round": 3},
+            ws, audio, timeout=60, extra={"dictation": True, "round": 3},
         )
         self.assertEqual(msg["text"], "Soccer practice is at five.")
         self.assertEqual(msg["language"], "en")
@@ -312,6 +328,28 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
         self.assertIsNone(msg["speaker"])
         self.assertIsNone(self.server._voice_speaker_identifier)
         self.assertFalse(self.server._voice_speaker_broken)
+        (session,) = api.sessions
+        self.assertEqual(len(session["audio"]), 2 * 23999, "the two pieces, at 24 kHz")
+        self.assertEqual([asked["pcm"] for asked in api.transcriptions], [spoken])
+        self.assertEqual(api.chats, [], "English: gpt-audio is not asked")
+
+        # An utterance that ends without audio is typed as nothing, and
+        # what was sent ahead of it is given up there and then; one that
+        # is never finished ends with its connection.
+        for round_tag in (4, 5):
+            await ws.send(json.dumps({"type": "voiceStream", "round": round_tag, "audio": audio}))
+            await _grown(api.sessions, round_tag - 2, "its session")
+            session = api.sessions[-1]
+            await _grown(session["updates"], 1, "asked for")
+            if round_tag == 4:
+                msg = await self._voice_speech_reply(
+                    ws, "", timeout=15, extra={"dictation": True, "round": 4},
+                )
+                self.assertEqual((msg["text"], msg["round"]), ("", 4))
+            else:
+                await ws.close()
+            await _until(session["closed"].is_set, "its session is closed")
+        self.assertEqual(len(api.transcriptions), 1, "nothing more was asked for")
 
     @pytest.mark.live_api
     @unittest.skipUnless(

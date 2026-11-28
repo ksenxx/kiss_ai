@@ -45,11 +45,59 @@ from typing import Any
 from unittest import TestCase
 
 from kiss.agents.sorcar import persistence as _persistence
+from kiss.server.json_printer import with_synthesized_events
 from kiss.tests.agents.sorcar.test_orphan_task_recovery import (
     _disown,
     _insert_sentinel_row,
     _row_result,
 )
+
+
+def _row_usage(task_id: str) -> tuple[float, int, int]:
+    """The ``(cost, tokens, steps)`` the row of *task_id* holds."""
+    row = _persistence._get_db().execute(
+        "SELECT cost, tokens, steps FROM task_history WHERE id = ?", (task_id,),
+    ).fetchone()
+    assert row is not None
+    return row["cost"], row["tokens"], row["steps"]
+
+
+def _killed_parent(chat: str) -> str:
+    """A killed task of *chat* whose records show $1, 100 tokens and step 3; returns its id."""
+    parent = _insert_sentinel_row("killed parent", chat_id=chat)
+    _disown(parent)
+    # A generation and the keep-alive ping of the same step, then the step's usage.
+    for cost, tokens in ((0.75, 60), (0.25, 40)):
+        _persistence._append_chat_event(
+            {"type": "llm_call", "model": "m", "step": 3, "cost": cost, "input_tokens": tokens},
+            task_id=parent,
+        )
+    _persistence._append_chat_event(
+        {"type": "usage_info", "total_steps": 3, "total_tokens": 100, "cost_usd": 1.0,
+         "text": "Steps: 3/100, Total tokens: 100, Budget: $1.0000/$5.00, "},
+        task_id=parent,
+    )
+    return parent
+
+
+def _finished_sub_agent(parent: str, chat: str, cost: float) -> None:
+    """A finished sub-agent of *parent* that spent *cost*, 200 tokens and 2 steps."""
+    task_id, _ = _persistence._add_task(
+        "finished sub-agent", chat, {"subagent": {"parent_task_id": parent}},
+    )
+    _persistence._save_task_result("done", task_id=task_id)
+    _persistence._save_task_extra(
+        {"cost": cost, "tokens": 200, "steps": 2, "endTs": 1789130360000}, task_id=task_id,
+    )
+
+
+def _replay_end(task_id: str) -> dict[str, Any]:
+    """The last event of the reopened chat of *task_id*."""
+    session = _persistence._load_chat_events_by_task_id(task_id)
+    assert session is not None
+    stored = session["events"]
+    assert isinstance(stored, list)
+    return with_synthesized_events(stored, session)[-1]
 
 
 def _make_server() -> Any:
@@ -181,3 +229,48 @@ class TestOrphanTaskRecovery(TestCase):
             assert not t.is_alive(), "boot thread did not finish"
         assert not errors, f"concurrent boot raised: {errors!r}"
         assert _row_result(orphan_id) != "Agent Failed Abruptly"
+
+    def test_boot_sweep_raises_a_killed_parents_tokens_and_steps_with_its_cost(self) -> None:
+        """A parent killed with sub-agents running misses their spend in every column.
+
+        Its row is recovered from its last usage event ($1, 100 tokens, 3
+        steps).  The sweep raises its cost, tokens and steps, each on its
+        own, to its own records plus its sub-task rows: a finished
+        sub-agent, one killed with it (floored first: its steps are the
+        highest step its calls reached, its tokens stay above its records')
+        and a remote sub-agent's record.  The reopened chat ends on the
+        row's totals.
+        """
+        chat = "recovery-test-chat-8"
+        parent = _killed_parent(chat)
+        _finished_sub_agent(parent, chat, cost=2.0)
+        dead, _ = _persistence._add_task(
+            "killed sub-agent", chat, {"subagent": {"parent_task_id": parent}, "tokens": 500},
+        )
+        _disown(dead)
+        _persistence._append_chat_event(
+            {"type": "llm_call", "model": "m", "step": 3, "cost": 0.25, "input_tokens": 30},
+            task_id=dead,
+        )
+        _persistence._record_remote_subtask(f"remote-of-{parent}", parent, "box", "m", 0.5, 50, 5)
+
+        _make_server()
+
+        assert _row_usage(parent) == (3.75, 850, 13)
+        assert _row_usage(dead) == (0.25, 500, 3)
+        assert _replay_end(parent) == _persistence.usage_totals_event(parent, 850, 3.75, 13)
+
+    def test_boot_sweep_shows_the_tokens_and_steps_a_free_sub_agent_added(self) -> None:
+        """A sub-agent that cost nothing (a subscription CLI model) raises tokens and steps alone.
+
+        The killed parent's cost stays as it was; the reopened chat still
+        ends on the row's totals.
+        """
+        chat = "recovery-test-chat-9"
+        parent = _killed_parent(chat)
+        _finished_sub_agent(parent, chat, cost=0.0)
+
+        _make_server()
+
+        assert _row_usage(parent) == (1.0, 300, 5)
+        assert _replay_end(parent) == _persistence.usage_totals_event(parent, 300, 1.0, 5)

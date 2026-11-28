@@ -56,7 +56,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from kiss.agents.seas.recommendations.recommendations_sea import load_recommendations
-from kiss.agents.sorcar import cron_agent, machines
+from kiss.agents.sorcar import cron_agent, machines, package_registry
 from kiss.agents.sorcar.persistence import _spend_by_day_and_model
 from kiss.agents.third_party_agents.auth_status import (
     PROBE_PROCESS_TIMEOUT_SECONDS,
@@ -80,8 +80,10 @@ DNS_TIMEOUT_SECONDS = 2.0
 _CODEX_LOGIN_TIMEOUT_SECONDS = 60.0
 # Seconds ``codex login status`` may take
 # (:func:`kiss.core.models.codex_model.codex_auth_status`'s default
-# *timeout*; ``claude auth status`` gets 20): a forwarded
-# ``getCodexStatus`` / ``getClaudeCodeStatus`` is waited for that long.
+# *timeout*; ``claude auth status`` gets 20, and so does the ``claude``
+# that reports the plan's usage, plus the seconds it takes to exit): a
+# forwarded ``getCodexStatus`` / ``getClaudeCodeStatus`` /
+# ``getClaudeCodeUsage`` is waited for that long.
 _CLI_STATUS_TIMEOUT_SECONDS = 30.0
 # Seconds a machine may take, beyond a request's usual budget, before
 # its ``machines`` reply: it pings the machines it registered (an SSH
@@ -91,9 +93,17 @@ _MACHINES_REPLY_SECONDS = (
     machines.SSH_TIMEOUT + machines.ENROLL_TIMEOUT + DNS_TIMEOUT_SECONDS
 )
 # Seconds a machine may take, beyond a request's usual budget, to ask
-# the skills registry (``skillSearch``) and to download a repository,
-# have a model read the skill and install it (``skillInstall``).
-_SKILL_REPLY_SECONDS = {"skillSearch": 30.0, "skillInstall": 900.0}
+# the skills registry (``skillSearch``) or the catalogues of extensions
+# and plugins (``packageSearch``: its downloads, which all end within
+# ``package_registry.SEARCH_SECONDS``, and 15 seconds, which with the
+# usual budget are 23 for the rest of the search and the reply's way
+# back), and to download a repository, have a model read it and
+# install the skill (``skillInstall``) or the package
+# (``packageInstall``).
+_SKILL_REPLY_SECONDS = {
+    "skillSearch": 30.0, "skillInstall": 900.0,
+    "packageSearch": package_registry.SEARCH_SECONDS + 15.0, "packageInstall": 900.0,
+}
 
 _apps_lock = threading.Lock()
 _apps_cache: list[dict[str, Any]] = []
@@ -506,6 +516,7 @@ MACHINE_SETTINGS_REPLIES: dict[str, str] = {
     "saveConfig": "configData",
     "getMyModels": "myModelsData",
     "getClaudeCodeStatus": "claudeCodeStatus",
+    "getClaudeCodeUsage": "claudeCodeUsage",
     "getCodexStatus": "codexStatus",
     "startCodexLogin": "codexLogin",
     "saveMyModel": "myModelsData",
@@ -517,7 +528,9 @@ The remote webapp's settings sheet opens for the machine the chat
 header shows: each of these commands, when it carries ``machine``, is
 forwarded to that machine's daemon (:func:`machine_settings_reply`),
 so the form shows and saves that machine's config, API keys and custom
-models instead of this daemon's.
+models instead of this daemon's.  ``getClaudeCodeUsage`` is the model
+picker's: the Claude plan a ``cc/`` model bills is the one its machine's
+``claude`` is logged in to.
 """
 
 
@@ -546,7 +559,7 @@ def machine_settings_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     timeout, lane = machines.REQUEST_TIMEOUT, ""
     if reply_type == "codexLogin":
         timeout, lane = timeout + _CODEX_LOGIN_TIMEOUT_SECONDS, "login"
-    elif reply_type in ("claudeCodeStatus", "codexStatus"):
+    elif reply_type in ("claudeCodeStatus", "claudeCodeUsage", "codexStatus"):
         timeout, lane = timeout + _CLI_STATUS_TIMEOUT_SECONDS, "status"
     return _machine_reply(
         name, cmd, reply_type, {}, errors=True, timeout=timeout, lane=lane, forwarded=True,
@@ -562,6 +575,11 @@ MACHINE_PANEL_REPLIES: dict[str, str] = {
     "getSkills": "skills",
     "searchSkills": "skillSearch",
     "installSkill": "skillInstall",
+    "deleteSkill": "skillDelete",
+    "getPackages": "packages",
+    "searchPackages": "packageSearch",
+    "installPackage": "packageInstall",
+    "deletePackage": "packageDelete",
     "getSpendReport": "spendReport",
     "getRecommendations": "recommendations",
 }
@@ -573,8 +591,8 @@ drop-down has picked: each of these commands, when it carries
 ``machine``, is forwarded to that machine's daemon
 (:func:`machine_panel_reply`), so the subpanels list (and the Schedule,
 Machines and Skills ones edit) that machine's cron jobs, registered
-machines, app sign-ins, skills, spend and recommendations instead of
-this daemon's.
+machines, app sign-ins, skills, extensions, plugins, spend and
+recommendations instead of this daemon's.
 """
 
 _PANEL_EMPTY_FIELDS: dict[str, dict[str, Any]] = {
@@ -584,9 +602,48 @@ _PANEL_EMPTY_FIELDS: dict[str, dict[str, Any]] = {
     "skills": {"skills": []},
     "skillSearch": {"results": []},
     "skillInstall": {"status": "error", "name": "", "message": "", "findings": []},
+    "skillDelete": {"ok": False, "message": ""},
+    "packages": {"packages": []},
+    "packageSearch": {"results": []},
+    "packageInstall": {"status": "error", "name": "", "message": "", "findings": []},
+    "packageDelete": {"ok": False, "message": ""},
     "spendReport": {},
     "recommendations": {"generatedAt": 0, "tasks": []},
 }
+# What a reply of the Skills panel (its Skills, Extensions and Plugins
+# tabs) names of its command, so that the page can tell which request,
+# row or tab it answers: the command's fields of these names.
+_SKILL_PANEL_ECHOES: dict[str, tuple[str, ...]] = {
+    "getSkills": ("workDir",),
+    "searchSkills": ("query",),
+    "installSkill": ("id",),
+    "deleteSkill": ("name", "source"),
+    "getPackages": ("kind",),
+    "searchPackages": ("kind", "query"),
+    "installPackage": ("kind", "id"),
+    "deletePackage": ("kind", "name"),
+}
+
+
+def named_work_dir(cmd: dict[str, Any]) -> dict[str, str]:
+    """Return what a ``skillDelete`` reply repeats of the folder its ``deleteSkill`` *cmd* names.
+
+    The page shows the skills of one folder and drops the answer to a
+    delete it sent for another, so every ``skillDelete`` says which
+    folder it is about: this daemon's own reply, a machine's, and the
+    one built here for a machine that is unknown, unreachable or
+    refused the command.
+
+    Args:
+        cmd: The ``deleteSkill`` command.
+
+    Returns:
+        ``{"workDir": ...}`` with the command's ``workDir`` as it is
+        written there; ``{}`` for a command that has none (one that
+        is no string is none).
+    """
+    named = cmd.get("workDir")
+    return {"workDir": named} if isinstance(named, str) else {}
 
 
 def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -607,10 +664,15 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         ``machineAction``'s ``action`` and ``name`` or a
         ``searchSkills``'s ``query``, and echoes the command's
         ``generation`` (0 when it had none or one that is no number),
-        as this daemon's own replies do.  A ``skills`` names the
-        ``workDir`` of its ``getSkills`` ("" for none) and a
-        ``skillInstall`` the command's ``id``; one that failed here has
-        the status ``error`` and repeats the error as its ``message``.
+        as this daemon's own replies do.  A reply of the Skills panel
+        names what :data:`_SKILL_PANEL_ECHOES` lists for its command (a
+        ``skills`` the ``workDir`` of its ``getSkills``, "" for none; a
+        ``packages`` the ``kind``; an install the ``id``) and has every
+        field the page reads; a ``skillDelete`` also names the
+        ``workDir`` of its ``deleteSkill``, and none when that had none
+        (:func:`named_work_dir`); an install or a delete that failed
+        here has the status ``error`` (``ok`` false) and repeats the
+        error as its ``message``.
     """
     reply_type = MACHINE_PANEL_REPLIES[str(cmd["type"])]
     echo: dict[str, str] = {}
@@ -618,13 +680,11 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         echo = {"action": str(cmd.get("action") or ""), "jobId": str(cmd.get("jobId") or "")}
     elif cmd["type"] == "machineAction":
         echo = {"action": str(cmd.get("action") or ""), "name": str(cmd.get("name") or "")}
-    elif cmd["type"] == "getSkills":
-        work_dir = cmd.get("workDir")
-        echo = {"workDir": work_dir if isinstance(work_dir, str) else ""}
-    elif cmd["type"] == "searchSkills":
-        echo = {"query": str(cmd.get("query") or "")}
-    elif cmd["type"] == "installSkill":
-        echo = {"id": str(cmd.get("id") or "")}
+    elif cmd["type"] in _SKILL_PANEL_ECHOES:
+        named = ((field, cmd.get(field)) for field in _SKILL_PANEL_ECHOES[cmd["type"]])
+        echo = {field: value if isinstance(value, str) else "" for field, value in named}
+        if cmd["type"] == "deleteSkill":
+            echo.update(named_work_dir(cmd))
     refused = {**_PANEL_EMPTY_FIELDS[reply_type], **echo}
     # The machine's app probe is a subprocess of up to
     # PROBE_PROCESS_TIMEOUT_SECONDS, and its machines reply waits for its
@@ -654,7 +714,7 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     # ``machineAction`` (this link's too), which may come before the
     # action's own reply and is the action's outcome all the same.
     reply.update(echo)
-    if cmd["type"] in ("cronAction", "machineAction", "searchSkills"):
+    if cmd["type"] in ("cronAction", "machineAction", "searchSkills", "searchPackages"):
         # The link stamped the command with a generation of its own,
         # which the machine echoed and ``_machine_reply`` dropped: the
         # page is answered with the one it stamped its save or its
@@ -667,13 +727,14 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         from kiss.server.commands import request_generation
 
         reply["generation"] = request_generation(cmd)
-    if reply_type in ("skills", "skillSearch", "skillInstall"):
+    if cmd["type"] in _SKILL_PANEL_ECHOES:
         # A machine that refused the command (a daemon from before the
-        # Skills subpanel) answered with an ``error`` alone: the reply
-        # still has every field the page reads, and an install's
-        # failure is its ``message``.
+        # Skills subpanel, or before its Extensions and Plugins tabs)
+        # answered with an ``error`` alone: the reply still has every
+        # field the page reads, and the failure of an install or of a
+        # delete is its ``message``.
         reply = {**refused, **reply}
-        if reply_type == "skillInstall" and "error" in reply:
+        if "message" in refused and "error" in reply:
             reply["message"] = reply["error"]
     return reply
 

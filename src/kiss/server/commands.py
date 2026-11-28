@@ -37,6 +37,7 @@ from kiss.agents.sorcar.persistence import (
     _get_project,
     _load_slash_command_usage,
     _load_task_tags,
+    _next_task_parent,
     _record_file_usage,
     _record_model_usage,
     _record_steer_input,
@@ -204,6 +205,16 @@ class _Steer:
     ask_question: str | None = None
     # Whether the text goes into the composer's autocomplete history.
     remember: bool = True
+
+
+def _ask_question_of(prompt: str) -> str:
+    """Return the question of a ``/ask <question>`` message, else ``""``.
+
+    The SEA slash-command parser decides, so ``/askme`` or a leading
+    space is no ``/ask`` and a bare ``/ask`` has no question.
+    """
+    command = _split_slash_command(prompt)
+    return command[1] if command is not None and command[0] == "ask" else ""
 
 
 def _parse_int(value: Any) -> int | None:
@@ -575,6 +586,7 @@ class _CommandsMixin:
 
         def _tab_chat_id_locked(self, tab_id: str) -> str: ...
         def _tab_view_locked(self, tab_id: str) -> tuple[str, str]: ...
+        def _shown_view_locked(self, tab_id: str) -> tuple[str, str]: ...
         def _pin_opened_task(self, tab_id: str, task_id: str | None) -> None: ...
         def _printer_cleanup_tab(
             self, tab_id: str, keep_task_id: str = "", headless: bool = False,
@@ -986,7 +998,12 @@ class _CommandsMixin:
                     cmd=cmd,
                 )
                 return
-            if shown is not None and shown.task_thread is not None:
+            running = (
+                shown
+                if shown is not None and shown.task_thread is not None
+                else self._voice_chat_run_locked(cmd)
+            )
+            if running is not None:
                 # S3-05: queue the prompt whenever a task thread is
                 # installed.  The worker sets ``is_task_active`` only
                 # AFTER the thread starts, so gating on the flag (or on
@@ -996,7 +1013,7 @@ class _CommandsMixin:
                 # line is the same user action as ``appendUserMessage``
                 # (the page sends that once it knows the tab is busy):
                 # steering text, or a ``/ask`` side-channel question,
-                # admitted on ``shown`` in THIS lock hold — a lookup
+                # admitted on ``running`` in THIS lock hold — a lookup
                 # after the lock could find the tab idle (the task
                 # just ended: the text would be refused instead of
                 # re-run) or re-armed by another chat's task (which
@@ -1004,7 +1021,7 @@ class _CommandsMixin:
                 steer = typed
                 if steer:
                     admitted = self._admit_steer(
-                        shown, prompt, tab_id, attachments, _continued_task_named(cmd),
+                        running, prompt, tab_id, attachments, _continued_task_named(cmd),
                     )
             elif asked is not None:
                 queued = self._queue_prompt_on_owner(asked, prompt, tab_id, attachments)
@@ -2251,6 +2268,34 @@ class _CommandsMixin:
             owner.unattributed_prompt_echoes.append(prompt)
         return remember, owner_task
 
+    def _voice_chat_run_locked(self, cmd: dict[str, Any]) -> AgentState | None:
+        """Under ``_state_lock``: the running task a spoken task (*cmd*) is a message to.
+
+        A ``run`` stamped ``voiceChat`` is a task spoken after the wake
+        word, and its ``chatId`` the voice chat
+        (``RemoteAccessServer._handle_submit``).  While a task of that
+        chat runs, the words are for it, as a line sent from its own
+        tab is, also from a tab that does not show the run: the one the
+        page opened for the chat after its tab was closed, or the one
+        another surface opened for the same words.  Started as a task
+        of its own there, it ran beside the first, whose tab the new
+        one displaced.
+
+        Args:
+            cmd: The ``run`` command.
+
+        Returns:
+            The voice chat's running top-level task, or ``None``: *cmd*
+            is no spoken task, or the voice chat is idle.
+        """
+        chat_id = cmd.get("chatId")
+        if cmd.get("voiceChat") is not True or not chat_id:
+            return None
+        for state in agent_state.snapshot():
+            if state.chat_id == chat_id and not state.is_subagent and state.running():
+                return state
+        return None
+
     def _shown_own_state_locked(self, tab_id: str) -> AgentState | None:
         """Under ``_state_lock``: the state launched from *tab_id*, while the tab shows its chat.
 
@@ -2405,13 +2450,19 @@ class _CommandsMixin:
             {"type": "prompt", "text": text, "tabId": tab_id, "steer": True}, prompt,
         )
         if owner_task:
-            # Task routing records the echo and only delivers it to
-            # viewers still subscribed after any concurrent rebind.
-            echo.pop("tabId")
             echo["taskId"] = owner_task
             with self._state_lock:
                 self._note_prompts_taken(tab_id, prompt)
-            self.printer.broadcast(echo)
+                owner = agent_state.get(owner_task)
+                if owner is not None and owner.running():
+                    # Task routing records the echo and only delivers it
+                    # to viewers still subscribed after any concurrent
+                    # rebind.
+                    echo.pop("tabId")
+                # A finished task has no stream: the asking tab gets
+                # the echo, which the printer records under its task
+                # (``TAB_STAMPED_TASK_EVENT_TYPES``).
+                self.printer.broadcast(echo)
         else:
             # No durable write here: the queue's deferred echo will be
             # recorded when the row is allocated. Keep the view check
@@ -2634,8 +2685,14 @@ class _CommandsMixin:
         with self._state_lock:
             owner = agent_state.get(owner_task_id)
             if owner is None or not owner.running():
-                for shown in self._finished_task_tabs_locked(owner_task_id, chat_id):
-                    self.printer.broadcast({**event, "tabId": shown})
+                shown = self._finished_task_tabs_locked(owner_task_id, chat_id)
+                # The asking tab too while it shows the chat: one that
+                # asked about a task it loaded from history is pinned on
+                # another (an idle ``/ask``, :meth:`_deliver_idle_ask`).
+                if self._shown_view_locked(tab_id)[0] == chat_id:
+                    shown.append(tab_id)
+                for tab in dict.fromkeys(shown):
+                    self.printer.broadcast({**event, "tabId": tab})
                 event["recordOnly"] = True
             self.printer.broadcast(event)
 
@@ -2695,7 +2752,10 @@ class _CommandsMixin:
         The append is refused only when neither the tab nor any peer
         tab the viewer is subscribed to has a live task — attempting
         to queue a follow-up against a truly idle tab would be a no-op
-        (no pre-step hook to drain it).  The refusal is an ``error``
+        (no pre-step hook to drain it).  A ``/ask <question>`` typed
+        into such a tab is still answered, about the task a new task
+        in the tab would continue (:meth:`_deliver_idle_ask`).  The
+        refusal is an ``error``
         with ``code: "prompt_refused"`` addressed to the tab (the page
         cleared its composer on submit and restores the text from
         it), without :meth:`_refuse_run`'s ``status running:false``:
@@ -2712,6 +2772,8 @@ class _CommandsMixin:
         # chosen and the message queued in ONE locked step, so a task
         # finishing meanwhile cannot strand the follow-up.
         attachments = pending_attachments(cmd.get("attachments", []))
+        chat_id = pin = ""
+        publication = 0
         # ``running()`` (not a raw ``is_alive()``) so a follow-up typed
         # while ``_cmd_run`` has installed but not yet started the
         # worker thread is queued instead of silently dropped.
@@ -2724,14 +2786,67 @@ class _CommandsMixin:
                     if candidate.running():
                         owner = candidate
                         break
-            if owner is None:
-                self._refuse_prompt(tab_id, prompt)
-                return
-            admitted = self._admit_steer(
-                owner, prompt, tab_id, attachments, _continued_task_named(cmd),
+            if owner is not None:
+                admitted = self._admit_steer(
+                    owner, prompt, tab_id, attachments, _continued_task_named(cmd),
+                )
+                question = ""
+            else:
+                admitted = None
+                question = _ask_question_of(prompt)
+                if not question:
+                    self._refuse_prompt(tab_id, prompt)
+                    return
+                # The chat and loaded task a new run in the tab would
+                # take (``_cmd_run``, ``_take_opened_task_pin_locked``).
+                chat_id = self._shown_view_locked(tab_id)[0]
+                pin = self._tab_view_locked(tab_id)[1]
+                publication = self.tab_registry.generation(tab_id)
+        if question:
+            self._deliver_idle_ask(
+                cmd, prompt, tab_id, question, chat_id, _continued_task_named(cmd) or pin,
+                publication,
             )
-        if admitted is not None:
+        elif admitted is not None:
             self._deliver_steer(admitted, cmd, prompt, tab_id)
+
+    def _deliver_idle_ask(
+        self,
+        cmd: dict[str, Any],
+        prompt: str,
+        tab_id: str,
+        question: str,
+        chat_id: str,
+        loaded_task_id: str,
+        publication: int,
+    ) -> None:
+        """Answer ``/ask <question>`` typed into a tab whose chat runs no task.
+
+        The question is about the task a new task typed into the tab
+        would continue (:func:`_next_task_parent`): the task the user
+        loaded in the tab, else the chat's last task.  It is echoed
+        and answered under that task exactly as a ``/ask`` steered
+        into a running task is (:meth:`_deliver_steer`); with no such
+        task (a chat that has none yet) the message is refused and put
+        back into the composer.
+
+        Args:
+            cmd: The command that carried the message.
+            prompt: The user's message, as typed.
+            tab_id: Frontend tab id the message was typed into.
+            question: The ``/ask`` question, prefix stripped.
+            chat_id: The chat the tab shows.
+            loaded_task_id: The task the user loaded in the tab, if any.
+            publication: The tab publication at admission.
+        """
+        parent = _next_task_parent(chat_id, loaded_task_id)
+        if not parent:
+            self._broadcast_prompt_refused(
+                tab_id, "There is no task in this chat to ask about yet.", prompt,
+            )
+            return
+        steer = _Steer(parent, chat_id, None, publication, ask_question=question)
+        self._deliver_steer(steer, cmd, prompt, tab_id)
 
     def _refuse_prompt(self, tab_id: str, prompt: object) -> None:
         """Tell *tab_id* that no task took the message *prompt*, so the page restores the draft.
@@ -2800,8 +2915,7 @@ class _CommandsMixin:
             echo would show the message twice — or, where no run will
             follow, the message was refused.
         """
-        command = _split_slash_command(prompt)
-        question = command[1] if command is not None and command[0] == "ask" else ""
+        question = _ask_question_of(prompt)
         # Read under the lock: task teardown clears ``owner.agent``
         # under this same lock, so a read after it could hand the side
         # channel ``None`` and drop its spend.  The agent's id counts
@@ -3427,9 +3541,14 @@ class _CommandsMixin:
             get_current_api_keys,
             load_config,
             recent_work_dirs,
+            voice_chat_id,
         )
 
         cfg = load_config()
+        # The chat every surface sends its spoken tasks to: drawn for the
+        # first page that asks, so a page knows it before its first wake
+        # word (``media/voice.js``).
+        cfg["voice_chat_id"] = voice_chat_id()
         # ``remote_password`` travels along: the Settings panel edits it
         # (``saveConfig`` stores a new one, in force at once; see
         # ``_cmd_save_config``).  The reported ``work_dir`` is the
@@ -3586,6 +3705,20 @@ class _CommandsMixin:
             "claudeCodeStatus", claude_auth_status, cmd.get("connId", ""), "claude-code-status",
         )
 
+    def _cmd_get_claude_code_usage(self, cmd: dict[str, Any]) -> None:
+        """Answer the model picker's tooltip for a ``cc/`` model.
+
+        Replies with a ``claudeCodeUsage`` event (the dict of
+        :func:`~kiss.core.models.claude_code_usage.claude_usage`: the
+        Claude plan's limits and how much of each is used), stamped with
+        the sender's ``connId``.
+        """
+        from kiss.core.models.claude_code_usage import claude_usage
+
+        self._reply_from_thread(
+            "claudeCodeUsage", claude_usage, cmd.get("connId", ""), "claude-code-usage",
+        )
+
     def _cmd_get_codex_status(self, cmd: dict[str, Any]) -> None:
         """Answer the settings panel's Codex subpanel.
 
@@ -3631,7 +3764,8 @@ class _CommandsMixin:
         """Answer connection *conn_id* with a *reply_type* event built by *report*.
 
         For the settings sheet's CLI probes (``claude auth status``,
-        ``codex login status``, ``codex login --device-auth``) and the
+        ``codex login status``, ``codex login --device-auth``), the
+        model picker's read of the Claude plan's usage and the
         app window's ``openExternal``: each a bounded process start-up
         of seconds, run on a daemon thread *name* rather than in the
         command loop.  When the thread cannot start (``RuntimeError``
@@ -4020,6 +4154,7 @@ class _CommandsMixin:
         "saveConfig": _cmd_save_config,
         "getMyModels": _cmd_get_my_models,
         "getClaudeCodeStatus": _cmd_get_claude_code_status,
+        "getClaudeCodeUsage": _cmd_get_claude_code_usage,
         "getCodexStatus": _cmd_get_codex_status,
         "startCodexLogin": _cmd_start_codex_login,
         "saveMyModel": _cmd_save_my_model,

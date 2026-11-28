@@ -15,8 +15,8 @@ Rename..., Delete) and the entries act on the real file system through
 VS Code's history-item menu (Open Changes, Checkout (Detached), Create
 Branch..., Create Tag..., Cherry Pick, Compare with..., Copy Commit
 Hash / Copy Commit Message) driving ``gitShow`` / ``gitAction``.  The
-Source Control view lists every worktree's changes, the Explorer header
-carries a folder picker, a clicked PDF opens in a viewer tab.
+Source Control view lists every worktree's changes, a folder picker
+changes the workspace, a clicked PDF opens in a viewer tab.
 
 Every test drives a REAL headless Chromium against a REAL
 :class:`RemoteAccessServer` whose work dir is a REAL git repository
@@ -49,6 +49,8 @@ from kiss.tests.server.test_scm_worktrees_and_actions import (
 from kiss.tests.webapp.test_workspace_sections import (
     _explorer_row,
     _explorer_row_sel,
+    _open_add_folder_picker,
+    _open_workdir_picker,
     _sent,
 )
 
@@ -1382,9 +1384,7 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
     context, page, frames = _open_page(browser, harness)
     try:
         _open_explorer(page)
-        assert page.locator("#explorer-pick-folder").is_visible()
-        page.click("#explorer-pick-folder")
-        page.wait_for_selector("#folder-picker:not([hidden])", timeout=5000)
+        _open_workdir_picker(page)
         inp = page.locator("#folder-picker .folder-picker-input")
         page.wait_for_function(
             f"document.querySelector('.folder-picker-input').value === "
@@ -1467,8 +1467,7 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         )
         # Escape closes a reopened picker without changing anything.
         _show_section(page, "meta-explorer")
-        page.click("#explorer-pick-folder")
-        page.wait_for_selector("#folder-picker:not([hidden])", timeout=5000)
+        _open_workdir_picker(page)
         page.keyboard.press("Escape")
         page.wait_for_selector("#folder-picker", state="hidden")
         assert _sent(frames, "setWorkDir")[-1]["workDir"] == str(harness.plain_dir)
@@ -1476,8 +1475,7 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         # Highlighting a folder in the list and pressing Select picks it:
         # back to the repo (restoring the saved workspace for the other
         # tests too).
-        page.click("#explorer-pick-folder")
-        page.wait_for_selector("#folder-picker:not([hidden])", timeout=5000)
+        _open_workdir_picker(page)
         inp.fill(harness.tmpdir)
         inp.press("Enter")
         repo_item = page.locator("#folder-picker .folder-picker-item").filter(
@@ -1493,8 +1491,7 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         # "Add Folder to Explorer..." offers the folders opened so far
         # (the daemon's recent_work_dirs) minus the ones already shown:
         # the plain folder opened above, not the repo.  One click adds it.
-        page.click("#explorer-add-folder")
-        page.wait_for_selector("#folder-picker:not([hidden])", timeout=5000)
+        _open_add_folder_picker(page)
         page.wait_for_selector(
             "#folder-picker .folder-picker-recent:not([hidden]) .workdir-item",
             timeout=15000,
@@ -2493,8 +2490,7 @@ def test_add_folder_set_work_dir_and_remove(browser, harness, worktree):
         assert page.locator(".explorer-row.is-workdir .explorer-root-mark").count() == 1
         assert page.locator(".explorer-row.is-root .explorer-root-btn").count() == 0
         # Add the plain folder through the picker in "add" mode.
-        page.click("#explorer-add-folder")
-        page.wait_for_selector("#folder-picker:not([hidden])", timeout=5000)
+        _open_add_folder_picker(page)
         assert page.locator("#folder-picker-title").inner_text() == "Add Folder to Explorer"
         assert page.locator("#folder-picker .folder-picker-select").inner_text() == "Add Folder"
         inp = page.locator("#folder-picker .folder-picker-input")

@@ -246,7 +246,10 @@ def test_agentic_run_drives_the_cli_through_kiss_tools(
         else:
             assert "_dummy_tool" in system_text and not over_mcp
         assert "--append-system-prompt" not in call["argv"]
-    assert first["prompt"] == TASK  # no tool description, no system text
+    # No tool description, no system text.  Claude Code gets the task as the
+    # first block of the transcript the next step sends, so that step reads
+    # it from the prompt cache.
+    assert first["prompt"] == (TASK if cli_name == "codex" else f"[User]: {TASK}")
     assert "[Assistant]:" in second["prompt"]  # the transcript, tool call included
     assert "[Tool Result]" in second["prompt"]
     assert "ECHOED:MARKER-42" in second["prompt"]

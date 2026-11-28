@@ -47,7 +47,7 @@ const {
   toastButton,
 } = require('./ui_antipattern_harness');
 const {MACHINES} = require('./picked_machine_helpers');
-const {answerListing} = require('./workdir_helpers');
+const {answerListing, pick: pickWorkDir, CHOOSE} = require('./workdir_helpers');
 
 const {test, report} = makeRunner();
 
@@ -733,7 +733,8 @@ async function main() {
   await test('the folder dialog refuses a path the daemon spells as a root', () => {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
-    click(win, byId(win, 'explorer-pick-folder'));
+    // "Choose ..." of the chat header's working directory drop-down.
+    pickWorkDir(win, CHOOSE);
     const picker = byId(win, 'folder-picker');
     answerListing(win, posted, WD, '', []);
     picker.querySelector('.folder-picker-input').value = '/tmp/..';

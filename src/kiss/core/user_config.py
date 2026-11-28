@@ -25,6 +25,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -148,9 +149,11 @@ DEFAULTS: dict[str, Any] = {
     # Chrome bridge (kiss.agents.sorcar.chrome_bridge): the daemon starts
     # the loopback server for the "KISS Sorcar Bridge" extension at boot,
     # so the user's everyday Chrome is reachable (``use_my_chrome``) from
-    # the first call.  Off: the server starts on the first call instead
-    # and that call may have to wait for the extension to reconnect.
-    "chrome_bridge": False,
+    # the first call.  On by default (the Settings sheet's "Drive my
+    # Chrome" box starts ticked).  Off: the server starts on the first
+    # call instead and that call may have to wait for the extension to
+    # reconnect.
+    "chrome_bridge": True,
     # Claude Code (``cc/`` models) bills the Claude subscription the
     # ``claude`` CLI is logged in to (or CLAUDE_CODE_OAUTH_TOKEN) rather
     # than an API key: ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN are kept
@@ -178,6 +181,10 @@ DEFAULTS: dict[str, Any] = {
     # new chat's tasks run on ("" = this machine), one global setting
     # for every surface (``setMachine`` / ``machineChanged``).
     "last_machine": "",
+    # The chat that runs every task spoken after the voice wake word,
+    # drawn on first use (:func:`voice_chat_id`): one for every surface
+    # of this daemon, so the spoken tasks share one conversation.
+    "voice_chat_id": "",
 }
 
 RETIRED_KEYS: frozenset[str] = frozenset(
@@ -422,6 +429,31 @@ def setdefault_config(data: dict[str, Any]) -> dict[str, Any]:
             merge would have dropped every setting it holds.
     """
     return locked_call(_config_lock, _save_config_locked, sanitize_config(data), True)
+
+
+def voice_chat_id() -> str:
+    """Return the id of the chat that runs every task spoken after the voice wake word.
+
+    The id stored as ``voice_chat_id`` in ``config.json``; none stored
+    yet, a fresh one is drawn and stored with :func:`setdefault_config`,
+    so two callers that both find none end up with the one that was
+    written.  The id outlives the chat's rows: a voice chat deleted from
+    the history starts again under the same id with its next task.
+
+    Returns:
+        The chat id, or ``""`` when none is stored and ``config.json``
+        cannot be written (unreadable, or its lock held too long): the
+        spoken tasks then run in the chat on screen, as they do without
+        a voice chat.
+    """
+    stored = str(load_config()["voice_chat_id"])
+    if stored:
+        return stored
+    try:
+        return str(setdefault_config({"voice_chat_id": uuid.uuid4().hex})["voice_chat_id"])
+    except (TimeoutError, OSError):
+        logger.warning("The voice chat's id could not be stored", exc_info=True)
+        return ""
 
 
 def _store_target(store: Path) -> Path:

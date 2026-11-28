@@ -8,19 +8,53 @@ If the Update button in settings fails, run the full installation command again.
 curl -fsSL https://raw.githubusercontent.com/ksenxx/kiss_ai/main/scripts/install.sh | bash
 ```
 
+If you have `Claude Code` or `Codex` subscription and if they are already authenticated, you will see `cc/*` or `codex/*` models in the model picker.  You can use them to get started quickly without API keys, but API keys with the `bestrouter` model are highly recommended for serious work. 
+
+For enterprise and team support, please contact [kisssorcar@gmail.com]. 
+
 # Tip
 
-You can ask a question about the current task by prefixing the question with the command /ask. 
+## For the best experience, install the {{PRODUCT_NAME}} Chrome Extension
+
+```
+Chrome on the computer that runs KISS Sorcar, open chrome://extensions, turn on Developer mode, click "Load unpacked" and select the folder /Users/ksen/.kiss/chrome_extension. It is listed there as "KISS Sorcar Bridge". Leave Developer mode on: without it Chrome switches the extension off.
+
+```
+
+# Tip
+
+## Prompt {{PRODUCT_NAME}} like the Developer of {{PRODUCT_NAME}}
+
+**Always write precise less than 10 sentence prompts.** Long prompts confuse models. **Do not plan ahead of time.** Let {{PRODUCT_NAME}} plan dynamically, which is always better than AI-written static plans. The waterfall model doesn't work well in contemporary times.
+
+**You should not use generic skills for debugging, code review, etc.** Frontier models have been trained on those skills.
+
 
 # Tip
 
 {{PRODUCT_NAME}} supports commands prefixed with `/`. Type `/` in the chat textbox to see all available commands. To build your own command say `/xyz`, write a Sorcar Extension Agent (or a SEA) in a folder `/path/to/seas` and append the folder to the file `~/{{HOME_DIR}}/SEAS.md`.  Coammnd `/xyz` will then be availble to {{PRODUCT_NAME}} UI.  More information on Sorcar Extension Agents (SEAs) can be found at [https://github.com/ksenxx/kiss_ai/blob/main/README.md](https://github.com/ksenxx/kiss_ai/blob/main/README.md).
 
+Use 
+`/xyz help` 
+to learn about what the command does.
+
 # Tip
 
-## Run `/autorouter` and `/bestrouter` as Models
+You can ask a question about the current task or the last task by prefixing the question with the command /ask
 
-`autorouter` and `bestrouter` are two bundled SEAs that decide which model runs your task. Each can be used in three ways:
+```
+/ask what is your status? 
+```
+
+# Tip
+
+## Model routing with `/autorouter` and `/bestrouter`
+
+### For your best work use, /bestrouter. Requirements:
+ - ANTHROPIC_API_KEY, OPENAI_API_KEY, and GEMINI_API_KEY, or
+ - OPENROUTER_API_KEY
+
+`autorouter` and `bestrouter` are two bundled model router that decide which model runs your task. Each can be used in three ways:
 
 1. **As a model.** Open the model picker and select `autorouter` or `bestrouter` in place of a model name. Every task you send from that tab then runs through the chosen router, so you never have to prefix your prompts.
 2. **As a command.** Prefix a single task: `/autorouter add a --json flag to the export command and cover it with tests`. Run `/autorouter help` or `/bestrouter help` to print what each does.
@@ -30,7 +64,6 @@ You can ask a question about the current task by prefixing the question with the
 
 **What `bestrouter` does.** It answers simple questions and queries on `claude-opus-5-5-medium` and runs every other task, including software development, on `claude-fable-5-2-max`, then dispatches `gpt-6-astra-xhigh` through a non-blocking `run_agent` for a read-only review and debugging pass over that work, on at most 75% of the task budget. Use it when quality matters more than cost; it needs both `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` set in Settings.
 
-Any SEA whose `register_as_model()` returns `True` appears in the model picker the same way, so you can write your own router.
 
 # Tip
 
@@ -48,31 +81,6 @@ Run `/git_extract_knowledge <repo-name>` to create a memory/context based on the
 repository <rep-name>.  While running a task, {{PRODUCT_NAME}} can quickly lookup 
 the memory about the repository to perform complex tasks on the repository or to
 quickly answer questions about the repository.
-
-# Tip 
-
-{{PRODUCT_NAME}} now uses a quick task classifier to determine whether the task is complex or simple (a simple task runs on the lite system prompt).  You can toggle the task classifier in the settings by selecting/deselecting the option "Classify tasks before running". With an OpenRouter API key and "Use Jev (decisions model)" selected (the default), the classifier asks the `~typesafe/jev-latest` decisions model (about 0.2 s and $0.00003 per task) and the agent gets the `decide` tool for its own classification, routing and scoring questions; deselect "Use Jev" to pin the LLM classifier, one non-agentic call on the run's own model (skipped for `cc/*` and `codex/*` models), and to keep every task from calling Jev.
-
-# Tip
-
-## Prompt {{PRODUCT_NAME}} like the Developer of {{PRODUCT_NAME}}
-
-**Always write precise less than 10 sentence prompts.** Long prompts confuse models. **Do not plan ahead of time.** Let {{PRODUCT_NAME}} plan dynamically, which is always better than AI-written static plans. The waterfall model doesn't work well in contemporary times.
-
-See the commit messages at https://github.com/ksenxx/kiss_ai which include the prompts used by the developer of {{PRODUCT_NAME}}.
-
-**No need to use generic skills for debugging, code review, etc.** Frontier models have been trained on those skills.
-
-# Tip
-
-## To get the Highest Quality Work from {{PRODUCT_NAME}}
-
-- Add both ANTHROPIC_API_KEY and OPENAI_API_KEY in the Settings panel
-- Add the following text to your prompt:
-
-```
-claude-fable-5-2-max model be used for all tasks, including software development. Use gpt-6-astra-xhigh (not codex) using `run_parallel` tool for a thorough read-only review and debugging of the other model's work. Thoroughly check whether the other model has missed any code or wiring or introduced any bugs. Use at most 75% of the task budget in gpt-6-astra-xhigh for reviewing and debugging, and ask the model not to invent new problems. Use the model names literally without hallucinating new model names.
-```
 
 # Tip
 
@@ -94,9 +102,9 @@ If you have an **OPENAI_API_KEY**, with the __Hey Sorcar__ wake word, {{PRODUCT_
 Speak 'Hey Sorcar', your task ...
 ```
 
-Turn on **Voice trigger** in the **…** menu below the chat input box. Once listening, speak 'Hey Sorcar' followed by your task, and {{PRODUCT_NAME}} will automatically run the task and tell you the results using its own voice. The voice interface distinguishes among different speakers. To dictate directly at the cursor without a wake word, click the **mic** button below the chat input box instead.
+Turn on **Voice trigger** in the **…** menu below the chat input box. Once listening, speak 'Hey Sorcar' followed by your task, and {{PRODUCT_NAME}} will automatically run the task and tell you the results using its own voice. Every spoken task runs in one dedicated voice chat, whichever chat you have open, so it never lands in the middle of your other work. The voice interface distinguishes among different speakers. To dictate directly at the cursor without a wake word, click the **mic** button below the chat input box instead.
 
-You can also steer the agent's execution and ask for status when an agent is running using voice.
+While a spoken task is running, you can also steer it and ask for its status using voice.
 
 # Tip
 
@@ -140,23 +148,6 @@ It runs {{PRODUCT_NAME}} in a Docker container and serves the web app at `https:
 
 # Tip
 
-## To Run {{PRODUCT_NAME}} on a server via ssh
-
-Just run:
-
-```bash
-rsorcar username@ip_address
-```
-
-# Tip
-
-## No Need to Use a Shell
-
-Just type or speak your shell command prefixed with the command `/sh` in 
-the chat input textbox.
-
-# Tip
-
 ## AI Discovery and Auto Research
 
 All you need to do is use a variant of the following prompt with {{PRODUCT_NAME}} (the `/discover` command runs the AI discovery loop):
@@ -180,12 +171,6 @@ All you need to do is use a variant of the following prompt with {{PRODUCT_NAME}
 ## Useful Promptlets
 
 Choose **"Inject promptlet"** from the **…** menu below the chat input textbox to insert a useful promptlet into your prompt.
-
-# Tip
-
-## Agent Dashboard and History
-
-Click the burger menu button in the bottom-left corner to see all agents in {{PRODUCT_NAME}}, along with various stats and filters, including running and failed tasks. It is an agent dashboard.
 
 # Tip
 

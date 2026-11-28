@@ -8,13 +8,13 @@
 // open, must act on the form, clipboard, repository and chat it was
 // made for, not on whatever is current when it lands.
 //
-// * F1: the acknowledgment of a Schedule / Machines form's save closes
-//   or re-arms the form instance that sent it.  A form cancelled with
+// * F1: the acknowledgment of a Schedule editor's save closes or
+//   re-arms the editor instance that sent it.  An editor cancelled with
 //   its save in flight and the one saved in its place both await a
 //   reply: the first reply answers the first (the daemon echoes the
-//   action and the job / machine it named), so a success for the old
-//   form keeps the new one waiting, and the new one's refusal brings
-//   its draft back,
+//   action and the job it named), so a success for the old editor
+//   keeps the new one waiting, and the new one's refusal brings its
+//   draft back,
 // * F2: a `move` reply consumes the Cut it answers only on the machine
 //   it ran on: the same path Cut on another machine survives,
 // * F3: a Source Control commit menu left open while the sidebar moves
@@ -24,10 +24,10 @@
 //   editor for the chat that created the file, and a closed creator
 //   gets no editor at all.
 // * Round 2 (F3): a save keeps its owner across machine changes.  The
-//   subpanels moved away and back before the reply came: the retained
-//   draft, edited and saved again, has a second save in flight with
-//   the same action and name, and the reply to the first (its late
-//   success) must not close the form the second one re-armed -- the
+//   subpanels moved away (which closes the editor) and back before the
+//   reply came: the job, edited and saved again, has a second save in
+//   flight with the same action and job, and the reply to the first
+//   (its late success) must not close the editor of the second -- the
 //   second's refusal then brings its draft back.  Saves are keyed by
 //   the machine they went to, and a reply for a machine no longer
 //   shown retires its save without touching the form on show.
@@ -94,6 +94,30 @@ function cancel(win, form) {
 
 function rows(win, id) {
   return byId(win, id).querySelectorAll('.sidebar-panel-row');
+}
+
+/** Open the editor of the Schedule row at *index* and return its form. */
+function editJob(win, index) {
+  click(
+    win,
+    rows(win, 'meta-schedule-list')[index].querySelector('.sidebar-item-edit'),
+  );
+  return byId(win, 'meta-schedule-list').querySelector('form');
+}
+
+/** gpu-box's forwarded `cronJobs` reply listing *jobs*, *fields* on top. */
+function gpuJobs(jobs, fields) {
+  return Object.assign(
+    {
+      type: 'cronJobs',
+      forwarded: true,
+      machine: 'gpu-box',
+      jobs,
+      action: '',
+      error: '',
+    },
+    fields,
+  );
 }
 
 /** The `tabs_state` entries of the chats *ids*, all in the workspace. */
@@ -265,117 +289,52 @@ async function main() {
     assert.ok(!saveBtn(form).disabled);
   });
 
-  for (const kind of ['schedule', 'machines']) {
-    await test(
-      'F1: an earlier ' +
-        kind +
-        " add form's success keeps the newer one's draft",
-      () => {
-        const {win, posted} = makePage();
-        send(win, {type: 'daemonStatus', connected: true});
-        if (kind === 'machines') setupMachines(win);
-        else send(win, {type: 'cronJobs', jobs: []});
-        const list = byId(win, 'meta-' + kind + '-list');
-        const add = byId(win, 'meta-' + kind + '-add');
-        for (const name of ['first', 'second']) {
-          click(win, add);
-          const form = list.querySelector('form');
-          form.elements.name.value = name;
-          if (kind === 'machines') {
-            form.elements.address.value = 'https://' + name + ':8787';
-          } else {
-            form.elements.what.value = name + ' unsaved task';
-            form.elements.schedule.value = 'every 1h';
-          }
-          submit(win, form);
-          assert.ok(saveBtn(form).disabled);
-          if (name === 'first') cancel(win, form);
-        }
-        const type = kind === 'machines' ? 'machines' : 'cronJobs';
-        const action = kind === 'machines' ? 'add' : 'create';
-        const requests = ofType(
-          posted,
-          kind === 'machines' ? 'machineAction' : 'cronAction',
-        );
-        assert.strictEqual(requests.length, 2);
-        send(win, {
-          type,
-          action,
-          name: 'first',
-          jobId: '',
-          machines: [],
-          jobs: [],
-          error: '',
-        });
-        let form = list.querySelector('form');
-        assert.ok(form, "BUG: the first form's success closed the second form");
-        assert.strictEqual(form.elements.name.value, 'second');
-        assert.ok(saveBtn(form).disabled, 'the second still awaits its reply');
-        send(win, {
-          type,
-          action,
-          name: 'second',
-          jobId: '',
-          machines: [],
-          jobs: [],
-          error: 'second refused',
-        });
-        form = list.querySelector('form');
-        assert.ok(form, "the second form's refusal re-opens it");
-        assert.strictEqual(
-          form.elements.name.value,
-          'second',
-          'with its draft',
-        );
-        assert.ok(!saveBtn(form).disabled, 'Save works again');
-      },
-    );
-  }
-
-  await test('F1: machine add replies arriving out of order answer their own forms', () => {
+  await test('F1: job update replies arriving out of order answer their own editors', () => {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
-    setupMachines(win);
-    const list = byId(win, 'meta-machines-list');
-    const add = byId(win, 'meta-machines-add');
-    for (const name of ['slow', 'quick']) {
-      click(win, add);
-      const form = list.querySelector('form');
-      form.elements.name.value = name;
-      form.elements.address.value = 'https://' + name + ':8787';
+    showSection(win, 'meta-schedule');
+    const jobs = [job('slow'), job('quick')];
+    send(win, {type: 'cronJobs', jobs});
+    const list = byId(win, 'meta-schedule-list');
+    for (const [index, id] of ['slow', 'quick'].entries()) {
+      const form = editJob(win, index);
+      form.elements.what.value = 'save ' + id;
       submit(win, form);
-      if (name === 'slow') cancel(win, form);
+      if (id === 'slow') cancel(win, form);
     }
-    assert.strictEqual(ofType(posted, 'machineAction').length, 2);
-    // The daemon adds machines in the background: quick's reply (its
-    // success) comes first and closes the form that sent it.
+    assert.deepStrictEqual(
+      ofType(posted, 'cronAction').map(m => m.jobId),
+      ['slow', 'quick'],
+    );
+    // The daemon answers cron actions independently: quick's reply
+    // (its success) comes first and closes the editor that sent it.
     send(win, {
-      type: 'machines',
-      action: 'add',
-      name: 'quick',
-      machines: [],
+      type: 'cronJobs',
+      jobs,
+      action: 'update',
+      jobId: 'quick',
       error: '',
     });
     assert.strictEqual(
       list.querySelector('form'),
       null,
-      "quick's success closes its form",
+      "quick's success closes its editor",
     );
-    // slow's refusal answers a form that was cancelled: no form reopens.
+    // slow's refusal answers an editor that was cancelled: none reopens.
     send(win, {
-      type: 'machines',
-      action: 'add',
-      name: 'slow',
-      machines: [],
+      type: 'cronJobs',
+      jobs,
+      action: 'update',
+      jobId: 'slow',
       error: 'slow refused',
     });
     assert.strictEqual(
       list.querySelector('form'),
       null,
-      'the cancelled form stays closed',
+      'the cancelled editor stays closed',
     );
     assert.strictEqual(
-      byId(win, 'meta-machines-status').textContent,
+      byId(win, 'meta-schedule-status').textContent,
       'slow refused',
     );
   });
@@ -405,237 +364,171 @@ async function main() {
     assert.ok(!form.elements.what.disabled, 'a refusal unlocks the fields');
     assert.ok(!saveBtn(form).disabled);
     assert.strictEqual(form.elements.what.value, 'submitted prompt');
-    // The same for the add forms, and a disconnect unlocks them too.
-    for (const [kind, type] of [['schedule', 'cronJobs'], ['machines', 'machines']]) {
-      if (kind === 'machines') setupMachines(win);
-      click(win, byId(win, 'meta-' + kind + '-add'));
-      const add = byId(win, 'meta-' + kind + '-list').querySelector('form');
-      add.elements.name.value = 'n';
-      if (kind === 'schedule') {
-        add.elements.schedule.value = 'every 1h';
-        add.elements.what.value = 'w';
-      } else add.elements.address.value = 'https://n:8787';
-      submit(win, add);
-      for (const field of add.querySelectorAll('[name]'))
-        assert.ok(field.disabled, kind + ' add: ' + field.name + ' is locked');
-      send(win, {type, jobs: [job('a')], machines: []});
-      const rebuilt = byId(win, 'meta-' + kind + '-list').querySelector('form');
-      assert.ok(rebuilt.elements.name.disabled, kind + ' add: locked after a poll');
-      send(win, {type: 'daemonStatus', connected: false});
-      assert.ok(!rebuilt.elements.name.disabled, kind + ' add: a disconnect unlocks');
-      assert.ok(!saveBtn(rebuilt).disabled);
-      send(win, {type: 'daemonStatus', connected: true});
-      cancel(win, rebuilt);
-    }
-  });
-
-  await test('2026-11-04 W2 F2: unnamed machine adds are answered by their generation', () => {
-    const {win, posted} = makePage();
-    send(win, {type: 'daemonStatus', connected: true});
-    setupMachines(win);
-    const list = byId(win, 'meta-machines-list');
-    for (const host of ['slow', 'quick']) {
-      click(win, byId(win, 'meta-machines-add'));
-      const form = list.querySelector('form');
-      form.elements.address.value = 'https://' + host + '.example:8787';
-      submit(win, form);
-      if (host === 'slow') cancel(win, form);
-    }
-    const reqs = ofType(posted, 'machineAction');
-    assert.deepStrictEqual(reqs.map(r => r.name), ['', '']);
-    assert.ok(reqs[0].generation > 0 && reqs[1].generation > reqs[0].generation);
-    // The daemon adds the two hosts in parallel (one lock per host)
-    // and echoes each add's generation: quick's refusal comes first
-    // and re-arms the form that sent it, with its draft.
-    send(win, {type: 'machines', action: 'add', name: '', generation: reqs[1].generation, machines: [], error: 'quick refused'});
-    let form = list.querySelector('form');
-    assert.ok(form, 'the quick form is still open');
-    assert.strictEqual(form.elements.address.value, 'https://quick.example:8787');
-    assert.ok(!saveBtn(form).disabled, "quick's refusal re-arms its Save");
-    // slow's late success answers the cancelled form: quick's stays.
-    send(win, {type: 'machines', action: 'add', name: '', generation: reqs[0].generation, machines: [{name: 'slow.example', status: 'reachable'}], error: ''});
-    form = list.querySelector('form');
-    assert.ok(form, "slow's success leaves the quick form open");
-    assert.strictEqual(form.elements.address.value, 'https://quick.example:8787');
+    // Sent again, a disconnect unlocks it too: no reply is coming.
+    submit(win, form);
+    assert.ok(form.elements.what.disabled && saveBtn(form).disabled);
+    send(win, {type: 'daemonStatus', connected: false});
+    for (const field of form.querySelectorAll('[name]'))
+      assert.ok(!field.disabled, 'a disconnect unlocks ' + field.name);
     assert.ok(!saveBtn(form).disabled);
-    // A reply without a generation (a forwarded machine's) still
-    // answers by name.
-    submit(win, form);
-    send(win, {type: 'machines', action: 'add', name: '', machines: [], error: ''});
-    assert.strictEqual(list.querySelector('form'), null);
   });
 
-  await test('F1: a reply to a save the panels dropped (machine change) resolves nothing', () => {
-    const {win, posted} = makePage();
-    send(win, {type: 'daemonStatus', connected: true});
-    setupMachines(win);
-    const list = byId(win, 'meta-machines-list');
-    click(win, byId(win, 'meta-machines-add'));
-    let form = list.querySelector('form');
-    form.elements.name.value = 'draft';
-    form.elements.address.value = 'https://draft:8787';
-    submit(win, form);
-    assert.ok(saveBtn(form).disabled);
-    // The subpanels move to gpu-box: the add in flight went to this
-    // daemon, whose reply is dropped; the draft comes back, not saving.
-    bindGpuBox(win, posted, null);
-    send(win, {
-      type: 'machines',
-      forwarded: true,
-      machine: 'gpu-box',
-      machines: [{name: 'local', local: true, status: 'reachable'}],
-      action: '',
-      error: '',
-    });
-    form = list.querySelector('form');
-    assert.ok(form, 'the draft is back on gpu-box');
-    assert.ok(!saveBtn(form).disabled, 'and Save works');
-    submit(win, form);
-    const sent = ofType(posted, 'machineAction').pop();
-    assert.strictEqual(sent.machine, 'gpu-box');
-    // gpu-box's own reply closes the form (the dropped save of this
-    // daemon must not have been matched instead).
-    send(win, {
-      type: 'machines',
-      forwarded: true,
-      machine: 'gpu-box',
-      machines: [],
-      action: 'add',
-      name: 'draft',
-      error: '',
-    });
-    assert.strictEqual(
-      list.querySelector('form'),
-      null,
-      "gpu-box's success closes the form",
-    );
-  });
-
-  await test('F3 (round 2): an add saved, left for another machine, returned to and saved again keeps both owners', () => {
-    const {win, posted} = makePage();
-    send(win, {type: 'daemonStatus', connected: true});
-    setupMachines(win);
-    const list = byId(win, 'meta-machines-list');
-    click(win, byId(win, 'meta-machines-add'));
-    let form = list.querySelector('form');
-    form.elements.name.value = 'pending-host';
-    form.elements.address.value = 'https://old-address:8787';
-    submit(win, form);
-    assert.strictEqual(ofType(posted, 'machineAction').length, 1);
-    const id = win._testApi.getActiveTabId();
-    // Away to gpu-box (its registry answers) and back to this daemon
-    // before the add was answered.
-    bindGpuBox(win, posted, null);
-    send(win, {
-      type: 'machines',
-      forwarded: true,
-      machine: 'gpu-box',
-      machines: [],
-      action: '',
-      error: '',
-    });
-    send(win, {type: 'tabMachine', tabId: id, machine: ''});
-    send(win, {
-      type: 'machines',
-      machines: [
-        {name: 'local', local: true, status: 'reachable'},
-        {name: 'gpu-box', status: 'reachable'},
-      ],
-      action: '',
-      error: '',
-    });
-    form = list.querySelector('form');
-    assert.ok(form, 'the draft is retained');
-    assert.ok(!saveBtn(form).disabled, 'and Save works');
-    form.elements.address.value = 'https://new-address:8787';
-    submit(win, form);
-    const sent = ofType(posted, 'machineAction');
-    assert.strictEqual(sent.length, 2);
-    assert.strictEqual(sent[1].address, 'https://new-address:8787');
-    assert.ok(saveBtn(form).disabled);
-    // The first add's late success answers the first form, not this one.
-    send(win, {
-      type: 'machines',
-      machines: [],
-      action: 'add',
-      name: 'pending-host',
-      error: '',
-    });
-    form = list.querySelector('form');
-    assert.ok(form, "BUG: the old reply closed the new save's form");
-    assert.ok(saveBtn(form).disabled, 'still awaiting its own reply');
-    // The second add's refusal brings its draft back.
-    send(win, {
-      type: 'machines',
-      machines: [],
-      action: 'add',
-      name: 'pending-host',
-      error: 'new address refused',
-    });
-    form = list.querySelector('form');
-    assert.ok(form, 'the refused draft is back');
-    assert.strictEqual(form.elements.address.value, 'https://new-address:8787');
-    assert.ok(!saveBtn(form).disabled, 'for a fix');
-    assert.strictEqual(
-      byId(win, 'meta-machines-status').textContent,
-      'new address refused',
-    );
-  });
-
-  await test('F3 (round 2): a job create answered while its machine is not shown settles its own save only', () => {
+  await test("F1: a save in flight at a machine change is not answered by the next machine's reply", () => {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
     setupMachines(win);
     showSection(win, 'meta-schedule');
-    send(win, {type: 'cronJobs', jobs: []});
+    send(win, {type: 'cronJobs', jobs: [job('a')]});
     const list = byId(win, 'meta-schedule-list');
-    click(win, byId(win, 'meta-schedule-add'));
-    let form = list.querySelector('form');
-    form.elements.name.value = 'n';
-    form.elements.schedule.value = 'every 1h';
+    let form = editJob(win, 0);
+    form.elements.what.value = 'home draft';
+    submit(win, form);
+    assert.ok(saveBtn(form).disabled);
+    // The subpanels move to gpu-box, which has a job of the same id:
+    // the update in flight went to this daemon, and the editor of this
+    // daemon's job is closed.
+    bindGpuBox(win, posted, null);
+    send(win, gpuJobs([job('a')]));
+    assert.strictEqual(
+      list.querySelector('form'),
+      null,
+      'the editor closed with the move',
+    );
+    form = editJob(win, 0);
+    assert.ok(!saveBtn(form).disabled, "gpu-box's editor is not saving");
+    form.elements.what.value = 'gpu draft';
+    submit(win, form);
+    const sent = ofType(posted, 'cronAction').pop();
+    assert.strictEqual(sent.machine, 'gpu-box');
+    // gpu-box's own reply closes the editor (the save in flight to
+    // this daemon must not have been matched instead).
+    send(win, gpuJobs([job('a')], {action: 'update', jobId: 'a'}));
+    assert.strictEqual(
+      list.querySelector('form'),
+      null,
+      "gpu-box's success closes the editor",
+    );
+  });
+
+  await test('F3 (round 2): an update saved, left for another machine, returned to and saved again keeps both owners', () => {
+    const {win, posted} = makePage();
+    send(win, {type: 'daemonStatus', connected: true});
+    setupMachines(win);
+    showSection(win, 'meta-schedule');
+    const jobs = [job('a')];
+    send(win, {type: 'cronJobs', jobs});
+    const list = byId(win, 'meta-schedule-list');
+    let form = editJob(win, 0);
+    form.elements.what.value = 'old draft';
+    submit(win, form);
+    assert.strictEqual(ofType(posted, 'cronAction').length, 1);
+    const id = win._testApi.getActiveTabId();
+    // Away to gpu-box (its jobs answer) and back to this daemon
+    // before the update was answered.
+    bindGpuBox(win, posted, null);
+    send(win, gpuJobs([]));
+    send(win, {type: 'tabMachine', tabId: id, machine: ''});
+    send(win, {type: 'cronJobs', jobs, action: '', error: ''});
+    assert.strictEqual(
+      list.querySelector('form'),
+      null,
+      'the editor closed with the move',
+    );
+    // The job is edited and saved again.
+    form = editJob(win, 0);
+    assert.ok(!saveBtn(form).disabled, 'Save works');
+    form.elements.what.value = 'new draft';
+    submit(win, form);
+    const sent = ofType(posted, 'cronAction');
+    assert.strictEqual(sent.length, 2);
+    assert.strictEqual(sent[1].what, 'new draft');
+    assert.ok(saveBtn(form).disabled);
+    // The first update's late success answers the first editor, not
+    // this one.
+    send(win, {
+      type: 'cronJobs',
+      jobs,
+      action: 'update',
+      jobId: 'a',
+      error: '',
+    });
+    form = list.querySelector('form');
+    assert.ok(form, "BUG: the old reply closed the new save's editor");
+    assert.ok(saveBtn(form).disabled, 'still awaiting its own reply');
+    // The second update's refusal brings its draft back.
+    send(win, {
+      type: 'cronJobs',
+      jobs,
+      action: 'update',
+      jobId: 'a',
+      error: 'new draft refused',
+    });
+    form = list.querySelector('form');
+    assert.ok(form, 'the refused draft is back');
+    assert.strictEqual(form.elements.what.value, 'new draft');
+    assert.ok(!saveBtn(form).disabled, 'for a fix');
+    assert.strictEqual(
+      byId(win, 'meta-schedule-status').textContent,
+      'new draft refused',
+    );
+  });
+
+  await test('F3 (round 2): a job update answered while its machine is not shown settles its own save only', () => {
+    const {win, posted} = makePage();
+    send(win, {type: 'daemonStatus', connected: true});
+    setupMachines(win);
+    showSection(win, 'meta-schedule');
+    const jobs = [job('a')];
+    send(win, {type: 'cronJobs', jobs});
+    const list = byId(win, 'meta-schedule-list');
+    let form = editJob(win, 0);
     form.elements.what.value = 'w';
     submit(win, form);
     const id = win._testApi.getActiveTabId();
     bindGpuBox(win, posted, null);
-    send(win, {
-      type: 'cronJobs',
-      forwarded: true,
-      machine: 'gpu-box',
-      jobs: [],
-      action: '',
-      error: '',
-    });
+    send(win, gpuJobs([job('g')]));
     // This daemon's reply lands while gpu-box is shown: not painted,
     // but its save is answered.
-    send(win, {type: 'cronJobs', jobs: [job('n')], action: 'create', error: ''});
-    form = list.querySelector('form');
-    assert.ok(form, 'the draft is kept on gpu-box');
-    assert.ok(!saveBtn(form).disabled);
-    // Back on this daemon the draft is saved again: only this second
-    // create is awaited, so its reply closes the form.
+    send(win, {
+      type: 'cronJobs',
+      jobs,
+      action: 'update',
+      jobId: 'a',
+      error: '',
+    });
+    assert.deepStrictEqual(
+      Array.from(list.querySelectorAll('.sidebar-panel-name'), n => n.textContent),
+      ['Job g'],
+      "gpu-box's jobs stay on show",
+    );
+    // Back on this daemon the job is edited and saved again: only
+    // this second update is awaited, so its reply closes the editor.
     send(win, {type: 'tabMachine', tabId: id, machine: ''});
-    send(win, {type: 'cronJobs', jobs: [job('n')], action: '', error: ''});
-    form = list.querySelector('form');
-    assert.ok(form, 'the draft is back on this daemon');
+    send(win, {type: 'cronJobs', jobs, action: '', error: ''});
+    form = editJob(win, 0);
     submit(win, form);
     assert.strictEqual(ofType(posted, 'cronAction').length, 2);
-    send(win, {type: 'cronJobs', jobs: [job('n')], action: 'create', error: ''});
+    send(win, {
+      type: 'cronJobs',
+      jobs,
+      action: 'update',
+      jobId: 'a',
+      error: '',
+    });
     assert.strictEqual(
       list.querySelector('form'),
       null,
-      'the second create closes its form',
+      'the second update closes its editor',
     );
   });
 
   await test('F1: a disconnect releases the pending saves', () => {
     const {win} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
-    send(win, {type: 'cronJobs', jobs: []});
+    const jobs = [job('a')];
+    send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
-    click(win, byId(win, 'meta-schedule-add'));
-    const form = list.querySelector('form');
-    form.elements.name.value = 'n';
-    form.elements.schedule.value = 'every 1h';
+    const form = editJob(win, 0);
     form.elements.what.value = 'w';
     submit(win, form);
     assert.ok(saveBtn(form).disabled);
@@ -643,12 +536,18 @@ async function main() {
     assert.ok(!saveBtn(form).disabled, 'Save works again while away');
     send(win, {type: 'daemonStatus', connected: true});
     submit(win, form);
-    // Only the second create is awaited: the first's reply never came.
-    send(win, {type: 'cronJobs', jobs: [], action: 'create', error: ''});
+    // Only the second update is awaited: the first's reply never came.
+    send(win, {
+      type: 'cronJobs',
+      jobs,
+      action: 'update',
+      jobId: 'a',
+      error: '',
+    });
     assert.strictEqual(
       list.querySelector('form'),
       null,
-      'the re-sent create closes it',
+      'the re-sent update closes it',
     );
   });
 

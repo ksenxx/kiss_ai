@@ -2005,8 +2005,12 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   extension's own deadline
   normally answers first with an ordinary error, `command exceeded its
   Ns deadline`, and keeps the connection — `COMMAND_DEADLINE_MS`, 30 s,
-  applies only to a frame without `timeout_ms`; a command the
-  extension has still not answered by the tool's timeout drops the
+  applies only to a frame without `timeout_ms`; an answer still
+  missing at the tool's timeout is waited for `_LATE_REPLY_SECS` (10 s,
+  the timeout again at most) longer, because Chromium runs an
+  extension's service worker at background priority and its answer
+  leaves a machine short of CPU late; a command the extension has not
+  answered by then drops the
   connection, shutting the socket down before the close so the close
   returns at once instead of waiting on a stuck sender, and the
   extension reconnects.  A tab with no page loaded in it (one Chrome's
@@ -2091,7 +2095,7 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   token; the extension re-reads it on every reconnect attempt, so a
   restarted daemon on a new port is found without touching Chrome,
   and `stop` removes the file only while it still holds this server's
-  token.  The `chrome_bridge` key of `config.json` (default `false`;
+  token.  The `chrome_bridge` key of `config.json` (default `true`;
   the settings panel's "Drive my Chrome" checkbox, whose "?" button
   pops up the install steps and names the folder to load: the
   `chrome_extension_dir` of the `configData` reply, so the folder of
@@ -4810,16 +4814,17 @@ since OpenRouter answers 200 at every level for every Claude, so
 twin newly probed this run hands over its probed level, a twin
 retested this run its new level, any other the maximum recorded on
 disk) and a slug with no direct twin (`claude-opus-4.1`, the
-`:thinking` variants) keeps none.  The same twin mapping
-(`model_info.openrouter_twin`) is the automatic fallback when the
-direct provider rejects a request for a billing or availability
-reason — provided an `OPENROUTER_API_KEY` is configured and the entry
-declares no `fallback` of its own, which takes precedence
-(`get_fallback_model`); the switch is one-shot per run: a direct
-name is matched by its last path
-segment with dots and dashes treated alike, an effort alias keeps its
-level when OpenRouter's side has the matching generated alias and
-falls back to the bare twin otherwise.  A refusal, a content filter,
+`:thinking` variants) keeps none.  The same twin mapping is written into the catalog as `openrouter_fallback`
+by `update_models.py` (`_normalize_openrouter_fallbacks`) for every direct
+Anthropic, OpenAI and Gemini model that OpenRouter lists — matching dots
+and dashes alike, pairing dated snapshots with their undated OpenRouter
+slug when no dated slug exists, and keeping the effort level when
+OpenRouter has the matching alias — and serves as the automatic fallback
+(with `model_info.openrouter_twin` as the run-time fallback when no
+catalog key is set) when the direct provider rejects a request for a
+billing or availability reason, provided an `OPENROUTER_API_KEY` is
+configured and the entry declares no `fallback` of its own, which takes
+precedence (`get_fallback_model`); the switch is one-shot per run.  A refusal, a content filter,
 an output cap or empty responses, which the twin shares with its
 direct model, fail over to another family instead
 (`model_families.fallback_of_another_family`: the declared fallback
@@ -5031,7 +5036,7 @@ capability flags (`fc`, `emb`, `gen`, `dec`: a dropped flag would turn
 a decisions-only or embedding model into a generation one), its
 `use_responses_api` transport flag (dropped, the entry and, through
 `_sync_alias_transport_flags`, its aliases would lose the Responses
-transport), its `fallback`, its `extended_thinking` and
+transport), its `fallback` and `openrouter_fallback`, its `extended_thinking` and
 `adaptive_thinking` overrides, and
 every per-million price field
 (`_PER_1M_PRICE_FIELDS`: input, output, cache read, cache write, 1-hour
@@ -6764,7 +6769,11 @@ which the daemon then never answered.
   text back once per page load, into an empty prompt box only; the
   settings sheet opens for the machine too, so its commands
   (`getConfig`, `saveConfig`, `getMyModels`, `getClaudeCodeStatus`,
-  `getCodexStatus`, `startCodexLogin`, `saveMyModel`, `deleteMyModel` --
+  `getCodexStatus`, `startCodexLogin`, `saveMyModel`, `deleteMyModel`,
+  and `getClaudeCodeUsage`, which the model picker's tooltip sends for
+  a `cc/` model and `claude_code_usage.claude_usage` answers as
+  `claudeCodeUsage` with the Claude plan's `plan`, `available`,
+  `limits` and `credits`, or an `error` --
   `sidebar_panels.MACHINE_SETTINGS_REPLIES`) stamped
   `machine` are forwarded the same way, their replies stamped `machine`
   and `forwarded`, a machine's `error` frame coming back as the reply's

@@ -1148,8 +1148,10 @@ body.remote-chat.remote-desktop #output {
    page; the theme toggle (body.remote-chat.light-theme) shows exactly
    one.  It is 560px wide where the pane has the room, as wide as the
    pane where it has not (a phone), and smaller in a short window, so
-   that the greeting under it stays in sight. */
-.welcome-logo { display: block; width: min(560px, 100%, 80vh); height: auto; margin-bottom: 18px; }
+   that the greeting under it stays in sight: its height (840 x 657
+   art, so width / 1.28) is at most the window's height less the
+   330px the input box, the greeting and the paddings take. */
+.welcome-logo { display: block; width: min(560px, 100%, calc((100vh - 330px) * 1.28)); height: auto; margin-bottom: 18px; }
 .welcome-logo-dark { display: none; }
 
 body.remote-chat:not(.light-theme) .welcome-logo-light { display: none; }
@@ -1685,18 +1687,31 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
    keeps the text clear of the two 24px buttons (save, clear) over the
    box's right end, else a click on the last characters of a full line
    saves or clears the draft instead of moving the caret. */
-#ghost-overlay {
+#ghost-overlay,
+#dictation-preview {
   position: absolute; top: 0; left: 0; right: 0;
   pointer-events: none; white-space: pre-wrap; overflow-wrap: break-word;
   font-family: inherit; font-size: var(--fs-base); line-height: 1.5; letter-spacing: normal;
-  color: transparent; min-height: 4.5em;
+  color: transparent;
   padding: var(--space-0-5) calc(2 * var(--space-6) + var(--space-1)) var(--space-0-5) var(--space-0-5);
   max-height: 50vh; overflow: hidden; scrollbar-gutter: stable;
 }
 
-#ghost-overlay .ghost-text {
+#ghost-overlay { min-height: 4.5em; }
+
+/* The words of an utterance that is being dictated (voice.js
+   renderPreview) are laid out the same way, after an invisible copy of
+   the text before the caret.  The box is made as tall as they need, so
+   their overlay has no height of its own to add. */
+#ghost-overlay .ghost-text,
+#dictation-preview .dictation-words {
   color: var(--faint);
 }
+
+/* While they are shown they stand in for the ghost suggestion and the
+   placeholder, which would be drawn in the same place. */
+#input-text-wrap.dictating #ghost-overlay { visibility: hidden; }
+#input-text-wrap.dictating #task-input::placeholder { color: transparent; }
 
 #listening-overlay {
   display: none; position: absolute; inset: 0; z-index: var(--z-float);
@@ -2560,6 +2575,7 @@ body.meta-section-resizing {
 .machine-row .sidebar-item-copy,
 .machine-row .sidebar-item-edit,
 .machine-row .sidebar-item-delete,
+.skill-row .sidebar-item-delete,
 .skill-found-row .sidebar-item-edit { margin-left: 0; }
 
 /* A disabled row button (a running job's Run, the local machine's
@@ -2734,9 +2750,8 @@ body.meta-section-resizing {
 
 .machine-status.unreachable { background: var(--status-fail); }
 
-/* The in-place editor of a Schedule row and the add forms of the
-   Schedule and Machines headers' + buttons: labelled inputs (a select
-   for a choice) stacked under the row, then Save / Cancel. */
+/* The in-place editor of a Schedule row: labelled inputs stacked
+   under the row, then Save / Cancel. */
 .sidebar-inline-form {
   display: flex;
   flex-direction: column;
@@ -2759,7 +2774,6 @@ body.meta-section-resizing {
 
 /* A field is the Chats search field: its text, padding and box. */
 .sidebar-inline-form input,
-.sidebar-inline-form select,
 .sidebar-inline-form textarea {
   width: 100%;
   font: inherit;
@@ -2772,7 +2786,6 @@ body.meta-section-resizing {
 }
 
 .sidebar-inline-form input:focus,
-.sidebar-inline-form select:focus,
 .sidebar-inline-form textarea:focus {
   border-color: var(--ring-focus);
   outline: none;
@@ -2901,18 +2914,89 @@ button.app-row-main .app-state {
   font-weight: 500;
 }
 
-/* Skills section (every surface).  Under the header, the search of
-   the skills on the internet: the Chats search field (#history-search)
-   with its button, a ghost icon button, inside the box at the right
-   (where that field has its clear button, .search-clear-btn).  The
-   row keeps its height over the scrolling body, which lists what the
-   search found and, under the status line, the available skills. */
+/* Skills Extensions Plugins section (every surface).  Its title is
+   the longest of the panel: a panel too narrow for it on one line
+   gives it a second one instead of cutting its end off, which a
+   folded section, its header alone, would not show anywhere else. */
+#meta-skills .meta-section-toggle > span {
+  line-height: 1.15;
+  white-space: normal;
+}
+
+/* Under the header, the tab strip that picks the pane on show: three
+   ghost buttons, the picked one filled as a row under the pointer is.
+   A strip too narrow for the three at their full size tightens them
+   (the container query below), which keeps them on one line down to
+   the 180px panel; a panel narrower still wraps them, so no label is
+   ever cut short. */
+.skills-tabs {
+  container: skills-tabs / inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-0-5);
+  margin-bottom: var(--space-1-5);
+}
+
+.skills-tab {
+  flex: 1 1 auto;
+  margin: 0;
+  padding: var(--space-0-5) var(--space-1-5);
+  border: none;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--dim);
+  font: inherit;
+  font-size: var(--fs-md);
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-base), background var(--dur-base);
+}
+
+.skills-tab:hover {
+  color: var(--fg);
+  background: var(--hover);
+}
+
+.skills-tab[aria-selected="true"] {
+  color: var(--fg);
+  background: var(--hover-strong);
+}
+
+.skills-tab:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* The three tabs need 13.8rem of strip at their full size where the
+   system font is DejaVu Sans, a wide one; under 15rem they are a size
+   smaller with the least padding, and need just over 11rem (the 180px
+   panel has 11.3rem). */
+@container skills-tabs (width < 15rem) {
+  .skills-tab {
+    padding-inline: var(--space-0-5);
+    font-size: var(--fs-sm);
+  }
+}
+
+/* Under a finger a tab is as tall as a chip is (.meta-tag). */
+@media (hover: none) {
+  .skills-tab { min-height: 28px; }
+}
+
+/* Under the tab strip, the picked tab's search of the internet: the
+   Chats search field (#history-search) with its button, a ghost icon
+   button, inside the box at the right (where that field has its clear
+   button, .search-clear-btn).  The row keeps its height over the
+   scrolling body, which holds the picked tab's pane: what the search
+   found and, under the status line, the list of what is there. */
 .skills-search {
   position: relative;
   margin-bottom: var(--space-1-5);
 }
 
-#meta-skills-query {
+.skills-search input {
   width: 100%;
   font-size: var(--fs-base);
   color: var(--fg);
@@ -2924,9 +3008,9 @@ button.app-row-main .app-state {
   transition: border-color var(--dur-base);
 }
 
-#meta-skills-query::placeholder { color: var(--faint); }
+.skills-search input::placeholder { color: var(--faint); }
 
-#meta-skills-query:focus { border-color: var(--ring-focus); }
+.skills-search input:focus { border-color: var(--ring-focus); }
 
 .skills-search-btn {
   position: absolute;
@@ -2967,12 +3051,12 @@ button.app-row-main .app-state {
 
 /* The status line sits in the body here, over the list it counts;
    it has no header right above it to tuck under. */
-#meta-skills-status { margin-top: 0; }
+.meta-info-status.skills-status { margin-top: 0; }
 
 /* What the search found: a label line (what was searched for, or
    the search's failure) with Clear at its right, then the rows; a
-   hairline parts them from the available skills below. */
-#meta-skills-found {
+   hairline parts them from the listed rows below. */
+.skills-found {
   margin-bottom: var(--space-2);
   padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--border-soft);
@@ -2988,13 +3072,13 @@ button.app-row-main .app-state {
   color: var(--faint);
 }
 
-#meta-skills-found-title {
+.skills-found-title {
   flex: 1 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
-#meta-skills-found-title.is-error { color: var(--status-fail); }
+.skills-found-title.is-error { color: var(--status-fail); }
 
 .skills-clear {
   flex: 0 0 auto;
@@ -3021,9 +3105,9 @@ button.app-row-main .app-state {
 
 .skills-clear:disabled { visibility: hidden; }
 
-/* A skill's row, found or available, is a Schedule row's box: the
-   name line over a dim second line.  Nothing happens on a click of
-   the row itself, so it has no fill under the pointer. */
+/* A row of a pane, found or listed, is a Schedule row's box: the
+   name line over dim lines.  Nothing happens on a click of the row
+   itself, so it has no fill under the pointer. */
 .skill-row,
 .skill-found-row {
   display: flex;
@@ -3036,19 +3120,38 @@ button.app-row-main .app-state {
 
 .skill-found-row:focus { outline: none; }
 
-/* An available skill's description: two lines of it, the rest in
-   the row's tooltip. */
-.skill-row .sidebar-panel-sub {
+/* A row's description: two lines of it, the rest in its tooltip. */
+.skill-description {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
 
-/* A found skill's name is the link to its page on the registry, as
-   wide as its text (the room after it is not the link's) and in the
-   page's link colour (remote-codex.css); what its + has come to
-   follows at the right end of the line. */
+/* A listed row's badge (where a skill comes from, a package's
+   version) keeps its text beside a long name, which gives way; a
+   version too long for the line is cut short. */
+.skill-row .sidebar-panel-badge {
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The confirmation of a listed row's delete button has a line of its
+   own, under the name line and at its right end: the name it asks
+   about keeps its room, however narrow the panel. */
+.skill-row > .sidebar-item-confirm {
+  align-self: flex-end;
+  margin: var(--space-0-5) 0;
+}
+
+/* A name that is the link to its page (a found row's, an added
+   package's) is as wide as its text (the room after it is not the
+   link's) and in the page's link colour (remote-codex.css); what
+   follows it (what a found row's + has come to, a listed row's badge
+   and delete button) stands at the right end of the line. */
+.skill-row a.sidebar-panel-name,
 .skill-found-row .sidebar-panel-name {
   flex: 0 1 auto;
   margin-right: auto;
@@ -3083,9 +3186,10 @@ a.sidebar-panel-name:focus-visible {
 
 /* What the check said, in a Recommendations card's box under the
    row's lines: the sentence, the findings (a severity badge, what was
-   found, and where in the skill's files) and, for a skill a person
-   may still add, the secondary buttons "Add anyway" and "Cancel" side
-   by side (.sidebar-inline-form-buttons). */
+   found, and where in the files) and, for a row a person may still
+   add, the secondary buttons "Add anyway" and "Cancel" side by side
+   (.sidebar-inline-form-buttons); a box too narrow for both puts one
+   under the other, each label whole. */
 .skill-verdict {
   display: flex;
   flex-direction: column;
@@ -3101,6 +3205,10 @@ a.sidebar-panel-name:focus-visible {
 }
 
 .skill-verdict-message:empty { display: none; }
+
+.skill-verdict .sidebar-inline-form-buttons { flex-wrap: wrap; }
+
+.skill-verdict .sidebar-inline-form-buttons button { white-space: nowrap; }
 
 .skill-findings {
   list-style: none;
@@ -3890,9 +3998,9 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
   .sidebar-tool-btn.is-busy { animation: none; }
 }
 
-/* The Explorer header's action buttons (open folder, add folder,
-   refresh), grouped at the right of the section toggle; the gap keeps
-   one button's hover fill off its neighbours. */
+/* The Explorer header's action buttons (refresh), grouped at the
+   right of the section toggle; the gap keeps one button's hover fill
+   off its neighbours. */
 .meta-hdr-actions {
   display: inline-flex;
   align-items: center;
@@ -4405,7 +4513,7 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 
 .tree-ctx-item[aria-expanded="true"] { background: var(--hover); }
 
-/* Folder picker: a modal folder browser opened from the Explorer header. */
+/* Folder picker: a modal folder browser. */
 #folder-picker {
   position: fixed;
   inset: 0;
@@ -5921,6 +6029,11 @@ code { font-family: var(--font-mono); }
   max-height: calc(100vh - 16px); overflow: hidden;
 }
 #custom-tooltip.visible { opacity: 1; }
+
+/* A tooltip that draws with characters (the bars of a cc/ model's plan
+   usage) needs every cell as wide as the next: an element's
+   data-tooltip-mono asks for it. */
+#custom-tooltip.mono { font-family: var(--font-mono); }
 
 /* The post-task choices take the composer's place: a raised card
    with the composer's corner and shadow. */

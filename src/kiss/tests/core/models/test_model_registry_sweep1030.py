@@ -91,6 +91,7 @@ _BAD_PRICES = {
     "gpt-my-alias-dict-high": {**_GOOD, "alias_of": {"base": "gpt-4"}},
     "my-fallback-int": {**_GOOD, "fallback": 123},
     "my-fallback-list": {**_GOOD, "fallback": ["gpt-4"]},
+    "my-openrouter-fallback-int": {**_GOOD, "openrouter_fallback": 123},
     "claude-my-thinking-bool": {**_GOOD, "thinking": True},
     "claude-my-thinking-list": {**_GOOD, "thinking": ["high"]},
 }
@@ -141,6 +142,7 @@ def test_entries_added_after_start_with_bad_prices_are_unknown(tmp_path: Path) -
         ("gpt-only-here-high", {"alias_of": ["gpt-4"]}),
         ("gpt-only-here-high", {"alias_of": {"base": "gpt-4"}}),
         ("claude-only-here", {"fallback": 123}),
+        ("claude-only-here", {"openrouter_fallback": ["openrouter/openai/gpt-4"]}),
         ("claude-only-here", {"thinking": ["high"]}),
     ],
 )
@@ -579,13 +581,15 @@ def test_a_price_edit_reaches_the_models_built_after_it(tmp_path: Path) -> None:
 
 # One bundled model per capability a settings-panel save must keep: the
 # Responses transport (its thinking aliases mirror the base's flag), a
-# decisions-only model, an embedding model, and a model with a fallback
-# and the Anthropic thinking overrides.
+# decisions-only model, an embedding model, a model with an OpenRouter
+# fallback and the Anthropic thinking overrides, and one with a declared
+# fallback.
 _FLAGGED = (
     "gpt-6-astra",
     "openrouter/~typesafe/jev-latest",
     "text-embedding-3-small",
     "claude-fable-5",
+    "openrouter/anthropic/claude-fable-5",
 )
 _FLAGS = (
     "is_function_calling_supported",
@@ -594,6 +598,7 @@ _FLAGS = (
     "is_decisions_supported",
     "use_responses_api",
     "fallback",
+    "openrouter_fallback",
     "extended_thinking",
     "adaptive_thinking",
 )
@@ -627,6 +632,8 @@ def test_a_saved_credential_keeps_the_catalog_capability_flags(tmp_path: Path) -
     Responses transport flag, the fallback model and the Anthropic
     thinking overrides were gone — the transport flag from every
     thinking alias of the base as well, since the aliases mirror it.
+    The OpenRouter fallback ``update_models.py`` writes is kept as such:
+    a save does not turn it into a declared ``fallback``.
     """
     home = _home_with_registry(tmp_path, {})
     before = _run(_FLAG_SNAPSHOT % (_FLAGGED, _FLAGS, True, _ENDPOINT), home)
@@ -634,7 +641,9 @@ def test_a_saved_credential_keeps_the_catalog_capability_flags(tmp_path: Path) -
     assert before["gpt-6-astra-high"]["use_responses_api"] is True
     assert before["openrouter/~typesafe/jev-latest"]["is_decisions_supported"] is True
     assert before["text-embedding-3-small"]["is_embedding_supported"] is True
-    assert before["claude-fable-5"]["fallback"]
+    assert before["claude-fable-5"]["fallback"] is None
+    assert before["claude-fable-5"]["openrouter_fallback"]
+    assert before["openrouter/anthropic/claude-fable-5"]["fallback"]
     assert before["claude-fable-5"]["adaptive_thinking"] is True
     after = _run(_FLAG_SNAPSHOT % (_FLAGGED, _FLAGS, False, _ENDPOINT), home)
     assert after.pop("decisions_class") == "DecisionsModel"

@@ -20,7 +20,7 @@ These tests render the REAL page returned by
   colour.
 * The settings dialog carries the theme's widget-border hairline and
   the large elevation.
-* The Schedule / Machines inline form's Save button is the form's
+* The Schedule row editor's Save button is the form's
   primary button, not the red button of the delete confirmation it
   shares a class with.
 * The elements whose classes meet in main.js (a promptlet row, the
@@ -373,7 +373,7 @@ _BUTTON_JS = """
 }
 """
 
-# The Schedule / Machines inline form's Save button as main.js builds it
+# The Schedule row editor's Save button as main.js builds it
 # (the delete confirmation's class for its shape plus its own) next to
 # a delete confirmation's Yes button.
 _INLINE_FORM_JS = """

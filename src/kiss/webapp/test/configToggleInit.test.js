@@ -34,10 +34,20 @@ function testTogglesInitializedFalseFromConfigData() {
   const {win, posted} = makePage();
   send(win, {
     type: 'configData',
-    config: {use_web_browser: false, use_memory: false, compaction: false},
+    config: {
+      use_web_browser: false,
+      use_memory: false,
+      compaction: false,
+      chrome_bridge: false,
+    },
     apiKeys: {},
   });
 
+  assert.strictEqual(
+    win.document.getElementById('cfg-chrome-bridge').checked,
+    false,
+    'configData {chrome_bridge:false} must uncheck #cfg-chrome-bridge',
+  );
   const web = win.document.getElementById('cfg-use-web-tools');
   const mem = win.document.getElementById('cfg-use-memory');
   const compaction = win.document.getElementById('cfg-compaction');
@@ -117,6 +127,7 @@ function testMissingKeysDefaultToChecked() {
   win.document.getElementById('cfg-use-web-tools').checked = false;
   win.document.getElementById('cfg-use-memory').checked = false;
   win.document.getElementById('cfg-compaction').checked = false;
+  win.document.getElementById('cfg-chrome-bridge').checked = false;
 
   // Older servers / partial configs omit the keys: default is true,
   // matching user_config.DEFAULTS.
@@ -136,6 +147,11 @@ function testMissingKeysDefaultToChecked() {
     win.document.getElementById('cfg-compaction').checked,
     true,
     'missing compaction must default #cfg-compaction to checked',
+  );
+  assert.strictEqual(
+    win.document.getElementById('cfg-chrome-bridge').checked,
+    true,
+    'missing chrome_bridge must default #cfg-chrome-bridge (Drive my Chrome) to checked',
   );
   win.close();
   console.log('  ok - missing config keys default the toggles');

@@ -10,11 +10,11 @@ A REAL browser (Playwright Chromium) visits the chat page of a REAL
 :class:`RemoteAccessServer`, so the dictation code of ``media/voice.js``
 runs on the browser's own microphone and audio graph, in the page's own
 style sheets.  The browser's microphone is Chromium's fake device: the
-user blocks it in the first test, it plays a tone in the second and, in
-the third, a Spanish sentence read aloud by the model that speaks for
-the ``talk`` tool, which the daemon's own transcription model answers.
-A tone has no words, so the second test's transcript is a fixed reply
-of a local stand-in for the transcription API.
+user blocks it in the first test, it plays a tone in the next two and,
+in the last, a Spanish sentence read aloud by the model that speaks for
+the ``talk`` tool, which the daemon's own transcription models answer.
+A tone has no words, so the words and the transcript of the tone tests
+are the fixed replies of a local stand-in for the transcription API.
 
 What a real microphone cannot be made to do on demand (a permission
 prompt nobody answers, a device unplugged in mid-sentence, a transcript
@@ -40,12 +40,13 @@ from kiss.core.speech_synthesis import (
     TalkSynthesisAgent,
     audio_timeout_seconds,
 )
-from kiss.server.speech import SAMPLE_RATE
+from kiss.server.speech import SAMPLE_RATE, trim_trailing_silence
 from kiss.tests.conftest import requires_openai_api_key
+from kiss.tests.server.test_dictation import SpeechApi
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
-from kiss.tests.server.test_voice_dual_check import CannedOpenAiServer, _tone_pcm
+from kiss.tests.server.test_voice_dual_check import _tone_pcm
 from kiss.tests.webapp.test_workspace_sections import _open_page
 
 # A statement: handed a request or a question, the reader may answer it
@@ -78,11 +79,66 @@ _WATCH_MIC_JS = """() => {
 }"""
 
 
+# What the stand-in for the transcription API makes out while it is sent
+# the audio, a word a piece and more of them than a line of the box
+# holds, and in the audio it is sent whole.
+_WORDS = (
+    "Open", " the", " kitchen", " window", " and", " let", " some", " fresh", " air", " in",
+    " before", " the", " guests", " arrive", " then", " close", " the", " door", " to", " the",
+    " garden", " so", " that", " the", " cat", " stays", " inside",
+)
+_HEARD = (
+    "Open the kitchen window and let some fresh air in before the guests arrive, "
+    "then close the door to the garden so that the cat stays inside."
+)
+
+# The dimmed words of an utterance once they fill more than a line, or
+# null until then: where they are drawn, where a word typed after the
+# text of the box would be (after that text and a blank, on the box's
+# first line), and how tall the box and the composer around it are.
+_PREVIEW_JS = """() => {
+  const box = document.getElementById('task-input');
+  const words = document.querySelector('#dictation-preview .dictation-words');
+  const lines = words ? [...words.getClientRects()] : [];
+  if (new Set(lines.map(line => Math.round(line.top))).size < 2) return null;
+  const style = getComputedStyle(box);
+  const pen = document.createElement('canvas').getContext('2d');
+  pen.font = style.font;
+  const frame = box.getBoundingClientRect();
+  const composer = box.parentElement.getBoundingClientRect();
+  const firstLine = frame.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop);
+  return {
+    text: words.textContent,
+    left: lines[0].left,
+    typedLeft: frame.left + parseFloat(style.borderLeftWidth) +
+      parseFloat(style.paddingLeft) + pen.measureText(box.value + ' ').width,
+    onFirstLine: lines[0].top >= firstLine - 2 &&
+      lines[0].bottom <= firstLine + parseFloat(style.lineHeight) + 2,
+    inTheComposer: lines.every(line => line.left >= composer.left &&
+      line.right <= composer.right && line.bottom <= composer.bottom + 0.5),
+    onScreen: composer.bottom <= innerHeight,
+    boxHeight: frame.height,
+    colour: getComputedStyle(words).color,
+    placeholder: getComputedStyle(box, '::placeholder').color,
+  };
+}"""
+
+
 @pytest.fixture(scope="module")
 def chromium():
     """The Chromium launcher of one Playwright for every test of this module."""
     with sync_playwright() as playwright:
         yield playwright.chromium
+
+
+@pytest.fixture
+def speech_api(monkeypatch):
+    """A stand-in for the transcription API, which the daemon's requests go to."""
+    api = SpeechApi(heard={"text": _HEARD, "languages": [{"code": "en"}]}, words=_WORDS)
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{api.port}/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-kiss-dictation-test")
+    yield api
+    api.close()
 
 
 def _launch(chromium, microphone: str):
@@ -188,7 +244,7 @@ def test_a_blocked_microphone_turns_the_mic_off_in_the_error_colour(chromium, ha
 
 
 def test_the_mic_turned_off_in_mid_sentence_types_what_it_heard(
-    chromium, harness, tmp_path, monkeypatch,
+    chromium, harness, tmp_path, speech_api,
 ):
     """The mic is turned off while a sound still comes in.
 
@@ -197,9 +253,6 @@ def test_the_mic_turned_off_in_mid_sentence_types_what_it_heard(
     with the pointer still on it) is amber until the transcript is
     back, which is typed although the mic is off.
     """
-    canned = CannedOpenAiServer("en\nOpen the kitchen window.")
-    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{canned.port}/v1")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-kiss-dictation-test")
     _mic_wav(tmp_path / "tone.wav", _tone_pcm(20.0), SAMPLE_RATE)
     browser = _launch(chromium, str(tmp_path / "tone.wav"))
     try:
@@ -211,9 +264,7 @@ def test_the_mic_turned_off_in_mid_sentence_types_what_it_heard(
         page.wait_for_timeout(1500)
         mic.click()
         expect(mic).to_have_attribute("aria-pressed", "false")
-        expect(page.locator("#task-input")).to_have_value(
-            "Open the kitchen window.", timeout=120_000,
-        )
+        expect(page.locator("#task-input")).to_have_value(_HEARD, timeout=120_000)
         expect(mic).to_have_class("toggle-btn")
 
         _mic, red = page.evaluate(_MIC_COLOUR_JS, "--red")
@@ -228,10 +279,68 @@ def test_the_mic_turned_off_in_mid_sentence_types_what_it_heard(
         assert request["dictation"] is True and "wakePrefixed" not in request
         heard_seconds = len(base64.b64decode(request["audio"])) / (2 * SAMPLE_RATE)
         assert 0.5 < heard_seconds < 15, "cut at the click, not at the tone's end"
-        assert len(canned.request_bodies) == 1, "one request to the transcription API"
+        assert len(speech_api.transcriptions) == 1, "one request to the transcription API"
+        assert not speech_api.chats, "and none for a translation"
     finally:
         browser.close()
-        canned.close()
+
+
+def test_words_are_shown_while_they_are_spoken_and_typed_when_a_pause_ends_them(
+    chromium, harness, tmp_path, speech_api,
+):
+    """Someone says a sentence after the text of the box and falls silent.
+
+    The audio goes to the daemon while it is spoken, and the words made
+    out so far stand dimmed after the text, where the transcript is
+    typed once the pause has ended the utterance; the composer makes
+    room for those that do not fit the line.  The daemon asks for the
+    transcript during the pause, while the page still records it, of
+    the very audio the page then sends whole: one request is all it
+    takes.
+    """
+    _mic_wav(tmp_path / "tone.wav", _tone_pcm(1.5), SAMPLE_RATE)
+    browser = _launch(chromium, str(tmp_path / "tone.wav"))
+    try:
+        _context, page, sent = _open_page(browser, harness, width=1100)
+        page.fill("#task-input", "Note:")
+        box_height = page.locator("#task-input").bounding_box()["height"]
+        _mic, faint = page.evaluate(_MIC_COLOUR_JS, "--faint")
+        mic = page.locator("#dictate-btn")
+        mic.click()
+        shown = page.wait_for_function(_PREVIEW_JS, timeout=30_000).json_value()
+        assert shown["text"].startswith("Open the kitchen window and"), shown
+        assert "".join(_WORDS).startswith(shown["text"]), shown
+        assert abs(shown["left"] - shown["typedLeft"]) < 1.5, shown
+        assert shown["onFirstLine"] and shown["inTheComposer"] and shown["onScreen"], shown
+        assert shown["boxHeight"] == box_height, "the text box keeps the height of its text"
+        assert shown["colour"] == faint, shown
+        assert shown["placeholder"] == "rgba(0, 0, 0, 0)", shown
+        assert page.input_value("#task-input") == "Note:", "the words are no text yet"
+
+        while not speech_api.transcriptions:
+            page.wait_for_timeout(20)
+        assert "dictate-hearing" in mic.get_attribute("class"), "asked for during the pause"
+        assert not [f for f in sent if f.get("type") == "voiceTranscribe"]
+
+        expect(page.locator("#task-input")).to_have_value("Note: " + _HEARD, timeout=120_000)
+        expect(page.locator("#dictation-preview .dictation-words")).to_have_count(0)
+        composer = page.locator("#input-text-wrap")
+        expect(composer).not_to_have_class(re.compile(r"\bdictating\b"))
+        assert composer.evaluate("composer => composer.style.minHeight") == ""
+
+        (request,) = [f for f in sent if f.get("type") == "voiceTranscribe"]
+        utterance = base64.b64decode(request["audio"])
+        pieces = [f for f in sent if f.get("type") == "voiceStream"]
+        assert {f["round"] for f in pieces} == {request["round"]}
+        assert b"".join(base64.b64decode(f["audio"]) for f in pieces) == utterance
+        (asked,) = speech_api.transcriptions
+        assert asked["pcm"] == trim_trailing_silence(utterance)
+        assert not speech_api.chats, "English needs no translation"
+        (session,) = speech_api.sessions
+        assert session["closed"].wait(10), "the words' session ends with the utterance"
+        assert len(session["audio"]) > 0
+    finally:
+        browser.close()
 
 
 @pytest.mark.live_api

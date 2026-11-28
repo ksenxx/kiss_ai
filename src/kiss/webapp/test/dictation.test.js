@@ -8,14 +8,18 @@
 // End-to-end page tests for dictation, the composer's mic (#dictate-btn,
 // media/voice.js): while it is on, what the user says is sent to the
 // daemon for its English transcript, with no wake word, and the
-// transcript is typed at the cursor of the text box.
+// transcript is typed at the cursor of the text box.  The audio also
+// goes to the daemon piece by piece while it is recorded, and the words
+// the daemon has made out so far are shown dimmed in the box until the
+// transcript replaces them.
 //
 // jsdom has no microphone and no audio graph, so voice_page_helpers
 // supplies them: a microphone the test grants or refuses and processor
 // nodes it feeds audio blocks to.  The daemon is the test: it reads what
-// the page posts and sends the `voiceSpeech` reply.  Everything else is
-// the real chat.html, main.js and voice.js.  dictation.coverage.js runs
-// this suite and requires every line of the dictation code to be run.
+// the page posts and sends the `voicePartial` and `voiceSpeech` replies.
+// Everything else is the real chat.html, main.js and voice.js.
+// dictation.coverage.js runs this suite and requires every line of the
+// dictation code to be run.
 //
 // A real browser, with its own microphone and audio graph and a real
 // daemon, runs the same code in src/kiss/tests/webapp/test_dictation.py.
@@ -61,6 +65,35 @@ function taskInput(win) {
 /** The utterances the page has sent for a transcript, in order. */
 function sent(page) {
   return page.posted.filter(m => m.type === 'voiceTranscribe');
+}
+
+/** The pieces of utterances the page has streamed to the daemon, in order. */
+function streamed(page) {
+  return page.posted.filter(m => m.type === 'voiceStream');
+}
+
+/** The daemon's words so far of the utterance tagged `round`. */
+function partial(page, round, text) {
+  send(page.win, {type: 'voicePartial', round, text});
+}
+
+/**
+ * The dimmed words shown in the text box, as [the text they follow, the
+ * words]; null when none are shown.
+ */
+function shownPreview(win) {
+  const overlay = win.document.getElementById('dictation-preview');
+  const words = overlay.querySelector('.dictation-words');
+  assert.strictEqual(
+    overlay.parentElement.classList.contains('dictating'),
+    words !== null,
+    'the box is marked while words are shown, and only then',
+  );
+  if (!words) {
+    assert.strictEqual(overlay.textContent, '');
+    return null;
+  }
+  return [overlay.firstChild.textContent, words.textContent];
 }
 
 function lastMicCall(page) {
@@ -147,8 +180,15 @@ async function main() {
       const output = feed(proc, false, 5);
       assert.ok(output[0] > 0, 'the audio sink is kept awake');
       assert.strictEqual(sent(page).length, 0, 'silence sends nothing');
+      assert.strictEqual(streamed(page).length, 0);
       feed(proc, true, 2);
       assert.strictEqual(classes(btn), 'active dictate-hearing toggle-btn');
+      // The daemon gets the audio while it is spoken: the lead-in with
+      // the first loud block, then each block as it comes.
+      assert.deepStrictEqual(
+        streamed(page).map(m => Buffer.from(m.audio, 'base64').length),
+        [3 * BLOCK_BYTES, BLOCK_BYTES],
+      );
       feed(proc, false, 8);
       assert.strictEqual(
         classes(btn),
@@ -172,6 +212,18 @@ async function main() {
         Buffer.from(request.audio, 'base64').length,
         (2 + 2 + 8) * BLOCK_BYTES,
         'the lead-in, the speech and the closing silence',
+      );
+      assert.strictEqual(streamed(page).length, 10);
+      assert.deepStrictEqual(
+        streamed(page).map(m => Object.keys(m).sort().join() + m.round),
+        Array(10).fill('audio,round,type' + request.round),
+        'under the tag of the utterance they are pieces of',
+      );
+      assert.ok(
+        Buffer.concat(
+          streamed(page).map(m => Buffer.from(m.audio, 'base64')),
+        ).equals(Buffer.from(request.audio, 'base64')),
+        'the pieces are the utterance',
       );
 
       transcript(page, request.round, '  big  ');
@@ -220,6 +272,78 @@ async function main() {
   );
 
   await test(
+    'the words made out so far are shown dimmed where the transcript will ' +
+      'be typed, follow the caret, and are no part of the text',
+    async () => {
+      const page = makePage();
+      const {win} = page;
+      const inp = taskInput(win);
+      await micOn(page);
+      const proc = lastProcessor(page);
+      inp.value = 'Hello';
+      inp.setSelectionRange(5, 5);
+      feed(proc, true, 2);
+      const round = streamed(page)[0].round;
+      assert.strictEqual(shownPreview(win), null, 'nothing is made out yet');
+
+      partial(page, round, 'big');
+      assert.deepStrictEqual(shownPreview(win), ['Hello ', 'big']);
+      partial(page, round, 'big wide world');
+      assert.deepStrictEqual(shownPreview(win), ['Hello ', 'big wide world']);
+      assert.strictEqual(inp.value, 'Hello', 'the words are not in the text');
+      assert.strictEqual(submits(page.posted).length, 0);
+      // Words of no utterance of this page, or without a tag, are not shown.
+      partial(page, round + 1, 'other');
+      partial(page, undefined, 'untagged');
+      assert.deepStrictEqual(shownPreview(win), ['Hello ', 'big wide world']);
+
+      // The user puts the caret into the text: the words would lie over
+      // what follows it.  They are back when the caret is at the end,
+      // and need no blank of their own after one.
+      const composer = inp.parentElement;
+      inp.setSelectionRange(2, 2);
+      fireTimer(page, 120);
+      assert.strictEqual(shownPreview(win), null);
+      assert.strictEqual(composer.style.minHeight, '', 'no room is kept');
+      inp.value = 'Hello you,\n';
+      fireTimer(page, 120);
+      assert.deepStrictEqual(shownPreview(win), [
+        'Hello you,\n',
+        'big wide world',
+      ]);
+      assert.notStrictEqual(composer.style.minHeight, '', 'room for the words');
+      assert.strictEqual(inp.style.minHeight, '', 'the text box is not resized');
+
+      // The utterance is over; its words stay until its transcript is typed.
+      feed(proc, false, 8);
+      assert.strictEqual(sent(page)[0].round, round);
+      partial(page, round, 'big wide world today');
+      assert.deepStrictEqual(shownPreview(win), [
+        'Hello you,\n',
+        'big wide world today',
+      ]);
+      transcript(page, round, 'Big, wide world today.');
+      assert.strictEqual(shownPreview(win), null);
+      assert.strictEqual(composer.style.minHeight, '');
+      assert.strictEqual(inp.value, 'Hello you,\nBig, wide world today.');
+      // Words that come after the transcript are not shown.
+      partial(page, round, 'late');
+      assert.strictEqual(shownPreview(win), null);
+      assert.strictEqual(
+        page.timers.filter(t => t.ms === 120 && !t.cleared && !t.fired).length,
+        0,
+        'nothing is laid out again once no words are shown',
+      );
+
+      // In an empty box the words start the text.
+      inp.value = '';
+      feed(proc, true, 2);
+      partial(page, streamed(page).pop().round, 'next');
+      assert.deepStrictEqual(shownPreview(win), ['', 'next']);
+    },
+  );
+
+  await test(
     'a knock is not sent; someone who speaks on is cut at a breath after ' +
       '20 s and at 30 s at the latest',
     async () => {
@@ -233,6 +357,7 @@ async function main() {
       assert.ok(btn.classList.contains('dictate-hearing'));
       feed(proc, false, 24, 48000);
       assert.strictEqual(sent(page).length, 0, 'a knock is not sent');
+      assert.strictEqual(streamed(page).length, 0, 'nor streamed');
       assert.strictEqual(classes(btn), 'active toggle-btn');
 
       // A half-second pause does not end an utterance ...
@@ -515,8 +640,11 @@ async function main() {
       await micOn(page);
       const round = say(page);
       assert.ok(btn.classList.contains('dictate-transcribing'));
+      partial(page, round, 'too');
+      assert.deepStrictEqual(shownPreview(win), ['', 'too']);
       fireTimer(page, 60000);
       assert.strictEqual(classes(btn), 'active toggle-btn');
+      assert.strictEqual(shownPreview(win), null, 'its words are given up too');
       transcript(page, round, 'too late');
       assert.strictEqual(taskInput(win).value, '');
     },
@@ -529,7 +657,14 @@ async function main() {
     clickTab(win, first);
     await micOn(page);
     const round = say(page);
-    // The user moves to the other chat before the transcript comes.
+    partial(page, round, 'for the');
+    assert.deepStrictEqual(shownPreview(win), ['', 'for the']);
+    // The user moves to the other chat before the transcript comes: the
+    // words are gone with the chat they were said to, and back with it.
+    clickTab(win, second);
+    assert.strictEqual(shownPreview(win), null, 'not shown in this chat');
+    clickTab(win, first);
+    assert.deepStrictEqual(shownPreview(win), ['', 'for the']);
     clickTab(win, second);
     transcript(page, round, 'for the first chat');
     assert.strictEqual(taskInput(win).value, '', 'not into this chat');

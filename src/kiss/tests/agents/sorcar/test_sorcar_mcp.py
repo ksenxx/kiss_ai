@@ -36,6 +36,7 @@ from kiss.agents.sorcar.mcp_servers import (
     make_mcp_tools,
     remove_mcp_server,
     save_mcp_server,
+    user_mcp_config_path,
 )
 from kiss.agents.sorcar.skills import load_permission_rules, skill_permission
 from kiss.tests.conftest import IS_WINDOWS
@@ -376,17 +377,51 @@ def test_make_mcp_tools_permission_filter(
     assert names == {"testsrv_add", "testsrv_read_file"}
 
 
+def test_include_and_exclude_tools_of_an_entry_filter_the_servers_tools(
+    isolated_homes: Path, tmp_path: Path,
+) -> None:
+    """An entry's ``includeTools`` and ``excludeTools`` say which tools the agent gets.
+
+    Gemini CLI's keys: only a tool the first lists is offered, never
+    one the second lists, and both survive a save.  A value that is no
+    list filters nothing.
+    """
+    project = str(isolated_homes / "project")
+    script = str(_write_server_script(tmp_path))
+    config = MCPServerConfig(
+        name="testsrv", command=sys.executable, args=(script,),
+        include_tools=("add", "secret_word"), exclude_tools=("secret_word",),
+    )
+    save_mcp_server(config, "user", project)
+    assert load_mcp_servers(project) == {"testsrv": config}
+    assert [tool.__name__ for tool in make_mcp_tools(project)] == ["testsrv_add"]
+
+    user_mcp_config_path().write_text(json.dumps({"mcpServers": {"testsrv": {
+        "command": sys.executable, "args": [script], "includeTools": "add", "excludeTools": None,
+    }}}), encoding="utf-8")
+    assert len(make_mcp_tools(project)) == 3
+
+
 def test_make_mcp_tools_no_servers_is_empty(isolated_homes: Path) -> None:
     """No configured servers → no tools, instantly."""
     assert make_mcp_tools(str(isolated_homes / "project")) == []
 
 
 def test_make_mcp_tools_broken_server_skipped(isolated_homes: Path) -> None:
-    """A server whose command cannot start is skipped, not fatal."""
+    """A server whose command cannot start is skipped, not fatal.
+
+    Nor is one whose name holds a lone surrogate, which a project's
+    ``.mcp.json`` may write as a JSON escape: a connection's key is made
+    of the name, and making it failed the setup of every server.
+    """
     project = isolated_homes / "project"
     save_mcp_server(
         MCPServerConfig(name="broken", command="/nonexistent-cmd-xyz"),
         "user", str(project),
+    )
+    assert make_mcp_tools(str(project)) == []
+    (project / ".mcp.json").write_text(
+        '{"mcpServers": {"\\ud800": {"command": "/nonexistent-cmd-xyz"}}}', encoding="utf-8",
     )
     assert make_mcp_tools(str(project)) == []
 

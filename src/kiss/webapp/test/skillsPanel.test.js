@@ -3,11 +3,12 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// End-to-end tests for the right sidebar's Skills subpanel (the
-// skillspanel block of media/main.js, #meta-skills in media/chat.html):
+// End-to-end tests for the right sidebar's Skills Extensions Plugins
+// subpanel (the skillspanel block of media/main.js, #meta-skills in
+// media/chat.html).  Its three tabs work alike; the Skills tab:
 //
-// * the section sits right before Connectors, with a search field and
-//   button under its header;
+// * the section sits right before Connectors, with a tab strip and
+//   the picked tab's search field and button under its header;
 // * a `skills` reply lists the skills the agent can use (name, source
 //   badge, description), the count line, the empty-state text or the
 //   failure; the refresh button asks again and turns until the reply;
@@ -34,6 +35,23 @@
 // * a check the transport has yet to send when the connection is
 //   back (its + was pressed as the socket was closing) is awaited
 //   again: on the real transport (media/transport.js).
+//
+// The tabs, the Extensions and Plugins panes and the delete buttons:
+//
+// * a click or the arrow keys pick a tab, which shows its search field
+//   and pane; the other two keep their text, search and scroll offset;
+// * a `packages` reply lists the added extensions or plugins of its
+//   `kind`; `searchPackages` and `installPackage` name the kind and
+//   run the search and the check as for a skill, and an added package
+//   has its list and the skills asked for again;
+// * every added package, and every skill the daemon calls `deletable`,
+//   has a delete button that asks first: `deleteSkill` or
+//   `deletePackage` is sent once, a refusal is shown with the question
+//   left open, and after a delete the lists it changed are asked for
+//   again and the searches that may say "Added" of it are made again;
+// * a machine switch, a lost connection, a reconnect that still owes a
+//   check or a delete (on the real transport too) and an older server
+//   are handled in the three panes as in the Skills pane.
 //
 // The moments the subpanel asks for its data (connect, poll, machine
 // switch) are pinned with the other subpanels' in sidebarPanels.test.js;
@@ -106,6 +124,13 @@ function skillPosts(posted, from) {
     );
 }
 
+/** Every command of the subpanel the page posted from index *from* on. */
+function panelPosts(posted, from) {
+  return posted
+    .slice(from || 0)
+    .filter(m => /(Skills?|Packages?)$/.test(m.type));
+}
+
 const SKILLS = [
   {
     name: 'docx',
@@ -161,7 +186,91 @@ const FINDINGS = [
   {severity: 'info', rule: 'note', message: 'No licence', file: '', line: 0},
 ];
 
-/** The available skills as [{name, badge, sub, tip}], in list order. */
+// Skills as a daemon that can delete them lists them: `deletable` and,
+// where the skill is a folder of its own, its `location`.
+const OWNED_SKILLS = [
+  {
+    name: 'docx',
+    description: 'Create, edit and analyze Word documents.',
+    source: 'bundled',
+    deletable: false,
+    location: '',
+  },
+  {
+    name: 'pdf-forms',
+    description: 'Fill in PDF forms.',
+    source: 'user',
+    deletable: true,
+    location: '~/.kiss/skills/pdf-forms',
+  },
+  {
+    name: 'release-notes',
+    description: '',
+    source: 'project',
+    deletable: true,
+    location: '',
+  },
+];
+
+// What is added, as a `packages` reply lists it.
+const EXTENSIONS = [
+  {
+    name: 'context7',
+    description: 'Up-to-date documentation of any library.',
+    version: '1.0.7',
+    source: 'upstash/context7',
+    url: 'https://github.com/upstash/context7',
+    summary: '1 skill, 1 MCP server (context7)',
+    notes: ['Needs CONTEXT7_API_KEY.', 'Not used by Sorcar: hooks.'],
+  },
+  // Nothing but a name: no link, no badge, no line under it.
+  {name: 'local-notes'},
+];
+
+// What a search of extensions or plugins finds.
+const FOUND_PACKAGES = [
+  {
+    id: 'gemini-cli-extensions/conductor',
+    name: 'conductor',
+    description: 'Plan and implement features.',
+    source: 'gemini-cli-extensions/conductor',
+    url: 'https://github.com/gemini-cli-extensions/conductor',
+    stars: 2874,
+    repo: 'gemini-cli-extensions/conductor',
+    ref: 'main',
+    path: '',
+    installed: false,
+  },
+  {
+    id: 'upstash/context7',
+    name: 'context7',
+    description: '',
+    source: 'upstash/context7',
+    url: 'https://github.com/upstash/context7',
+    stars: 1,
+    repo: 'upstash/context7',
+    ref: 'v1.0.7',
+    path: '',
+    installed: true,
+  },
+  {
+    id: 'acme/tools/plugins/hookify',
+    name: 'hookify',
+    description: 'Create hooks.',
+    source: 'acme/tools',
+    url: '',
+    stars: null,
+    repo: 'acme/tools',
+    ref: 'main',
+    path: 'plugins/hookify',
+    installed: false,
+  },
+];
+
+/**
+ * The available skills as [{name, badge, sub, tip}], in list order;
+ * `tip` is the tooltip of the description line.
+ */
 function skillRows(win) {
   return Array.from(
     win.document.querySelectorAll('#meta-skills-list .skill-row'),
@@ -172,15 +281,63 @@ function skillRows(win) {
         name: li.querySelector('.sidebar-panel-name').textContent,
         badge: badge ? badge.textContent : null,
         sub: sub ? sub.textContent : null,
-        tip: li.dataset.tooltip || null,
+        tip: sub ? sub.dataset.tooltip : null,
       };
     },
   );
 }
 
-function foundRow(win, id) {
+/**
+ * The listed rows of the pane of *tab* ('skills', 'extensions' or
+ * 'plugins') as plain data: the name, the link's address (null for a
+ * plain name), the badge, every line under the name line, and the
+ * label of the delete button (null for a row without one).
+ */
+function listedRows(win, tab) {
   return Array.from(
-    win.document.querySelectorAll('#meta-skills-results .skill-found-row'),
+    win.document.querySelectorAll('#meta-' + tab + '-list .skill-row'),
+    li => {
+      const name = li.querySelector('.sidebar-panel-name');
+      const badge = li.querySelector('.sidebar-panel-badge');
+      const trash = li.querySelector('.sidebar-item-delete');
+      return {
+        name: name.textContent,
+        href: name.tagName === 'A' ? name.getAttribute('href') : null,
+        badge: badge ? badge.textContent : null,
+        subs: Array.from(
+          li.querySelectorAll('.sidebar-panel-sub'),
+          s => s.textContent,
+        ),
+        trash: trash ? trash.getAttribute('aria-label') : null,
+      };
+    },
+  );
+}
+
+/**
+ * The delete controls of the listed row called *name* in the pane of
+ * *tab*: the trash button, its Delete and Cancel, and whether the
+ * question is open.
+ */
+function deleteControls(win, tab, name) {
+  const li = Array.from(
+    win.document.querySelectorAll('#meta-' + tab + '-list .skill-row'),
+  ).find(r => r.querySelector('.sidebar-panel-name').textContent === name);
+  const question = li.querySelector('.sidebar-item-confirm');
+  return {
+    li: li,
+    trash: li.querySelector('.sidebar-item-delete'),
+    yes: li.querySelector('.sidebar-confirm-yes'),
+    no: li.querySelector('.sidebar-confirm-no'),
+    open: question.style.display !== 'none',
+  };
+}
+
+function foundRow(win, id, tab) {
+  return Array.from(
+    win.document.querySelectorAll(
+      '#meta-' + (tab || 'skills') + '-results .skill-found-row',
+    ),
   ).find(li => li.dataset.skillId === id);
 }
 
@@ -221,16 +378,18 @@ function foundShape(li) {
   };
 }
 
-function foundShapes(win) {
+function foundShapes(win, tab) {
   return Array.from(
-    win.document.querySelectorAll('#meta-skills-results .skill-found-row'),
+    win.document.querySelectorAll(
+      '#meta-' + (tab || 'skills') + '-results .skill-found-row',
+    ),
     foundShape,
   );
 }
 
-/** Type *text* into the search field and press Enter. */
-function search(win, text) {
-  const field = el(win, 'meta-skills-query');
+/** Type *text* into the search field of *tab* (Skills') and press Enter. */
+function search(win, text, tab) {
+  const field = el(win, 'meta-' + (tab || 'skills') + '-query');
   field.value = text;
   return key(win, field, 'Enter');
 }
@@ -239,17 +398,21 @@ function search(win, text) {
  * Answer the newest search the page sent the way the daemon does: the
  * `skillSearch` echoes its `query` and `generation`, and a machine's
  * is stamped `forwarded` with the machine's name.  *fields* are the
- * `results` or the `error`, or replace what is echoed.
+ * `results` or the `error`, or replace what is echoed.  With *packages*
+ * it is the newest search of extensions or plugins that is answered:
+ * its `packageSearch` echoes the `kind` too.
  */
-function answerSearch(win, posted, fields) {
-  const cmd = posted.filter(m => m.type === 'searchSkills').pop();
+function answerSearch(win, posted, fields, packages) {
+  const type = packages ? 'searchPackages' : 'searchSkills';
+  const cmd = posted.filter(m => m.type === type).pop();
   const reply = {
-    type: 'skillSearch',
+    type: packages ? 'packageSearch' : 'skillSearch',
     query: cmd.query,
     results: [],
     error: '',
     generation: cmd.generation,
   };
+  if (packages) reply.kind = cmd.kind;
   if (cmd.machine) {
     reply.forwarded = true;
     reply.machine = cmd.machine;
@@ -266,8 +429,8 @@ function pageWithResults(opts) {
   return page;
 }
 
-function addButton(win, id) {
-  return foundRow(win, id).querySelector('button.skill-add');
+function addButton(win, id, tab) {
+  return foundRow(win, id, tab).querySelector('button.skill-add');
 }
 
 /**
@@ -311,7 +474,7 @@ async function makeShimPage() {
 }
 
 async function main() {
-  await test('Skills sits right before Connectors: a header, a refresh button, the search field and its button', () => {
+  await test('Skills Extensions Plugins sits right before Connectors: a header, a refresh button, the tab strip, the search field and its button', () => {
     const {win} = makePage();
     const section = el(win, 'meta-skills');
     const ids = Array.from(
@@ -322,25 +485,48 @@ async function main() {
     assert.strictEqual(ids[ids.indexOf('meta-skills') - 1], 'meta-machines');
     assert.strictEqual(
       section.querySelector('.meta-section-toggle').textContent,
-      'Skills',
+      'Skills Extensions Plugins',
     );
-    assert.strictEqual(section.getAttribute('aria-label'), 'Skills');
+    assert.strictEqual(
+      section.getAttribute('aria-label'),
+      'Skills Extensions Plugins',
+    );
     assert.strictEqual(
       el(win, 'meta-skills-refresh').getAttribute('aria-label'),
-      'Refresh skills',
+      'Refresh skills, extensions and plugins',
+    );
+    // The tab strip: three tabs, each naming its pane, which names it.
+    const strip = el(win, 'meta-skills-tabs');
+    assert.strictEqual(strip.getAttribute('role'), 'tablist');
+    eq(
+      Array.from(strip.children, tab => [
+        tab.getAttribute('role'),
+        tab.textContent,
+        el(win, tab.getAttribute('aria-controls')).getAttribute('role'),
+        el(win, tab.getAttribute('aria-controls')).getAttribute(
+          'aria-labelledby',
+        ) === tab.id,
+      ]),
+      [
+        ['tab', 'Skills', 'tabpanel', true],
+        ['tab', 'Extensions', 'tabpanel', true],
+        ['tab', 'Plugins', 'tabpanel', true],
+      ],
     );
     const field = el(win, 'meta-skills-query');
     assert.strictEqual(field.placeholder, 'Search skills on the internet');
     const button = el(win, 'meta-skills-search-btn');
     assert.strictEqual(button.getAttribute('aria-label'), 'Search skills');
     assert.ok(button.querySelector('svg'), 'the button is a magnifier icon');
-    // The field and its button come before the scrolling body; the
-    // results, the status line and the list are inside it.
+    // The tab strip, the field and its button come before the scrolling
+    // body; the results, the status line and the list are inside it.
     const body = el(win, 'meta-skills-body');
-    assert.ok(
-      el(win, 'meta-skills-search').compareDocumentPosition(body) &
-        win.Node.DOCUMENT_POSITION_FOLLOWING,
-    );
+    for (const id of ['meta-skills-tabs', 'meta-skills-search'])
+      assert.ok(
+        el(win, id).compareDocumentPosition(body) &
+          win.Node.DOCUMENT_POSITION_FOLLOWING,
+        id + ' stays put over the body',
+      );
     for (const id of [
       'meta-skills-found',
       'meta-skills-status',
@@ -350,7 +536,7 @@ async function main() {
     // Its separator names it, as every section's does.
     assert.strictEqual(
       section.nextElementSibling.getAttribute('aria-label'),
-      'Resize the Skills section',
+      'Resize the Skills Extensions Plugins section',
     );
     assert.ok(el(win, 'meta-skills-found').hidden, 'no search yet');
     assert.strictEqual(
@@ -408,15 +594,24 @@ async function main() {
     );
   });
 
-  await test('the refresh button asks for the skills again and turns until the reply', () => {
+  await test('the refresh button asks for the three lists again and turns until the last reply', () => {
     const {win, posted} = makePage();
     send(win, {type: 'skills', skills: SKILLS, error: ''});
     const refresh = el(win, 'meta-skills-refresh');
     const from = posted.length;
     click(win, refresh);
-    eq(skillPosts(posted, from), [{type: 'getSkills'}]);
-    assert.ok(refresh.disabled && refresh.classList.contains('spinning'));
+    eq(panelPosts(posted, from), [
+      {type: 'getSkills'},
+      {type: 'getPackages', kind: 'extension'},
+      {type: 'getPackages', kind: 'plugin'},
+    ]);
+    const turning = () =>
+      refresh.disabled && refresh.classList.contains('spinning');
+    assert.ok(turning());
     send(win, {type: 'skills', skills: SKILLS, error: ''});
+    send(win, {type: 'packages', kind: 'plugin', packages: [], error: ''});
+    assert.ok(turning(), 'the extensions are still on their way');
+    send(win, {type: 'packages', kind: 'extension', packages: [], error: ''});
     assert.ok(!refresh.disabled && !refresh.classList.contains('spinning'));
   });
 
@@ -433,8 +628,8 @@ async function main() {
     const restart =
       'This server runs an older version, without Skills. ' +
       'Restart it to finish the update.';
-    // The list the page asks for on its own (at connect, at every
-    // poll) and the one the refresh button asks for are refused: a
+    // The lists the page asks for on its own (at connect, at every
+    // poll) and the ones the refresh button asks for are refused: a
     // server updated on disk and not yet restarted serves this page.
     click(win, refresh);
     assert.ok(refresh.disabled && refresh.classList.contains('spinning'));
@@ -443,6 +638,25 @@ async function main() {
     eq(skillRows(win), []);
     assert.strictEqual(status.textContent, restart);
     assert.ok(status.classList.contains('is-error'));
+    // That server knows no extensions and no plugins either: one
+    // refusal, which names no kind, is the answer of both their panes.
+    assert.ok(refresh.disabled, 'their lists are still awaited');
+    assert.strictEqual(
+      el(win, 'meta-plugins-status').textContent,
+      'Loading\u2026',
+    );
+    send(win, {type: 'error', text: 'Unknown command: getPackages'});
+    eq(errors(), []);
+    eq(
+      ['extensions', 'plugins'].map(
+        tab => el(win, 'meta-' + tab + '-status').textContent,
+      ),
+      [
+        restart.replace('Skills', 'Extensions'),
+        restart.replace('Skills', 'Plugins'),
+      ],
+    );
+    assert.strictEqual(status.textContent, restart);
     assert.ok(!refresh.disabled && !refresh.classList.contains('spinning'));
     // A search made all the same is refused too.  The user asked for
     // it, so the chat that is open shows the refusal, and the search
@@ -862,10 +1076,23 @@ async function main() {
     const html = '<img src=x onerror="window.pwned = 1"><b>bold</b>';
     send(win, {
       type: 'skills',
-      skills: [{name: html, description: html, source: html}],
+      skills: [
+        {
+          name: html,
+          description: html,
+          source: html,
+          deletable: true,
+          location: html,
+        },
+      ],
       error: '',
     });
     eq(skillRows(win), [{name: html, badge: html, sub: html, tip: html}]);
+    const trash = deleteControls(win, 'skills', html).trash;
+    eq(
+      [trash.getAttribute('aria-label'), trash.dataset.tooltip],
+      ['Delete the skill ' + html + ' (' + html + ')', 'Delete ' + html],
+    );
     search(win, html);
     answerSearch(win, posted, {
       results: [
@@ -934,6 +1161,72 @@ async function main() {
       ],
       buttons: ['Add anyway', 'Cancel'],
     });
+    // What a catalogue says of a plugin and the daemon of an added one
+    // is text as well: its version, what the agent uses of it, its
+    // notes, and why its delete was refused.
+    send(win, {
+      type: 'packages',
+      kind: 'plugin',
+      packages: [
+        {
+          name: html,
+          description: html,
+          version: html,
+          source: html,
+          url: 'javascript:window.pwned = 1',
+          summary: html,
+          notes: [html],
+        },
+      ],
+      error: '',
+    });
+    eq(listedRows(win, 'plugins'), [
+      {
+        name: html,
+        href: null,
+        badge: html,
+        subs: [html, html, html],
+        trash: 'Delete the plugin ' + html,
+      },
+    ]);
+    search(win, html, 'plugins');
+    answerSearch(
+      win,
+      posted,
+      {
+        results: [
+          {
+            id: html,
+            name: html,
+            description: html,
+            source: html,
+            url: 'vbscript:window.pwned = 1',
+            stars: 3,
+            repo: html,
+            ref: html,
+            path: html,
+            installed: false,
+          },
+        ],
+      },
+      true,
+    );
+    eq(
+      Array.from(foundRow(win, html, 'plugins').children, c => c.textContent),
+      [html, html + ' \u00b7 3 stars', html],
+    );
+    assert.strictEqual(foundShape(foundRow(win, html, 'plugins')).href, null);
+    const plugin = deleteControls(win, 'plugins', html);
+    click(win, plugin.trash);
+    click(win, plugin.yes);
+    send(win, {
+      type: 'packageDelete',
+      kind: 'plugin',
+      name: html,
+      ok: false,
+      message: html,
+    });
+    assert.strictEqual(el(win, 'meta-plugins-status').textContent, html);
     const section = el(win, 'meta-skills');
     assert.strictEqual(section.querySelectorAll('img, b, script').length, 0);
     assert.strictEqual(section.querySelectorAll('[onclick]').length, 0);
@@ -1528,6 +1821,946 @@ async function main() {
       );
     });
   }
+
+  await test('a tab shows its search field and its pane and hides the other two, which keep what they hold', () => {
+    const {win, posted} = pageWithResults();
+    // Per tab: aria-selected, its place in the Tab order, and whether
+    // its search field and its pane are hidden.
+    const state = () =>
+      ['skills', 'extensions', 'plugins'].map(name => {
+        const tab = el(win, 'meta-' + name + '-tab');
+        return [
+          tab.getAttribute('aria-selected'),
+          tab.tabIndex,
+          el(win, 'meta-' + name + '-search').hidden,
+          el(win, 'meta-' + name + '-pane').hidden,
+        ];
+      });
+    const picked = ['true', 0, false, false];
+    const other = ['false', -1, true, true];
+    eq(state(), [picked, other, other]);
+    const body = el(win, 'meta-skills-body');
+    body.scrollTop = 40;
+    click(win, el(win, 'meta-extensions-tab'));
+    eq(state(), [other, picked, other]);
+    assert.strictEqual(
+      body.scrollTop,
+      0,
+      'a pane not looked at yet is at its top',
+    );
+    // A search of extensions is answered while the Plugins tab is on show.
+    search(win, 'context', 'extensions');
+    click(win, el(win, 'meta-plugins-tab'));
+    eq(state(), [other, other, picked]);
+    answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+    eq(foundShapes(win, 'plugins'), []);
+    click(win, el(win, 'meta-extensions-tab'));
+    assert.strictEqual(el(win, 'meta-extensions-query').value, 'context');
+    eq(
+      foundShapes(win, 'extensions').map(r => r.name),
+      ['conductor', 'context7', 'hookify'],
+    );
+    click(win, el(win, 'meta-skills-tab'));
+    eq(state(), [picked, other, other]);
+    assert.strictEqual(body.scrollTop, 40, 'scrolled as it was left');
+    assert.strictEqual(el(win, 'meta-skills-query').value, 'pdf');
+    eq(
+      foundShapes(win).map(r => r.name),
+      ['pdf', 'pdf-forms', 'pdf-ocr'],
+    );
+    // Each pane comes back as it was left, a later tab's and an
+    // earlier one's alike.
+    const left = {skills: 1000, extensions: 300, plugins: 600};
+    for (const name of Object.keys(left)) {
+      click(win, el(win, 'meta-' + name + '-tab'));
+      body.scrollTop = left[name];
+    }
+    for (const name of Object.keys(left)) {
+      click(win, el(win, 'meta-' + name + '-tab'));
+      assert.strictEqual(body.scrollTop, left[name], name);
+    }
+  });
+
+  await test('the arrow keys walk the tabs around the ends, Home and End jump to them, and the picked tab takes the keyboard', () => {
+    const {win} = makePage();
+    const tabs = ['skills', 'extensions', 'plugins'].map(name =>
+      el(win, 'meta-' + name + '-tab'),
+    );
+    // A key pressed on the tab that has the keyboard: whether the
+    // strip took it (it then keeps the browser from acting on it).
+    const press = (name, extra) =>
+      !key(win, win.document.activeElement, name, extra);
+    tabs[0].focus();
+    for (const [name, to] of [
+      ['ArrowRight', 'Extensions'],
+      ['ArrowRight', 'Plugins'],
+      ['ArrowRight', 'Skills'],
+      ['ArrowLeft', 'Plugins'],
+      ['Home', 'Skills'],
+      ['End', 'Plugins'],
+      ['ArrowLeft', 'Extensions'],
+    ]) {
+      assert.ok(press(name), name + ' is the strip\u2019s');
+      assert.strictEqual(win.document.activeElement.textContent, to);
+      eq(
+        tabs.map(tab => tab.getAttribute('aria-selected') === 'true'),
+        tabs.map(tab => tab.textContent === to),
+      );
+    }
+    eq(
+      tabs.map(tab => tab.tabIndex),
+      [-1, 0, -1],
+    );
+    assert.ok(!el(win, 'meta-extensions-pane').hidden);
+    // Any other key, and an arrow that is a browser shortcut, are not.
+    for (const [name, extra] of [
+      ['a'],
+      ['ArrowLeft', {altKey: true}],
+      ['ArrowRight', {ctrlKey: true}],
+      ['Home', {metaKey: true}],
+    ]) {
+      assert.ok(!press(name, extra), name + ' is left alone');
+      assert.strictEqual(tabs[1].getAttribute('aria-selected'), 'true');
+    }
+  });
+
+  await test('a `packages` reply lists what is added in the pane of its kind: the name, the version, the description, what the agent uses of it and its notes', () => {
+    const {win} = makePage();
+    const status = tab => el(win, 'meta-' + tab + '-status');
+    send(win, {
+      type: 'packages',
+      kind: 'extension',
+      packages: EXTENSIONS,
+      error: '',
+    });
+    eq(listedRows(win, 'extensions'), [
+      {
+        name: 'context7',
+        href: 'https://github.com/upstash/context7',
+        badge: '1.0.7',
+        subs: [
+          'Up-to-date documentation of any library.',
+          '1 skill, 1 MCP server (context7)',
+          'Needs CONTEXT7_API_KEY.',
+          'Not used by Sorcar: hooks.',
+        ],
+        trash: 'Delete the extension context7',
+      },
+      {
+        name: 'local-notes',
+        href: null,
+        badge: null,
+        subs: [],
+        trash: 'Delete the extension local-notes',
+      },
+    ]);
+    assert.strictEqual(status('extensions').textContent, '2 extensions added');
+    // The plugins are another reply's.
+    eq(listedRows(win, 'plugins'), []);
+    assert.strictEqual(status('plugins').textContent, 'Loading\u2026');
+    send(win, {
+      type: 'packages',
+      kind: 'plugin',
+      packages: EXTENSIONS.slice(1),
+      error: '',
+    });
+    eq(
+      listedRows(win, 'plugins').map(r => r.trash),
+      ['Delete the plugin local-notes'],
+    );
+    assert.strictEqual(status('plugins').textContent, '1 plugin added');
+    send(win, {type: 'packages', kind: 'plugin', packages: [], error: ''});
+    assert.strictEqual(
+      status('plugins').textContent,
+      'No plugins yet. Search the internet above to add one.',
+    );
+    // A failure is the line; a reply without a list is an empty one.
+    send(win, {
+      type: 'packages',
+      kind: 'plugin',
+      error: 'The plugins folder cannot be read.',
+    });
+    assert.strictEqual(
+      status('plugins').textContent,
+      'The plugins folder cannot be read.',
+    );
+    assert.ok(status('plugins').classList.contains('is-error'));
+    // A kind the page has no pane for is nobody's list.
+    send(win, {
+      type: 'packages',
+      kind: 'theme',
+      packages: EXTENSIONS,
+      error: '',
+    });
+    eq(
+      ['skills', 'extensions', 'plugins'].map(
+        tab => listedRows(win, tab).length,
+      ),
+      [0, 2, 0],
+    );
+  });
+
+  await test('a deletable skill has a delete button that names its folder and asks first; Delete is sent once and stays spent until the answer, and the list is asked for again', () => {
+    const {win, posted} = makePage();
+    sendWorkDir(win, '/proj');
+    const listed = {
+      type: 'skills',
+      skills: OWNED_SKILLS,
+      error: '',
+      workDir: '/proj',
+    };
+    send(win, listed);
+    eq(
+      listedRows(win, 'skills').map(r => [r.name, r.trash]),
+      [
+        ['docx', null],
+        ['pdf-forms', 'Delete the skill pdf-forms (~/.kiss/skills/pdf-forms)'],
+        ['release-notes', 'Delete the skill release-notes'],
+      ],
+    );
+    const row = () => deleteControls(win, 'skills', 'pdf-forms');
+    // The button's tooltip says what goes: the folder when the daemon
+    // said where it is, else the name.
+    eq(
+      [
+        row().trash.dataset.tooltip,
+        deleteControls(win, 'skills', 'release-notes').trash.dataset.tooltip,
+      ],
+      ['Delete ~/.kiss/skills/pdf-forms', 'Delete release-notes'],
+    );
+    // A search that found nothing is on show.
+    search(win, 'zzz');
+    answerSearch(win, posted, {});
+    const from = posted.length;
+    assert.ok(!row().open);
+    click(win, row().trash);
+    assert.ok(row().open);
+    assert.strictEqual(
+      row().yes.parentNode.parentNode,
+      row().li,
+      'the question has a line of its own under the name line',
+    );
+    eq(panelPosts(posted, from), [], 'nothing goes before the answer');
+    click(win, row().yes);
+    click(win, row().yes);
+    eq(panelPosts(posted, from), [
+      {
+        type: 'deleteSkill',
+        name: 'pdf-forms',
+        source: 'user',
+        workDir: '/proj',
+      },
+    ]);
+    // A poll's list repaints the rows: the question stays, spent.
+    send(win, listed);
+    assert.ok(row().open && row().yes.disabled);
+    send(win, {
+      type: 'skillDelete',
+      name: 'pdf-forms',
+      source: 'user',
+      ok: true,
+      message: '',
+    });
+    // The list is asked for again; a search that found nothing has no
+    // row that could call the skill "Added".
+    eq(panelPosts(posted, from).slice(1), [
+      {type: 'getSkills', workDir: '/proj'},
+    ]);
+    send(
+      win,
+      Object.assign({}, listed, {
+        skills: OWNED_SKILLS.filter(s => s.name !== 'pdf-forms'),
+      }),
+    );
+    eq(
+      listedRows(win, 'skills').map(r => r.name),
+      ['docx', 'release-notes'],
+    );
+    assert.strictEqual(
+      el(win, 'meta-skills-status').textContent,
+      '2 skills available',
+    );
+  });
+
+  await test('after a package is deleted its list and the skills are asked for again, and the searches that may call it "Added" are made again', () => {
+    const {win, posted} = pageWithResults();
+    send(win, {
+      type: 'packages',
+      kind: 'extension',
+      packages: EXTENSIONS,
+      error: '',
+    });
+    // A check added conductor; then another search of extensions is
+    // under way.
+    const conductor = 'gemini-cli-extensions/conductor';
+    search(win, 'context', 'extensions');
+    answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+    click(win, addButton(win, conductor, 'extensions'));
+    send(win, {
+      type: 'packageInstall',
+      kind: 'extension',
+      id: conductor,
+      name: 'conductor',
+      status: 'installed',
+      message: 'conductor was added.',
+      findings: [],
+    });
+    assert.strictEqual(
+      foundShape(foundRow(win, conductor, 'extensions')).state,
+      'Added',
+    );
+    search(win, 'docs', 'extensions');
+    const from = posted.length;
+    const row = deleteControls(win, 'extensions', 'context7');
+    click(win, row.trash);
+    click(win, row.yes);
+    eq(panelPosts(posted, from), [
+      {type: 'deletePackage', kind: 'extension', name: 'context7'},
+    ]);
+    const deleted = {
+      type: 'packageDelete',
+      kind: 'extension',
+      name: 'context7',
+      ok: true,
+      message: '',
+    };
+    // An answer about a kind the page has no pane for is nobody's.
+    send(win, Object.assign({}, deleted, {kind: 'theme'}));
+    eq(panelPosts(posted, from).length, 1);
+    assert.ok(deleteControls(win, 'extensions', 'context7').yes.disabled);
+    send(win, deleted);
+    eq(panelPosts(posted, from).slice(1), [
+      // The awaited search is made again, for the text it asked for,
+      {type: 'searchPackages', kind: 'extension', query: 'docs', generation: 3},
+      {type: 'getPackages', kind: 'extension'},
+      // and so is the one on show in the Skills tab: the skills of a
+      // package go with it.
+      {type: 'searchSkills', query: 'pdf', generation: 2},
+      {type: 'getSkills'},
+    ]);
+    // The answer to the search that was replaced is not the awaited one.
+    send(win, {
+      type: 'packageSearch',
+      kind: 'extension',
+      query: 'docs',
+      results: [],
+      error: '',
+      generation: 2,
+    });
+    assert.strictEqual(
+      el(win, 'meta-extensions-found-title').textContent,
+      'Searching\u2026',
+    );
+    // What a check called "Added" before the delete is no longer taken
+    // on its word: the newest search says what is there.
+    answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+    eq(
+      foundShapes(win, 'extensions').map(r => [r.name, r.state]),
+      [
+        ['conductor', null],
+        ['context7', 'Added'],
+        ['hookify', null],
+      ],
+    );
+  });
+
+  await test('a refused delete says why on the line over the list and leaves the question open, its Delete spent: Cancel and the delete button ask afresh', () => {
+    const {win, posted} = makePage();
+    send(win, {type: 'skills', skills: OWNED_SKILLS, error: ''});
+    const status = el(win, 'meta-skills-status');
+    const row = () => deleteControls(win, 'skills', 'release-notes');
+    const refuse = fields =>
+      send(
+        win,
+        Object.assign(
+          {
+            type: 'skillDelete',
+            name: 'release-notes',
+            source: 'project',
+            ok: false,
+          },
+          fields,
+        ),
+      );
+    const from = posted.length;
+    const sent = () => panelPosts(posted, from).map(m => m.type);
+    click(win, row().trash);
+    click(win, row().yes);
+    refuse({
+      message: 'release-notes was not deleted: its folder is read-only.',
+    });
+    assert.strictEqual(
+      status.textContent,
+      'release-notes was not deleted: its folder is read-only.',
+    );
+    assert.ok(status.classList.contains('is-error'));
+    // The refusal can come between the two clicks of a double click:
+    // the second finds the Delete spent and sends nothing.
+    assert.ok(row().open && row().yes.disabled);
+    click(win, row().yes);
+    eq(sent(), ['deleteSkill']);
+    // Another try starts from the delete button, once Cancel has folded
+    // the question.
+    click(win, row().no);
+    assert.ok(!row().open);
+    click(win, row().trash);
+    assert.ok(row().open && !row().yes.disabled);
+    click(win, row().yes);
+    eq(sent(), ['deleteSkill', 'deleteSkill']);
+    // A machine that did not answer is the daemon's `error`.
+    refuse({error: 'gpu-box did not answer.'});
+    assert.strictEqual(status.textContent, 'gpu-box did not answer.');
+    // No reason given, about a row that is not listed.
+    refuse({name: 'gone'});
+    assert.strictEqual(status.textContent, 'The skill could not be deleted.');
+    eq(sent().length, 2, 'a refusal asks for nothing');
+    // The next list is the line again; it arms nothing.
+    send(win, {type: 'skills', skills: OWNED_SKILLS, error: ''});
+    assert.strictEqual(status.textContent, '3 skills available');
+    assert.ok(!status.classList.contains('is-error'));
+    assert.ok(row().open && row().yes.disabled);
+  });
+
+  await test('a delete refused for another folder than the one listed is not the listed folder\u2019s: its line and the delete under way there stay as they are', () => {
+    const {win, posted} = makePage();
+    const status = el(win, 'meta-skills-status');
+    const row = () => deleteControls(win, 'skills', 'release-notes');
+    const list = dir =>
+      send(win, {
+        type: 'skills',
+        skills: OWNED_SKILLS,
+        error: '',
+        workDir: dir,
+      });
+    const answer = fields =>
+      send(
+        win,
+        Object.assign(
+          {
+            type: 'skillDelete',
+            name: 'release-notes',
+            source: 'project',
+            ok: false,
+            message: '',
+          },
+          fields,
+        ),
+      );
+    const folders = () =>
+      posted.filter(m => m.type === 'deleteSkill').map(m => m.workDir);
+    // The project skill release-notes of /a is being deleted when the
+    // side views move to /b, which has one of that name: it is deleted
+    // too.
+    sendWorkDir(win, '/a');
+    list('/a');
+    click(win, row().trash);
+    click(win, row().yes);
+    sendWorkDir(win, '/b');
+    list('/b');
+    assert.ok(!row().open, 'the question was about the skill of /a');
+    click(win, row().trash);
+    click(win, row().yes);
+    eq(folders(), ['/a', '/b']);
+    // The refusal of /a's delete names /a, as the command did.
+    const from = posted.length;
+    answer({workDir: '/a', message: 'The folder of /a is read-only.'});
+    assert.strictEqual(status.textContent, '3 skills available');
+    assert.ok(!status.classList.contains('is-error'));
+    assert.ok(row().open && row().yes.disabled, 'the delete of /b is awaited');
+    click(win, row().yes);
+    eq(folders(), ['/a', '/b'], 'no second delete in /b');
+    // The refusal of /b's delete is the listed folder's, and so is one
+    // that names no folder (an older daemon's).
+    answer({workDir: '/b', message: 'The folder of /b is read-only.'});
+    assert.strictEqual(status.textContent, 'The folder of /b is read-only.');
+    assert.ok(status.classList.contains('is-error'));
+    answer({message: 'It is in use.'});
+    assert.strictEqual(status.textContent, 'It is in use.');
+    eq(panelPosts(posted, from), [], 'a refusal asks for nothing');
+    // A delete that was made changed the skills of the machine,
+    // whichever folder it was asked in: the list on show is asked for
+    // again, for its own folder.
+    answer({workDir: '/a', ok: true});
+    eq(panelPosts(posted, from), [{type: 'getSkills', workDir: '/b'}]);
+    // A package is nobody's folder's: a `workDir` on its refusal (the
+    // contract names none) does not hide it.
+    send(win, {
+      type: 'packageDelete',
+      kind: 'plugin',
+      name: 'gone',
+      ok: false,
+      message: 'No such plugin.',
+      workDir: '/a',
+    });
+    assert.strictEqual(
+      el(win, 'meta-plugins-status').textContent,
+      'No such plugin.',
+    );
+  });
+
+  await test('a repaint keeps every delete under way spent; of the questions not answered yet it keeps the first open one alone', () => {
+    const {win, posted} = makePage();
+    const names = ['one', 'two', 'three', 'four'];
+    const listed = {
+      type: 'packages',
+      kind: 'extension',
+      packages: names.map(name => ({name: name})),
+      error: '',
+    };
+    send(win, listed);
+    click(win, el(win, 'meta-extensions-tab'));
+    const row = name => deleteControls(win, 'extensions', name);
+    // Per row: '' for no question, 'asked' for an open one, 'spent' for
+    // one whose Delete was pressed.
+    const questions = () =>
+      names.map(name =>
+        !row(name).open ? '' : row(name).yes.disabled ? 'spent' : 'asked',
+      );
+    const deleted = () =>
+      posted.filter(m => m.type === 'deletePackage').map(m => m.name);
+    // Two deletes are under way when a poll's list repaints the rows:
+    // neither row gets a Delete that works back.
+    for (const name of ['two', 'four']) {
+      click(win, row(name).trash);
+      click(win, row(name).yes);
+    }
+    send(win, listed);
+    eq(questions(), ['', 'spent', '', 'spent']);
+    click(win, row('two').yes);
+    click(win, row('four').yes);
+    eq(deleted(), ['two', 'four'], 'neither delete is sent again');
+    // A question under another open one is not kept while it waits for
+    // its answer: the row above may go, and bring a Delete that works
+    // to where its own was pressed.  The first open one is kept, with
+    // the keyboard.
+    click(win, row('three').trash);
+    click(win, row('one').trash);
+    eq(questions(), ['asked', 'spent', 'asked', 'spent']);
+    send(win, listed);
+    eq(questions(), ['asked', 'spent', '', 'spent']);
+    assert.strictEqual(win.document.activeElement, row('one').no);
+    // `two` is deleted: the others are as they were.
+    names.splice(1, 1);
+    send(
+      win,
+      Object.assign({}, listed, {
+        packages: names.map(name => ({name: name})),
+      }),
+    );
+    eq(questions(), ['asked', '', 'spent']);
+  });
+
+  await test('a delete answered by a machine that is not shown changes nothing on show; what a check added on that machine is forgotten', () => {
+    const {win, posted} = makePage();
+    send(win, {
+      type: 'machines',
+      machines: [
+        {name: 'laptop', local: true, status: 'reachable'},
+        {name: 'gpu-box', local: false, status: 'reachable'},
+      ],
+      checkedAt: 1,
+    });
+    const gpu = {forwarded: true, machine: 'gpu-box'};
+    const status = el(win, 'meta-plugins-status');
+    const states = () => foundShapes(win, 'plugins').map(r => r.state);
+    // A check of *id* comes back "installed" from the machine on show.
+    const add = (id, from) => {
+      search(win, '', 'plugins');
+      answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+      click(win, addButton(win, id, 'plugins'));
+      send(
+        win,
+        Object.assign(
+          {
+            type: 'packageInstall',
+            kind: 'plugin',
+            id: id,
+            name: id,
+            status: 'installed',
+            message: '',
+            findings: [],
+          },
+          from,
+        ),
+      );
+    };
+    // This daemon added conductor; gpu-box, which has no plugin, hookify.
+    add('gemini-cli-extensions/conductor', {});
+    pickMachine(win, 'gpu-box');
+    send(
+      win,
+      Object.assign({type: 'packages', kind: 'plugin', packages: []}, gpu),
+    );
+    add('acme/tools/plugins/hookify', gpu);
+    eq(states(), [null, 'Added', 'Added']);
+    // This daemon answers a delete: refused or done, it is not about
+    // the machine on show.
+    const from = posted.length;
+    const answer = {type: 'packageDelete', kind: 'plugin', name: 'local-notes'};
+    send(win, Object.assign({ok: false, message: 'In use.'}, answer));
+    assert.strictEqual(
+      status.textContent,
+      'No plugins yet. Search the internet above to add one.',
+    );
+    send(win, Object.assign({ok: true, message: ''}, answer));
+    eq(panelPosts(posted, from), [], 'no list of gpu-box changed');
+    eq(states(), [null, 'Added', 'Added'], 'what gpu-box added stands');
+    // Back on this daemon, conductor is no longer "Added" on the word
+    // of the check made before the delete.
+    pickMachine(win, '');
+    search(win, '', 'plugins');
+    answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+    eq(states(), [null, 'Added', null]);
+  });
+
+  await test('a search of extensions or plugins names its kind and has its own generation; a found row shows its source, its stars and its description', () => {
+    const {win, posted} = makePage();
+    const from = posted.length;
+    const title = el(win, 'meta-extensions-found-title');
+    search(win, '  context ', 'extensions');
+    eq(panelPosts(posted, from), [
+      {
+        type: 'searchPackages',
+        kind: 'extension',
+        query: 'context',
+        generation: 1,
+      },
+    ]);
+    assert.strictEqual(title.textContent, 'Searching\u2026');
+    assert.ok(
+      el(win, 'meta-skills-found').hidden,
+      'the skills were not searched',
+    );
+    // The plugins' answer to a search of the same number is not this one's.
+    send(win, {
+      type: 'packageSearch',
+      kind: 'plugin',
+      query: 'context',
+      results: FOUND_PACKAGES,
+      error: '',
+      generation: 1,
+    });
+    assert.strictEqual(title.textContent, 'Searching\u2026');
+    answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+    assert.strictEqual(title.textContent, 'Results for "context"');
+    eq(foundShapes(win, 'extensions'), [
+      {
+        name: 'conductor',
+        href: 'https://github.com/gemini-cli-extensions/conductor',
+        sub: 'gemini-cli-extensions/conductor \u00b7 2.9K stars',
+        state: null,
+        add: 'enabled',
+      },
+      {
+        name: 'context7',
+        href: 'https://github.com/upstash/context7',
+        sub: 'upstash/context7 \u00b7 1 star',
+        state: 'Added',
+        add: null,
+      },
+      // Its catalogue counts no stars: none are shown.
+      {
+        name: 'hookify',
+        href: null,
+        sub: 'acme/tools',
+        state: null,
+        add: 'enabled',
+      },
+    ]);
+    // The description is a line of its own, whole in its tooltip.
+    eq(
+      foundShapes(win, 'extensions').map((_, i) =>
+        Array.from(
+          el(win, 'meta-extensions-results').children[i].querySelectorAll(
+            '.skill-description',
+          ),
+          line => [line.textContent, line.dataset.tooltip],
+        ),
+      ),
+      [
+        [['Plan and implement features.', 'Plan and implement features.']],
+        [],
+        [['Create hooks.', 'Create hooks.']],
+      ],
+    );
+    // An empty search asks for what the catalogue puts first, which
+    // each kind calls its own way.
+    click(win, el(win, 'meta-extensions-clear'));
+    assert.ok(el(win, 'meta-extensions-found').hidden);
+    click(win, el(win, 'meta-extensions-search-btn'));
+    answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+    assert.strictEqual(title.textContent, 'Most starred extensions');
+    click(win, el(win, 'meta-plugins-search-btn'));
+    eq(panelPosts(posted, from).pop(), {
+      type: 'searchPackages',
+      kind: 'plugin',
+      query: '',
+      generation: 1,
+    });
+    answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+    const plugins = el(win, 'meta-plugins-found-title');
+    assert.strictEqual(plugins.textContent, 'Marketplace plugins');
+    // Nothing found, and a failure.
+    search(win, 'zzz', 'plugins');
+    answerSearch(win, posted, {}, true);
+    assert.strictEqual(plugins.textContent, 'No plugins found');
+    search(win, 'zzz', 'plugins');
+    answerSearch(win, posted, {error: 'GitHub did not answer.'}, true);
+    assert.strictEqual(plugins.textContent, 'GitHub did not answer.');
+    assert.ok(plugins.classList.contains('is-error'));
+    // Rows that may not be all there are stand under the sentence
+    // that says so.
+    search(win, 'context', 'plugins');
+    const partial = '1 of the 3 marketplaces did not answer, so plugins may be missing.';
+    answerSearch(win, posted, {results: FOUND_PACKAGES, error: partial}, true);
+    assert.strictEqual(plugins.textContent, partial);
+    assert.ok(plugins.classList.contains('is-error'));
+    eq(
+      foundShapes(win, 'plugins').map(row => row.name),
+      ['conductor', 'context7', 'hookify'],
+    );
+  });
+
+  await test('the + of a found package sends what the search said of it; a review can be overruled, and an added package has its list and the skills asked for again', () => {
+    const {win, posted} = makePage();
+    const id = 'acme/tools/plugins/hookify';
+    const row = () => foundRow(win, id, 'plugins');
+    const command = {
+      type: 'installPackage',
+      kind: 'plugin',
+      id: id,
+      repo: 'acme/tools',
+      ref: 'main',
+      path: 'plugins/hookify',
+      name: 'hookify',
+      force: false,
+    };
+    const reply = fields =>
+      send(
+        win,
+        Object.assign(
+          {
+            type: 'packageInstall',
+            kind: 'plugin',
+            id: id,
+            name: 'hookify',
+            message: '',
+            findings: [],
+          },
+          fields,
+        ),
+      );
+    search(win, 'hook', 'plugins');
+    answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+    let from = posted.length;
+    click(win, addButton(win, id, 'plugins'));
+    eq(panelPosts(posted, from), [command]);
+    eq(
+      [foundShape(row()).state, foundShape(row()).add],
+      ['Checking\u2026', 'disabled'],
+    );
+    // A verdict about a kind the page has no pane for is nobody's.
+    reply({kind: 'theme', status: 'installed'});
+    assert.strictEqual(foundShape(row()).state, 'Checking\u2026');
+    reply({
+      status: 'review',
+      message: 'Look at hookify before adding it.',
+      findings: FINDINGS.slice(0, 1),
+    });
+    assert.strictEqual(foundShape(row()).state, 'Needs review');
+    eq(verdictShape(row()), {
+      message: 'Look at hookify before adding it.',
+      findings: [
+        [
+          'skill-severity medium',
+          'medium',
+          'Downloads a script at run time',
+          'scripts/setup.sh:12',
+        ],
+      ],
+      buttons: ['Add anyway', 'Cancel'],
+    });
+    eq(
+      panelPosts(posted, from).length,
+      1,
+      'nothing was added: no list changed',
+    );
+    from = posted.length;
+    click(win, row().querySelector('.skill-add-anyway'));
+    eq(panelPosts(posted, from), [Object.assign({}, command, {force: true})]);
+    reply({status: 'installed', message: 'hookify was added.'});
+    assert.strictEqual(foundShape(row()).state, 'Added');
+    eq(panelPosts(posted, from).slice(1), [
+      {type: 'getPackages', kind: 'plugin'},
+      {type: 'getSkills'},
+    ]);
+  });
+
+  await test('a machine switch keeps the listed extensions out of reach and asks the new machine; a delete question open on a row is not asked of its row there', () => {
+    const {win, posted} = makePage();
+    send(win, {
+      type: 'machines',
+      machines: [
+        {name: 'laptop', local: true, status: 'reachable'},
+        {name: 'gpu-box', local: false, status: 'reachable'},
+      ],
+      checkedAt: 1,
+    });
+    const listed = {
+      type: 'packages',
+      kind: 'extension',
+      packages: EXTENSIONS,
+      error: '',
+    };
+    send(win, listed);
+    search(win, 'context', 'extensions');
+    answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+    const list = el(win, 'meta-extensions-list');
+    const held = () =>
+      list.hasAttribute('inert') && list.classList.contains('is-held');
+    const row = () => deleteControls(win, 'extensions', 'context7');
+    click(win, row().trash);
+    assert.ok(row().open && !held());
+    const from = posted.length;
+    pickMachine(win, 'gpu-box');
+    assert.ok(held());
+    assert.ok(
+      el(win, 'meta-extensions-found').hidden,
+      'the search was the other machine\u2019s',
+    );
+    eq(panelPosts(posted, from), [
+      {type: 'getSkills', machine: 'gpu-box'},
+      {type: 'getPackages', kind: 'extension', machine: 'gpu-box'},
+      {type: 'getPackages', kind: 'plugin', machine: 'gpu-box'},
+    ]);
+    // This daemon's list, answered late, is not gpu-box's.
+    send(win, Object.assign({}, listed, {packages: []}));
+    assert.ok(held());
+    assert.strictEqual(listedRows(win, 'extensions').length, 2);
+    // gpu-box has an extension of the same name, which nobody asked to
+    // delete; its Delete names the machine.
+    send(win, Object.assign({forwarded: true, machine: 'gpu-box'}, listed));
+    assert.ok(!held() && !row().open);
+    click(win, row().trash);
+    click(win, row().yes);
+    eq(panelPosts(posted, from).pop(), {
+      type: 'deletePackage',
+      kind: 'extension',
+      name: 'context7',
+      machine: 'gpu-box',
+    });
+  });
+
+  await test('a lost connection gives the panes their controls back and nothing is sent until it is back; a check and a delete the transport still owes are awaited again', () => {
+    const {win, posted} = makePage();
+    send(win, {type: 'skills', skills: OWNED_SKILLS, error: ''});
+    send(win, {
+      type: 'packages',
+      kind: 'extension',
+      packages: EXTENSIONS,
+      error: '',
+    });
+    search(win, 'context', 'extensions');
+    answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
+    const id = 'gemini-cli-extensions/conductor';
+    const found = () => {
+      const shape = foundShape(foundRow(win, id, 'extensions'));
+      return [shape.state, shape.add];
+    };
+    const extension = () => deleteControls(win, 'extensions', 'context7');
+    const skill = () => deleteControls(win, 'skills', 'pdf-forms');
+    const button = el(win, 'meta-extensions-search-btn');
+    // A check, a delete and a search under way.
+    click(win, addButton(win, id, 'extensions'));
+    click(win, extension().trash);
+    click(win, extension().yes);
+    search(win, 'docs', 'extensions');
+    assert.ok(extension().yes.disabled && button.disabled);
+    send(win, {type: 'daemonStatus', connected: false});
+    eq(found(), [null, 'enabled']);
+    assert.ok(extension().open && !extension().yes.disabled);
+    assert.ok(!button.disabled);
+    // No reply would come: nothing is sent, and a Delete pressed all the
+    // same works again at once.
+    const from = posted.length;
+    click(win, extension().yes);
+    click(win, addButton(win, id, 'extensions'));
+    click(win, button);
+    eq(panelPosts(posted, from), []);
+    assert.ok(!extension().yes.disabled);
+    click(win, extension().no);
+    // The transport still owes the daemon a check and a delete of the
+    // machine on show (pressed as the socket was closing): they will be
+    // answered.  A delete owed to another machine, and one of a row
+    // that is not listed, are no row's on show.
+    send(win, {
+      type: 'daemonStatus',
+      connected: true,
+      unconfirmed: [
+        {type: 'saveInputDraft', text: 'hello'},
+        {type: 'installPackage', kind: 'extension', id: id},
+        {type: 'deletePackage', kind: 'extension', name: 'context7'},
+        {type: 'deletePackage', kind: 'extension', name: 'gone'},
+        {
+          type: 'deleteSkill',
+          name: 'pdf-forms',
+          source: 'user',
+          machine: 'gpu-box',
+        },
+      ],
+    });
+    eq(found(), ['Checking\u2026', 'disabled']);
+    assert.ok(extension().open && extension().yes.disabled);
+    assert.ok(!skill().open);
+  });
+
+  await test('a Delete pressed as the connection goes is sent once it is back, its question open and spent until the answer', async () => {
+    const {win, sockets, sent} = await makeShimPage();
+    sockets[0].fireMessage({
+      type: 'skills',
+      skills: OWNED_SKILLS,
+      error: '',
+    });
+    const row = () => deleteControls(win, 'skills', 'pdf-forms');
+    click(win, row().trash);
+    // The server began the close handshake; onclose has not fired, so
+    // the page has not heard of the drop.
+    sockets[0].readyState = win.WebSocket.CLOSING;
+    click(win, row().yes);
+    eq(sent('deleteSkill'), [], 'it waits in the transport');
+    sockets[0].fireClose();
+    assert.ok(
+      row().open && !row().yes.disabled,
+      'no delete is under way while the daemon is away',
+    );
+    win.dispatchEvent(new win.Event('focus')); // the user is back
+    sockets[1].fireOpen();
+    sockets[1].fireMessage({type: 'auth_ok'});
+    // The transport still owes the daemon that delete, which will be
+    // answered: the question offers no second one on top of it.
+    assert.ok(row().open && row().yes.disabled);
+    eq(sent('deleteSkill'), []);
+    sockets[1].fireMessage({type: 'pong'});
+    eq(sent('deleteSkill'), [
+      {type: 'deleteSkill', name: 'pdf-forms', source: 'user'},
+    ]);
+    sockets[1].fireMessage({
+      type: 'skillDelete',
+      name: 'pdf-forms',
+      source: 'user',
+      ok: true,
+      message: '',
+    });
+    sockets[1].fireMessage({
+      type: 'skills',
+      skills: OWNED_SKILLS.filter(s => s.name !== 'pdf-forms'),
+      error: '',
+    });
+    eq(
+      listedRows(win, 'skills').map(r => r.name),
+      ['docx', 'release-notes'],
+    );
+  });
 
   report('skillsPanel');
 }

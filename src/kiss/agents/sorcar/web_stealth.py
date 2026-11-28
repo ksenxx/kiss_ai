@@ -121,6 +121,7 @@ import selectors
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -316,6 +317,115 @@ def disabled_blink_features(unattended: bool) -> str:
     if unattended:
         features.append("WebAuth")
     return "--disable-blink-features=" + ",".join(features)
+
+
+#: Name, under the KISS home, of the directory of the stand-in below.
+SHIM_DIR_NAME = "browser-shims"
+
+# Chrome asks before it hands a link to another application (``slack://``,
+# ``zoommtg://``, ...): "Open xdg-open?", a native dialog tied to the tab.
+# It is neither streamed to the Browser tab nor visible to the agent, and
+# until it is answered Chrome gives the page no click and no key, there
+# and on every same-site page that follows (Chrome 154, headed on Xvfb
+# and headless alike).  Slack's sign-in page opens ``slack://`` by itself;
+# on 27 Nov 2026 its "Allow" button could then not be pressed.  Chrome
+# does not ask when it takes itself for the scheme's handler: it drops
+# the link.  On Linux it learns that from ``xdg-settings check
+# default-url-scheme-handler <scheme> <its desktop file>`` alone (what
+# ``get`` says about the scheme changes nothing: tried with no handler,
+# another application's and Chrome's own).  This stand-in, first on an
+# unattended browser's PATH, answers that one question with "yes" and
+# hands every other call to the machine's own ``xdg-settings``: the next
+# one on PATH that is not this file under another spelling of its
+# directory (an empty entry is the current directory, as it is for the
+# shell).  It uses shell built-ins only, so it runs on any PATH; the
+# marker it exports stops a copy of itself elsewhere on PATH from
+# handing the call back and forth for ever.
+_XDG_SETTINGS_STAND_IN = """\
+#!/bin/sh
+# Written by KISS Sorcar (web_stealth.py) for a browser nobody can see,
+# and written again whenever it differs: change that file, not this one.
+if [ "$1" = check ] && [ "$2" = default-url-scheme-handler ]; then
+  echo yes
+  exit 0
+fi
+if [ -n "$KISS_XDG_SETTINGS_STAND_IN" ]; then
+  exit 1
+fi
+KISS_XDG_SETTINGS_STAND_IN=1
+export KISS_XDG_SETTINGS_STAND_IN
+rest=$PATH:
+while [ -n "$rest" ]; do
+  dir=${rest%%:*}
+  rest=${rest#*:}
+  tool=${dir:-.}/xdg-settings
+  if [ -f "$tool" ] && [ -x "$tool" ] && ! [ "$tool" -ef "$0" ]; then
+    exec "$tool" "$@"
+  fi
+done
+exit 1
+"""
+
+
+def external_app_guard(unattended: bool, shim_dir: Path) -> dict[str, str]:
+    """Return the environment changes that keep a Chromium launch from asking about app links.
+
+    An *unattended* browser (headless, or headed on an Xvfb display
+    nobody looks at) gets :data:`_XDG_SETTINGS_STAND_IN` first on its
+    PATH: a page that opens a desktop application's link there would
+    otherwise raise a dialog nobody can answer, which takes every click
+    and key from the page.  Such a browser has no desktop application
+    to hand the link to anyway; sign-in pages offer to go on in the
+    browser instead.
+
+    Args:
+        unattended: True when no human can see the browser's own window.
+        shim_dir: Directory that holds the stand-in, created when missing.
+
+    Returns:
+        ``{"PATH": ...}`` to merge into the browser's environment, or
+        nothing: for a browser somebody watches (its owner can answer
+        Chrome), off Linux (Chrome asks the operating system itself
+        there) and where the stand-in cannot be written.
+    """
+    if not unattended or not sys.platform.startswith("linux"):
+        return {}
+    shim_dir = Path(os.path.abspath(shim_dir))
+    try:
+        _install_stand_in(shim_dir / "xdg-settings")
+    except OSError as exc:
+        logger.warning(
+            "browser: no xdg-settings stand-in in %s, a link to a desktop "
+            "application may block its page: %s", shim_dir, exc,
+        )
+        return {}
+    return {"PATH": os.pathsep.join([str(shim_dir), os.environ.get("PATH") or os.defpath])}
+
+
+def _install_stand_in(shim: Path) -> None:
+    """Write the ``xdg-settings`` stand-in to *shim* unless it is there, intact and executable.
+
+    Raises:
+        OSError: The file or its directory cannot be written.
+    """
+    try:
+        if shim.read_text(encoding="utf-8") == _XDG_SETTINGS_STAND_IN and os.access(shim, os.X_OK):
+            return
+    except (OSError, ValueError):
+        pass  # missing or not text: written below
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    # Under a name of its own, then moved into place: a browser that
+    # another process starts must never run a half-written script.
+    descriptor, scratch = tempfile.mkstemp(dir=shim.parent, prefix=".xdg-settings.")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as script:
+            script.write(_XDG_SETTINGS_STAND_IN)
+        os.chmod(scratch, 0o755)
+        os.replace(scratch, shim)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(scratch)
+        raise
 
 
 # Headless Chrome's user agent carries ``HeadlessChrome/<version>`` where

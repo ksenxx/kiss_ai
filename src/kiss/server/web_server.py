@@ -131,6 +131,7 @@ from kiss.core.user_config import (
     apply_config_to_env,
     load_api_keys,
     load_config,
+    voice_chat_id,
 )
 from kiss.core.utils import (
     atomic_write_text,
@@ -146,6 +147,7 @@ from kiss.server.commands import (
     request_generation,
     sea_commands_event,
 )
+from kiss.server.dictation import DictationStreams
 from kiss.server.helpers import MEDIA_DIR
 from kiss.server.http_speed import speed_up_response
 from kiss.server.install_problems import NOTICE_ID as INSTALL_PROBLEMS_NOTICE_ID
@@ -3418,7 +3420,8 @@ def _webclip_profile(url: str) -> bytes:
 
 URGENT_REPLY_TYPES = frozenset({
     "history", "machines", "cronJobs", "appsStatus", "spendReport", "recommendations",
-    "skills", "skillSearch", "skillInstall",
+    "skills", "skillSearch", "skillInstall", "skillDelete",
+    "packages", "packageSearch", "packageInstall", "packageDelete",
 })
 """Replies that go ahead of the frames queued for their connection.
 
@@ -6093,6 +6096,8 @@ class RemoteAccessServer:
         self._voice_speaker_identifier: SpeakerIdentifier | None = None
         self._voice_speaker_broken = False
         self._voice_speaker_lock = threading.Lock()
+        # The utterances of the composer's mic that pages are recording.
+        self._dictation = DictationStreams(self._send_voice_partial)
 
         self._printer = WebPrinter()
         # Task-update reports for the task-info panel (getTaskUpdate).
@@ -6807,6 +6812,7 @@ class RemoteAccessServer:
             if password_watch is not None:
                 password_watch.cancel()
             self._password_sessions.pop(websocket, None)
+            self._dictation.forget(websocket)
             conn_id = conn_state["conn_id"]
             try:
                 if is_local:
@@ -7880,12 +7886,19 @@ class RemoteAccessServer:
         which follows no wake word: its transcript comes back whole (a
         first word that sounds like the wake word is the user's) and
         its speaker is not identified, since the page types the words
-        for the user and names no speaker.
+        for the user and names no speaker.  The page has sent such an
+        utterance's audio ahead while it recorded it
+        (:meth:`_handle_voice_stream`), so its transcript is mostly
+        ready by now (:meth:`DictationStreams.transcript`); with this
+        message the utterance is over, whatever audio it carries.
 
         Args:
             cmd: The parsed ``voiceTranscribe`` command.
             endpoint: The client connection to reply to.
         """
+        round_tag = cmd.get("round")
+        if not isinstance(round_tag, int) or isinstance(round_tag, bool):
+            round_tag = None
         raw = cmd.get("audio", "")
         pcm = b""
         if isinstance(raw, str) and 0 < len(raw) <= _MAX_VOICE_AUDIO_B64:
@@ -7896,11 +7909,11 @@ class RemoteAccessServer:
         text = ""
         language: str | None = None
         speaker: int | None = None
+        dictation = cmd.get("dictation") is True
         if pcm:
             assert self._loop is not None
             expect_wake_prefix = bool(cmd.get("wakePrefixed"))
             wake_agreed = cmd.get("wakeAgreed") is True
-            dictation = cmd.get("dictation") is True
             wake_samples = cmd.get("wakeSamples")
             if (
                 not isinstance(wake_samples, int)
@@ -7919,15 +7932,17 @@ class RemoteAccessServer:
                 None, save_voice_recording, pcm, info,
             )
             try:
-                result = await self._loop.run_in_executor(
-                    None,
-                    transcribe_pcm,
-                    pcm,
-                    DEFAULT_AUDIO_MODEL,
-                    expect_wake_prefix,
-                    wake_agreed,
-                    dictation,
-                )
+                if dictation:
+                    result = await self._dictation.transcript(endpoint, round_tag, pcm)
+                else:
+                    result = await self._loop.run_in_executor(
+                        None,
+                        transcribe_pcm,
+                        pcm,
+                        DEFAULT_AUDIO_MODEL,
+                        expect_wake_prefix,
+                        wake_agreed,
+                    )
                 text = result["text"]
                 language = result["language"]
             except Exception:
@@ -7954,9 +7969,10 @@ class RemoteAccessServer:
                 speaker = await self._loop.run_in_executor(
                     None, self._identify_voice_speaker, speaker_pcm,
                 )
-        round_tag = cmd.get("round")
-        if not isinstance(round_tag, int) or isinstance(round_tag, bool):
-            round_tag = None
+        elif dictation:
+            # Nothing to transcribe: what the page sent ahead of the
+            # utterance is given up, and no request is made.
+            await self._dictation.transcript(endpoint, round_tag, pcm)
         await self._reply_direct(
             endpoint,
             {
@@ -7964,6 +7980,47 @@ class RemoteAccessServer:
                 "language": language, "round": round_tag,
             },
             "voiceTranscribe",
+        )
+
+    def _handle_voice_stream(self, cmd: dict[str, Any], endpoint: Any) -> None:
+        """Take the audio of a dictated utterance while it is recorded.
+
+        voice.js sends an utterance of the composer's mic in pieces as
+        it records it, ``{type: 'voiceStream', round, audio: <base64
+        16kHz mono s16le PCM>}``, ahead of the ``voiceTranscribe`` that
+        carries it whole under the same ``round``.  The pieces let the
+        transcription start before the utterance is over and are
+        answered with the words made out so far, ``{type:
+        'voicePartial', round, text}``, which the page shows until the
+        transcript arrives (:mod:`kiss.server.dictation`).  A piece
+        that names no round or carries no decodable audio is dropped:
+        the utterance is then transcribed when it arrives whole.
+
+        Args:
+            cmd: The parsed ``voiceStream`` command.
+            endpoint: The client connection that records.
+        """
+        round_tag = cmd.get("round")
+        raw = cmd.get("audio")
+        if (
+            not isinstance(round_tag, int)
+            or isinstance(round_tag, bool)
+            or not isinstance(raw, str)
+            or not 0 < len(raw) <= _MAX_VOICE_AUDIO_B64
+        ):
+            return
+        try:
+            chunk = base64.b64decode(raw, validate=True)
+        except (binascii.Error, ValueError):
+            return
+        self._dictation.feed(endpoint, round_tag, chunk)
+
+    async def _send_voice_partial(self, endpoint: Any, round_tag: int, text: str) -> None:
+        """Send a page the words made out so far of the utterance it records."""
+        await self._reply_direct(
+            endpoint,
+            {"type": "voicePartial", "round": round_tag, "text": text},
+            "voiceStream",
         )
 
     @staticmethod
@@ -10375,7 +10432,9 @@ class RemoteAccessServer:
         request to open that file, so it is answered through
         :meth:`_open_path_only_prompt` and no task starts.  Only
         regular files qualify: a one-word prompt that happens to name a
-        directory (``src``, ``tmp``) is still a task.
+        directory (``src``, ``tmp``) is still a task.  A submit stamped
+        ``voiceChat`` runs in the daemon's voice chat
+        (:func:`~kiss.core.user_config.voice_chat_id`).
 
         Args:
             cmd: The ``submit`` message from the client.
@@ -10489,6 +10548,16 @@ class RemoteAccessServer:
             "projectId": cmd.get("projectId"),
             "_notice": notice,
         }
+        if cmd.get("voiceChat") is True:
+            # The page's voice chat tab: every task spoken after the wake
+            # word is sent from it (``media/voice.js``).  The run goes to
+            # this daemon's voice chat also from a tab the page opened for
+            # it a moment ago, which nothing has bound yet; a tab that
+            # shows a chat keeps its own (``_cmd_run``).  While the voice
+            # chat runs a task, the words are a message to that task,
+            # whichever tab sends them (``_voice_chat_run_locked``).
+            run_cmd["chatId"] = await asyncio.to_thread(voice_chat_id)
+            run_cmd["voiceChat"] = True
         await self._run_cmd(run_cmd)
 
     def _spawn_cloudflared(
@@ -13039,6 +13108,9 @@ class RemoteAccessServer:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(ws_server.wait_closed(), timeout=2)
             self._ws_server = self._ws_loopback_server = None
+            # No page is left to dictate: the sessions of the utterances
+            # they were dictating end here, not after the loop.
+            await self._dictation.close()
             # Off-loop: the sidecar flock wait is bounded (5 s) but
             # would otherwise freeze the loop during shutdown.
             await asyncio.to_thread(

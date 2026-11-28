@@ -18,7 +18,13 @@
   probe the daemon accepts but does not answer (its socket is bound,
   its request loop not serving yet) is given up after two seconds so
   the polling keeps going; without that bound the dots froze until
-  Chromium's own network timeout, minutes later.
+  Chromium's own network timeout, minutes later.  The two seconds are
+  counted in half seconds of this page running, not by the clock
+  (AbortSignal.timeout): the clock also runs while the page's own
+  process does not (Chromium runs a hidden window's at background
+  priority, which on a busy machine gets the CPU for moments seconds
+  apart), and the page then gave up a probe the daemon had answered at
+  once before it looked at the answer, every time.
 
   On macOS (?popup=1) the window must be a popup, not this app
   window, from the start (see appWindow.html): a click on the Dock
@@ -93,8 +99,18 @@
       var dots = document.getElementById('dots');
       var waited = document.getElementById('waited');
       var hint = document.getElementById('hint');
+      // A probe's two seconds, in half seconds of this page running (see
+      // the top of the file): each timer is set when the one before it
+      // has run, so a time the page did not run in counts as one half
+      // second, however long it was.
+      function giveUp(abort, halves) {
+        if (halves === 0) abort.abort();
+        else setTimeout(giveUp, 500, abort, halves - 1);
+      }
       function tick() {
-        fetch(probe, {mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(2000)})
+        var abort = new AbortController();
+        giveUp(abort, 4);
+        fetch(probe, {mode: 'no-cors', cache: 'no-store', signal: abort.signal})
           .then(function () { location.replace(next); })
           .catch(function () {
             var secs = Math.round((Date.now() - started) / 1000);

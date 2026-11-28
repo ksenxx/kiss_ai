@@ -169,6 +169,41 @@ def test_an_overrun_is_answered_and_the_connection_stays(chrome: _Chrome) -> Non
     assert _evaluate(chrome, "6 * 7", timeout=10) == 42
 
 
+#: In the extension's service worker: once a page's title says that it runs a command's
+#: script, the worker is kept busy for 10.5 s, as a machine short of CPU keeps it waiting.
+#: The command's deadline passes meanwhile, and its answer leaves when the worker runs again.
+_HOLD_WORKER = """() => {
+  const hold = (_tabId, change) => {
+    if (change.title !== 'held') return;
+    chrome.tabs.onUpdated.removeListener(hold);
+    const end = Date.now() + 10500;
+    while (Date.now() < end) {}
+  };
+  chrome.tabs.onUpdated.addListener(hold);
+}"""
+
+
+def test_an_answer_that_comes_after_the_timeout_is_taken(chrome: _Chrome) -> None:
+    """The extension answers a deadline 0.5 s after ``timeout=10`` ran out; the socket lives on.
+
+    Its answer leaves a process that Chromium keeps at background priority.  On a Mac with
+    every core busy (load average 16 to 41) the answer came more than the reply margin
+    (1 s at most) after the extension's deadline in 24 rounds of 200: ``call()`` failed
+    with "did not answer" and dropped the connection of an extension that was alive, with
+    every other command in flight.
+
+    The worker is held from the moment the command's own script runs, so the answer is
+    late however long this process took to send the command.
+    """
+    chrome.page.context.service_workers[0].evaluate(_HOLD_WORKER)
+    began = time.monotonic()
+    with pytest.raises(ChromeBridgeError, match=r"command exceeded its (8\.\d+|9)s deadline"):
+        _evaluate(chrome, "(document.title = 'held', new Promise(() => {}))", timeout=10)
+    assert time.monotonic() - began > 10  # the answer was late: not the case of the test above
+    assert chrome.bridge.extension_connected
+    assert _evaluate(chrome, "document.title = 'deadline page'", timeout=10) == "deadline page"
+
+
 def test_a_command_queued_past_its_deadline_is_answered_and_never_runs(chrome: _Chrome) -> None:
     """Queued behind a 12 s script on its tab, a 10 s command is refused in time, unrun.
 

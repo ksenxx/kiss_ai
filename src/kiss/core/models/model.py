@@ -1126,33 +1126,63 @@ def _assistant_turn_text(message: dict[str, Any], content: str) -> str:
     return "\n".join(part for part in (content, *lines) if part)
 
 
-def _dialogue_transcript(messages: list[Any]) -> str:
-    """Render chat messages as the ``[User]/[Assistant]/[Tool Result]`` transcript.
+def _dialogue_blocks(messages: list[Any]) -> list[str]:
+    """Render chat messages as the ``[User]/[Assistant]/[Tool Result]`` transcript, in blocks.
 
     The CLI transports are stateless across invocations, so a multi-turn
-    conversation is flattened into a single text block.  Tool-result
-    messages (``role == "tool"``) are rendered as ``[Tool Result]: …`` and
-    an assistant turn's calls as ``[Tool Call]`` lines (see
-    :func:`_assistant_turn_text`).
+    conversation is flattened into text.  Tool-result messages
+    (``role == "tool"``) are rendered as ``[Tool Result]: …`` and an
+    assistant turn's calls as ``[Tool Call]`` lines (see
+    :func:`_assistant_turn_text`); the messages are separated by a blank
+    line.
+
+    The transcript is the blocks joined with nothing between them.  A
+    block starts at every assistant message and carries the separator
+    in front of it, so a turn of the agent loop (the model's answer and
+    the results of its tool calls, however many) appends exactly one
+    block and leaves the earlier ones as they were.  That is what a
+    prompt cache keyed on content blocks needs (Anthropic's reads back
+    at most twenty blocks from a breakpoint): one text block that grows
+    with every turn never matches what the turn before wrote.
+
+    Only the last block ends in whitespace: what an earlier one ended
+    with opens the block after it.  The Anthropic API reads the last
+    text block of a prompt without its trailing whitespace (measured
+    2026-11-26), so the cache entry a turn writes is found by the next
+    turn only if the block is sent that way once another follows it; a
+    tool result that ends in a space (Sorcar's step footer does) or a
+    task that ends in a newline otherwise costs every turn a write of
+    the whole transcript.
 
     Args:
         messages: The conversation in chat format
             (:func:`responses_items_to_chat_messages` output).
 
     Returns:
-        The assembled transcript string.
+        The transcript's blocks, none of them empty.
     """
-    parts: list[str] = []
+    blocks: list[str] = []
     for msg in messages:
         role = msg["role"]
         content = flatten_content_to_text(msg.get("content", ""))
         if role == "user":
-            parts.append(f"[User]: {content}")
+            part = f"[User]: {content}"
         elif role == "assistant":
-            parts.append("[Assistant]: " + _assistant_turn_text(msg, content))
+            part = "[Assistant]: " + _assistant_turn_text(msg, content)
         elif role == "tool":
-            parts.append(f"[Tool Result]: {content}")
-    return "\n\n".join(parts)
+            part = f"[Tool Result]: {content}"
+        else:
+            continue
+        if not blocks:
+            blocks.append(part)
+        elif role == "assistant":
+            ended = blocks[-1].rstrip()
+            trailing = blocks[-1][len(ended) :]
+            blocks[-1] = ended
+            blocks.append(trailing + "\n\n" + part)
+        else:
+            blocks[-1] += "\n\n" + part
+    return blocks
 
 
 def _embedded_attachment(block: dict[str, Any]) -> Attachment | None:
@@ -1342,8 +1372,10 @@ def merge_system_texts(configured: str | None, messages: list[dict[str, Any]]) -
 # deadlines).  The Anthropic adapter sends the two halves as separate
 # ``system`` blocks with an explicit prompt-cache breakpoint on the prefix,
 # so every task and sub-agent sharing that prefix reads it from the cache
-# instead of paying a full cache write on its first call; every other
-# adapter strips the marker.  Callers put it on its own line:
+# instead of paying a full cache write on its first call; the Claude Code
+# adapter makes the prefix the CLI's system prompt, which the CLI caches,
+# and opens the conversation with the tail; every other adapter strips
+# the marker.  Callers put it on its own line:
 # ``prefix + "\n" + SYSTEM_CACHE_BREAK + "\n" + tail``.
 SYSTEM_CACHE_BREAK = "<!-- kiss:system-cache-break -->"
 
@@ -1639,7 +1671,8 @@ class Model(ABC):
 
         Strips every :data:`SYSTEM_CACHE_BREAK` marker; only the
         Anthropic adapter, which turns the marker into a prompt-cache
-        breakpoint, reads the raw value.
+        breakpoint, and the Claude Code adapter, which splits the
+        instruction at it, read the raw value.
 
         Returns:
             The system instruction, or ``None`` when none is configured.
@@ -2695,7 +2728,8 @@ class CLITextModel(Model):
     features disabled and ``model_instructions_file``), so the KISS tool
     loop — and only it — acts on the user's behalf.
 
-    Both transports flatten the conversation into a single text prompt,
+    Both transports flatten the conversation into a single text prompt
+    (Claude Code takes it as the text blocks of one user message),
     support tool calling only via the text-based ``tool_calls`` JSON
     protocol, and cannot produce embeddings.  That shared plumbing lives
     here; subclasses implement the subprocess invocation and stream
@@ -2715,7 +2749,9 @@ class CLITextModel(Model):
     # prompt as not shown.
     _attachment_types: tuple[str, ...] = ()
 
-    def _prompt_and_attachments(self) -> tuple[str, dict[str, Attachment]]:
+    def _prompt_blocks_and_attachments(
+        self, as_transcript: bool = False
+    ) -> tuple[list[str], dict[str, Attachment]]:
         """Return the conversation as the prompt sent to the CLI, and the files beside it.
 
         A one-message conversation is the task text itself; a multi-turn
@@ -2731,16 +2767,28 @@ class CLITextModel(Model):
         named in its text (:func:`_name_attachments`); the adapter hands
         its CLI those of :attr:`_attachment_types`.
 
+        Args:
+            as_transcript: Send a lone user message as the first block of
+                the transcript the next turn will send (``[User]: ...``),
+                so that turn's prompt starts with this one's.
+
         Returns:
-            The prompt text, without any system instruction, and the
-            attachments to hand over, by the label the text gives each.
+            The prompt text, without any system instruction, as the
+            blocks whose concatenation it is (:func:`_dialogue_blocks`;
+            the task text is one block), and the attachments to hand
+            over, by the label the text gives each.
         """
         messages, attachments = _name_attachments(
             responses_items_to_chat_messages(self.conversation), self._attachment_types
         )
-        if len(messages) == 1:
-            return flatten_content_to_text(messages[0].get("content")), attachments
-        return _dialogue_transcript(messages), attachments
+        if len(messages) == 1 and not (as_transcript and messages[0]["role"] == "user"):
+            return [flatten_content_to_text(messages[0].get("content"))], attachments
+        return _dialogue_blocks(messages), attachments
+
+    def _prompt_and_attachments(self) -> tuple[str, dict[str, Attachment]]:
+        """Return :meth:`_prompt_blocks_and_attachments` with the prompt as one text."""
+        blocks, attachments = self._prompt_blocks_and_attachments()
+        return "".join(blocks), attachments
 
     def _build_prompt(self) -> str:
         """Return the prompt text of :meth:`_prompt_and_attachments`."""
@@ -2820,8 +2868,9 @@ class CLITextModel(Model):
         tools_prompt = _build_text_based_tools_prompt(function_map)
         original_config = self.model_config
         config = dict(original_config)
-        original_system = config.get("system_instruction", "")
-        config["system_instruction"] = (original_system + "\n\n" + tools_prompt).strip()
+        config["system_instruction"] = self._system_with_tools(
+            config.get("system_instruction", ""), tools_prompt
+        )
         # Built before anything is installed: a Stop landing as the
         # filter's ``__enter__`` returns never reaches its ``__exit__``,
         # so the restoration is owed by this ``finally`` as well.
@@ -2904,6 +2953,18 @@ class CLITextModel(Model):
                     arguments[name] = json.loads(value)
                 except _UNDECODABLE_JSON:
                     continue
+
+    def _system_with_tools(self, system: str, tools_prompt: str) -> str:
+        """Return the system instruction of a tool turn.
+
+        Args:
+            system: The configured system instruction (``""`` without one).
+            tools_prompt: The text that describes the turn's tools.
+
+        Returns:
+            *system* with *tools_prompt* after it.
+        """
+        return (system + "\n\n" + tools_prompt).strip()
 
     def _text_tools(
         self, function_map: dict[str, Callable[..., Any]]

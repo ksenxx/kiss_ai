@@ -494,12 +494,12 @@ def with_synthesized_events(
     carries none (:func:`_task_settings_event_from_session`), and a
     trailing ``usage_info`` totals event is appended when the stream
     carries neither a ``usage_info`` nor a ``result`` event but the row
-    has a spend (:func:`_usage_info_event_from_session`).  It is appended
-    too to a finished stream that ends on a lower cost than the row's
-    (:func:`_row_cost_past_shown`): a killed task whose cost the orphan
-    sweep raised past its last usage event
+    has a spend (:func:`_usage_info_event_from_session`).  One is appended
+    too to a finished stream that ends on a lower cost, token or step
+    count than the row's (:func:`_row_totals_past_shown`): a killed task
+    whose totals the orphan sweep raised past its last usage event
     (``persistence._floor_orphan_costs``), so the reopened chat shows
-    the row's cost.  A ``result`` event earlier in the stream does not
+    the row's totals.  A ``result`` event earlier in the stream does not
     stand for the end of the task: a task that ran on after a
     ``finish(is_continue=True)`` has one from every session it closed.
     When nothing can be synthesized the list is returned unchanged.
@@ -518,23 +518,26 @@ def with_synthesized_events(
         if settings is not None:
             out = [settings, *out]
     usage = _usage_info_event_from_session(session)
-    if usage is not None and (
-        not types & {"usage_info", "result"} or _row_cost_past_shown(events, session, usage)
-    ):
+    if usage is not None and types & {"usage_info", "result"}:
+        usage = _row_totals_past_shown(events, session, usage)
+    if usage is not None:
         out = [*out, usage]
     return out
 
 
-def _row_cost_past_shown(
+def _row_totals_past_shown(
     events: list[dict[str, Any]], session: dict[str, Any], usage: dict[str, Any],
-) -> bool:
-    """Whether finished *session*'s row cost (*usage*) exceeds the cost a replay of *events* shows.
+) -> dict[str, Any] | None:
+    """Return the totals event that ends finished *session*'s replay on its row's totals.
 
-    The page's header takes the cost of each ``usage_info`` and ``result``
-    event that carries one, so a replay ends on the cost of the last such
-    event, whichever of the two it is.  ``False`` for a running task (its
-    events are still coming) and for a stream no event of which carries
-    a cost.
+    The page's header takes the cost, the tokens and the steps of each
+    ``usage_info`` and ``result`` event that carries them, so a replay of
+    *events* ends, for each of the three, on the last such event that
+    sets it.  When the row (its totals event, *usage*) holds more than
+    that in one of them, the event returned carries the higher of the
+    row's and the shown figure for each, so it lowers none.  ``None`` when
+    the row exceeds nothing shown, for a running task (its events are
+    still coming) and for a stream no event of which carries a cost.
     """
     extra = _session_extra(session)
     try:
@@ -542,28 +545,75 @@ def _row_cost_past_shown(
     except (TypeError, ValueError, OverflowError):
         finished = False
     if not finished:
-        return False
+        return None
+    shown: dict[str, float] = {}
     for event in reversed(events):
-        shown = _shown_cost(event)
-        if shown is not None:
-            return float(usage["cost_usd"]) > shown + 1e-9
-    return False
+        for figure, value in _shown_totals(event).items():
+            shown.setdefault(figure, value)
+        if len(shown) == 3:
+            break
+    if "cost" not in shown:
+        return None
+    cost, tokens, steps = usage["cost_usd"], usage["total_tokens"], usage["total_steps"]
+    if (
+        cost - 1e-9 <= shown["cost"]
+        and tokens <= shown.get("tokens", tokens)
+        and steps <= shown.get("steps", steps)
+    ):
+        return None
+    return usage_totals_event(
+        usage["taskId"],
+        max(tokens, int(shown.get("tokens", 0))),
+        max(cost, shown["cost"]),
+        max(steps, int(shown.get("steps", 0))),
+    )
 
 
-def _shown_cost(event: dict[str, Any]) -> float | None:
-    """The cost replayed *event* puts in the chat header, ``None`` when it sets none."""
+def _shown_totals(event: dict[str, Any]) -> dict[str, float]:
+    """The header figures (``cost``, ``tokens``, ``steps``) that replayed *event* sets.
+
+    What ``main.js`` does: a ``result`` sets its cost and its non-zero
+    ``total_tokens`` and ``step_count``; a ``usage_info`` with
+    ``total_tokens`` and a cost field sets those and its ``total_steps``;
+    an older one is read from its text (``updateUsageMetrics``), where the
+    tokens are the context's size and the steps the session's.
+    """
     kind = event.get("type")
     if kind not in ("usage_info", "result"):
-        return None
-    shown = event_cost(event)
-    if shown is None and kind == "usage_info":
-        # An older event carries its cost only in its "Budget: $x" text.
-        match = _USAGE_TEXT_COST_RE.search(str(event.get("text") or ""))
-        shown = float(match.group(1).replace(",", "")) if match else None
-    return shown
+        return {}
+    cost = event_cost(event)
+    if kind == "result":
+        # The page skips a result's zero counters.
+        tokens, steps = event.get("total_tokens") or None, event.get("step_count") or None
+    elif event.get("total_tokens") is not None and not (
+        event.get("cost") is None and event.get("cost_usd") is None
+    ):
+        tokens, steps = event["total_tokens"], event.get("total_steps")
+    else:
+        text = str(event.get("text") or "")
+        cost = _text_figure(text, _USAGE_TEXT_COST_RE)
+        tokens = _text_figure(text, _USAGE_TEXT_CONTEXT_RE, _USAGE_TEXT_TOKENS_RE)
+        steps = _text_figure(text, _USAGE_TEXT_STEPS_RE)
+    figures = {"cost": cost, "tokens": tokens, "steps": steps}
+    return {
+        figure: float(value) for figure, value in figures.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+
+
+def _text_figure(text: str, *patterns: re.Pattern[str]) -> float | None:
+    """The number captured by the first of *patterns* found in *text*, if any."""
+    for pattern in patterns:
+        match = pattern.search(text)
+        if match:
+            return float(match.group(1).replace(",", ""))
+    return None
 
 
 _USAGE_TEXT_COST_RE = re.compile(r"Budget:\s*\$([0-9][\d,]*\.?\d*)")
+_USAGE_TEXT_CONTEXT_RE = re.compile(r"Context:\s*(\d[\d,]*)/[\d,]+")
+_USAGE_TEXT_TOKENS_RE = re.compile(r"Tokens:\s*(\d[\d,]*)/[\d,]+")
+_USAGE_TEXT_STEPS_RE = re.compile(r"Steps:\s*(\d+)/\d+")
 
 
 def _register_agent_task(agent: Any, key: str, chat_id: str) -> None:

@@ -1080,6 +1080,74 @@ function testQueuedTaskContinuesTheTaskScrolledTo() {
   console.log('PASS a task queued on a run continues the task scrolled to');
 }
 
+/** The texts of the `/ask` answer panels in transcript *O*. */
+function askAnswers(O) {
+  return Array.from(O.querySelectorAll('.ask-answer')).map(p =>
+    p.textContent.trim(),
+  );
+}
+
+// `/ask` typed while no task runs asks about the task a new task in the
+// tab would continue, as it asks about the running task in steer mode:
+// it goes out as a message (`appendUserMessage`) naming the task a click
+// scrolled to, which stays the next task's parent.  The answer about
+// that task is shown and leaves the tab on its own task; an answer
+// about another task is still dropped.  A tab with no chat yet runs
+// `/ask` as a task of its own.
+function testIdleAskAsksAboutTheNextTaskParent() {
+  const {win, posted, tabId, O} = setupTabWithNeighbour();
+  const last = appendPrompt(win, posted, '/ask what changed?');
+  assert.strictEqual(last.continueTaskId, undefined, 'about the chat last task');
+  assert.strictEqual(ofType(posted, 'submit').length, 0, 'no task is started');
+
+  clickTask(win, 41, 'Task A');
+  assert.strictEqual(
+    appendPrompt(win, posted, '/ask and task A?').continueTaskId,
+    '41',
+    'about the task scrolled to',
+  );
+  send(win, {
+    type: 'ask_answer',
+    tabId,
+    taskId: '41',
+    question: 'and task A?',
+    text: 'Task A wrote a file.',
+    success: true,
+  });
+  send(win, {
+    type: 'ask_answer',
+    tabId,
+    taskId: '7',
+    question: 'stale',
+    text: 'An answer about another task.',
+    success: true,
+  });
+  const answers = askAnswers(O);
+  assert.ok(
+    answers.length === 1 && answers[0].includes('Task A wrote a file.'),
+    'only the answer about the loaded task is shown; got ' +
+      JSON.stringify(answers),
+  );
+  assert.strictEqual(
+    submitPrompt(win, posted, 'continue task A').continueTaskId,
+    '41',
+    'the next task still continues the task scrolled to',
+  );
+  win.close();
+
+  const fresh = makePage();
+  sendEmptyWorkDir(fresh.win);
+  fresh.win._testApi.hideWelcome();
+  assert.strictEqual(
+    submitPrompt(fresh.win, fresh.posted, '/ask anything?').prompt,
+    '/ask anything?',
+  );
+  assert.strictEqual(ofType(fresh.posted, 'appendUserMessage').length, 0);
+  fresh.win.close();
+  console.log('PASS an idle /ask asks about the next task parent');
+}
+
+testIdleAskAsksAboutTheNextTaskParent();
 testClickScrollsToSplicedNeighbour();
 testClickScrollsBackToOwnTask();
 testClickLoadsTaskNotInTranscript();

@@ -52,7 +52,12 @@ const {
   openScm,
   pinWorkspace,
 } = require('./ui_antipattern_harness');
-const {trackWindow, closeWindows} = require('./workdir_helpers');
+const {
+  trackWindow,
+  closeWindows,
+  pick: pickWorkDir,
+  CHOOSE,
+} = require('./workdir_helpers');
 
 const {test: runTest, report} = makeRunner();
 // Each test's windows are closed once it has settled.
@@ -196,7 +201,8 @@ async function main() {
   await test('Folder picker: Select only picks a folder the daemon listed', () => {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
-    click(win, byId(win, 'explorer-pick-folder'));
+    // "Choose ..." of the chat header's working directory drop-down.
+    pickWorkDir(win, CHOOSE);
     const picker = byId(win, 'folder-picker');
     assert.ok(picker && !picker.hidden, 'the picker opens');
     let list = ofType(posted, 'listDir');
@@ -274,7 +280,7 @@ async function main() {
     );
     assert.strictEqual(list[list.length - 1].path, '/data/proj');
     // Reopening: the listed folder itself and a listed subfolder pick at once.
-    click(win, byId(win, 'explorer-pick-folder'));
+    pickWorkDir(win, CHOOSE);
     list = ofType(posted, 'listDir');
     req = list[list.length - 1];
     send(win, {
@@ -322,7 +328,7 @@ async function main() {
       root: WD,
       entries: [{name: 'sub', path: WD + '/sub', isDir: true}],
     });
-    click(win, byId(win, 'explorer-pick-folder'));
+    pickWorkDir(win, CHOOSE);
     const picker = byId(win, 'folder-picker');
     list = ofType(posted, 'listDir');
     const req = list[list.length - 1];
@@ -375,7 +381,7 @@ async function main() {
   await test('Folder picker: Up stays at a root ("/" and "C:\\")', () => {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
-    click(win, byId(win, 'explorer-pick-folder'));
+    pickWorkDir(win, CHOOSE);
     const picker = byId(win, 'folder-picker');
     const input = picker.querySelector('.folder-picker-input');
     input.value = '/';
@@ -531,7 +537,7 @@ async function main() {
   await test('Folder picker: a navigation while a Select waits does not pick the new folder', () => {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
-    click(win, byId(win, 'explorer-pick-folder'));
+    pickWorkDir(win, CHOOSE);
     const picker = byId(win, 'folder-picker');
     let list = ofType(posted, 'listDir');
     send(win, {

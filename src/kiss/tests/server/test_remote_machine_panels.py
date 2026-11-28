@@ -20,9 +20,12 @@ by the machine's daemon, the reply stamped ``machine`` and ``forwarded``:
   the ``action``;
 * ``getSpendReport``, ``getRecommendations`` and ``getAppsStatus`` are
   the machine's figures, apps and tips;
-* ``searchSkills`` / ``installSkill`` / ``getSkills`` ask the registry
-  from the MACHINE, check the skill there and install it into the
-  MACHINE's skills directory, which this daemon's own list never shows;
+* ``searchSkills`` / ``installSkill`` / ``getSkills`` / ``deleteSkill``
+  ask the registry from the MACHINE, check the skill there, install it
+  into the MACHINE's skills directory, which this daemon's own list
+  never shows, and delete it from there;
+* ``searchPackages`` / ``installPackage`` / ``getPackages`` /
+  ``deletePackage`` do the same for the MACHINE's extensions and plugins;
 * an unknown machine answers each with an empty reply of the right
   type carrying the ``error``.
 """
@@ -39,6 +42,7 @@ from kiss.agents.sorcar import machines as mach
 from kiss.server import sidebar_panels
 from kiss.tests.agents.sorcar.skill_registry_server import (
     JUDGE,
+    json_reply,
     serve_registry,
     skill_md,
     tarball,
@@ -216,6 +220,21 @@ class TestRemoteMachinePanels(RemoteMachineCase):
              {"results": [], "query": "pdf", "generation": 0}),
             ({"type": "installSkill", "id": "acme/tools/pdf"}, "skillInstall",
              {"id": "acme/tools/pdf", "status": "error", "name": "", "findings": []}),
+            ({"type": "deleteSkill", "name": "pdf", "source": "user"}, "skillDelete",
+             {"name": "pdf", "source": "user", "ok": False}),
+            ({"type": "deleteSkill", "name": "pdf", "source": "user", "workDir": "/p"},
+             "skillDelete", {"name": "pdf", "source": "user", "ok": False, "workDir": "/p"}),
+            ({"type": "getPackages", "kind": "plugin"}, "packages",
+             {"packages": [], "kind": "plugin"}),
+            ({"type": "searchPackages", "kind": "extension", "query": "pdf", "generation": 8},
+             "packageSearch",
+             {"results": [], "kind": "extension", "query": "pdf", "generation": 8}),
+            ({"type": "installPackage", "kind": "plugin", "id": "plugin:acme/tools:::pdf",
+              "repo": "acme/tools", "ref": "", "path": "", "name": "pdf"}, "packageInstall",
+             {"kind": "plugin", "id": "plugin:acme/tools:::pdf", "status": "error", "name": "",
+              "findings": []}),
+            ({"type": "deletePackage", "kind": "plugin", "name": "pdf"}, "packageDelete",
+             {"kind": "plugin", "name": "pdf", "ok": False}),
             ({"type": "getSpendReport"}, "spendReport", {}),
             ({"type": "getRecommendations"}, "recommendations",
              {"generatedAt": 0, "tasks": []}),
@@ -226,12 +245,18 @@ class TestRemoteMachinePanels(RemoteMachineCase):
             self.assertIn("no machine named 'nowhere'", reply["error"])
             for key, value in empty.items():
                 self.assertEqual(reply[key], value, (reply_type, key))
-            if reply_type == "skillInstall":  # the Skills subpanel shows its ``message``
+            # A folder is named by the reply of a command that named one, and by no other.
+            self.assertEqual("workDir" in reply, "workDir" in cmd, cmd)
+            # The Skills subpanel shows the ``message`` of an install or a delete.
+            if reply_type in ("skillInstall", "skillDelete", "packageInstall", "packageDelete"):
                 self.assertEqual(reply["message"], reply["error"])
 
 
+MARKET = "/raw/acme/market/HEAD/.claude-plugin/marketplace.json"
+
+
 class TestRemoteMachineSkills(RemoteMachineCase):
-    """The Skills subpanel of a machine: its registry search, its check, its skills directory."""
+    """The Skills subpanel of a machine: its searches, its check, its skills and packages."""
 
     async def asyncSetUp(self) -> None:
         # Set before the machine's daemon starts: it inherits this environment, so both
@@ -240,11 +265,17 @@ class TestRemoteMachineSkills(RemoteMachineCase):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         patch = self.enterContext(pytest.MonkeyPatch.context())
         patch.setenv("HOME", str(home))
+        patch.setenv("USERPROFILE", str(home))  # what Path.home() reads on Windows
         patch.setenv("KISS_HOME", str(home / "kiss-home"))
         self.registry = self.enterContext(serve_registry())
         patch.setenv("KISS_SKILLS_REGISTRY_URL", self.registry.url)
         patch.setenv("KISS_SKILLS_ARCHIVE_URL", self.registry.url)
         patch.setenv("KISS_SKILL_JUDGE_MODEL", JUDGE)
+        # And for the catalogue of extensions, the marketplace of plugins and GitHub's files.
+        patch.setenv("KISS_EXTENSIONS_CATALOG_URL", self.registry.url + "/extensions.json")
+        patch.setenv("KISS_GITHUB_RAW_URL", self.registry.url + "/raw")
+        patch.setenv("KISS_GITHUB_API_URL", self.registry.url + "/api")
+        patch.setenv("KISS_PLUGIN_MARKETPLACES", "acme/market")
         await super().asyncSetUp()
 
     async def test_search_install_and_list_are_the_machines(self) -> None:
@@ -283,7 +314,11 @@ class TestRemoteMachineSkills(RemoteMachineCase):
         self.assertEqual((listed["machine"], listed["workDir"]), ("box", ""))
         self.assertEqual(
             listed["skills"],
-            [{"name": "hello", "description": "Says hello to the user.", "source": "user"}],
+            [{
+                "name": "hello", "description": "Says hello to the user.", "source": "user",
+                "deletable": True,
+                "location": str(Path(self.tmpdir) / "remote-home" / "skills" / "hello"),
+            }],
         )
         # Installed on the machine, not here.
         self.assertTrue(
@@ -322,6 +357,96 @@ class TestRemoteMachineSkills(RemoteMachineCase):
             {listed["workDir"]: [skill["name"] for skill in listed["skills"]] for listed in lists},
             {str(self.box_work): ["hello"], str(project): ["hello", "local-notes"]},
         )
+        # A delete is the machine's too: the reply names the skill, and its folder is gone there.
+        gone = await self._ask_box(
+            {"type": "deleteSkill", "name": "hello", "source": "user", "workDir": str(project)},
+            "skillDelete",
+        )
+        self.assertEqual(
+            (gone["machine"], gone["name"], gone["source"], gone["ok"], gone["message"]),
+            ("box", "hello", "user", True, "Deleted the skill hello."),
+        )
+        self.assertEqual(gone["workDir"], str(project), "the folder its command named")
+        self.assertFalse((Path(self.tmpdir) / "remote-home" / "skills" / "hello").exists())
+        left = await self._ask_box({"type": "getSkills", "workDir": str(project)}, "skills")
+        self.assertEqual([skill["name"] for skill in left["skills"]], ["local-notes"])
+
+    async def test_package_search_install_list_and_delete_are_the_machines(self) -> None:
+        await self._ask_box({
+            "type": "saveMyModel", "name": JUDGE, "endpoint": self.registry.url + "/v1",
+            "apiKey": "local",
+        }, "myModelsData")
+        self.registry.replies[MARKET] = json_reply({"plugins": [
+            {"name": "greeter", "source": "./plugins/greeter", "description": "Greets."},
+        ]})
+        self.registry.archives["acme/market"] = tarball({
+            "plugins/greeter/.claude-plugin/plugin.json": b'{"name": "greeter"}',
+            "plugins/greeter/skills/hello/SKILL.md": skill_md("hello", "Greet the user by name.\n"),
+        })
+        plugin = {"kind": "plugin"}
+        found = await self._ask_box(
+            {"type": "searchPackages", "query": "greeter", "generation": 11, **plugin},
+            "packageSearch",
+        )
+        # The tab and the search the reply answers, the page's stamp and not the link's.
+        self.assertEqual(
+            (found["machine"], found["kind"], found["query"], found["error"], found["generation"]),
+            ("box", "plugin", "greeter", "", 11),
+        )
+        (row,) = found["results"]
+        self.assertEqual(
+            (row["name"], row["path"], row["installed"]), ("greeter", "plugins/greeter", False),
+        )
+        place = {key: row[key] for key in ("id", "repo", "ref", "path", "name")}
+        done = await self._ask_box({"type": "installPackage", **place, **plugin}, "packageInstall")
+        self.assertEqual(
+            (done["machine"], done["kind"], done["id"], done["status"], done["name"]),
+            ("box", "plugin", row["id"], "installed", "greeter"),
+        )
+        # Installed on the machine, not here.
+        folder = Path(self.tmpdir) / "remote-home" / "plugins" / "greeter"
+        self.assertTrue((folder / "skills" / "hello" / "SKILL.md").is_file())
+        listed = await self._ask_box({"type": "getPackages", **plugin}, "packages")
+        self.assertEqual((listed["machine"], listed["kind"]), ("box", "plugin"))
+        self.assertEqual(
+            [(package["name"], package["summary"]) for package in listed["packages"]],
+            [("greeter", "1 skill")],
+        )
+        mine = await self._ask({"type": "getPackages", **plugin}, "packages")
+        self.assertNotIn("forwarded", mine)
+        self.assertEqual(mine["packages"], [])
+        # The plugin's skill is one of the machine's, and goes with the plugin only.
+        skills = await self._ask_box({"type": "getSkills"}, "skills")
+        self.assertEqual(
+            [(skill["name"], skill["deletable"]) for skill in skills["skills"]],
+            [("greeter:hello", False)],
+        )
+        kept = await self._ask_box(
+            {"type": "deleteSkill", "name": "greeter:hello", "source": "plugin"}, "skillDelete",
+        )
+        self.assertEqual(
+            (kept["machine"], kept["name"], kept["source"], kept["ok"]),
+            ("box", "greeter:hello", "plugin", False),
+        )
+        self.assertNotIn("workDir", kept, "its command named no folder")
+        # Two lists asked together are each answered, each naming its own kind.
+        for kind in ("extension", "plugin"):
+            await self._send({"type": "getPackages", "machine": "box", "kind": kind})
+        lists = [await self._next("packages", forwarded=True) for _ in range(2)]
+        self.assertEqual(
+            {listed["kind"]: [p["name"] for p in listed["packages"]] for listed in lists},
+            {"extension": [], "plugin": ["greeter"]},
+        )
+        deleted = await self._ask_box(
+            {"type": "deletePackage", "name": "greeter", **plugin}, "packageDelete",
+        )
+        self.assertEqual(
+            (deleted["machine"], deleted["kind"], deleted["name"], deleted["ok"]),
+            ("box", "plugin", "greeter", True),
+        )
+        self.assertFalse(folder.exists())
+        after = await self._ask_box({"type": "getPackages", **plugin}, "packages")
+        self.assertEqual(after["packages"], [])
 
 
 def test_a_late_save_config_reply_leaves_a_replaced_or_recredentialed_entry_alone() -> None:

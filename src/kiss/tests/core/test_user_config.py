@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -179,6 +180,12 @@ def _call_into(
         outcome.append(None)
 
 
+def _voice_chat_id_at(start: threading.Barrier) -> str:
+    """Ask for the voice chat's id when every party of *start* does (a thread's target)."""
+    start.wait()
+    return user_config.voice_chat_id()
+
+
 def _locked_elsewhere(lock_path: Path) -> bool:
     """Whether another open file holds the lock at *lock_path* right now."""
     with exclusive_file_lock(lock_path, blocking=False) as mine:
@@ -333,6 +340,26 @@ class TestLoadSaveConfig:
         cfg_path.unlink()
         cfg_path.mkdir()
         assert load_config() == DEFAULTS
+
+    def test_voice_chat_id_is_drawn_once_for_every_caller(self) -> None:
+        """The voice chat's id is drawn on first use and stored beside the
+        settings already there.  Callers that all find none stored agree on
+        the one that was written, and every later call returns it."""
+        save_config({"max_budget": 7})
+        start = threading.Barrier(8)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            asked = [pool.submit(_voice_chat_id_at, start) for _ in range(8)]
+            drawn = {caller.result() for caller in asked}
+        assert len(drawn) == 1 and "" not in drawn
+        stored = json.loads((Path.home() / ".kiss" / "config.json").read_text())
+        assert {stored["voice_chat_id"], user_config.voice_chat_id()} == drawn
+        assert stored["max_budget"] == 7
+
+    def test_voice_chat_id_is_empty_while_it_cannot_be_stored(self) -> None:
+        """No id is handed out that the next call would not return: a config
+        store that cannot be read (a directory here) gets none drawn."""
+        (Path.home() / ".kiss" / "config.json").mkdir(parents=True)
+        assert user_config.voice_chat_id() == ""
 
 
 class TestApiKeySave:

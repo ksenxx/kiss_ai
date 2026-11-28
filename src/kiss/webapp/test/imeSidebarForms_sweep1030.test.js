@@ -10,8 +10,8 @@
 // must neither submit nor cancel:
 // * the Explorer's inline Rename / New File box;
 // * a prompt toast ("Find in Folder...": Enter submits, Escape cancels).
-// The Schedule "+" form's case (the inline form the Schedule and Machines
-// panels share) is in sidebarPanels.test.js, whose coverage gate needs it.
+// The Schedule row editor's case is in sidebarPanels.test.js, whose
+// coverage gate needs it.
 
 'use strict';
 

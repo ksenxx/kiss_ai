@@ -1530,7 +1530,7 @@
   }
 
   // modelpick-coverage:start
-  /** Repaint the picker label from the active tab's model state. */
+  /** Repaint the picker's label and tooltip from the active tab's model state. */
   function refreshModelLabel() {
     // The pill truncates from the START (#model-name is an RTL line so
     // the ellipsis lands on the left). The U+200E LRM marks pin the
@@ -1540,6 +1540,7 @@
     if (modelName)
       modelName.textContent =
         '\u200e' + (agentModel || selectedModel) + '\u200e';
+    refreshModelTooltip();
   }
 
   /**
@@ -1597,6 +1598,281 @@
     }
   }
   // modelpick-coverage:end
+
+  // ccusage-coverage:start
+  // ---- The model picker's tooltip: the Claude plan's usage ----
+  //
+  // A cc/ model runs on the Claude plan its machine's `claude` CLI is
+  // logged in to.  While the picker shows one, its tooltip is that
+  // plan's usage as Claude Code's /usage screen gives it: every limit
+  // (the five-hour session, the week, the week of single models, usage
+  // credits) with the share used and the time left until it resets.
+  // The daemon reads it from the CLI (getClaudeCodeUsage, answered with
+  // claudeCodeUsage: claude_code_usage.claude_usage).  It is asked for
+  // when the pointer or the keyboard focus reaches the picker, at most
+  // once per CLAUDE_USAGE_TTL_MS for a machine: Claude Code shares one
+  // read for a minute too.
+  const MODEL_BTN_TOOLTIP = 'Select model';
+  const CLAUDE_USAGE_TTL_MS = 60000;
+  const CLAUDE_USAGE_BAR_CELLS = 20;
+  // Per machine ('' = this daemon): when its usage was last asked for
+  // and last answered (epoch ms; 0 = never, or an ask the connection
+  // dropped) and the last claudeCodeUsage reply (null before the first).
+  const claudeUsage = new Map();
+
+  /** The usage state of *machine*, made on first use. */
+  function claudeUsageOf(machine) {
+    if (!claudeUsage.has(machine))
+      claudeUsage.set(machine, {askedAt: 0, readAt: 0, report: null});
+    return claudeUsage.get(machine);
+  }
+
+  /** Whether the picker shows a model that runs on a Claude plan. */
+  function pickerShowsClaudeCode() {
+    return (agentModel || selectedModel).startsWith('cc/');
+  }
+
+  /**
+   * Ask the machine the picker shows for its Claude plan's usage,
+   * unless the picker shows no cc/ model, the daemon is away, or the
+   * machine was asked within the last CLAUDE_USAGE_TTL_MS.
+   */
+  function requestClaudeUsage() {
+    if (!daemonConnected || !pickerShowsClaudeCode()) return;
+    const state = claudeUsageOf(modelsMachine);
+    const now = Date.now();
+    if (now - state.askedAt < CLAUDE_USAGE_TTL_MS) return;
+    state.askedAt = now;
+    api.getClaudeCodeUsage(modelsMachine ? {machine: modelsMachine} : {});
+  }
+
+  /**
+   * Note a `claudeCodeUsage` reply: this daemon's, or a registered
+   * machine's (`forwarded`, stamped `machine`).
+   *
+   * @param {Object} ev The reply (claude_usage's report, or an `error`).
+   */
+  function noteClaudeUsage(ev) {
+    const state = claudeUsageOf(ev.forwarded ? ev.machine : '');
+    state.readAt = Date.now();
+    state.report = ev;
+    refreshModelTooltip();
+  }
+
+  /**
+   * Take *text*, an `error` event's, for the tooltip's answer when it
+   * is this daemon saying it does not know the usage read.  Such a
+   * daemon is older than this page: one updated on disk and not yet
+   * restarted keeps serving the new page.  It refuses a registered
+   * machine's read as well, before it would forward it, and its
+   * refusal names no machine: it answers every read still open.  A
+   * hover asked, not the user: the refusal is no error for the
+   * transcript.
+   *
+   * @param {string} text The event's text.
+   * @returns {boolean} True when *text* was that refusal.
+   */
+  function noteClaudeUsageRefusal(text) {
+    if (text !== 'Unknown command: getClaudeCodeUsage') return false;
+    const now = Date.now();
+    claudeUsage.forEach(state => {
+      if (state.askedAt <= state.readAt) return;
+      state.readAt = now;
+      state.report = {
+        error:
+          'this server runs an older version. Restart it to finish the update.',
+      };
+    });
+    refreshModelTooltip();
+    return true;
+  }
+
+  /** The daemon connection dropped: no ask on its way will be answered. */
+  function forgetClaudeUsageAsks() {
+    claudeUsage.forEach(state => {
+      state.askedAt = 0;
+    });
+    refreshModelTooltip();
+  }
+
+  /**
+   * Repaint the picker's tooltip from its model and its machine's usage.
+   * The usage is set in the fixed-width font: its bars are rows of
+   * characters, as long as each other only there.
+   */
+  function refreshModelTooltip() {
+    const text = modelTooltipText(Date.now());
+    modelBtn.toggleAttribute('data-tooltip-mono', text !== MODEL_BTN_TOOLTIP);
+    modelBtn.dataset.tooltip = text;
+  }
+
+  /**
+   * The pointer or the keyboard focus reached the picker, whose tooltip
+   * opens next: ask for the usage it shows when that is due, and count
+   * the times left from now.
+   */
+  function prepareModelTooltip() {
+    requestClaudeUsage();
+    refreshModelTooltip();
+  }
+
+  /**
+   * The picker's tooltip at *now*: the plan usage of the cc/ model it
+   * shows, once that was asked for.  Any other model keeps the short
+   * one, and so does an open drop-down, which a tall tooltip would
+   * cover.
+   *
+   * @param {number} now The present, epoch ms.
+   * @returns {string} The text.
+   */
+  function modelTooltipText(now) {
+    const state = claudeUsageOf(modelsMachine);
+    if (
+      !pickerShowsClaudeCode() ||
+      !(state.report || state.askedAt) ||
+      modelDropdown.classList.contains('open')
+    )
+      return MODEL_BTN_TOOLTIP;
+    const lines = [agentModel || selectedModel];
+    if (!state.report) {
+      lines.push('Reading the Claude plan\u2019s usage\u2026');
+      return lines.join('\n');
+    }
+    lines.push(...claudeUsageLines(state.report, now));
+    if (state.askedAt > state.readAt) lines.push('', 'Refreshing\u2026');
+    return lines.join('\n');
+  }
+
+  /**
+   * A `claudeCodeUsage` reply as the tooltip's lines under the model's
+   * name: why there is no usage to show, or the plan and a block per
+   * limit under the titles of Claude Code's /usage screen.  A limit
+   * whose reset has passed is left out: its window is over, and the
+   * share was that window's.
+   *
+   * @param {Object} report The reply.
+   * @param {number} now The present, epoch ms.
+   * @returns {Array<string>} The lines.
+   */
+  function claudeUsageLines(report, now) {
+    if (report.error) return ['Claude plan usage unavailable: ' + report.error];
+    if (!report.available)
+      return [
+        'No plan limits to show: this Claude Code login is billed per ' +
+          'token (an API key or a cloud provider), or its token cannot ' +
+          'read the plan\u2019s usage (a `claude setup-token` token).',
+      ];
+    const plan = report.plan;
+    const lines = [
+      'Claude ' +
+        (plan && plan[0].toUpperCase() + plan.slice(1) + ' ') +
+        'plan',
+    ];
+    report.limits.forEach(row => {
+      const at = row.resetsAt === null ? Infinity : row.resetsAt * 1000;
+      if (at <= now) return;
+      lines.push('', row.title, usageBarText(row.percent));
+      if (at < Infinity) lines.push('Resets ' + usageResetText(at, now));
+    });
+    lines.push(...usageCreditsLines(report.credits, now));
+    if (lines.length === 1) lines.push('No usage limits reported.');
+    return lines;
+  }
+
+  /**
+   * The "Usage credits" block of a report: what the plan's limits do
+   * not cover is billed as credits, up to a monthly limit when the
+   * account has one.  Without one, the report names the spend of a
+   * Team or Enterprise seat (its organisation may still cap it) and no
+   * spend for a Pro or Max plan, whose credits are unlimited.  As in
+   * Claude Code, the month's spend starts over on the first day of the
+   * next month.
+   *
+   * @param {{currency: string, used: ?number, limit: ?number,
+   *     percent: ?number}|null} credits The report's credits (amounts
+   *     in the currency's minor unit); null when it has no such row.
+   * @param {number} now The present, epoch ms.
+   * @returns {Array<string>} The lines.
+   */
+  function usageCreditsLines(credits, now) {
+    if (!credits) return [];
+    const lines = ['', 'Usage credits'];
+    if (credits.limit === null) {
+      lines.push(
+        credits.used === null
+          ? 'Unlimited'
+          : minorUnitsText(credits.used, credits.currency) + ' spent',
+      );
+      return lines;
+    }
+    const today = new Date(now);
+    const reset = new Date(today.getFullYear(), today.getMonth() + 1, 1);
+    lines.push(
+      usageBarText(credits.percent),
+      minorUnitsText(credits.used, credits.currency) +
+        ' / ' +
+        minorUnitsText(credits.limit, credits.currency) +
+        ' spent',
+      'Resets ' +
+        reset.toLocaleDateString([], {month: 'short', day: 'numeric'}),
+    );
+    return lines;
+  }
+
+  /**
+   * A bar of CLAUDE_USAGE_BAR_CELLS cells, *percent* of them filled,
+   * and the share in words: "█████░░░░░░░░░░░░░░░ 25% used".
+   *
+   * @param {number} percent The share used.
+   * @returns {string} The text.
+   */
+  function usageBarText(percent) {
+    const share = Math.min(Math.max(percent, 0), 100) / 100;
+    const filled = Math.round(share * CLAUDE_USAGE_BAR_CELLS);
+    return (
+      '\u2588'.repeat(filled) +
+      '\u2591'.repeat(CLAUDE_USAGE_BAR_CELLS - filled) +
+      ' ' +
+      percent +
+      '% used'
+    );
+  }
+
+  /**
+   * The time left until the reset *at* and its clock time: "in 2 h 41
+   * min (06:59 PM)", "in 4 d 14 h (Tue 01:00 AM)".  A part of a minute
+   * counts as a whole one.
+   *
+   * @param {number} at The reset, epoch ms, after *now*.
+   * @param {number} now The present, epoch ms.
+   * @returns {string} The text.
+   */
+  function usageResetText(at, now) {
+    const minutes = Math.ceil((at - now) / ETA_MINUTE_MS);
+    const hours = Math.floor((minutes % 1440) / 60);
+    const left =
+      minutes < 1440
+        ? etaSpanText(minutes)
+        : Math.floor(minutes / 1440) + ' d' + (hours ? ' ' + hours + ' h' : '');
+    return 'in ' + left + ' (' + etaClockText(at, now) + ')';
+  }
+
+  /**
+   * *amount* of *currency*'s minor unit (cents) as money: "$12.50".
+   *
+   * @param {number} amount The amount.
+   * @param {string} currency The ISO 4217 code.
+   * @returns {string} The text.
+   */
+  function minorUnitsText(amount, currency) {
+    const money = new Intl.NumberFormat([], {
+      style: 'currency',
+      currency: currency,
+    });
+    const digits = money.resolvedOptions().maximumFractionDigits;
+    return money.format(amount / 10 ** digits);
+  }
+  // ccusage-coverage:end
 
   /**
    * The open tab showing chat *chatId* of *machine* ('' for this one),
@@ -1974,6 +2250,8 @@
     // suggestion into this one.
     clearGhost();
     hideAC();
+    // So were the words voice.js shows of an utterance being dictated.
+    window.dispatchEvent(new Event('kiss-tab-restored'));
     syncClearBtn();
     autosizeComposer();
     t0 = tab.t0 || null;
@@ -9329,86 +9607,200 @@
   }
 
   // skillspanel-coverage:start
-  // ---- Right sidebar: the Skills subpanel ----
+  // ---- Right sidebar: the Skills Extensions Plugins subpanel ----
   //
   // A GLOBAL subpanel like Schedule or Connectors, asked for, held
-  // and re-targeted with them (requestSidebarPanels, holdSidebarPanels):
+  // and re-targeted with them (requestSidebarPanels, holdSidebarPanels).
+  // It has three tabs, each with a pane of its own (makeSkillsPane):
+  // Skills, Extensions (Gemini CLI extensions) and Plugins (Claude
+  // Code plugins).  An extension or a plugin is a `package` to the
+  // daemon, of the `kind` its commands and replies name.  A pane has:
   //
-  // * the skills the agent can use on the machine the subpanels show
-  //   (reply `skills` to getSkills): a name, where it comes from and
-  //   what it is for;
-  // * over them, a search of the skills published on the internet
-  //   (searchSkills -> `skillSearch`, most installed first: the
-  //   daemon's order).  The + of a found skill asks the daemon to add
-  //   it (installSkill -> `skillInstall`).  The daemon checks the
-  //   skill for vulnerabilities first and installs it only when the
-  //   check passes: a skill it wants a person to look at comes back
-  //   with its findings and an "Add anyway", a dangerous one with its
-  //   findings alone.
+  // * the list of what the agent can use on the machine the subpanels
+  //   show (reply `skills` to getSkills, `packages` to getPackages):
+  //   a name, where it comes from or its version, and what it is
+  //   for.  A row the user may delete has the sidebar's delete button
+  //   with its inline confirmation (deleteSkill -> `skillDelete`,
+  //   deletePackage -> `packageDelete`);
+  // * over it, a search of what is published on the internet
+  //   (searchSkills -> `skillSearch`, searchPackages ->
+  //   `packageSearch`, in the daemon's order).  The + of a found row
+  //   asks the daemon to add it (installSkill -> `skillInstall`,
+  //   installPackage -> `packageInstall`).  The daemon checks it for
+  //   vulnerabilities first and installs it only when the check
+  //   passes: one it wants a person to look at comes back with its
+  //   findings and an "Add anyway", a dangerous one with its findings
+  //   alone.
   //
   // Every string of a reply (a name, a source, a message, a finding)
-  // is the registry's or a skill author's: it is written with
-  // textContent only, a class name comes from a fixed list, and a
-  // link takes nothing but an http(s) address.
+  // is a registry's or an author's: it is written with textContent
+  // only, a class name comes from a fixed list, and a link takes
+  // nothing but an http(s) address.
   //
-  // Which reply answers which request:
+  // Which reply answers which request (messagePane names the pane):
   //
-  // * a search is stamped with a `generation` that its `skillSearch`
-  //   echoes, and only the answer to the newest search is shown: the
+  // * a search is stamped with a `generation` that its reply echoes,
+  //   and only the answer to the pane's newest search is shown: the
   //   text searched for cannot tell two searches apart;
-  // * a check is the one of its skill on its machine (at most one is
-  //   awaited per skill and machine: a row being checked has no +), so
-  //   a `skillInstall` answers the row of its `id` on the machine it
-  //   is from, whether or not the subpanel shows that machine.  A
-  //   lost connection ends every wait, and the next one resumes the
-  //   wait of a check the transport has yet to send
-  //   (resumeSkillInstalls);
-  // * the list is polled: a `skills` of the machine on show is its
-  //   list unless it names (`workDir`, the one of the command it
-  //   answers) another folder than the one listed, and the next poll
-  //   replaces a late one.
+  // * a check is the one of its row on its machine (at most one is
+  //   awaited per row and machine: a row being checked has no +), so
+  //   an install reply answers the row of its `id` on the machine it
+  //   is from, whether or not the subpanel shows that machine;
+  // * a delete is the one of its row, whose Delete it leaves spent: a
+  //   row that was deleted goes with the list asked for next, and a
+  //   refusal, told on the pane's line, leaves the question to Cancel
+  //   (it can come between the two clicks of a double click, so it
+  //   arms nothing again).  A reply from another machine than the one
+  //   shown, and a refusal about another folder than the one listed
+  //   (otherFolderReply), say nothing about what is on show;
+  // * the lists are polled: a list of the machine on show is its
+  //   pane's unless it is a `skills` that names (`workDir`, the one
+  //   of the command it answers) another folder than the one listed,
+  //   and the next poll replaces a late one.
   //
-  // Every command names the folder the side views browse on the
-  // machine shown (skillsFolder: the project whose skills are listed
-  // and count as installed), and a change of it asks for the list and
-  // lets go of the search (adoptSkillsFolder).
+  // A lost connection ends every wait, and the next one resumes the
+  // wait of a check or of a delete the transport has yet to send
+  // (resumeSkillsPanes).
   //
-  // The search row is fixed and everything else is inside the
-  // section's scrolling body, so no reply changes the heights the
-  // sections share: nothing here lays them out.
-  const skillsQuery = document.getElementById('meta-skills-query');
-  const skillsSearchBtn = document.getElementById('meta-skills-search-btn');
-  const skillsFound = document.getElementById('meta-skills-found');
-  const skillsFoundTitle = document.getElementById('meta-skills-found-title');
-  const skillsClearBtn = document.getElementById('meta-skills-clear');
-  const skillsResults = document.getElementById('meta-skills-results');
-  const skillsStatusLine = document.getElementById('meta-skills-status');
-  const skillsList = document.getElementById('meta-skills-list');
+  // Every Skills command names the folder whose skills are listed
+  // (skillsListFolder: the project whose skills count as installed,
+  // and the one a listed row's Delete is about).  That is the folder
+  // the side views browse on the machine shown (skillsFolder): a
+  // change of it holds the pane, asks for the list and lets go of the
+  // search (adoptSkillsFolder).  An extension or a plugin is the
+  // user's, whichever the folder: its commands name their `kind`
+  // instead.
+  //
+  // The tab strip and the search row are fixed and everything else is
+  // inside the section's scrolling body, so no reply changes the
+  // heights the sections share: nothing here lays them out.
+  const skillsTabs = document.getElementById('meta-skills-tabs');
+  const skillsBody = document.getElementById('meta-skills-body');
   const skillsRefreshBtn = document.getElementById('meta-skills-refresh');
   const SKILL_ADD_SVG =
     '<svg width="11" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>';
-  const SKILL_INSTALLS_FORMAT = new Intl.NumberFormat('en-US', {
+  const SKILL_COUNT_FORMAT = new Intl.NumberFormat('en-US', {
     notation: 'compact',
     maximumFractionDigits: 1,
   });
   const SKILL_SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
-  // The `generation` the newest search was stamped with.
-  let skillSearchGeneration = 0;
-  // Whether that search still awaits its `skillSearch` reply.
-  let skillSearchPending = false;
-  // The search on show ({query, rows, error} of the last `skillSearch`
-  // reply); null before the first search and after Clear.
-  let skillsFoundReply = null;
-  // What the + of a found skill has come to, by machine and skill id
-  // (skillInstallKey): the {status, message, findings} of its
-  // `skillInstall` reply, or {status: 'checking'} while that reply is
-  // awaited.  Kept while the subpanel shows another machine: the
-  // check goes on there, and its row must not offer a second one.
-  const skillInstalls = new Map();
+  // The api.js commands of a pane: the one that asks for its list,
+  // the search of the internet, the check that adds a found row and
+  // the delete of a listed one.
+  const SKILL_COMMANDS = {
+    list: 'getSkills',
+    search: 'searchSkills',
+    install: 'installSkill',
+    remove: 'deleteSkill',
+  };
+  const PACKAGE_COMMANDS = {
+    list: 'getPackages',
+    search: 'searchPackages',
+    install: 'installPackage',
+    remove: 'deletePackage',
+  };
+  const SKILLS_PANE = makeSkillsPane('skill', SKILL_COMMANDS, {
+    listed: 'available',
+    top: 'Most installed skills',
+    count: 'install',
+  });
+  // The three panes, in the order of their tabs.
+  const SKILLS_PANES = [
+    SKILLS_PANE,
+    makeSkillsPane('extension', PACKAGE_COMMANDS, {
+      listed: 'added',
+      top: 'Most starred extensions',
+      count: 'star',
+    }),
+    makeSkillsPane('plugin', PACKAGE_COMMANDS, {
+      listed: 'added',
+      top: 'Marketplace plugins',
+      count: 'star',
+    }),
+  ];
   // The folder the listed skills are of ('' for none known): the one
   // the last getSkills named, or the one the next will (a change
   // while the daemon was away).
   let skillsListFolder = '';
+
+  /**
+   * An element of a pane.
+   *
+   * @param {string} kind The pane's kind.
+   * @param {string} part What follows `meta-<kind>s-` in the element's id.
+   * @returns {HTMLElement} The element.
+   */
+  function paneElement(kind, part) {
+    return document.getElementById('meta-' + kind + 's-' + part);
+  }
+
+  /**
+   * One tab of the subpanel with its search row and its pane: their
+   * elements, the commands the pane sends and what it awaits.
+   *
+   * @param {string} kind What the pane lists: 'skill', 'extension' or
+   *     'plugin' (the last two are the `kind` of a package's commands
+   *     and replies).
+   * @param {{list: string, search: string, install: string,
+   *     remove: string}} commands The pane's api.js commands.
+   * @param {{listed: string, top: string, count: string}} texts What
+   *     the pane says its listed rows are ("available", "added"), the
+   *     line over the rows found by a search for nothing, and what a
+   *     found row's count counts ("install", "star").
+   * @returns {Object} The pane.
+   */
+  function makeSkillsPane(kind, commands, texts) {
+    return {
+      kind: kind,
+      commands: commands,
+      texts: texts,
+      tab: paneElement(kind, 'tab'),
+      searchRow: paneElement(kind, 'search'),
+      query: paneElement(kind, 'query'),
+      searchBtn: paneElement(kind, 'search-btn'),
+      panel: paneElement(kind, 'pane'),
+      found: paneElement(kind, 'found'),
+      foundTitle: paneElement(kind, 'found-title'),
+      clearBtn: paneElement(kind, 'clear'),
+      results: paneElement(kind, 'results'),
+      statusLine: paneElement(kind, 'status'),
+      list: paneElement(kind, 'list'),
+      // The `generation` the pane's newest search was stamped with,
+      // and the text it asked for.
+      generation: 0,
+      asked: '',
+      // Whether that search still awaits its reply.
+      searching: false,
+      // The search on show ({query, rows, error} of the last search
+      // reply); null before the first search and after Clear.
+      foundReply: null,
+      // What the + of a found row has come to, by machine and row id
+      // (paneInstallKey): the {status, message, findings} of its
+      // install reply, or {status: 'checking'} while that reply is
+      // awaited.  Kept while the subpanel shows another machine: the
+      // check goes on there, and its row must not offer a second one.
+      installs: new Map(),
+      // Whether the refresh button awaits the pane's list.
+      refreshing: false,
+      // How far the section's body was scrolled when the pane was
+      // last on show.
+      scrollTop: 0,
+    };
+  }
+
+  /**
+   * The pane a daemon reply or a command of the subpanel is about:
+   * the Skills pane for a skill one (its `type` says so), else the
+   * pane of the package `kind` it names.
+   *
+   * @param {{type: string, kind?: string}} msg The reply or command.
+   * @returns {Object|undefined} The pane; none for a kind the page
+   *     has no pane for.
+   */
+  function messagePane(msg) {
+    const kind = /skill/i.test(msg.type) ? 'skill' : msg.kind;
+    return SKILLS_PANES.find(pane => pane.kind === kind);
+  }
 
   /**
    * The folder whose skills the subpanel is about: the one the side
@@ -9417,7 +9809,7 @@
    * the subpanels show (which follow at their next poll): that folder
    * is not one of the machine asked.  '' also for a file-system root
    * (what an older daemon of a machine may report): a daemon takes
-   * none for one, and says so in its list (renderSkills).
+   * none for one, and says so in its list (renderPaneList).
    *
    * @returns {string} The folder, '' for none.
    */
@@ -9427,37 +9819,51 @@
   }
 
   /**
-   * *fields* of a Skills command: stamped with the machine the
-   * subpanels show (panelCommand) and with the folder whose skills
-   * are meant (skillsFolder).  Without one, none is named: the
-   * machine's daemon then uses its own.
+   * *fields* of a command of *pane*: stamped with the machine the
+   * subpanels show (panelCommand) and, for a package, with the pane's
+   * `kind`; for a skill, with the folder whose skills are listed
+   * (skillsListFolder).  Without one, none is named: the machine's
+   * daemon then uses its own.
    *
+   * @param {Object} pane The pane.
    * @param {Object=} fields The command's fields.
    * @returns {Object} The fields to send.
    */
-  function skillsCommand(fields) {
+  function paneCommand(pane, fields) {
     const cmd = panelCommand(fields);
-    const workDir = skillsFolder();
-    if (workDir) cmd.workDir = workDir;
+    if (pane.kind !== 'skill') cmd.kind = pane.kind;
+    else if (skillsListFolder) cmd.workDir = skillsListFolder;
     return cmd;
   }
 
-  /** Ask the machine the subpanels show for its skills, those of skillsFolder() included. */
-  function requestSkills() {
-    adoptSkillsFolder();
-    api.getSkills(skillsCommand());
+  /**
+   * Ask the machine the subpanels show for the list of *pane*.  The
+   * Skills pane first takes up the folder the side views browse now
+   * (adoptSkillsFolder), which the request then names.
+   *
+   * @param {Object} pane The pane.
+   */
+  function requestPaneList(pane) {
+    if (pane.kind === 'skill') adoptSkillsFolder();
+    api[pane.commands.list](paneCommand(pane));
+  }
+
+  /** Ask the machine the subpanels show for its skills, extensions and plugins. */
+  function requestSkillsPanes() {
+    for (const pane of SKILLS_PANES) requestPaneList(pane);
   }
 
   /**
-   * The subpanel is about skillsFolder() from now on.  When that is
-   * another folder than before, the search is let go of
-   * (dropSkillSearch): a found skill is "Added" where the folder
-   * searched in has it.
+   * The Skills pane is about skillsFolder() from now on.  When that
+   * is another folder than before, the pane is held as for another
+   * machine (holdSkillsPane): its rows, each with a Delete that would
+   * name the new folder, are the skills of the folder left behind,
+   * and a found skill is "Added" where the folder searched in has it.
    */
   function adoptSkillsFolder() {
     if (skillsFolder() === skillsListFolder) return;
     skillsListFolder = skillsFolder();
-    dropSkillSearch();
+    holdSkillsPane(SKILLS_PANE);
   }
 
   /**
@@ -9470,194 +9876,423 @@
    */
   function syncSkillsFolder() {
     if (skillsFolder() === skillsListFolder) return;
-    if (daemonConnected) requestSkills();
+    if (daemonConnected) requestPaneList(SKILLS_PANE);
     else adoptSkillsFolder();
   }
 
-  /** Ask the shown machine for its skills again (the Skills refresh button). */
+  /** Ask the shown machine for the three lists again (the refresh button). */
   function requestSkillsRefresh() {
     if (!daemonConnected) return;
-    requestSkills();
-    setRefreshSpin(skillsRefreshBtn, true);
+    for (const pane of SKILLS_PANES) {
+      pane.refreshing = true;
+      requestPaneList(pane);
+    }
+    paintSkillsRefresh();
+  }
+
+  /** The refresh button turns, disabled, until every list it asked for has come. */
+  function paintSkillsRefresh() {
+    setRefreshSpin(
+      skillsRefreshBtn,
+      SKILLS_PANES.some(pane => pane.refreshing),
+    );
   }
 
   /**
-   * Render the daemon's `skills` reply: one row per skill the agent
-   * can use, its name with a badge saying where it comes from, over
-   * its description.
+   * Show the pane of a tab instead of the one on show: its search row
+   * and its rows, scrolled as they were left.  The other two keep
+   * what they hold (the text typed, the search, the checks under way)
+   * for when their tab is picked again.
    *
-   * A reply names the folder of the command it answers (`workDir`, ''
-   * when the command named none: the machine's own folder).  One of
-   * another folder than the one listed is dropped: it answers a
+   * @param {Object} pane The pane to show.
+   */
+  function selectSkillsTab(pane) {
+    // Read before any pane is shown or hidden: the body is scrolled
+    // elsewhere once its layout has two panes, or none.
+    for (const other of SKILLS_PANES)
+      if (!other.panel.hidden) other.scrollTop = skillsBody.scrollTop;
+    for (const other of SKILLS_PANES) {
+      const picked = other === pane;
+      other.tab.setAttribute('aria-selected', String(picked));
+      other.tab.tabIndex = picked ? 0 : -1;
+      other.searchRow.hidden = !picked;
+      other.panel.hidden = !picked;
+    }
+    skillsBody.scrollTop = pane.scrollTop;
+  }
+
+  /**
+   * The keyboard in the tab strip (the WAI-ARIA tabs pattern, a tab
+   * picked as it is reached): ArrowLeft and ArrowRight go to the tab
+   * before and after, around the ends, Home and End to the first and
+   * the last.  The picked tab is the strip's one Tab stop.
+   *
+   * @param {KeyboardEvent} e The keydown, on a tab.
+   */
+  function onSkillsTabKey(e) {
+    const count = SKILLS_PANES.length;
+    const at = SKILLS_PANES.findIndex(pane => pane.tab === e.target);
+    let to = -1;
+    if (e.key === 'ArrowLeft') to = (at + count - 1) % count;
+    else if (e.key === 'ArrowRight') to = (at + 1) % count;
+    else if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = count - 1;
+    if (to < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
+    e.preventDefault();
+    selectSkillsTab(SKILLS_PANES[to]);
+    SKILLS_PANES[to].tab.focus();
+  }
+
+  /**
+   * Render the daemon's list of a pane (`skills`, or the `packages`
+   * of a kind): what the agent can use, one row each (paneListRow).
+   *
+   * A `skills` names the folder of the command it answers (`workDir`,
+   * '' when the command named none: the machine's own folder).  One
+   * of another folder than the one listed is dropped: it answers a
    * request made before the folder changed, or follows a skill added
    * in the folder left behind, and the list asked for since is on its
    * way.  One without the field (an older daemon's reply) is taken.
    *
-   * @param {{skills: Array<Object>, error: string, workDir?: string}} ev
+   * @param {{type: string, kind?: string, skills?: Array<Object>,
+   *     packages?: Array<Object>, error: string, workDir?: string}} ev
    *     The reply.
    */
-  function renderSkills(ev) {
-    if (typeof ev.workDir === 'string' && ev.workDir !== skillsListFolder)
-      return;
+  function renderPaneList(ev) {
+    const pane = messagePane(ev);
+    if (!pane || otherFolderReply(pane, ev)) return;
     ensureSidebarPanelsPoll();
-    releaseView(skillsList);
-    setRefreshSpin(skillsRefreshBtn, false);
-    const skills = Array.isArray(ev.skills) ? ev.skills : [];
-    const error = String(ev.error || '');
-    skillsStatusLine.textContent =
-      error ||
-      (skills.length
-        ? skills.length +
-          (skills.length === 1 ? ' skill' : ' skills') +
-          ' available'
-        : 'No skills yet. Search the internet above to add one.');
-    skillsStatusLine.classList.toggle('is-error', Boolean(error));
-    skillsList.textContent = '';
-    for (const skill of skills) {
-      const li = document.createElement('li');
-      li.className = 'sidebar-panel-row skill-row';
-      const top = document.createElement('div');
-      top.className = 'sidebar-panel-row-top';
-      top.appendChild(
-        sidebarPanelSpan('sidebar-panel-name', String(skill.name)),
-      );
-      if (skill.source)
-        top.appendChild(
-          sidebarPanelSpan('sidebar-panel-badge', String(skill.source)),
-        );
-      li.appendChild(top);
-      if (skill.description) {
-        // The second line is clamped: the tooltip has all of it.
-        li.appendChild(
-          sidebarPanelSpan('sidebar-panel-sub', String(skill.description)),
-        );
-        li.dataset.tooltip = String(skill.description);
-      }
-      skillsList.appendChild(li);
-    }
-  }
-
-  /**
-   * Send the search typed into the subpanel (Enter in the field, or
-   * its button); an empty field asks for the most installed skills.
-   * Nothing is sent while a search is in flight, or while the daemon
-   * is away (no reply would end the busy state).
-   */
-  function requestSkillSearch() {
-    if (skillSearchPending || !daemonConnected) return;
-    skillSearchPending = true;
-    api.searchSkills(
-      skillsCommand({
-        query: skillsQuery.value.trim(),
-        generation: ++skillSearchGeneration,
-      }),
+    pane.refreshing = false;
+    paintSkillsRefresh();
+    const items = pane.kind === 'skill' ? ev.skills : ev.packages;
+    paintPaneList(
+      pane,
+      Array.isArray(items) ? items : [],
+      String(ev.error || ''),
     );
-    paintSkillsFound();
   }
 
   /**
-   * Adopt the daemon's `skillSearch` reply as the search on show when
-   * it answers the awaited search, the one whose `generation` it
-   * echoes.  Any other is dropped: it answers a search the subpanel
-   * let go of (a machine switch, a change of folder, a lost
-   * connection), which may have asked for the same text.
+   * Whether a Skills reply is about another folder than the one
+   * listed: it names (`workDir`) the folder of the command it
+   * answers.  One that names none is not told apart (an older
+   * daemon's reply, or the answer to a command that named none), and
+   * a package is the user's, whichever the folder.
    *
-   * @param {{query: string, results: Array<Object>, error: string,
-   *     generation: number}} ev The reply.
+   * @param {Object} pane The pane the reply is about.
+   * @param {{workDir?: string}} ev The reply.
+   * @returns {boolean} Whether it is another folder's.
    */
-  function renderSkillSearch(ev) {
-    if (!skillSearchPending || ev.generation !== skillSearchGeneration) return;
-    skillSearchPending = false;
-    skillsFoundReply = {
+  function otherFolderReply(pane, ev) {
+    return (
+      pane.kind === 'skill' &&
+      typeof ev.workDir === 'string' &&
+      ev.workDir !== skillsListFolder
+    );
+  }
+
+  /**
+   * Paint the list of *pane*: the line that counts its rows, or says
+   * what went wrong, over the rows.  The Delete confirmations that
+   * openPaneConfirms names stay as they are (restoreDeleteConfirm),
+   * unless the rows were held: those were another machine's or
+   * another folder's, and a question about one of them is not one
+   * about a row of the same name here.
+   *
+   * @param {Object} pane The pane.
+   * @param {Array<Object>} items The rows of the daemon's list.
+   * @param {string} error What went wrong, '' for nothing.
+   */
+  function paintPaneList(pane, items, error) {
+    const confirms = releaseView(pane.list) ? [] : openPaneConfirms(pane);
+    pane.statusLine.textContent = error || paneListText(pane, items.length);
+    pane.statusLine.classList.toggle('is-error', Boolean(error));
+    pane.list.textContent = '';
+    for (const item of items) pane.list.appendChild(paneListRow(pane, item));
+    for (const confirm of confirms) restoreDeleteConfirm(pane.list, confirm);
+  }
+
+  /**
+   * The open Delete confirmations of the list of *pane* that a
+   * repaint keeps, each as restoreDeleteConfirm takes one: the first,
+   * as openDeleteConfirm keeps it for the other subpanels, and every
+   * other one whose Delete was pressed.  Several rows can await their
+   * delete at once, and each must find its Delete spent after the
+   * repaint: one that worked again would send the delete a second
+   * time.  A question under another one is not kept while it is not
+   * answered: the list that follows the delete of the row above
+   * brings it to where that row's Delete was pressed, and the second
+   * click of a double click there would delete its row too.
+   *
+   * @param {Object} pane The pane.
+   * @returns {Array<{key: string, focused: string, spent: boolean}>}
+   *     Per confirmation: its row's data-row-key, the class of its
+   *     button that has the keyboard ('' for neither) and whether its
+   *     Delete was pressed.
+   */
+  function openPaneConfirms(pane) {
+    const active = document.activeElement;
+    const kept = [];
+    for (const wrap of pane.list.querySelectorAll('.sidebar-item-confirm')) {
+      if (wrap.style.display === 'none') continue;
+      const spent = wrap.querySelector('.sidebar-confirm-yes').disabled;
+      if (kept.length && !spent) continue;
+      kept.push({
+        key: wrap.closest('.sidebar-panel-row').dataset.rowKey,
+        focused: wrap.contains(active) ? active.className : '',
+        spent: spent,
+      });
+    }
+    return kept;
+  }
+
+  /**
+   * The line over a pane's list.
+   *
+   * @param {Object} pane The pane.
+   * @param {number} count How many rows the list has.
+   * @returns {string} "3 skills available", "1 plugin added", or how
+   *     to get a first one.
+   */
+  function paneListText(pane, count) {
+    const plural = pane.kind + 's';
+    if (!count)
+      return 'No ' + plural + ' yet. Search the internet above to add one.';
+    return (
+      count + ' ' + (count === 1 ? pane.kind : plural) + ' ' + pane.texts.listed
+    );
+  }
+
+  /**
+   * One row of a pane's list: the name (an added package's is the
+   * link to its page) with a badge (where a skill comes from, a
+   * package's version) and, on a row the user may delete (every
+   * package, a skill the daemon calls `deletable`), the delete button.
+   * Under them: that button's confirmation, on a line of its own so
+   * that the name stays whole while it is asked; the description; what
+   * the agent uses of a package (`summary`) and what its user should
+   * know (`notes`).
+   *
+   * @param {Object} pane The pane.
+   * @param {{name: string, description?: string, source?: string,
+   *     deletable?: boolean, location?: string, version?: string,
+   *     url?: string, summary?: string, notes?: Array<string>}} item
+   *     The row of the daemon's list.
+   * @returns {HTMLLIElement} The row.
+   */
+  function paneListRow(pane, item) {
+    const name = String(item.name);
+    const li = document.createElement('li');
+    li.className = 'sidebar-panel-row skill-row';
+    const top = document.createElement('div');
+    top.className = 'sidebar-panel-row-top';
+    li.appendChild(top);
+    top.appendChild(paneNameNode(name, String(item.url || '')));
+    const badge = pane.kind === 'skill' ? item.source : item.version;
+    if (badge)
+      top.appendChild(sidebarPanelSpan('sidebar-panel-badge', String(badge)));
+    if (pane.kind !== 'skill' || item.deletable === true) {
+      // The key is what names the row to the daemon (requestPaneDelete).
+      li.dataset.rowKey = paneRowKey(pane, item);
+      const del = makeSidebarDeleteConfirm({
+        ariaLabel:
+          'Delete the ' +
+          pane.kind +
+          ' ' +
+          name +
+          (item.location ? ' (' + item.location + ')' : ''),
+        onConfirm: () => requestPaneDelete(pane, li),
+      });
+      // What the button removes: the skill's folder where the daemon
+      // names it, else the row by its name, which a narrow panel may
+      // have cut short.
+      del.delBtn.dataset.tooltip = 'Delete ' + (item.location || name);
+      top.appendChild(del.delBtn);
+      li.appendChild(del.confirmWrap);
+    }
+    if (item.description)
+      li.appendChild(paneDescriptionNode(String(item.description)));
+    if (item.summary)
+      li.appendChild(
+        sidebarPanelSpan('sidebar-panel-sub', String(item.summary)),
+      );
+    for (const note of Array.isArray(item.notes) ? item.notes : [])
+      li.appendChild(sidebarPanelSpan('sidebar-panel-sub', String(note)));
+    return li;
+  }
+
+  /**
+   * Send a search of *pane* (Enter in its field, or its button, for
+   * the text typed; an empty one asks for what the pane's registry
+   * puts first).  Nothing is sent while a search of the pane is in
+   * flight, or while the daemon is away (no reply would end the busy
+   * state).
+   *
+   * @param {Object} pane The pane.
+   * @param {string} query The text to search for.
+   */
+  function requestPaneSearch(pane, query) {
+    if (pane.searching || !daemonConnected) return;
+    pane.searching = true;
+    pane.asked = query;
+    api[pane.commands.search](
+      paneCommand(pane, {query: query, generation: ++pane.generation}),
+    );
+    paintPaneFound(pane);
+  }
+
+  /**
+   * Make the search of *pane* again when it is awaited, or on show
+   * with rows: something was deleted, and a row may say "Added" of
+   * what is no longer there.  The answer to an awaited search this
+   * one replaces is dropped for its `generation`.
+   *
+   * @param {Object} pane The pane.
+   */
+  function repeatPaneSearch(pane) {
+    let query = pane.asked;
+    if (!pane.searching) {
+      if (!pane.foundReply || !pane.foundReply.rows.length) return;
+      query = pane.foundReply.query;
+    }
+    pane.searching = false;
+    requestPaneSearch(pane, query);
+  }
+
+  /**
+   * Adopt the daemon's `skillSearch` or `packageSearch` reply as the
+   * search on show in its pane when it answers the awaited search,
+   * the one whose `generation` it echoes.  Any other is dropped: it
+   * answers a search the pane let go of (a machine switch, a change
+   * of folder, a lost connection), which may have asked for the same
+   * text.
+   *
+   * @param {{type: string, kind?: string, query: string,
+   *     results: Array<Object>, error: string, generation: number}} ev
+   *     The reply.
+   */
+  function renderPaneSearch(ev) {
+    const pane = messagePane(ev);
+    if (!pane || !pane.searching || ev.generation !== pane.generation) return;
+    pane.searching = false;
+    pane.foundReply = {
       query: String(ev.query || ''),
       rows: Array.isArray(ev.results) ? ev.results : [],
       error: String(ev.error || ''),
     };
-    paintSkillsFound();
-  }
-
-  /** Clear the search: its results and the text searched for (the Clear button). */
-  function clearSkillSearch() {
-    skillsFoundReply = null;
-    skillsQuery.value = '';
-    paintSkillsFound();
-    // The button went with the results it cleared.
-    skillsQuery.focus();
+    paintPaneFound(pane);
   }
 
   /**
-   * The line over the found skills.
+   * Clear the search of *pane*: its results and the text searched for
+   * (the Clear button).
    *
+   * @param {Object} pane The pane.
+   */
+  function clearPaneSearch(pane) {
+    pane.foundReply = null;
+    pane.query.value = '';
+    paintPaneFound(pane);
+    // The button went with the results it cleared.
+    pane.query.focus();
+  }
+
+  /**
+   * The line over the rows a search found.
+   *
+   * @param {Object} pane The pane.
    * @param {{query: string, rows: Array<Object>, error: string}} reply
    *     The search on show.
    * @returns {string} The search's failure, or what the rows are.
    */
-  function skillsFoundTitleText(reply) {
+  function paneFoundTitleText(pane, reply) {
     if (reply.error) return reply.error;
-    if (!reply.rows.length) return 'No skills found';
-    return reply.query
-      ? 'Results for "' + reply.query + '"'
-      : 'Most installed skills';
+    if (!reply.rows.length) return 'No ' + pane.kind + 's found';
+    return reply.query ? 'Results for "' + reply.query + '"' : pane.texts.top;
   }
 
   /**
-   * Paint the search: the button's busy state, the line over the
-   * results and one row per found skill, in the daemon's order.  The
-   * keyboard stays in the row it was in: a row is rebuilt when its +
-   * is pressed and when the check answers, which would otherwise drop
-   * the focus of whoever pressed it.
+   * Paint the search of *pane*: the button's busy state, the line
+   * over the results and one row per found skill or package, in the
+   * daemon's order.  The keyboard stays in the row it was in: a row
+   * is rebuilt when its + is pressed and when the check answers,
+   * which would otherwise drop the focus of whoever pressed it.
+   *
+   * @param {Object} pane The pane.
    */
-  function paintSkillsFound() {
-    const reply = skillsFoundReply;
+  function paintPaneFound(pane) {
+    const reply = pane.foundReply;
     const active = document.activeElement;
-    const focused = skillsResults.contains(active)
+    const focused = pane.results.contains(active)
       ? active.closest('.skill-found-row').dataset.skillId
       : null;
-    const searching = skillSearchPending;
-    skillsSearchBtn.disabled = searching;
-    skillsSearchBtn.setAttribute('aria-busy', String(searching));
-    skillsClearBtn.disabled = searching;
-    skillsFound.hidden = !searching && !reply;
-    skillsFoundTitle.textContent = searching
+    const searching = pane.searching;
+    pane.searchBtn.disabled = searching;
+    pane.searchBtn.setAttribute('aria-busy', String(searching));
+    pane.clearBtn.disabled = searching;
+    pane.found.hidden = !searching && !reply;
+    pane.foundTitle.textContent = searching
       ? 'Searching\u2026'
       : reply
-        ? skillsFoundTitleText(reply)
+        ? paneFoundTitleText(pane, reply)
         : '';
-    skillsFoundTitle.classList.toggle(
+    pane.foundTitle.classList.toggle(
       'is-error',
       !searching && Boolean(reply && reply.error),
     );
-    skillsResults.textContent = '';
+    pane.results.textContent = '';
     for (const row of reply ? reply.rows : []) {
-      const li = skillFoundRow(row);
-      skillsResults.appendChild(li);
+      const li = paneFoundRow(pane, row);
+      pane.results.appendChild(li);
       if (li.dataset.skillId === focused) li.focus();
     }
   }
 
   /**
-   * "233.5K installs" for an install count.
+   * How many took to a found row ("233.5K installs", "1.2K stars"):
+   * a skill's installs (none when its registry counts none) or, when
+   * their catalogue gives them, a package's stars.
    *
-   * @param {*} installs The registry's count.
-   * @returns {string} The text.
+   * @param {Object} pane The pane.
+   * @param {{installs?: number, stars?: number|null}} row The found row.
+   * @returns {string} The text, '' for a package without a count.
    */
-  function skillInstallsText(installs) {
-    const n = Number(installs) || 0;
+  function foundCountText(pane, row) {
+    const n = pane.kind === 'skill' ? Number(row.installs) || 0 : row.stars;
+    if (typeof n !== 'number') return '';
     return (
-      SKILL_INSTALLS_FORMAT.format(n) + (n === 1 ? ' install' : ' installs')
+      SKILL_COUNT_FORMAT.format(n) +
+      ' ' +
+      pane.texts.count +
+      (n === 1 ? '' : 's')
     );
   }
 
   /**
-   * A found skill's name: a link to its page on the registry (a new
-   * tab) when the registry gave an http(s) address, plain text
-   * otherwise.
+   * The description line of a found or listed row.  It is clamped to
+   * two lines: its tooltip has all of it.
    *
-   * @param {string} name The skill's name.
+   * @param {string} description The description.
+   * @returns {HTMLSpanElement} The line.
+   */
+  function paneDescriptionNode(description) {
+    const span = sidebarPanelSpan(
+      'sidebar-panel-sub skill-description',
+      description,
+    );
+    span.dataset.tooltip = description;
+    return span;
+  }
+
+  /**
+   * The name of a found or listed row: a link to its page (a new tab)
+   * when the daemon gave an http(s) address, plain text otherwise.
+   *
+   * @param {string} name The row's name.
    * @param {string} url The address of its page.
    * @returns {HTMLElement} The name.
    */
-  function skillNameNode(name, url) {
+  function paneNameNode(name, url) {
     if (!/^https?:\/\//i.test(url))
       return sidebarPanelSpan('sidebar-panel-name', name);
     const link = document.createElement('a');
@@ -9670,17 +10305,18 @@
   }
 
   /**
-   * What the check said about a skill, under its row: the daemon's
+   * What the check said about a found row, under it: the daemon's
    * sentence, one line per finding (its severity, what was found and
-   * where) and, for a skill a person may still decide to add, the
+   * where) and, for a row a person may still decide to add, the
    * "Add anyway" and "Cancel" buttons.
    *
-   * @param {string} id The skill's id.
+   * @param {Object} pane The pane.
+   * @param {Object} row The found row.
    * @param {{status: string, message: string, findings: Array<Object>}}
-   *     install The `skillInstall` reply's verdict.
+   *     install The install reply's verdict.
    * @returns {HTMLDivElement} The block.
    */
-  function skillVerdictNode(id, install) {
+  function paneVerdictNode(pane, row, install) {
     const box = document.createElement('div');
     box.className = 'skill-verdict';
     box.appendChild(sidebarPanelSpan('skill-verdict-message', install.message));
@@ -9714,10 +10350,10 @@
       buttons.className = 'sidebar-inline-form-buttons';
       buttons.append(
         skillVerdictButton('skill-add-anyway', 'Add anyway', () =>
-          requestSkillInstall(id, true),
+          requestPaneInstall(pane, row, true),
         ),
         skillVerdictButton('skill-cancel', 'Cancel', () =>
-          cancelSkillReview(id),
+          cancelPaneReview(pane, String(row.id)),
         ),
       );
       box.appendChild(buttons);
@@ -9743,20 +10379,24 @@
   }
 
   /**
-   * One found skill's row: its name (the link to its page), then what
-   * its + has come to (the + itself, disabled beside "Checking…"
-   * while the daemon checks the skill; "Added"; "Needs review" or
-   * "Blocked"), over its source and install count, over the check's
-   * verdict when there is one to read.
+   * One found row: its name (the link to its page), then what its +
+   * has come to (the + itself, disabled beside "Checking…" while the
+   * daemon checks the skill or package; "Added"; "Needs review" or
+   * "Blocked"), over its source and its count, over a package's
+   * description, over the check's verdict when there is one to read.
    *
-   * @param {{id: string, name: string, source: string, installs: number,
-   *     url: string, installed: boolean}} row The `skillSearch` row.
+   * @param {Object} pane The pane.
+   * @param {{id: string, name: string, source: string, url: string,
+   *     installed: boolean, installs?: number, stars?: number|null,
+   *     description?: string}} row The row of the search reply (a
+   *     package's also names its `repo`, `ref` and `path`, for
+   *     paneInstallFields).
    * @returns {HTMLLIElement} The row.
    */
-  function skillFoundRow(row) {
+  function paneFoundRow(pane, row) {
     const id = String(row.id);
     const name = String(row.name);
-    const install = skillInstalls.get(skillInstallKey(panelsMachine, id));
+    const install = pane.installs.get(paneInstallKey(panelsMachine, id));
     const status = row.installed ? 'installed' : install ? install.status : '';
     const li = document.createElement('li');
     li.className = 'sidebar-panel-row skill-found-row';
@@ -9764,7 +10404,7 @@
     li.tabIndex = -1;
     const top = document.createElement('div');
     top.className = 'sidebar-panel-row-top';
-    top.appendChild(skillNameNode(name, String(row.url || '')));
+    top.appendChild(paneNameNode(name, String(row.url || '')));
     if (status === 'installed') {
       top.appendChild(sidebarPanelSpan('skill-state added', 'Added'));
     } else if (status === 'review' || status === 'blocked') {
@@ -9781,7 +10421,7 @@
         'sidebar-item-edit skill-add',
         SKILL_ADD_SVG,
         'Add ' + name,
-        () => requestSkillInstall(id, false),
+        () => requestPaneInstall(pane, row, false),
       );
       add.disabled = status === 'checking';
       top.appendChild(add);
@@ -9790,184 +10430,391 @@
     li.appendChild(
       sidebarPanelSpan(
         'sidebar-panel-sub',
-        [String(row.source || ''), skillInstallsText(row.installs)]
+        [String(row.source || ''), foundCountText(pane, row)]
           .filter(Boolean)
           .join(' \u00b7 '),
       ),
     );
-    // Under a skill that is there, only the notes of the check that
-    // added it are worth reading: what an earlier check said of it
-    // (its "Add anyway" least of all) is no longer about this row.
+    if (row.description)
+      li.appendChild(paneDescriptionNode(String(row.description)));
+    // Under a row whose skill or package is there, only the notes of
+    // the check that added it are worth reading: what an earlier check
+    // said of it (its "Add anyway" least of all) is no longer about
+    // this row.
     if (
       install &&
       install.status !== 'checking' &&
       (status !== 'installed' ||
         (install.status === 'installed' && install.findings.length))
     )
-      li.appendChild(skillVerdictNode(id, install));
+      li.appendChild(paneVerdictNode(pane, row, install));
     return li;
   }
 
   /**
-   * The skillInstalls key of a skill on a machine.
+   * The `installs` key of a found row on a machine.
    *
    * @param {string} machine The machine, as panelsMachine names it.
-   * @param {string} id The skill's id.
+   * @param {string} id The row's id.
    * @returns {string} The key.
    */
-  function skillInstallKey(machine, id) {
+  function paneInstallKey(machine, id) {
     return JSON.stringify([machine, id]);
   }
 
   /**
-   * Ask the daemon to check a found skill and add it (its +), or to
-   * add one whose check asked for a person's review (*force*: "Add
-   * anyway").  The row waits, its + disabled, for the `skillInstall`
-   * reply; nothing is sent while the daemon is away.
+   * What names a found row to the daemon that is to check and add it:
+   * a skill's id, or a package's id with what the search said of it
+   * (the repository its files are in, the commit, tag or branch, the
+   * folder in it, its name), handed back as received.  *force* adds
+   * one whose check asked for a person's review.
    *
-   * @param {string} id The skill's id.
-   * @param {boolean} force Add it although the check asked for a review.
+   * @param {Object} pane The pane.
+   * @param {Object} row The found row.
+   * @param {boolean} force Whether this is the row's "Add anyway".
+   * @returns {Object} The fields of the pane's install command.
    */
-  function requestSkillInstall(id, force) {
-    if (!daemonConnected) return;
-    skillInstalls.set(skillInstallKey(panelsMachine, id), {status: 'checking'});
-    api.installSkill(skillsCommand(force ? {id: id, force: true} : {id: id}));
-    paintSkillsFound();
+  function paneInstallFields(pane, row, force) {
+    const id = String(row.id);
+    if (pane.kind === 'skill') return force ? {id: id, force: true} : {id: id};
+    return {
+      id: id,
+      repo: row.repo,
+      ref: row.ref,
+      path: row.path,
+      name: row.name,
+      force: force,
+    };
   }
 
   /**
-   * Forget what the check said of a skill on the machine the subpanel
-   * shows (the Cancel beside "Add anyway"): its row offers its + again,
-   * which takes the keyboard from the button that went with the
-   * verdict.  Nothing is sent: the daemon added nothing for a skill
-   * whose check asked for a review.
+   * Ask the daemon to check a found row and add it (its +), or to add
+   * one whose check asked for a person's review (*force*: "Add
+   * anyway").  The row waits, its + disabled, for the install reply;
+   * nothing is sent while the daemon is away.
    *
-   * @param {string} id The skill's id.
+   * @param {Object} pane The pane.
+   * @param {Object} row The found row.
+   * @param {boolean} force Add it although the check asked for a review.
    */
-  function cancelSkillReview(id) {
-    skillInstalls.delete(skillInstallKey(panelsMachine, id));
-    paintSkillsFound();
-    Array.from(skillsResults.children)
+  function requestPaneInstall(pane, row, force) {
+    if (!daemonConnected) return;
+    pane.installs.set(paneInstallKey(panelsMachine, String(row.id)), {
+      status: 'checking',
+    });
+    api[pane.commands.install](
+      paneCommand(pane, paneInstallFields(pane, row, force)),
+    );
+    paintPaneFound(pane);
+  }
+
+  /**
+   * Forget what the check said of a found row on the machine the
+   * subpanel shows (the Cancel beside "Add anyway"): the row offers
+   * its + again, which takes the keyboard from the button that went
+   * with the verdict.  Nothing is sent: the daemon added nothing for
+   * a row whose check asked for a review.
+   *
+   * @param {Object} pane The pane.
+   * @param {string} id The row's id.
+   */
+  function cancelPaneReview(pane, id) {
+    pane.installs.delete(paneInstallKey(panelsMachine, id));
+    paintPaneFound(pane);
+    Array.from(pane.results.children)
       .find(row => row.dataset.skillId === id)
       .querySelector('.skill-add')
       .focus();
   }
 
   /**
-   * The daemon's `skillInstall` reply: what the check of a skill came
-   * to on the machine the reply is from, which may not be the one the
-   * subpanel shows now.  An added skill's row says so (the daemon
-   * follows up with the new `skills`); any other verdict is shown
-   * under the row.
+   * The daemon's `skillInstall` or `packageInstall` reply: what the
+   * check of a found row came to on the machine the reply is from,
+   * which may not be the one the subpanel shows now.  An added row
+   * says so; any other verdict is shown under the row.  The daemon
+   * follows an added skill up with the new `skills`; after an added
+   * package the page asks for the lists it changed (changedPanes)
+   * when it shows the machine.
    *
-   * @param {{id: string, status: string, message: string,
-   *     findings: Array<Object>, forwarded?: boolean, machine?: string}}
-   *     ev The reply.
+   * @param {{type: string, kind?: string, id: string, status: string,
+   *     message: string, findings: Array<Object>, forwarded?: boolean,
+   *     machine?: string}} ev The reply.
    */
-  function renderSkillInstall(ev) {
-    skillInstalls.set(skillInstallKey(replyMachine(ev), String(ev.id)), {
-      status: ['installed', 'review', 'blocked'].includes(ev.status)
-        ? ev.status
-        : 'error',
+  function renderPaneInstall(ev) {
+    const pane = messagePane(ev);
+    if (!pane) return;
+    const status = ['installed', 'review', 'blocked'].includes(ev.status)
+      ? ev.status
+      : 'error';
+    pane.installs.set(paneInstallKey(replyMachine(ev), String(ev.id)), {
+      status: status,
       message: String(ev.message || ''),
       findings: Array.isArray(ev.findings) ? ev.findings : [],
     });
-    paintSkillsFound();
+    paintPaneFound(pane);
+    if (pane === SKILLS_PANE || status !== 'installed' || !panelReplyShown(ev))
+      return;
+    for (const changed of changedPanes(pane)) requestPaneList(changed);
+  }
+
+  /**
+   * The panes whose lists change when something of *pane* is added or
+   * deleted: the pane itself and, with a package (its skills come and
+   * go with it), the Skills pane.
+   *
+   * @param {Object} pane The pane.
+   * @returns {Array<Object>} The panes.
+   */
+  function changedPanes(pane) {
+    return pane === SKILLS_PANE ? [pane] : [pane, SKILLS_PANE];
+  }
+
+  /**
+   * What names a listed row to the daemon that is to delete it: its
+   * name and, for a skill, where it comes from.  The delete command
+   * carries these fields and its reply echoes them.
+   *
+   * @param {Object} pane The pane.
+   * @param {{name: string, source?: string}} item A row of the
+   *     daemon's list, or a delete command or reply.
+   * @returns {string} The fields, as JSON: the row's data-row-key.
+   */
+  function paneRowKey(pane, item) {
+    const fields = {name: String(item.name)};
+    if (pane.kind === 'skill') fields.source = String(item.source);
+    return JSON.stringify(fields);
+  }
+
+  /**
+   * The row on show in the list of *pane* that a delete command or
+   * reply names.
+   *
+   * @param {Object} pane The pane.
+   * @param {{name: string, source?: string}} item The command or reply.
+   * @returns {HTMLLIElement|undefined} The row, if it is listed.
+   */
+  function paneListedRow(pane, item) {
+    const key = paneRowKey(pane, item);
+    return Array.from(pane.list.children).find(
+      row => row.dataset.rowKey === key,
+    );
+  }
+
+  /**
+   * Ask the daemon to delete a listed row (the Delete of its
+   * confirmation, which stays spent whatever the reply:
+   * renderPaneDelete).  While the daemon is away nothing is sent, and
+   * the Delete works again.
+   *
+   * @param {Object} pane The pane.
+   * @param {HTMLLIElement} row The row.
+   */
+  function requestPaneDelete(pane, row) {
+    if (!daemonConnected) {
+      row.querySelector('.sidebar-confirm-yes').disabled = false;
+      return;
+    }
+    api[pane.commands.remove](
+      paneCommand(pane, JSON.parse(row.dataset.rowKey)),
+    );
+  }
+
+  /**
+   * The daemon's `skillDelete` or `packageDelete` reply.
+   *
+   * Deleted (`ok`): no found row of the pane is "Added" on that
+   * machine on the word of an earlier check any more (what the checks
+   * added there is forgotten: the next search says what is there).
+   * When the reply is from the machine on show, the lists the delete
+   * changed (changedPanes) are asked for again and their searches
+   * made again (repeatPaneSearch), whichever folder it was asked in:
+   * a skill of the user is every folder's.
+   *
+   * Refused, on the machine on show: the pane's line says why.  The
+   * row's confirmation stays open with its Delete spent: the refusal
+   * can come between the two clicks of a double click, and the second
+   * must not send the delete again.  Cancel folds the question, and
+   * the row's delete button asks afresh.  A `skillDelete` names
+   * (`workDir`) the folder its command named: the refusal of a delete
+   * asked in another folder than the one listed (otherFolderReply) is
+   * not about a row on show, which may be a skill of the same name
+   * whose own delete is on its way.
+   *
+   * @param {{type: string, kind?: string, name: string, source?: string,
+   *     ok: boolean, message: string, error?: string, workDir?: string,
+   *     forwarded?: boolean, machine?: string}} ev The reply (`error`
+   *     is what a daemon says of a machine that did not answer).
+   */
+  function renderPaneDelete(ev) {
+    const pane = messagePane(ev);
+    if (!pane) return;
+    const shown = panelReplyShown(ev);
+    if (ev.ok !== true) {
+      if (!shown || otherFolderReply(pane, ev)) return;
+      pane.statusLine.textContent =
+        String(ev.message || ev.error || '') ||
+        'The ' + pane.kind + ' could not be deleted.';
+      pane.statusLine.classList.add('is-error');
+      return;
+    }
+    const machine = replyMachine(ev);
+    for (const [key, install] of pane.installs) {
+      if (install.status === 'installed' && JSON.parse(key)[0] === machine)
+        pane.installs.delete(key);
+    }
+    if (!shown) return;
+    for (const changed of changedPanes(pane)) {
+      repeatPaneSearch(changed);
+      requestPaneList(changed);
+    }
   }
 
   /**
    * Hold the subpanel while the machine it now shows answers
-   * (holdSidebarPanels): the listed skills stay, out of reach, until
-   * that machine's list repaints them (renderSkills).  The search is
-   * let go of (dropSkillSearch).
+   * (holdSidebarPanels): each of the three panes (holdSkillsPane).
    */
   function holdSkillsPanel() {
-    dropSkillSearch();
-    holdPanel(skillsList, skillsStatusLine, 'Loading\u2026');
+    for (const pane of SKILLS_PANES) holdSkillsPane(pane);
   }
 
   /**
-   * Let go of the search, awaited or on show: what it found was the
-   * machine's or the folder's left behind, and no reply would replace
-   * it.  The text typed into the search field stays, and so does what
-   * the checks came to (skillInstalls).
+   * Hold a pane while the machine or the folder it is now about
+   * answers: its listed rows stay, out of reach, until that list
+   * repaints them (paintPaneList).  The search is let go of
+   * (dropPaneSearch).
+   *
+   * @param {Object} pane The pane.
    */
-  function dropSkillSearch() {
-    skillSearchPending = false;
-    skillsFoundReply = null;
-    paintSkillsFound();
+  function holdSkillsPane(pane) {
+    dropPaneSearch(pane);
+    holdPanel(pane.list, pane.statusLine, 'Loading\u2026');
   }
 
   /**
-   * The daemon connection dropped: no reload, search or check in
-   * flight will be answered, so the refresh button stops, the search
-   * button works again and every waiting row, of whichever machine,
-   * gets its + back.
+   * Let go of the search of *pane*, awaited or on show: what it found
+   * was the machine's or the folder's left behind, and no reply would
+   * replace it.  The text typed into the search field stays, and so
+   * does what the checks came to (the pane's installs).
+   *
+   * @param {Object} pane The pane.
    */
-  function releaseSkillsWaits() {
-    setRefreshSpin(skillsRefreshBtn, false);
-    skillSearchPending = false;
-    for (const [id, install] of skillInstalls) {
-      if (install.status === 'checking') skillInstalls.delete(id);
+  function dropPaneSearch(pane) {
+    pane.searching = false;
+    pane.foundReply = null;
+    paintPaneFound(pane);
+  }
+
+  /**
+   * No reload, search, check or delete of *pane* in flight will be
+   * answered: its list is no longer awaited by the refresh button,
+   * its search button works again, every waiting found row, of
+   * whichever machine, gets its + back and every spent Delete works
+   * again.
+   *
+   * @param {Object} pane The pane.
+   */
+  function releasePaneWaits(pane) {
+    pane.refreshing = false;
+    paintSkillsRefresh();
+    pane.searching = false;
+    for (const [key, install] of pane.installs) {
+      if (install.status === 'checking') pane.installs.delete(key);
     }
-    paintSkillsFound();
+    paintPaneFound(pane);
+    for (const spent of pane.list.querySelectorAll('.sidebar-confirm-yes'))
+      spent.disabled = false;
   }
 
-  // What the subpanel says of a daemon that knows no Skills command.
-  const SKILLS_NEED_RESTART =
-    'This server runs an older version, without Skills. ' +
-    'Restart it to finish the update.';
+  /** The daemon connection dropped: nothing a pane awaits will come (releasePaneWaits). */
+  function releaseSkillsWaits() {
+    for (const pane of SKILLS_PANES) releasePaneWaits(pane);
+  }
 
   /**
-   * Take *text*, an `error` event's, for the subpanel's answer when it
-   * is a daemon saying it does not know a Skills command.  Such a
-   * daemon is older than this page (one updated on disk and not yet
-   * restarted keeps serving the new page) and has no skill to list,
-   * find or add: the line says what to do about it, and the reload,
-   * the search and the checks under way are let go of, as no reply
-   * will end them.
+   * Take *text*, an `error` event's, for the answer of a pane when it
+   * is a daemon saying it does not know one of the pane's commands (a
+   * package command is both package panes': the refusal names no
+   * kind).  Such a daemon is older than this page (one updated on
+   * disk and not yet restarted keeps serving the new page) and has
+   * nothing to list, find, add or delete there: the pane's line says
+   * what to do about it, and what the pane awaits is let go of
+   * (releasePaneWaits), as no reply will end it.
    *
    * @param {string} text The event's text.
    */
   function noteSkillsRefusal(text) {
-    const commands = ['getSkills', 'searchSkills', 'installSkill'];
-    if (!commands.some(cmd => text === 'Unknown command: ' + cmd)) return;
-    renderSkills({skills: [], error: SKILLS_NEED_RESTART});
-    releaseSkillsWaits();
+    for (const pane of SKILLS_PANES) {
+      const commands = Object.values(pane.commands);
+      if (!commands.some(cmd => text === 'Unknown command: ' + cmd)) continue;
+      paintPaneList(
+        pane,
+        [],
+        'This server runs an older version, without ' +
+          pane.tab.textContent +
+          '. Restart it to finish the update.',
+      );
+      releasePaneWaits(pane);
+    }
   }
 
   /**
-   * The daemon connection is back.  A check the transport has yet to
-   * send (an installSkill among *unconfirmed*: its + was pressed as
-   * the socket was closing, before the page heard of the drop) goes
-   * out on this connection, once, and is answered: its row waits
-   * again, and offers no second check on top of it.
+   * The daemon connection is back.  A check or a delete the transport
+   * has yet to send (an install or a delete command of a pane among
+   * *unconfirmed*: its button was pressed as the socket was closing,
+   * before the page heard of the drop) goes out on this connection,
+   * once, and is answered: its row waits again, and offers no second
+   * check or delete on top of it.
    *
    * @param {Array<Object>=} unconfirmed The commands the transport
    *     still owes the daemon (the `daemonStatus` event's).
    */
-  function resumeSkillInstalls(unconfirmed) {
+  function resumeSkillsPanes(unconfirmed) {
     for (const cmd of Array.isArray(unconfirmed) ? unconfirmed : []) {
-      if (!cmd || cmd.type !== 'installSkill') continue;
-      skillInstalls.set(
-        skillInstallKey(String(cmd.machine || ''), String(cmd.id)),
-        {status: 'checking'},
+      const pane = cmd && messagePane(cmd);
+      if (!pane) continue;
+      const machine = String(cmd.machine || '');
+      if (cmd.type === pane.commands.install)
+        pane.installs.set(paneInstallKey(machine, String(cmd.id)), {
+          status: 'checking',
+        });
+      const row =
+        cmd.type === pane.commands.remove && machine === panelsMachine
+          ? paneListedRow(pane, cmd)
+          : undefined;
+      if (!row) continue;
+      showSidebarDeleteConfirm(
+        row.querySelector('.sidebar-item-delete'),
+        row.querySelector('.sidebar-item-confirm'),
       );
+      row.querySelector('.sidebar-confirm-yes').disabled = true;
     }
-    paintSkillsFound();
+    for (const pane of SKILLS_PANES) paintPaneFound(pane);
   }
 
-  /** Boot the subpanel: its refresh, search and Clear controls. */
-  function startSkillsPanel() {
-    skillsRefreshBtn.addEventListener('click', requestSkillsRefresh);
-    skillsSearchBtn.addEventListener('click', requestSkillSearch);
-    skillsClearBtn.addEventListener('click', clearSkillSearch);
-    skillsQuery.addEventListener('keydown', e => {
+  /**
+   * Boot one pane: its tab, and its search and Clear controls.
+   *
+   * @param {Object} pane The pane.
+   */
+  function startSkillsPane(pane) {
+    pane.tab.addEventListener('click', () => selectSkillsTab(pane));
+    pane.searchBtn.addEventListener('click', () =>
+      requestPaneSearch(pane, pane.query.value.trim()),
+    );
+    pane.clearBtn.addEventListener('click', () => clearPaneSearch(pane));
+    pane.query.addEventListener('keydown', e => {
       // The Enter that picks an IME candidate is not a search.
       if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
-      requestSkillSearch();
+      requestPaneSearch(pane, pane.query.value.trim());
     });
+  }
+
+  /** Boot the subpanel: its refresh button, its tab strip and its three panes. */
+  function startSkillsPanel() {
+    skillsRefreshBtn.addEventListener('click', requestSkillsRefresh);
+    skillsTabs.addEventListener('keydown', onSkillsTabKey);
+    for (const pane of SKILLS_PANES) startSkillsPane(pane);
   }
   // skillspanel-coverage:end
 
@@ -9995,11 +10842,9 @@
   const scheduleList = document.getElementById('meta-schedule-list');
   const scheduleStatus = document.getElementById('meta-schedule-status');
   const scheduleRefreshBtn = document.getElementById('meta-schedule-refresh');
-  const scheduleAddBtn = document.getElementById('meta-schedule-add');
   const machinesList = document.getElementById('meta-machines-list');
   const machinesStatusLine = document.getElementById('meta-machines-status');
   const machinesRefreshBtn = document.getElementById('meta-machines-refresh');
-  const machinesAddBtn = document.getElementById('meta-machines-add');
   const appsList = document.getElementById('meta-apps-list');
   const appsStatusLine = document.getElementById('meta-apps-status');
   const appsRefreshBtn = document.getElementById('meta-apps-refresh');
@@ -10028,11 +10873,11 @@
   const appsAwaitingAuth = new Map();
   const APP_AUTH_WAIT_MS = 30 * 60000;
   let sidebarPanelsTimer = 0;
-  // The registered machine the Schedule, Machines, Connectors, Skills,
-  // Spend and Recommendations subpanels show ('' for this daemon): the
-  // one the chat header's drop-down has picked for the active chat (a
-  // content tab keeps its owner chat's, like the Explorer:
-  // sidebarMachine).
+  // The registered machine the Schedule, Machines, Connectors, Skills
+  // Extensions Plugins, Spend and Recommendations subpanels show ('' for
+  // this daemon): the one the chat header's drop-down has picked for
+  // the active chat (a content tab keeps its owner chat's, like the
+  // Explorer: sidebarMachine).
   // Set by each request, compared by syncSidebarPanelsMachine at every
   // point the pick can change; a reply for another machine (a poll
   // answered after the pick moved, this daemon's own cronJobs or
@@ -10097,15 +10942,15 @@
   }
 
   /**
-   * Ask the daemon for the Schedule, Machines, Connectors, Skills, Spend
-   * and Recommendations data of the machine the chat header shows, and
-   * for this daemon's registry (the drop-down's list) when that is
-   * another machine.  When it is not the machine the subpanels show
-   * (however the change came: a pick, a tab switch, the daemon's
-   * binding, the owner chat of a content tab closed elsewhere), they
-   * are held first (holdSidebarPanels), so the previous machine's
-   * jobs, machines, apps, skills, spend and tips are never acted on
-   * for the new one's.
+   * Ask the daemon for the Schedule, Machines, Connectors, Skills
+   * Extensions Plugins, Spend and Recommendations data of the machine
+   * the chat header shows, and for this daemon's registry (the
+   * drop-down's list) when that is another machine.  When it is not
+   * the machine the subpanels show (however the change came: a pick, a
+   * tab switch, the daemon's binding, the owner chat of a content tab
+   * closed elsewhere), they are held first (holdSidebarPanels), so the
+   * previous machine's jobs, machines, apps, skills, extensions,
+   * plugins, spend and tips are never acted on for the new one's.
    *
    * @param {boolean} refreshApps Re-probe the apps' authentication
    *     state instead of accepting the daemon's cached answer.
@@ -10115,7 +10960,7 @@
     api.getCronJobs(panelCommand());
     requestMachines();
     api.getAppsStatus(panelCommand(refreshApps ? {refresh: true} : undefined));
-    requestSkills();
+    requestSkillsPanes();
     api.getSpendReport(panelCommand());
     api.getRecommendations(panelCommand());
     if (refreshApps) setRefreshSpin(appsRefreshBtn, true);
@@ -10202,28 +11047,17 @@
   /**
    * Hold the six subpanels while the machine they now show answers:
    * each keeps its rows until its reply repaints it (renderCronJobs,
-   * renderMachines, renderAppsStatus, renderSkills, renderSpendReport
+   * renderMachines, renderAppsStatus, renderPaneList, renderSpendReport
    * and renderRecommendations release it), so the previous machine's
-   * jobs, machines, apps, skills, spend and tips are never acted on
-   * for the new one's.  A job or machine being added keeps its typed
-   * values: the add form reopens with them when the new machine's
-   * jobs or machines arrive (an add in flight went to the machine
-   * left behind: its reply answers that machine's save, never the
-   * form on show, so Save works again).  A row's editor is closed: it
+   * jobs, machines, apps, skills, extensions, plugins, spend and tips
+   * are never acted on for the new one's.  A row's editor is closed: it
    * edits a job of the machine left behind.  The spend data stays
    * with the graph it drew (a wider panel redraws it,
    * onSpendGraphResize).
    */
   function holdSidebarPanels() {
-    const draft =
-      scheduleAdd && (openFormValues(scheduleList) || scheduleAdd.values);
     closeScheduleForms();
-    if (draft) scheduleAdd = {values: draft, saving: false};
     holdPanel(scheduleList, scheduleStatus, 'Loading\u2026');
-    // The Machines add form stays in its kept list, so it is there to
-    // read whenever a machine is being added.
-    if (machineAdd)
-      machineAdd = {values: openFormValues(machinesList), saving: false};
     holdPanel(machinesList, machinesStatusLine, 'Checking\u2026');
     // The next machine's list is its first: no machine of it is new.
     knownMachineNames = null;
@@ -10269,23 +11103,7 @@
     scheduleRefreshBtn.addEventListener('click', () =>
       api.getCronJobs(panelCommand()),
     );
-    scheduleAddBtn.addEventListener('click', () =>
-      focusFirstFormField(
-        openScheduleAddForm({
-          values: {name: '', schedule: '', kind: 'prompt', what: ''},
-          saving: false,
-        }),
-      ),
-    );
     machinesRefreshBtn.addEventListener('click', requestMachinesRefresh);
-    machinesAddBtn.addEventListener('click', () =>
-      focusFirstFormField(
-        openMachineAddForm({
-          values: {name: '', address: '', password: ''},
-          saving: false,
-        }),
-      ),
-    );
     appsRefreshBtn.addEventListener('click', requestAppsRefresh);
     startSkillsPanel();
     spendRefreshBtn.addEventListener('click', () =>
@@ -10458,16 +11276,13 @@
   }
 
   /**
-   * An in-place form under a Schedule or Machines row: one labelled
-   * input per field (a textarea for a multi-line one, a select for a
-   * choice), then Save and Cancel.  Enter in an input (Ctrl+Enter in
-   * a textarea) saves, Escape cancels; Enter in a select stays the
-   * picker's own.
+   * An in-place form under a Schedule row: one labelled input per
+   * field (a textarea for a multi-line one), then Save and Cancel.
+   * Enter in an input (Ctrl+Enter in a textarea) saves, Escape
+   * cancels.
    *
    * @param {Array<{key: string, label: string, value: string,
-   *     multiline?: boolean, type?: string,
-   *     options?: Array<[string, string]>}>} fields The inputs; a
-   *     field with `options` ([value, text] pairs) is a select.
+   *     multiline?: boolean}>} fields The inputs.
    * @param {function(Object<string, string>): (boolean|void)} onSave
    *     Gets the values by key; it returns false when it sent nothing
    *     (the daemon is away) so the form stays armed.  Otherwise Save
@@ -10488,15 +11303,9 @@
         sidebarPanelSpan('sidebar-inline-form-label', field.label),
       );
       const input = document.createElement(
-        field.options ? 'select' : field.multiline ? 'textarea' : 'input',
+        field.multiline ? 'textarea' : 'input',
       );
-      for (const [value, text] of field.options || []) {
-        const option = document.createElement('option');
-        option.value = value;
-        option.textContent = text;
-        input.appendChild(option);
-      }
-      if (!field.multiline && !field.options) input.type = field.type || 'text';
+      if (!field.multiline) input.type = 'text';
       input.name = field.key;
       input.value = field.value;
       input.setAttribute('aria-label', field.label);
@@ -10504,11 +11313,7 @@
       input.addEventListener('keydown', e => {
         // The Enter that picks an IME candidate is not a submit.
         if (e.isComposing || e.keyCode === 229) return;
-        if (
-          e.key === 'Enter' &&
-          !field.options &&
-          (!field.multiline || e.ctrlKey || e.metaKey)
-        ) {
+        if (e.key === 'Enter' && (!field.multiline || e.ctrlKey || e.metaKey)) {
           e.preventDefault();
           form.dispatchEvent(new Event('submit', {cancelable: true}));
         }
@@ -10575,26 +11380,19 @@
     return true;
   }
 
-  // The job whose in-place editor is open ({id, values, saving}), the
-  // job add form that is open ({values, saving}; at most one of the
-  // two, see closeScheduleForms) and the machine add form that is open
-  // ({values, saving}), kept across re-renders: the periodic poll and
-  // a reply that reports an error re-open the form with the values
-  // typed so far, so neither costs retyping; only the reply
-  // acknowledging the form's own action (`update`, `create`, `add`)
-  // without an error closes it (`saving`: the form sent its action
+  // The job whose in-place editor is open ({id, values, saving}), kept
+  // across re-renders: the periodic poll and a reply that reports an
+  // error re-open the editor with the values typed so far, so neither
+  // costs retyping; only the reply acknowledging its own `update`
+  // without an error closes it (`saving`: the editor sent its update
   // and awaits that reply -- its Save stays disabled across the
-  // re-renders meanwhile -- so a reply to an earlier form's create,
-  // arriving after the `+` opened a fresh one, leaves the fresh one
-  // alone).
+  // re-renders meanwhile).
   let scheduleEdit = null;
-  let scheduleAdd = null;
-  let machineAdd = null;
 
-  // The saves those forms sent and still await the reply to, oldest
+  // The saves the editors sent and still await the reply to, oldest
   // first ({machine, action, key, state}: the machine the subpanels
-  // showed, the cronAction or machineAction, the job or machine it
-  // named -- the daemon echoes both -- and the form's state above).
+  // showed, the cronAction, the job it named -- the daemon echoes it
+  // -- and the editor's state above).
   // The reply to a save closes or re-arms the form that sent it, not
   // whichever form is open when it lands: a form cancelled with its
   // save in flight and the one saved in its place both await a reply,
@@ -10602,38 +11400,31 @@
   // change: the subpanels may be back on its machine, with its draft
   // saved again, before its reply comes, and that reply answers the
   // first save, not the second (a reply for a machine no longer shown
-  // retires its save, see the cronJobs and machines events).
+  // retires its save, see the cronJobs event).
   const pendingCronSaves = [];
-  const pendingMachineSaves = [];
   // The saves a dropped connection released (releaseSidebarFormSaves),
   // until the next one tells which of them the transport has yet to
   // send (resumeSidebarFormSaves).
   const releasedCronSaves = [];
-  const releasedMachineSaves = [];
 
-  // The `generation` the last machine add or Schedule save was stamped
-  // with: an add without a name registers the address's host, so two
-  // unnamed adds name the same key ('') while the daemon adds them in
-  // parallel (one lock per host) and answers in either order; two
-  // Schedule creates (no job id), or two updates of the same job (the
-  // first editor cancelled with its update in flight), likewise name
-  // the same key, and the daemon answers cron actions independently.
-  // A daemon echoing the stamp on the reply settles the save it
-  // answers; one echoing none leaves takePendingSave to the name.
-  let machineSaveGeneration = 0;
+  // The `generation` the last Schedule save was stamped with: two
+  // updates of the same job (the first editor cancelled with its
+  // update in flight) name the same key, and the daemon answers cron
+  // actions independently.  A daemon echoing the stamp on the reply
+  // settles the save it answers; one echoing none leaves
+  // takePendingSave to the job id.
+  let cronSaveGeneration = 0;
 
   /**
-   * Take, off *pending*, the oldest save a reply answers: the save
-   * whose `generation` the reply echoes when it echoes one, else the
-   * same action naming the same job or machine (a reply naming none,
-   * from a daemon that does not echo them, answers the oldest of the
-   * action), sent to the machine the reply is from.
+   * Take, off pendingCronSaves, the oldest save a `cronJobs` reply
+   * answers: the save whose `generation` the reply echoes when it
+   * echoes one, else the same action naming the same job (a reply
+   * naming none, from a daemon that does not echo it, answers the
+   * oldest of the action), sent to the machine the reply is from.
    *
-   * @param {Array<{machine: string, action: string, key: string, state: Object, generation?: number}>} pending
-   *     pendingCronSaves or pendingMachineSaves.
    * @param {string|undefined} action The reply's `action`.
-   * @param {*} key The reply's `jobId` or `name` (undefined when it
-   *     carries none).
+   * @param {*} key The reply's `jobId` (undefined when it carries
+   *     none).
    * @param {string} machine The machine the reply is from (replyMachine).
    * @param {*} generation The reply's `generation` (undefined or 0
    *     when it carries none).
@@ -10641,8 +11432,8 @@
    *     when the reply answers no save awaited (a poll, another
    *     action, a save the disconnect released meanwhile).
    */
-  function takePendingSave(pending, action, key, machine, generation) {
-    const i = pending.findIndex(
+  function takePendingSave(action, key, machine, generation) {
+    const i = pendingCronSaves.findIndex(
       p =>
         p.machine === machine &&
         p.action === action &&
@@ -10650,31 +11441,28 @@
           ? p.generation === generation
           : key == null || p.key === String(key)),
     );
-    return i < 0 ? null : pending.splice(i, 1)[0].state;
+    return i < 0 ? null : pendingCronSaves.splice(i, 1)[0].state;
   }
 
   /**
-   * The daemon connection dropped: no save an open in-place form sent
-   * on it will be answered, so its Save works again (and the add forms
-   * no longer await a reply).  The saves are set aside for the next
-   * connection (resumeSidebarFormSaves).
+   * The daemon connection dropped: no save an open in-place editor
+   * sent on it will be answered, so its Save works again.  The saves
+   * are set aside for the next connection (resumeSidebarFormSaves).
    */
   function releaseSidebarFormSaves() {
     releasedCronSaves.push(...pendingCronSaves.splice(0));
-    releasedMachineSaves.push(...pendingMachineSaves.splice(0));
     if (scheduleEdit) scheduleEdit.saving = false;
-    if (scheduleAdd) scheduleAdd.saving = false;
-    if (machineAdd) machineAdd.saving = false;
-    for (const list of [scheduleList, machinesList])
-      for (const form of list.querySelectorAll('form.sidebar-inline-form'))
-        setSidebarFormSaving(form, false);
+    for (const form of scheduleList.querySelectorAll(
+      'form.sidebar-inline-form',
+    ))
+      setSidebarFormSaving(form, false);
   }
 
   /**
    * The daemon connection is back.  A save the transport has yet to
-   * send (a cronAction or machineAction among *unconfirmed*: its form
-   * was saved as the socket was closing, before the page heard of the
-   * drop) goes out on this connection, once, and is answered: it is
+   * send (a cronAction among *unconfirmed* stamped with the save's
+   * `generation`: its editor was saved as the socket was closing,
+   * before the page heard of the drop) goes out on this connection, once, and is answered: it is
    * awaited again, and its form, when still open, offers no Save for
    * a second one on top of it.  The other saves the drop released went
    * out on the connection that died: no reply comes for them.
@@ -10684,48 +11472,24 @@
    */
   function resumeSidebarFormSaves(unconfirmed) {
     const owed = Array.isArray(unconfirmed) ? unconfirmed : [];
-    resumeOwedSaves(releasedCronSaves, pendingCronSaves, 'cronAction', owed);
-    resumeOwedSaves(
-      releasedMachineSaves,
-      pendingMachineSaves,
-      'machineAction',
-      owed,
-    );
-    for (const [list, state] of [
-      [scheduleList, scheduleEdit || scheduleAdd],
-      [machinesList, machineAdd],
-    ])
-      if (state && state.saving)
-        for (const form of list.querySelectorAll('form.sidebar-inline-form'))
-          setSidebarFormSaving(form, true);
-  }
-
-  /**
-   * Await again the saves of *released* whose command is among *owed*
-   * (the save's `generation` names it); the others are forgotten.
-   *
-   * @param {Array<Object>} released releasedCronSaves or
-   *     releasedMachineSaves; left empty.
-   * @param {Array<Object>} pending pendingCronSaves or
-   *     pendingMachineSaves, which the awaited saves go back to.
-   * @param {string} type The saves' command, `cronAction` or
-   *     `machineAction`.
-   * @param {Array<Object>} owed The commands the transport still owes.
-   */
-  function resumeOwedSaves(released, pending, type, owed) {
-    for (const save of released.splice(0)) {
+    for (const save of releasedCronSaves.splice(0)) {
       const sends = cmd =>
-        cmd.type === type && cmd.generation === save.generation;
+        cmd.type === 'cronAction' && cmd.generation === save.generation;
       if (!owed.some(sends)) continue;
       save.state.saving = true;
-      pending.push(save);
+      pendingCronSaves.push(save);
     }
+    if (scheduleEdit && scheduleEdit.saving)
+      for (const form of scheduleList.querySelectorAll(
+        'form.sidebar-inline-form',
+      ))
+        setSidebarFormSaving(form, true);
   }
 
   /**
    * The values typed into the open in-place form of a list, by field.
    *
-   * @param {HTMLElement} list The Schedule or Machines list.
+   * @param {HTMLElement} list The Schedule list.
    * @returns {Object<string, string>|null} The values, or null when no
    *     form is open.
    */
@@ -10744,7 +11508,7 @@
    * give both back; null when the keyboard is elsewhere (the chat
    * composer, say), which the rebuild must then leave alone.
    *
-   * @param {HTMLElement} list The Schedule or Machines list.
+   * @param {HTMLElement} list The Schedule list.
    * @returns {{name: string, start: number, end: number}|null} The
    *     field's name and selection.
    */
@@ -10762,7 +11526,7 @@
    * Give the keyboard back to the field openFormFocus recorded, in the
    * list's rebuilt form.
    *
-   * @param {HTMLElement} list The Schedule or Machines list.
+   * @param {HTMLElement} list The Schedule list.
    * @param {{name: string, start: number, end: number}|null} focus
    *     The record, or null for nothing to restore.
    */
@@ -10846,15 +11610,11 @@
   }
 
   /**
-   * Close the Schedule subpanel's open in-place form, if any (the add
-   * row at the top of the list, or a row's editor), forgetting its
-   * draft: one form at a time.
+   * Close the Schedule subpanel's open row editor, if any, forgetting
+   * its draft: one editor at a time.
    */
   function closeScheduleForms() {
     scheduleEdit = null;
-    scheduleAdd = null;
-    const addRow = scheduleList.querySelector('.sched-add-row');
-    if (addRow) addRow.remove();
     const form = scheduleList.querySelector('.sidebar-inline-form');
     if (form) form.remove();
   }
@@ -10898,7 +11658,7 @@
       saved => {
         if (sidebarFormOffline(scheduleStatus)) return false;
         scheduleEdit = {id: job.id, values: saved, saving: true};
-        const generation = ++machineSaveGeneration;
+        const generation = ++cronSaveGeneration;
         pendingCronSaves.push({
           machine: panelsMachine,
           action: 'update',
@@ -10927,95 +11687,15 @@
   }
 
   /**
-   * Open the add-job form at the top of the Schedule list (the
-   * header's `+` button), the editor's fields plus the job's kind: the
-   * name, the schedule (`every 30m`, a 5-field cron expression, a
-   * one-shot delay or ISO time, in Pacific time), whether the job runs
-   * a task (an LLM prompt) or a shell command, and that task or
-   * command.  Saving sends a `create` cronAction; the other job
-   * settings keep the cron_job tool's defaults.  One form at a time:
-   * an open editor or add form is replaced.
-   *
-   * @param {{values: Object<string, string>, saving: boolean}} state
-   *     The form's state (see scheduleAdd): the values to show and
-   *     whether its create is in flight.
-   * @returns {HTMLFormElement} The form.
-   */
-  function openScheduleAddForm(state) {
-    closeScheduleForms();
-    scheduleAdd = state;
-    const values = state.values;
-    const row = document.createElement('li');
-    row.className = 'sidebar-panel-row sched-add-row';
-    const form = sidebarInlineForm(
-      [
-        {key: 'name', label: 'Name', value: values.name},
-        {key: 'schedule', label: 'Schedule', value: values.schedule},
-        {
-          key: 'kind',
-          label: 'Run',
-          value: values.kind,
-          options: [
-            ['prompt', 'A task (an LLM prompt)'],
-            ['command', 'A shell command'],
-          ],
-        },
-        {
-          key: 'what',
-          label: scheduleWhatLabel(values.kind),
-          value: values.what,
-          multiline: true,
-        },
-      ],
-      saved => {
-        if (sidebarFormOffline(scheduleStatus)) return false;
-        scheduleAdd = {values: saved, saving: true};
-        const generation = ++machineSaveGeneration;
-        pendingCronSaves.push({
-          machine: panelsMachine,
-          action: 'create',
-          key: '',
-          state: scheduleAdd,
-          generation,
-        });
-        cronAction({
-          action: 'create',
-          name: saved.name,
-          schedule: saved.schedule,
-          what: saved.what,
-          kind: saved.kind,
-          generation,
-        });
-      },
-      () => {
-        scheduleAdd = null;
-        row.remove();
-        scheduleAddBtn.focus();
-      },
-    );
-    setSidebarFormSaving(form, state.saving);
-    const kind = form.elements.kind;
-    const whatLabel = form.elements.what.previousElementSibling;
-    kind.addEventListener('change', () => {
-      whatLabel.textContent = scheduleWhatLabel(kind.value);
-    });
-    row.appendChild(form);
-    scheduleList.prepend(row);
-    return form;
-  }
-
-  /**
    * Render the daemon's `cronJobs` reply into the Schedule subpanel.
    * Each row shows the job's name, a running / paused badge, buttons
    * to edit the job in place, run it now, pause or resume it, copy
    * the scheduled task (the job's prompt, or its shell command) to the
-   * clipboard and delete it (after an inline confirmation), its
-   * schedule and its next (or, when paused, last) run; the row's
+   * clipboard and delete it (after an inline confirmation), and its
+   * next (or, when paused, last) run; the row's
    * tooltip (the custom `data-tooltip` one: the native title truncates
    * long prompts and never opens for keyboard users) shows that same
-   * task verbatim and the last run's outcome.  The header's `+` adds
-   * a job (openScheduleAddForm, an in-place form at the top of the
-   * list that survives a re-render with what was typed).  The reply
+   * task verbatim and the last run's outcome.  The reply
    * to an action carries the `action` and, when the daemon refused
    * it, `error`: shown on the status line; the reply to a `remove`
    * names its job (`jobId`).
@@ -11034,7 +11714,6 @@
     const error = String(ev.error || '');
     const draft = openFormValues(scheduleList);
     if (draft && scheduleEdit) scheduleEdit.values = draft;
-    else if (draft && scheduleAdd) scheduleAdd.values = draft;
     const focus = openFormFocus(scheduleList);
     const confirm = openDeleteConfirm(scheduleList);
     scheduleList.textContent = '';
@@ -11042,14 +11721,12 @@
       error ||
       (jobs.length
         ? ''
-        : 'No scheduled jobs. Click + to schedule one, or ask Sorcar, e.g. "every morning at 9 summarize my email".');
+        : 'No scheduled jobs. Ask Sorcar to schedule one, e.g. "every morning at 9 summarize my email".');
     scheduleStatus.classList.toggle('is-error', Boolean(error));
     if (saved && saved === scheduleEdit) {
       if (error) scheduleEdit.saving = false;
       else scheduleEdit = null;
     }
-    if (saved && saved === scheduleAdd)
-      scheduleAdd = error ? {values: scheduleAdd.values, saving: false} : null;
     // An editor whose job is gone (deleted from another surface, or by
     // the cron agent) has nothing to edit: drop it, or it would reopen
     // on a job of the same id scheduled later.  An errored reply lists
@@ -11133,12 +11810,7 @@
       const when = job.enabled
         ? job.nextRunAt && 'next ' + scheduleTimeText(job.nextRunAt)
         : job.lastRunAt && 'last ' + scheduleTimeText(job.lastRunAt);
-      li.appendChild(
-        sidebarPanelSpan(
-          'sidebar-panel-sub',
-          [job.schedule, when].filter(Boolean).join(' \u00b7 '),
-        ),
-      );
+      if (when) li.appendChild(sidebarPanelSpan('sidebar-panel-sub', when));
       const tip = [(job.kind === 'command' ? '$ ' : '') + task];
       if (job.lastStatus) tip.push('Last run: ' + job.lastStatus);
       li.dataset.tooltip = tip.join('\n\n');
@@ -11146,7 +11818,6 @@
       if (scheduleEdit && scheduleEdit.id === job.id)
         openScheduleEditor(li, job, scheduleEdit);
     }
-    if (scheduleAdd) openScheduleAddForm(scheduleAdd);
     restoreOpenFormFocus(scheduleList, focus);
     restoreDeleteConfirm(
       scheduleList,
@@ -11154,71 +11825,6 @@
       ev.action === 'remove' ? ev.jobId : undefined,
     );
     applyMetaSectionLayout();
-  }
-
-  /**
-   * Open the add-machine form at the top of the Machines list (the
-   * header's `+` button): the new machine's name (optional: the host
-   * by default), its address (`https://host:port` of a daemon or
-   * `user@host` of an SSH login) and the daemon's password (unused for
-   * SSH).  One form at a time: an open one is replaced.
-   *
-   * @param {{values: Object<string, string>, saving: boolean}} state
-   *     The form's state (see machineAdd): the values to show and
-   *     whether its add is in flight.
-   * @returns {HTMLFormElement} The form.
-   */
-  function openMachineAddForm(state) {
-    const open = machinesList.querySelector('.machine-add-row');
-    if (open) open.remove();
-    machineAdd = state;
-    const values = state.values;
-    const row = document.createElement('li');
-    row.className = 'sidebar-panel-row machine-add-row';
-    const form = sidebarInlineForm(
-      [
-        {key: 'name', label: 'Name', value: values.name},
-        {key: 'address', label: 'Address', value: values.address},
-        {
-          key: 'password',
-          label: 'Password',
-          value: values.password,
-          type: 'password',
-        },
-      ],
-      saved => {
-        if (sidebarFormOffline(machinesStatusLine)) return false;
-        machineAdd = {values: saved, saving: true};
-        const generation = ++machineSaveGeneration;
-        pendingMachineSaves.push({
-          machine: panelsMachine,
-          action: 'add',
-          key: String(saved.name),
-          state: machineAdd,
-          generation,
-        });
-        api.machineAction(
-          panelCommand({
-            action: 'add',
-            name: saved.name,
-            address: saved.address,
-            // Not ``password``: that field is this daemon's own
-            // credential, added to every frame by transport.js.
-            machinePassword: saved.password,
-            generation,
-          }),
-        );
-      },
-      () => {
-        machineAdd = null;
-        row.remove();
-        machinesAddBtn.focus();
-      },
-    );
-    setSidebarFormSaving(form, state.saving);
-    row.appendChild(form);
-    machinesList.prepend(row);
-    return form;
   }
 
   /**
@@ -11232,23 +11838,19 @@
    * own), a `local` badge, and
    * buttons to copy the machine's address to the clipboard and delete
    * it (after an inline confirmation; the local machine cannot be
-   * deleted); the header's `+` adds a machine (openMachineAddForm, an
-   * in-place form at the top of the list that survives a re-render
-   * with what was typed).  A row's second
+   * deleted).  A row's second
    * line is the address and the status; the tooltip gives the IP
    * address and the mapped port (an SSH machine's local tunnel port)
    * and, when unreachable, the reason.  A machine added since the
-   * last reply -- by this surface's form, another surface, or a
+   * last reply -- by another surface or a
    * `/machine add` task -- brings the subpanel on screen
    * (revealMachinesSection).  The reply to a `remove` names its
    * machine (`name`).
    *
    * @param {{machines: Array<Object>, action?: string, error?: string,
    *     name?: string, forwarded?: boolean}} ev The reply.
-   * @param {Object|null} [saved] The form state whose save the reply
-   *     answers (takePendingSave); none for a relabel repaint.
    */
-  function renderMachines(ev, saved) {
+  function renderMachines(ev) {
     ensureSidebarPanelsPoll();
     // As in renderCronJobs: held rows are the previous machine's.
     if (releaseView(machinesList)) machinesList.textContent = '';
@@ -11265,16 +11867,11 @@
       knownMachineNames = names;
       if (added) revealMachinesSection();
     }
-    const draft = openFormValues(machinesList);
-    if (draft && machineAdd) machineAdd.values = draft;
-    const focus = openFormFocus(machinesList);
     const confirm = openDeleteConfirm(machinesList);
     machinesList.textContent = '';
     machinesStatusLine.textContent =
       error || (rows.length ? '' : 'No machines.');
     machinesStatusLine.classList.toggle('is-error', Boolean(error));
-    if (saved && saved === machineAdd)
-      machineAdd = error ? {values: machineAdd.values, saving: false} : null;
     for (const m of rows) {
       const reachable = m.status === 'reachable';
       const li = document.createElement('li');
@@ -11333,8 +11930,6 @@
       li.dataset.tooltip = tip.join('\n\n');
       machinesList.appendChild(li);
     }
-    if (machineAdd) openMachineAddForm(machineAdd);
-    restoreOpenFormFocus(machinesList, focus);
     restoreDeleteConfirm(
       machinesList,
       confirm,
@@ -11392,9 +11987,7 @@
   // The last `machines` reply the Machines subpanel shows (of the
   // machine it shows; null after a move to another), repainted when a
   // `history` reply relabels a machine. Cached without
-  // its `action`: a repaint is not a reply, so it must not acknowledge
-  // the add form's action a second time (a refused add, retried, would
-  // otherwise take the replay of the refusal for the retry's answer).
+  // its `action`: a repaint is not a reply to one.
   let lastMachinesEvent = null;
   /**
    * What the registered machine `name` is called wherever it is shown
@@ -12618,11 +13211,11 @@
    * Only a view on screen reloads right away.  Task news marks BOTH
    * views dirty first, so a view out of sight (its section collapsed,
    * the panel hidden) reloads the moment it shows instead of staying
-   * stale.  The Schedule, Machines, Connectors, Skills, Spend and
-   * Recommendations subpanels follow the same machine as the views,
-   * from here too (syncSidebarPanelsMachine), as do the model picker
-   * and an open settings sheet (syncModelPickerMachine,
-   * syncSettingsMachine).
+   * stale.  The Schedule, Machines, Connectors, Skills Extensions
+   * Plugins, Spend and Recommendations subpanels follow the same
+   * machine as the views, from here too (syncSidebarPanelsMachine), as
+   * do the model picker and an open settings sheet
+   * (syncModelPickerMachine, syncSettingsMachine).
    *
    * @param {boolean} force Reload even if the workspace is unchanged.
    */
@@ -13018,10 +13611,6 @@
     explorerRoot = wd;
     if (machine !== undefined) explorerMachine = machine;
     setExplorerRootsKey(roots);
-    // The added folders are this machine's: a remote machine's tree
-    // offers no "Add Folder".
-    const addBtn = document.getElementById('explorer-add-folder');
-    if (addBtn) addBtn.hidden = !!explorerMachine;
     explorerGeneration++;
     explorerDirs.clear();
     // Whatever the tree was kept for (awaitExplorerListing) is replaced.
@@ -16588,7 +17177,7 @@
     showTreeMenu(e, scmCommitMenuItems(commit), row);
   }
 
-  // ---- Folder picker (Explorer header) ----
+  // ---- Folder picker ----
   //
   // A modal browser of the host's folders: the path box and the list
   // navigate (listDir with a `picker:` token), "Select Folder" makes the
@@ -18188,16 +18777,6 @@
     const explorerRefresh = document.getElementById('explorer-refresh');
     if (explorerRefresh) {
       explorerRefresh.addEventListener('click', () => refreshExplorer(true));
-    }
-    const explorerPick = document.getElementById('explorer-pick-folder');
-    if (explorerPick) {
-      explorerPick.addEventListener('click', () =>
-        openFolderPicker('workdir', sidebarMachine()),
-      );
-    }
-    const explorerAdd = document.getElementById('explorer-add-folder');
-    if (explorerAdd) {
-      explorerAdd.addEventListener('click', () => openFolderPicker('add'));
     }
     const scmRefresh = document.getElementById('scm-refresh');
     if (scmRefresh) {
@@ -20134,6 +20713,10 @@
       attributeFilter: ['data-tooltip'],
     });
     tooltipEl.textContent = target.dataset.tooltip;
+    tooltipEl.classList.toggle(
+      'mono',
+      target.hasAttribute('data-tooltip-mono'),
+    );
     const rect = target.getBoundingClientRect();
     // Measure at the origin first: a fixed box placed near the right
     // edge shrinks to the room left of that edge (a right-sidebar
@@ -24181,13 +24764,14 @@
   // The reads the page issues on its own, with nothing the user did:
   // the projects at every (re)connect (sendReady), the composer's saved
   // draft (syncSavedInput), the tags of the task on show
-  // (requestMetaTags) and the Skills subpanel's list, at every
-  // connect and poll (requestSkills).
+  // (requestMetaTags) and the lists of the Skills Extensions Plugins
+  // subpanel, at every connect and poll (requestSkillsPanes).
   const OWN_READS = [
     'getProjects',
     'getInputDraft',
     'getTaskTags',
     'getSkills',
+    'getPackages',
   ];
 
   /**
@@ -25860,8 +26444,24 @@
     if (ev.taskId === undefined || ev.taskId === null || ev.taskId === '') {
       return false;
     }
+    if (isAskAboutLoadedTask(ev, tab)) return false;
     const owned = tabTaskId(tab);
     return owned !== '' && owned !== String(ev.taskId);
+  }
+
+  /**
+   * True when `ev` is the echo or the answer of a `/ask` typed into idle
+   * `tab` about the task a history click loaded there (sendMessage's
+   * idleAsk): it is shown, and the tab keeps the task it owns, the click
+   * having only scrolled the chat to the loaded one.
+   */
+  function isAskAboutLoadedTask(ev, tab) {
+    return (
+      !!tab &&
+      !!tab.continueTaskId &&
+      (ev.type === 'ask_answer' || (ev.type === 'prompt' && !!ev.steer)) &&
+      String(ev.taskId) === tab.continueTaskId
+    );
   }
 
   /**
@@ -25903,7 +26503,9 @@
    * hides it.  The utterance belongs to the chat the content tab
    * stands for (chatTargetTabId), which comes back on screen: the
    * composer then shows its own draft, or is the answer box of its
-   * question.
+   * question.  An utterance of the voice chat (`voiceChat`: a task
+   * spoken after the wake word) brings that chat on screen instead,
+   * wherever the user is (showVoiceChat).
    *
    * @param {Event} event A `kiss-voice-compose` or `kiss-voice-submit`.
    * @returns {boolean} False while a content tab stays on screen: no
@@ -25912,7 +26514,11 @@
    */
   function showSpeechChat(event) {
     const target = chatTargetTabId();
-    if (target !== activeTabId && isFromSpeechTab(event)) switchToTab(target);
+    if (event.detail && event.detail.voiceChat) {
+      showVoiceChat();
+    } else if (target !== activeTabId && isFromSpeechTab(event)) {
+      switchToTab(target);
+    }
     const active = getTab(activeTabId);
     return !(active && active.isContentTab);
   }
@@ -25942,6 +26548,61 @@
     };
   };
   // tableak-coverage:end
+
+  // The chat that runs every task spoken after the wake word (voice.js):
+  // one for all the surfaces of this daemon, which names it in its
+  // config (`voice_chat_id`, see applyLocalConfig).  '' until then and
+  // against a daemon that names none: a spoken task then goes to the
+  // chat on screen.
+  let voiceChatId = '';
+
+  /** The open tab of the voice chat (on this machine), or null. */
+  function voiceChatTab() {
+    return getChatTabOnMachine(voiceChatId, '');
+  }
+
+  /**
+   * Put the voice chat on screen for a spoken task: its tab when one is
+   * open, else a new tab the chat is asked into as a history click asks
+   * (requestReplay).  The daemon then binds the tab to the chat, so the
+   * tab is the voice chat's on every surface and on a reloaded page,
+   * and shows the task the chat runs, which the words are then a
+   * message to.  The tab is this machine's, also when another machine
+   * is picked for new chats before the words are sent (createNewTab
+   * records only a pick that differs from the one in force).  The
+   * draft a new tab carries over stays with the chat left behind,
+   * which is retired when idle, like any chat left for another one.
+   */
+  function showVoiceChat() {
+    const left = getTab(activeTabId);
+    const open = voiceChatTab();
+    if (open) {
+      switchToTab(open.id);
+    } else {
+      createNewTab('');
+      const tab = getTab(activeTabId);
+      setComposerTextOf(tab, '');
+      tabMachinePicks.set(tab.id, '');
+      persistTabState();
+      requestReplay({chatId: voiceChatId, tabId: tab.id});
+    }
+    retireIdleChat(left, false);
+  }
+
+  /**
+   * The voice chat, for voice.js: what the conversation every spoken
+   * task goes to is waiting on (as kissVoiceOwner tells it of the chat
+   * on screen), or null while this page knows no voice chat.
+   */
+  window.kissVoiceChat = function () {
+    if (!voiceChatId) return null;
+    const tab = voiceChatTab();
+    return {
+      voiceChat: true,
+      question: tab ? tab.askPendingQuestion : null,
+      questionId: tab ? tab.askQuestionId : '',
+    };
+  };
 
   // Whether this page has ever seen the daemon up.  A cold start
   // (`connected:false` before the first `connected:true`) is not an
@@ -26088,6 +26749,7 @@
           // The next connection asks for the pending reports again.
           forgetReportRequests();
           machineWorkDirsAsked.clear();
+          forgetClaudeUsageAsks();
           stopSidebarRefreshSpins();
           releaseSidebarFormSaves();
           releaseMetaTagsSave();
@@ -26274,7 +26936,7 @@
           relistFolderPicker();
           refreshHistory();
           if (cameUp) requestSidebarPanels(false);
-          resumeSkillInstalls(ev.unconfirmed);
+          resumeSkillsPanes(ev.unconfirmed);
           resumeSidebarFormSaves(ev.unconfirmed);
           if (cameUp) syncSavedInput();
           // machinescope-coverage:start
@@ -26780,6 +27442,9 @@
         if (loginReplyShown(ev, typeof ev.useSubscription !== 'boolean'))
           renderCodexStatus(ev);
         break;
+      case 'claudeCodeUsage':
+        noteClaudeUsage(ev);
+        break;
       case 'signin':
         // The brand's sign-in hook says the user is not logged in.
         showSigninWindow(ev);
@@ -26865,11 +27530,11 @@
       case 'taskTags':
         showTaskTags(ev);
         break;
-      // The Schedule, Connectors, Skills, Spend and Recommendations
-      // replies: only the one for the machine the subpanels show is
-      // painted (panelReplyShown); a poll's answer for the machine
-      // shown before, or this daemon's own push while a machine is
-      // shown, is dropped.
+      // The Schedule, Connectors, Skills Extensions Plugins, Spend and
+      // Recommendations replies: only the one for the machine the
+      // subpanels show is painted (panelReplyShown); a poll's answer
+      // for the machine shown before, or this daemon's own push while
+      // a machine is shown, is dropped.
       // A dropped reply still answers the save it is for (the form
       // that sent it is gone with its machine): that save must not
       // be left for a later reply of the same action and name to
@@ -26878,7 +27543,6 @@
         // The reply answers its save whether or not the subpanel shows
         // the machine it is from.
         const saved = takePendingSave(
-          pendingCronSaves,
           ev.action,
           ev.jobId,
           replyMachine(ev),
@@ -26896,13 +27560,6 @@
           // The reply may relabel the machine the Machine row names.
           updateMetaTaskDetails(metaShownSettings);
         }
-        const saved = takePendingSave(
-          pendingMachineSaves,
-          ev.action,
-          ev.name,
-          replyMachine(ev),
-          ev.generation,
-        );
         if (!panelReplyShown(ev)) break;
         lastMachinesEvent = {
           machines: ev.machines,
@@ -26912,7 +27569,7 @@
         // Only a reply ends the refresh button's spin: the relabel
         // repaint from a `history` reply (below) is not one.
         setRefreshSpin(machinesRefreshBtn, false);
-        renderMachines(ev, saved);
+        renderMachines(ev);
         break;
       }
       case 'machineWorkDirs':
@@ -26930,15 +27587,23 @@
         if (panelReplyShown(ev)) renderAppsStatus(ev);
         break;
       case 'skills':
-        if (panelReplyShown(ev)) renderSkills(ev);
+      case 'packages':
+        if (panelReplyShown(ev)) renderPaneList(ev);
         break;
       case 'skillSearch':
-        if (panelReplyShown(ev)) renderSkillSearch(ev);
+      case 'packageSearch':
+        if (panelReplyShown(ev)) renderPaneSearch(ev);
         break;
       case 'skillInstall':
+      case 'packageInstall':
         // The reply answers its check whether or not the subpanel
         // shows the machine it is from.
-        renderSkillInstall(ev);
+        renderPaneInstall(ev);
+        break;
+      case 'skillDelete':
+      case 'packageDelete':
+        // Likewise: what was deleted is gone from its machine.
+        renderPaneDelete(ev);
         break;
       case 'spendReport':
         if (panelReplyShown(ev)) renderSpendReport(ev);
@@ -27162,13 +27827,16 @@
         // A remote chat the daemon could not fetch (the machine is
         // unreachable, say) is not on its way any more.
         if (isAddressed(ev)) removeRemoteChatLoader(findTabByEvt(ev));
-        // An older daemon's "no such command" to a Skills command is
-        // the Skills subpanel's answer.
+        // An older daemon's "no such command" to a command of the
+        // Skills Extensions Plugins subpanel is its pane's answer.
         noteSkillsRefusal(ev.text);
         // An older daemon's "no such read" to one of the page's own
         // reads is neither shown nor taken for the answer to an
         // operation that awaits one (below).
         if (isUnknownOwnRead(ev.text)) break;
+        // Likewise its refusal of the model picker's usage read, which
+        // the picker's tooltip words.
+        if (noteClaudeUsageRefusal(ev.text)) break;
         // Diagnostics are task output like any other: a message that names a
         // task or a tab belongs to that conversation and nowhere else.
         if (routedToBackgroundTab(ev)) break;
@@ -28048,6 +28716,7 @@
           // task, and can arrive after the run's first named event.
           if (
             adoptTab &&
+            !isAskAboutLoadedTask(ev, adoptTab) &&
             (String(adoptTab.currentTaskId) !== String(ev.taskId) ||
               currentTaskId === null)
           ) {
@@ -30280,11 +30949,17 @@
       // Only one composer popup at a time (see the #more-btn handler).
       closeMoreMenu();
       modelDropdown.classList.add('open');
+      // The open list is where a cc/ model's usage tooltip would be.
+      refreshModelTooltip();
       modelSearch.value = '';
       if (modelSearchClear) modelSearchClear.style.display = 'none';
       renderModelList('');
       modelSearch.focus();
     });
+    // focusin, not focus: it reaches the button before the document's
+    // listener opens the tooltip.
+    modelBtn.addEventListener('mouseenter', prepareModelTooltip);
+    modelBtn.addEventListener('focusin', prepareModelTooltip);
     modelSearch.addEventListener('input', function () {
       renderModelList(this.value);
     });
@@ -31842,10 +32517,37 @@
     if (histCache[0] !== prompt) {
       histCache.unshift(prompt);
     }
-    const unacked = unackedPrompt(tab, prompt, attachments, isRunning);
+    // `/ask <question>` in a chat whose task has ended asks about the
+    // task a new task here would continue (the one a history click
+    // loaded, else the chat's last), as it asks about the running task
+    // in steer mode: the daemon answers it beside that task instead of
+    // starting one.
+    const idleAsk =
+      !isRunning && !!tab.backendChatId && /^\/ask\s+\S/.test(prompt);
+    const unacked = unackedPrompt(
+      tab,
+      prompt,
+      attachments,
+      isRunning || idleAsk,
+    );
     // The user has moved on to this prompt: the one an outage swallowed
     // is not offered back any more.
     tab.lostPrompt = null;
+
+    if (idleAsk) {
+      const ask = {
+        prompt: prompt,
+        promptId: unacked.id,
+        tabId: activeTabId,
+        attachments: wireAttachments,
+      };
+      // The loaded task stays the tab's next task's parent.
+      if (tab.continueTaskId) ask.continueTaskId = tab.continueTaskId;
+      tab.unackedPrompts.push(unacked);
+      api.appendUserMessage(ask);
+      resetComposerAfterSend();
+      return;
+    }
 
     // A message added to a running task carries its files too: the
     // daemon shows them to the running agent with the text.
@@ -31915,6 +32617,11 @@
     if (!tab.backendChatId && tabProjectPicks.has(tab.id) && !msg.machine) {
       msg.projectId = tabProjectPicks.get(tab.id);
     }
+    // A task sent from the voice chat's tab is the voice chat's, also
+    // when the page opened that tab for a spoken task a moment ago
+    // (showVoiceChat) and the daemon has bound it to no chat yet: the
+    // stamp names the chat of the run.
+    if (tab === voiceChatTab()) msg.voiceChat = true;
     // No workDir: the daemon runs every task in its one global working
     // directory (the chat header drop-down's pick on any surface).
     // The run's system prompt names the file open in the editor.
@@ -32719,6 +33426,7 @@
 
   function closeModelDD() {
     modelDropdown.classList.remove('open');
+    refreshModelTooltip();
     modelDropdown.style.right = '';
     modelSearch.value = '';
     if (modelSearchClear) modelSearchClear.style.display = 'none';
@@ -38695,6 +39403,9 @@
     // The machine drop-down's global pick is the daemon's too (where
     // a new chat's tasks run; a pick on any surface updates it).
     setGlobalMachine(cfg.last_machine);
+    // So is the chat that runs the tasks spoken after the wake word.
+    voiceChatId =
+      typeof cfg.voice_chat_id === 'string' ? cfg.voice_chat_id : '';
     // The docked task-info panel's Workdir / Max budget items fall
     // back to these config values while the visible task has no
     // task_settings of its own, so a config change repaints them.
@@ -38750,10 +39461,11 @@
     // On unless the user turned it off (user_config.DEFAULTS.compaction
     // is true).
     setChecked(compactionToggleBtn, cfg.compaction !== false);
-    // Opt-in (user_config.DEFAULTS.chrome_bridge is false).
+    // On unless the user turned it off (user_config.DEFAULTS.chrome_bridge
+    // is true).
     setChecked(
       document.getElementById('cfg-chrome-bridge'),
-      cfg.chrome_bridge === true,
+      cfg.chrome_bridge !== false,
     );
     // The folder its label tells the user to load in Chrome is the
     // answering daemon's own; a daemon older than the field (a

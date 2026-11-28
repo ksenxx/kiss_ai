@@ -18,6 +18,7 @@ with a ``notice`` and still answers ``reply: true`` with the
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -67,7 +68,6 @@ def test_refused_work_dir_is_reported_and_still_replies(
     })
 
     assert srv.work_dir == before
-    assert not (kiss_home / "config.json").exists()
     (notice,) = _by_type(events, "notice")
     assert notice["connId"] == "conn-pick"
     assert "cannot be used as the working directory" in notice["text"]
@@ -75,6 +75,11 @@ def test_refused_work_dir_is_reported_and_still_replies(
     assert config["connId"] == "conn-pick"
     assert config["config"]["work_dir"] == before
     assert _by_type(events, "workDirChanged") == []
+    # Nothing of the refused directory is stored: the file holds only the
+    # voice chat's id, which the first ``configData`` of a daemon draws
+    # (``user_config.voice_chat_id``).
+    stored = json.loads((kiss_home / "config.json").read_text())
+    assert stored == {"voice_chat_id": config["config"]["voice_chat_id"]}
 
 
 def test_refusal_without_reply_only_notifies(
