@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 
+from kiss.core.processes import pid_alive
 from kiss.tests.conftest import posix_only
 from kiss.tests.server.conftest import find_free_port
 
@@ -109,16 +110,19 @@ _HUP_PROOF_SHELL = "#!/bin/sh\ntrap '' HUP\nexec sleep 300\n"
 
 
 def _alive(pid: int) -> bool:
-    """Whether *pid* is a live process (a zombie counts as gone)."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    """Whether *pid* is a live process (a zombie counts as gone).
+
+    A zombie may be reaped between the two probes: the read then fails
+    for a process that is gone, so the first probe decides again.  One
+    being reaped shows as ``X`` for a moment.
+    """
+    if not pid_alive(pid):
         return False
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except OSError:
-        return True
-    return state != "Z"
+    except OSError:  # reaped since the probe above, or no ``/proc`` (macOS)
+        return pid_alive(pid)
+    return state not in ("Z", "X")
 
 
 @posix_only("the daemon's terminal tabs need a pty")

@@ -24,16 +24,23 @@
 const assert = require('assert');
 const {
   makePage: makeChatPage,
+  click,
   clickTab,
+  byId,
   send,
   stubRaf,
   twoTabs,
   ofType,
+  plain,
+  persistedDrafts,
+  sendTabsState,
+  tabIds,
   tabRecord,
   ghostText,
 } = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {setInput} = require('./attachment_helpers');
+const {historyRows, makeRow} = require('./history_helpers');
 const {
   makeVoicePage,
   micBtn,
@@ -1713,6 +1720,256 @@ test('a question the daemon re-sends meanwhile is still answered by voice', asyn
 });
 
 // ---------------------------------------------------------------------------
+// Leak 7c -- a task spoken over one chat is not that chat's.
+//
+// The daemon names one voice chat in its config (`voice_chat_id`), and
+// every task spoken after the wake word runs there, whatever chat is on
+// screen: main.js publishes it (kissVoiceChat), voice.js records it as
+// the round's owner (wakeOwner) and main.js brings it on screen for the
+// words (showVoiceChat), in a tab opened for it when none shows it, as a
+// history click opens a chat (resumeSession: the daemon binds the tab).
+// A task sent from that tab is stamped `voiceChat`, which is what makes
+// the daemon run it in the voice chat.  Only an answer is still the
+// chat's on screen: the words spoken while it waits on one.
+// ---------------------------------------------------------------------------
+
+const VOICE_CHAT = 'voice-chat-QK100';
+
+// The daemon's config reply, as every `ready` gets it.
+function nameVoiceChat(win, chatId) {
+  send(win, {
+    type: 'configData',
+    config: {work_dir: '/tmp/wd-voice', voice_chat_id: chatId},
+    apiKeys: {},
+  });
+}
+
+// The daemon starts a task in tab `tabId`, in chat `chatId`.
+function startRun(win, tabId, chatId) {
+  send(win, {type: 'clear', tabId, chat_id: chatId});
+  send(win, {type: 'status', running: true, tabId});
+}
+
+// The daemon takes a message the page posted: a `submit` is echoed and
+// starts a run in chat `chatId`, an `appendUserMessage` is echoed as a
+// follow-up of the running task.
+function daemonTakes(win, msg, chatId) {
+  const echo = {text: msg.prompt, tabId: msg.tabId, promptIds: [msg.promptId]};
+  if (msg.type === 'appendUserMessage') {
+    send(win, Object.assign({type: 'prompt', steer: true}, echo));
+    return;
+  }
+  send(win, Object.assign({type: 'setTaskText'}, echo));
+  startRun(win, msg.tabId, chatId);
+}
+
+test('tasks spoken over any chat all go to the voice chat', async () => {
+  const page = makePage({voice: true});
+  const {win, posted} = page;
+  const api = win._testApi;
+  nameVoiceChat(win, VOICE_CHAT);
+  const {first: chatA, second: chatB} = twoTabs(win);
+  // Chat B, on screen, runs a task and holds a draft.
+  startRun(win, chatB, 'chat-b');
+  setInput(win, 'draft of B QK100');
+  await startMic(page);
+  let round = speakRound(page);
+  posted.length = 0;
+  send(win, {type: 'voiceSpeech', text: 'first QK100', round});
+
+  const voiceTab = api.getActiveTabId();
+  assert.ok(
+    ![chatA, chatB].includes(voiceTab),
+    'a tab opened for the voice chat is on screen',
+  );
+  assert.deepStrictEqual(
+    deliveries(posted).map(m => [m.type, m.tabId, m.prompt, m.voiceChat]),
+    [['submit', voiceTab, 'first QK100', true]],
+    "the words alone start the voice chat's task: chat B's running task " +
+      'is not steered and its draft is not sent',
+  );
+  assert.deepStrictEqual(
+    ofType(posted, 'resumeSession').map(m => [m.chatId, m.tabId]),
+    [[VOICE_CHAT, voiceTab]],
+    'the daemon is asked for the chat, so that it binds the new tab to it',
+  );
+
+  // While that task runs, the next one is spoken over chat A: it follows
+  // the running task up in the voice chat, as a message typed there does.
+  daemonTakes(win, deliveries(posted)[0], VOICE_CHAT);
+  clickTab(win, chatB);
+  assert.strictEqual(taskInput(win).value, 'draft of B QK100');
+  clickTab(win, chatA);
+  round = speakRound(page);
+  posted.length = 0;
+  send(win, {type: 'voiceSpeech', text: 'second QK100', round});
+  assert.deepStrictEqual(
+    deliveries(posted).map(m => [m.type, m.tabId, m.prompt]),
+    [['appendUserMessage', voiceTab, 'second QK100']],
+  );
+  assert.strictEqual(api.getActiveTabId(), voiceTab);
+
+  // The task ends and "+" retires the idle voice chat's tab.  The next
+  // spoken task opens another tab for the same chat: the stamp names it.
+  daemonTakes(win, deliveries(posted)[0]);
+  send(win, {type: 'status', running: false, tabId: voiceTab});
+  click(win, byId(win, 'new-chat-btn'));
+  assert.ok(!tabIds(win).includes(voiceTab), 'the voice tab is closed');
+  round = speakRound(page);
+  posted.length = 0;
+  send(win, {type: 'voiceSpeech', text: 'third QK100', round});
+  const reopened = api.getActiveTabId();
+  assert.ok(![chatA, chatB, voiceTab].includes(reopened));
+  assert.deepStrictEqual(
+    deliveries(posted).map(m => [m.type, m.tabId, m.prompt, m.voiceChat]),
+    [['submit', reopened, 'third QK100', true]],
+  );
+  assert.deepStrictEqual(
+    tabIds(win),
+    [chatB, reopened],
+    'chat A, left idle for the voice chat, is retired like any chat left',
+  );
+
+  win.close();
+});
+
+test('a task spoken with auto submit off is drafted in the voice chat', async () => {
+  const page = makePage({voice: true});
+  const {win, posted} = page;
+  nameVoiceChat(win, VOICE_CHAT);
+  draftSpokenTasks(win);
+  const work = win._testApi.getActiveTabId();
+  setInput(win, 'draft of work QK101');
+  await startMic(page);
+  const round = speakRound(page);
+  posted.length = 0;
+  send(win, {type: 'voiceSpeech', text: 'dictated QK101', round});
+
+  const voiceTab = win._testApi.getActiveTabId();
+  assert.notStrictEqual(voiceTab, work, 'the voice chat is on screen');
+  assert.strictEqual(taskInput(win).value, 'dictated QK101');
+  assert.deepStrictEqual(deliveries(posted), [], 'a draft is not sent');
+  // Sent by hand from there, it is the voice chat's task all the same.
+  byId(win, 'send-btn').click();
+  assert.deepStrictEqual(
+    deliveries(posted).map(m => [m.type, m.tabId, m.prompt, m.voiceChat]),
+    [['submit', voiceTab, 'dictated QK101', true]],
+  );
+  clickTab(win, work);
+  assert.strictEqual(taskInput(win).value, 'draft of work QK101');
+
+  win.close();
+});
+
+test('a task drafted in the voice chat is still its task after a reload', async () => {
+  const page = makePage({voice: true});
+  const {win, posted, getState} = page;
+  nameVoiceChat(win, VOICE_CHAT);
+  draftSpokenTasks(win);
+  await startMic(page);
+  const round = speakRound(page);
+  send(win, {type: 'voiceSpeech', text: 'dictated QK104', round});
+  const voiceTab = win._testApi.getActiveTabId();
+  // The daemon's registry binds a tab to the chat the page asked into it
+  // (resumeSession).  The page goes away with the draft unsent.
+  const registry = tabIds(win).map(tabId => {
+    const asked = ofType(posted, 'resumeSession').find(m => m.tabId === tabId);
+    return {tabId, chatId: asked ? asked.chatId : ''};
+  });
+  sendTabsState(win, registry);
+  persistedDrafts(win, getState);
+  const reloaded = makeChatPage({
+    initialState: plain(getState()),
+    beforeScripts: stubRaf,
+    sourceUrl: SOURCE_URL,
+  });
+  win.close();
+  nameVoiceChat(reloaded.win, VOICE_CHAT);
+  sendTabsState(reloaded.win, registry);
+
+  assert.strictEqual(reloaded.win._testApi.getActiveTabId(), voiceTab);
+  assert.strictEqual(taskInput(reloaded.win).value, 'dictated QK104');
+  byId(reloaded.win, 'send-btn').click();
+  assert.deepStrictEqual(
+    deliveries(reloaded.posted).map(m => [m.type, m.tabId, m.prompt, m.voiceChat]),
+    [['submit', voiceTab, 'dictated QK104', true]],
+  );
+
+  reloaded.win.close();
+});
+
+test('an answer spoken to the chat on screen is not a task of the voice chat', async () => {
+  const page = makePage({voice: true});
+  const {win, posted} = page;
+  const chat = win._testApi.getActiveTabId();
+  nameVoiceChat(win, VOICE_CHAT);
+  send(win, ask('Which branch?', 'q-QK102'));
+  await startMic(page);
+  const round = speakRound(page);
+  posted.length = 0;
+  send(win, {type: 'voiceSpeech', text: 'main QK102', round});
+
+  assert.deepStrictEqual(
+    deliveries(posted).map(m => [m.type, m.tabId, m.answer, m.questionId]),
+    [['userAnswer', chat, 'main QK102', 'q-QK102']],
+    'the agent waiting on the question gets the spoken answer',
+  );
+  assert.strictEqual(win._testApi.getActiveTabId(), chat);
+
+  win.close();
+});
+
+// What may happen to the voice chat while a round spoken to it over
+// another chat is being transcribed, and what the words then are: its
+// answer when it still waits on the question it was asked, nothing once
+// it waits on something else or the daemon names no voice chat any more.
+const VOICE_CHAT_CHANGES = [
+  ['nothing', () => {}, 'answered'],
+  [
+    'another question',
+    (win, voiceTab, work) => {
+      send(win, Object.assign({tabId: voiceTab}, askDone));
+      send(win, Object.assign({tabId: voiceTab}, ask('Delete it?', 'q-other')));
+      clickTab(win, work); // the new question had brought its tab forward
+    },
+    'dropped',
+  ],
+  ['no voice chat', win => nameVoiceChat(win, ''), 'dropped'],
+];
+
+for (const [name, change, outcome] of VOICE_CHAT_CHANGES) {
+  test("words for the voice chat's question, after " + name + ': ' + outcome, async () => {
+    const page = makePage({voice: true});
+    const {win, posted} = page;
+    nameVoiceChat(win, VOICE_CHAT);
+    const {first: voiceTab, second: work} = twoTabs(win);
+    send(win, {type: 'clear', tabId: voiceTab, chat_id: VOICE_CHAT});
+    send(win, Object.assign({tabId: voiceTab}, ask('Go on?', 'q-QK103')));
+    // The user leaves the question for the other chat and speaks there.
+    clickTab(win, work);
+    await startMic(page);
+    const round = speakRound(page);
+    change(win, voiceTab, work);
+    posted.length = 0;
+    send(win, {type: 'voiceSpeech', text: 'yes QK103', round});
+
+    const answered = outcome === 'answered';
+    assert.deepStrictEqual(
+      deliveries(posted).map(m => [m.type, m.tabId, m.answer, m.questionId]),
+      answered ? [['userAnswer', voiceTab, 'yes QK103', 'q-QK103']] : [],
+    );
+    assert.strictEqual(
+      win._testApi.getActiveTabId(),
+      answered ? voiceTab : work,
+      'dropped words move nobody off the chat on screen',
+    );
+    assert.ok(answered || !taskInput(win).value.includes('QK103'));
+
+    win.close();
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Exemption -- two tabs showing the SAME TASK legitimately share. A shared
 // backend chat is NOT enough: one chat can host several tasks.
 // ---------------------------------------------------------------------------
@@ -2304,6 +2561,89 @@ test("a stale ask answer is dropped in a background tab's pre-adoption window", 
     'the restored tab must not show an answer for the task it left',
   );
   assert.ok(visibleText(win).includes('first new'), 'the new run is shown');
+
+  win.close();
+});
+
+// One answer names another task than its tab's and is not stale: `/ask`
+// typed into an idle tab asks about the task a history click scrolled the
+// chat to, the one the tab's next task continues.  Its echo and its answer
+// are shown and bind the tab to nothing; an answer about any other task is
+// dropped as before.
+
+test('an ask answer about the task a history click loaded renders, and no other does', () => {
+  const {win} = makePage();
+  const tab = win._testApi.getActiveTabId();
+  // The tab's own task 42, with the chat's previous task 41 spliced in.
+  send(win, {
+    type: 'task_events',
+    tabId: tab,
+    chat_id: 'chat-1',
+    task_id: '42',
+    task: 'own task',
+    events: [{type: 'system_output', text: 'output of the own task\n'}],
+  });
+  send(win, {
+    type: 'adjacent_task_events',
+    tabId: tab,
+    direction: 'prev',
+    task: 'loaded task',
+    task_id: '41',
+    events: [{type: 'system_output', text: 'output of the loaded task\n'}],
+  });
+  send(win, {
+    type: 'history',
+    offset: 0,
+    generation: 0,
+    sessions: [
+      makeRow({id: 'chat-1', task_id: 41, title: 'loaded task', has_events: true}),
+    ],
+  });
+  historyRows(win)[0].click();
+
+  send(win, {
+    type: 'prompt',
+    text: '/ask LOADED_QUESTION_L9J',
+    steer: true,
+    tabId: tab,
+    taskId: '41',
+  });
+  // Before the answer, whose panel repeats the question.
+  assert.ok(
+    visibleText(win).includes('LOADED_QUESTION_L9J'),
+    'the echo of the question must render',
+  );
+  send(win, {
+    type: 'ask_answer',
+    question: 'LOADED_QUESTION_L9J',
+    text: 'LOADED_ANSWER_L9K',
+    success: true,
+    tabId: tab,
+    taskId: '41',
+  });
+  send(win, {
+    type: 'ask_answer',
+    question: 'q',
+    text: 'OTHER_TASK_ANSWER_L9L',
+    success: true,
+    tabId: tab,
+    taskId: '7',
+  });
+  const shown = visibleText(win);
+  assert.ok(
+    shown.includes('LOADED_ANSWER_L9K'),
+    'the answer about the loaded task must render',
+  );
+  assert.ok(
+    !shown.includes('OTHER_TASK_ANSWER_L9L'),
+    'an answer about a task the tab neither owns nor loaded must not show',
+  );
+  // Still bound to task 42: a task-only addressed event of it renders.
+  send(win, {type: 'prompt', text: 'STILL_42_L9M', taskId: '42'});
+  assert.ok(
+    visibleText(win).includes('STILL_42_L9M'),
+    'the echo and the answer must not re-bind the tab to task 41',
+  );
 
   win.close();
 });

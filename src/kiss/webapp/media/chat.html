@@ -94,8 +94,8 @@
          reference via aria-controls="output". -->
     <div id="output" role="tabpanel" aria-label="Chat">
       <div id="welcome">
-        <img id="welcome-logo" class="welcome-logo welcome-logo-light" src="{{WELCOME_LOGO_SRC}}" alt="" width="1600" height="760">
-        <img id="welcome-logo-dark" class="welcome-logo welcome-logo-dark" src="{{WELCOME_LOGO_DARK_SRC}}" alt="" width="1600" height="760">
+        <img id="welcome-logo" class="welcome-logo welcome-logo-light" src="{{WELCOME_LOGO_SRC}}" alt="" width="840" height="657">
+        <img id="welcome-logo-dark" class="welcome-logo welcome-logo-dark" src="{{WELCOME_LOGO_DARK_SRC}}" alt="" width="840" height="657">
         <h2>Welcome to {{PRODUCT_NAME}}</h2>
         <p>{{TAGLINE}}</p>
       </div>
@@ -109,6 +109,7 @@
         <div id="input-wrap">
           <div id="input-text-wrap">
             <div id="ghost-overlay"></div>
+            <div id="dictation-preview"></div>
             <div id="listening-overlay">Listening ...</div>
             <textarea id="task-input" placeholder="{{INPUT_PLACEHOLDER}}" rows="1" {{ENTERKEYHINT}}></textarea>
             <button id="input-save-btn" type="button" data-tooltip="Save this text so it survives a crash or a lost connection" aria-label="Save input" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg></button>
@@ -456,7 +457,7 @@
       <section class="meta-section" id="meta-explorer" aria-label="Explorer" hidden>
         <div class="sidebar-hdr meta-section-hdr meta-info-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="explorer-tree"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Explorer</span></button>
-          <span class="meta-hdr-actions"><button type="button" id="explorer-pick-folder" class="meta-section-refresh" title="Open Folder as Working Directory..." aria-label="Open Folder as Working Directory..."><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button><button type="button" id="explorer-add-folder" class="meta-section-refresh" title="Add Folder to Explorer..." aria-label="Add Folder to Explorer..."><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v6M9 14h6"/></svg></button><button type="button" id="explorer-refresh" class="meta-section-refresh" title="Refresh explorer" aria-label="Refresh explorer"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg></button></span>
+          <span class="meta-hdr-actions"><button type="button" id="explorer-refresh" class="meta-section-refresh" title="Refresh explorer" aria-label="Refresh explorer"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg></button></span>
         </div>
         <div id="explorer-tree" class="explorer-tree meta-section-body" role="tree" aria-multiselectable="true" aria-label="Workspace files">
           <div class="sidebar-empty">No workspace folder</div>
@@ -488,7 +489,8 @@
         </div>
       </section>
       <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Source Control section" aria-controls="scm-body" tabindex="0"></div>
-      <!-- Schedule, Machines, Skills and Connectors sections: global,
+      <!-- Schedule, Machines, Skills Extensions Plugins and Connectors
+           sections: global,
            not per task (the sidebarpanels block of main.js polls the
            daemon for them).  Schedule lists the scheduled cron jobs, each with
            edit / run / pause / copy / delete buttons, and its header's
@@ -502,18 +504,23 @@
            rows instead: main.css), and its command inserts itself
            into the message box on a click, Enter or Space, as an id
            of the Task Info list does (data-insert-id).  Skills
-           lists the skills the agent can use (the
-           `skills` reply to getSkills) under a search of the skills on
-           the internet (searchSkills -> skillSearch), where a found
-           skill's + has the daemon check it for vulnerabilities and
-           add it (installSkill -> skillInstall); Connectors (the
+           Extensions Plugins (the #meta-skills section) has a tab for
+           each of the three: the skills, the Gemini CLI extensions
+           and the Claude Code plugins the agent can use.  A tab's
+           pane lists what is there (the `skills` reply to getSkills,
+           `packages` to getPackages), with a delete button on every
+           row the user may delete (deleteSkill -> skillDelete,
+           deletePackage -> packageDelete), under a search of the
+           internet (searchSkills -> skillSearch, searchPackages ->
+           packageSearch), where a found row's + has the daemon check
+           it for vulnerabilities and add it (installSkill ->
+           skillInstall, installPackage -> packageInstall); Connectors (the
            #meta-apps section) lists every third-party agent with its
            authentication state, and a click on one that is not
            connected launches a new task that connects it. -->
       <section class="meta-section" id="meta-schedule" aria-label="Schedule">
         <div class="sidebar-hdr meta-section-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-schedule-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Schedule</span></button>
-          <button type="button" id="meta-schedule-add" class="meta-section-refresh" title="Schedule a new job" aria-label="Add job"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></button>
           <button type="button" id="meta-schedule-refresh" class="meta-section-refresh" title="Reload the scheduled jobs" aria-label="Refresh schedule"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
         </div>
         <div id="meta-schedule-status" class="meta-info-status" aria-live="polite">Loading&hellip;</div>
@@ -526,7 +533,6 @@
       <section class="meta-section" id="meta-machines" aria-label="Machines">
         <div class="sidebar-hdr meta-section-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-machines-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Machines</span></button>
-          <button type="button" id="meta-machines-add" class="meta-section-refresh" title="Add a machine" aria-label="Add machine"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></button>
           <button type="button" id="meta-machines-refresh" class="meta-section-refresh" title="Check the machines again" aria-label="Refresh machines"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
         </div>
         <div id="meta-machines-status" class="meta-info-status" aria-live="polite">Checking&hellip;</div>
@@ -536,28 +542,63 @@
         </div>
       </section>
       <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Machines section" aria-controls="meta-machines-body" tabindex="0"></div>
-      <section class="meta-section" id="meta-skills" aria-label="Skills">
+      <section class="meta-section" id="meta-skills" aria-label="Skills Extensions Plugins">
         <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-skills-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Skills</span></button>
-          <button type="button" id="meta-skills-refresh" class="meta-section-refresh" title="Reload the available skills" aria-label="Refresh skills"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
+          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-skills-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Skills Extensions Plugins</span></button>
+          <button type="button" id="meta-skills-refresh" class="meta-section-refresh" title="Reload the skills, extensions and plugins" aria-label="Refresh skills, extensions and plugins"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
         </div>
-        <!-- The search row stays put above the scrolling body, which
-             lists what the search found (#meta-skills-found, shown
-             once a search was made) over the available skills. -->
+        <!-- The tab strip picks the pane on show: the skills, the
+             extensions or the plugins.  It and the search row of the
+             picked tab stay put above the scrolling body, which holds
+             that tab's pane: what its search found (shown once a
+             search was made) over the list of what is there.  The
+             three search rows and the three panes are alike, with
+             `skills`, `extensions` or `plugins` in their ids. -->
+        <div id="meta-skills-tabs" class="skills-tabs" role="tablist" aria-label="Skills, extensions and plugins">
+          <button type="button" id="meta-skills-tab" class="skills-tab" role="tab" aria-selected="true" aria-controls="meta-skills-pane" tabindex="0">Skills</button>
+          <button type="button" id="meta-extensions-tab" class="skills-tab" role="tab" aria-selected="false" aria-controls="meta-extensions-pane" tabindex="-1">Extensions</button>
+          <button type="button" id="meta-plugins-tab" class="skills-tab" role="tab" aria-selected="false" aria-controls="meta-plugins-pane" tabindex="-1">Plugins</button>
+        </div>
         <div id="meta-skills-search" class="skills-search" role="search">
           <input type="text" id="meta-skills-query" placeholder="Search skills on the internet" aria-label="Search skills on the internet" autocomplete="off" spellcheck="false" enterkeyhint="search">
           <button type="button" id="meta-skills-search-btn" class="skills-search-btn" title="Search skills" aria-label="Search skills"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
         </div>
+        <div id="meta-extensions-search" class="skills-search" role="search" hidden>
+          <input type="text" id="meta-extensions-query" placeholder="Search extensions or owner/repo" aria-label="Search extensions on the internet, or name a GitHub repository" autocomplete="off" spellcheck="false" enterkeyhint="search">
+          <button type="button" id="meta-extensions-search-btn" class="skills-search-btn" title="Search extensions" aria-label="Search extensions"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
+        </div>
+        <div id="meta-plugins-search" class="skills-search" role="search" hidden>
+          <input type="text" id="meta-plugins-query" placeholder="Search plugins or owner/repo" aria-label="Search plugins on the internet, or name a GitHub repository" autocomplete="off" spellcheck="false" enterkeyhint="search">
+          <button type="button" id="meta-plugins-search-btn" class="skills-search-btn" title="Search plugins" aria-label="Search plugins"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
+        </div>
         <div id="meta-skills-body" class="meta-section-body">
-          <div id="meta-skills-found" hidden>
-            <div class="skills-found-hdr"><span id="meta-skills-found-title" aria-live="polite"></span><button type="button" id="meta-skills-clear" class="skills-clear" title="Clear the search results" aria-label="Clear the search results">Clear</button></div>
-            <ul id="meta-skills-results" class="sidebar-panel-list" aria-label="Skills found"></ul>
+          <div id="meta-skills-pane" role="tabpanel" aria-labelledby="meta-skills-tab">
+            <div id="meta-skills-found" class="skills-found" hidden>
+              <div class="skills-found-hdr"><span id="meta-skills-found-title" class="skills-found-title" aria-live="polite"></span><button type="button" id="meta-skills-clear" class="skills-clear" title="Clear the search results" aria-label="Clear the search results">Clear</button></div>
+              <ul id="meta-skills-results" class="sidebar-panel-list" aria-label="Skills found"></ul>
+            </div>
+            <div id="meta-skills-status" class="meta-info-status skills-status" aria-live="polite">Loading&hellip;</div>
+            <ul id="meta-skills-list" class="sidebar-panel-list" aria-label="Available skills"></ul>
           </div>
-          <div id="meta-skills-status" class="meta-info-status" aria-live="polite">Loading&hellip;</div>
-          <ul id="meta-skills-list" class="sidebar-panel-list" aria-label="Available skills"></ul>
+          <div id="meta-extensions-pane" role="tabpanel" aria-labelledby="meta-extensions-tab" hidden>
+            <div id="meta-extensions-found" class="skills-found" hidden>
+              <div class="skills-found-hdr"><span id="meta-extensions-found-title" class="skills-found-title" aria-live="polite"></span><button type="button" id="meta-extensions-clear" class="skills-clear" title="Clear the search results" aria-label="Clear the search results">Clear</button></div>
+              <ul id="meta-extensions-results" class="sidebar-panel-list" aria-label="Extensions found"></ul>
+            </div>
+            <div id="meta-extensions-status" class="meta-info-status skills-status" aria-live="polite">Loading&hellip;</div>
+            <ul id="meta-extensions-list" class="sidebar-panel-list" aria-label="Added extensions"></ul>
+          </div>
+          <div id="meta-plugins-pane" role="tabpanel" aria-labelledby="meta-plugins-tab" hidden>
+            <div id="meta-plugins-found" class="skills-found" hidden>
+              <div class="skills-found-hdr"><span id="meta-plugins-found-title" class="skills-found-title" aria-live="polite"></span><button type="button" id="meta-plugins-clear" class="skills-clear" title="Clear the search results" aria-label="Clear the search results">Clear</button></div>
+              <ul id="meta-plugins-results" class="sidebar-panel-list" aria-label="Plugins found"></ul>
+            </div>
+            <div id="meta-plugins-status" class="meta-info-status skills-status" aria-live="polite">Loading&hellip;</div>
+            <ul id="meta-plugins-list" class="sidebar-panel-list" aria-label="Added plugins"></ul>
+          </div>
         </div>
       </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Skills section" aria-controls="meta-skills-body" tabindex="0"></div>
+      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Skills Extensions Plugins section" aria-controls="meta-skills-body" tabindex="0"></div>
       <section class="meta-section" id="meta-apps" aria-label="Connectors">
         <div class="sidebar-hdr meta-section-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-apps-list"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Connectors</span></button>

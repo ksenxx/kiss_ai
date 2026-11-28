@@ -1431,6 +1431,33 @@ def _isolated_tab_registry() -> Iterator[None]:
     yield
 
 
+@pytest.fixture(autouse=True)
+def _stopped_chrome_bridge(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Stop the process-wide Chrome bridge that a test left running.
+
+    "Drive my Chrome" is on by default, so a test that saves the
+    settings of a server in this process (``saveConfig``) starts
+    ``ChromeBridge.instance()``, and only a daemon that is shut down
+    stops it.  Left running, it kept its port and its threads for the
+    rest of the run, made every later ``start_if_enabled`` a no-op, and
+    its stop, whenever it came, made ``chrome_extension/`` (the folder
+    of the config file's lock) in the home of the test that happened to
+    run then: ``TestChromeBridgeToggle``, which starts by stopping the
+    bridge, found the folder it expects to be missing.
+
+    Asking for ``monkeypatch`` puts this teardown before the undo of a
+    ``KISS_HOME`` that the test set through it, so the bridge is
+    stopped in the home it was started in.
+
+    Yields:
+        None.
+    """
+    yield
+    chrome_bridge = sys.modules.get("kiss.agents.sorcar.chrome_bridge")
+    if chrome_bridge is not None:  # never imported: no bridge was started
+        chrome_bridge.ChromeBridge.shutdown()
+
+
 @pytest.fixture
 def temp_dir(tmp_path):
     original_dir = os.getcwd()

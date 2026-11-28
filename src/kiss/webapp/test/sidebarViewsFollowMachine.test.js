@@ -246,10 +246,6 @@ function testTheExplorerShowsTheMachinesFolder() {
     "confined to the machine's folder",
   );
   assert.ok(rowFor(win, '/srv/proj/main.py'), 'the listing rendered');
-  assert.ok(
-    byId(win, 'explorer-add-folder').hidden,
-    'no "Add Folder" for a machine',
-  );
   // Expanding a folder and opening a file ask the machine.
   posted.length = 0;
   click(win, rowFor(win, '/srv/proj/pkg'));
@@ -306,7 +302,11 @@ function testTheExplorerShowsTheMachinesFolder() {
   const home = answerListing(win, posted, '/work/ws', '', []);
   assert.deepStrictEqual(rootPaths(win), ['/work/ws', '/extra']);
   assert.strictEqual(home.machine, undefined);
-  assert.ok(!byId(win, 'explorer-add-folder').hidden);
+  rightClick(win, rootRows(win)[0]);
+  assert.ok(
+    !menuItem(win, 'Add Folder to Explorer...').classList.contains('disabled'),
+    '"Add Folder" is offered again',
+  );
 }
 
 function testSourceControlShowsTheMachinesRepository() {

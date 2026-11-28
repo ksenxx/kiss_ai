@@ -51,6 +51,7 @@ from kiss.core.models.anthropic_model import (
     price_modifier_factor,
 )
 from kiss.core.models.model import (
+    SYSTEM_CACHE_BREAK,
     Attachment,
     CLITextModel,
     ThinkingCallback,
@@ -62,6 +63,8 @@ from kiss.core.models.model import (
     _parse_text_based_tool_calls,
     _xml_tool_call_end,
     environ_without,
+    split_system_cache_break,
+    strip_system_cache_break,
 )
 from kiss.core.processes import run_process_group
 
@@ -96,6 +99,29 @@ _API_KEY_ENV_VARS: tuple[str, ...] = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN
 # of the child environment when KISS sends the flag, so the chosen level is
 # the one that runs.
 _EFFORT_ENV_VAR = "CLAUDE_CODE_EFFORT_LEVEL"
+
+# Per-model capability overrides the CLI reads (``[model=]name,-name;...``,
+# a later entry outranking an earlier one), and the one KISS turns off.  A
+# model with ``mid_conv_system`` gets what the CLI tells it of the session
+# (working directory, model, date) as a ``role: "system"`` message *after*
+# the user message, and the request's one conversation cache breakpoint
+# sits on that message: the next turn's request has a longer transcript in
+# front of it, so what was written there is never read and every turn
+# pays to write the whole transcript again.  Without the capability the
+# same text opens the user message as ``<system-reminder>`` blocks, the
+# layout of the models that lack it, and the breakpoint is on the last
+# block of the transcript (:func:`_cli_input`), which the next turn only
+# extends.
+_CAPABILITIES_ENV_VAR = "CLAUDE_CODE_MODEL_CAPABILITIES"
+_NO_TRAILING_SYSTEM_MESSAGE = "-mid_conv_system"
+
+# The block that opens the conversation with the per-task part of the
+# system instruction (:func:`_shared_and_task_instruction`), in the tag the
+# CLI wraps its own session context in.
+_TASK_INSTRUCTION_BLOCK = (
+    "<system-reminder>\nThe rest of your system instructions, specific to this task:\n"
+    "{task_instruction}\n</system-reminder>\n"
+)
 
 SUBSCRIPTION_HINT = (
     "Claude Code is set to bill your Claude subscription (Settings > Claude "
@@ -528,6 +554,31 @@ def _fill_missing_usage(usage: dict[str, Any], streamed: dict[str, Any]) -> None
             _fill_missing_usage(usage[key], value)
 
 
+def _served_model(usage: dict[str, Any], turn_model: str) -> str:
+    """Return the catalog model that prices the request *usage* is of.
+
+    The API names the model that answered a request in its
+    ``message_start`` (kept as the usage's ``model``), while the CLI keys
+    the ``modelUsage`` of its result by the model it asked for.  The
+    request is priced under the first when the catalog knows it, as a
+    dated snapshot or not.
+
+    Args:
+        usage: One request's usage (an entry of ``request_usages``).
+        turn_model: The model the turn is priced under.
+
+    Returns:
+        The usage's model, or *turn_model* when it names none or one the
+        catalog does not know.
+    """
+    from kiss.core.models.model_info import _CLAUDE_DATE_SUFFIX_RE, is_known_model
+
+    served = str(usage.get("model") or turn_model)
+    if not is_known_model(served):
+        served = _CLAUDE_DATE_SUFFIX_RE.sub("", served)
+    return served if is_known_model(served) else turn_model
+
+
 @contextlib.contextmanager
 def _system_prompt_file(system_instruction: str | None) -> Iterator[str | None]:
     """Hold *system_instruction* in a private temp file for the duration of the block.
@@ -550,29 +601,76 @@ def _system_prompt_file(system_instruction: str | None) -> Iterator[str | None]:
         os.unlink(path)
 
 
-def _cli_input(prompt: str, attachments: dict[str, Attachment]) -> tuple[list[str], str]:
-    """Return the input flags and the stdin text that carry one turn to the CLI.
+def _shared_and_task_instruction(system_instruction: str) -> tuple[str, str]:
+    """Split a system instruction into what every task shares and the rest.
 
-    A prompt alone is plain text.  With attachments the turn is one
-    ``--input-format stream-json`` line: a user message holding each
-    attachment's label and its ``image`` / ``document`` block, then the
-    prompt.  The CLI forwards a block to the API, with a note of its own
-    in place of an image it cannot decode.
+    The CLI marks the end of its system prompt as a prompt-cache
+    breakpoint, so a system prompt that is the same for every task is
+    written to the cache once and read by the first turn of each task and
+    sub-agent from then on, while one that ends in the work directory and
+    the task's settings is written again by every task.  The text before
+    :data:`~kiss.core.models.model.SYSTEM_CACHE_BREAK` is therefore the
+    system prompt and the text after it opens the conversation
+    (:func:`_cli_input`): the split the direct Anthropic adapter makes
+    with two ``system`` blocks.  An instruction without a marker, or with
+    nothing in front of it, is all system prompt.
 
     Args:
-        prompt: The prompt text.
+        system_instruction: The turn's system instruction (``""`` without one).
+
+    Returns:
+        ``(shared, per_task)``; ``per_task`` is ``""`` when nothing is split off.
+    """
+    shared, per_task = split_system_cache_break(system_instruction)
+    if not shared.strip():
+        return strip_system_cache_break(system_instruction), ""
+    return shared, per_task.strip()
+
+
+def _cli_input(
+    task_instruction: str, blocks: list[str], attachments: dict[str, Attachment]
+) -> tuple[list[str], str]:
+    """Return the input flags and the stdin text that carry one turn to the CLI.
+
+    A one-block prompt alone is plain text.  Anything more is one
+    ``--input-format stream-json`` line: a user message holding the
+    per-task instruction (:data:`_TASK_INSTRUCTION_BLOCK`, which the CLI
+    sends after its own session context), then one text block per block
+    of the prompt, each after the attachments it names (a label and the
+    ``image`` / ``document`` block; one that no block names leads them
+    all, also when the prompt has no text).  The CLI forwards a block to
+    the API, with a note of its own in place of an image it cannot
+    decode, and marks the last one as the prompt-cache breakpoint (see
+    :data:`_CAPABILITIES_ENV_VAR`).
+    A later turn sends the same blocks and one more, so the API reads
+    them from the cache.
+
+    Args:
+        task_instruction: The per-task part of the system instruction
+            (:func:`_shared_and_task_instruction`), ``""`` without one.
+        blocks: The prompt text, as the blocks whose concatenation it is.
         attachments: The images and PDFs to hand over, by label.
 
     Returns:
         The arguments to add to the command line, and the text for stdin.
     """
-    if not attachments:
-        return [], prompt
+    if not task_instruction and len(blocks) <= 1 and not attachments:
+        return [], "".join(blocks)
     content: list[dict[str, Any]] = []
-    for label, attachment in attachments.items():
-        content.append({"type": "text", "text": label})
-        content.extend(_attachments_to_blocks([attachment]))
-    content.append({"type": "text", "text": prompt})
+    if task_instruction:
+        reminder = _TASK_INSTRUCTION_BLOCK.format(task_instruction=task_instruction)
+        content.append({"type": "text", "text": reminder})
+    named_in = {
+        label: next((i for i, block in enumerate(blocks) if label in block), 0)
+        for label in attachments
+    }
+    for index, block in enumerate(blocks or [""]):
+        for label, attachment in attachments.items():
+            if named_in[label] == index:
+                content.append({"type": "text", "text": label})
+                content.extend(_attachments_to_blocks([attachment]))
+        if block:
+            content.append({"type": "text", "text": block})
     message = {
         "type": "user",
         "message": {"role": "user", "content": content},
@@ -649,12 +747,15 @@ class ClaudeCodeModel(CLITextModel):
         self._request_usages: list[dict[str, Any]] = []
         # What prices the current turn (see extract_cost_from_response):
         # whether the subscription switch was on and whether an API key
-        # pays for it, both decided when the CLI is launched (_cli_env);
-        # the API model id the CLI resolved ``--model`` to (``cc/opus``
-        # is an alias) and the number of API requests it made, both read
-        # from the stream.
+        # pays for it, both decided when the CLI is launched (_cli_env),
+        # the second corrected by the credential the CLI reports
+        # (_note_credential; a bearer token in the launch environment is
+        # not one it reports); the API model id the CLI resolved
+        # ``--model`` to (``cc/opus`` is an alias) and the number of API
+        # requests it made, both read from the stream.
         self._use_subscription: bool = False
         self._api_billed: bool = False
+        self._bearer_token_billed: bool = False
         self._api_model: str = ""
         self._request_count: int = 0
 
@@ -759,7 +860,15 @@ class ClaudeCodeModel(CLITextModel):
                 deadline.  Retryable, unlike ``KISSError``.
             KeyboardInterrupt: If the user stopped the task mid-turn.
         """
-        input_args, stdin_text = _cli_input(*self._prompt_and_attachments())
+        stop_on_tool_calls = self._tool_bearing_turn
+        system, task_instruction = _shared_and_task_instruction(
+            self.model_config.get("system_instruction") or ""
+        )
+        # A turn of a tool loop is the first of several: its prompt is the
+        # start of theirs, so they read it from the prompt cache.
+        input_args, stdin_text = _cli_input(
+            task_instruction, *self._prompt_blocks_and_attachments(stop_on_tool_calls)
+        )
         self._stopped_for_tool_calls = False
         self._rejected_response = None
         self._partial_usage = {}
@@ -767,10 +876,9 @@ class ClaudeCodeModel(CLITextModel):
         self._request_usages = []
         self._api_model = ""
         self._request_count = 0
-        stop_on_tool_calls = self._tool_bearing_turn
 
         with (
-            _system_prompt_file(self.system_instruction_text()) as system_prompt_file,
+            _system_prompt_file(system) as system_prompt_file,
             self._cli_turn(
                 self._build_cli_args(system_prompt_file) + input_args, "Claude Code CLI"
             ) as proc,
@@ -822,12 +930,25 @@ class ClaudeCodeModel(CLITextModel):
         self.conversation.append({"role": "assistant", "content": content})
         return content, result_json
 
+    def _system_with_tools(self, system: str, tools_prompt: str) -> str:
+        """Put the tools prompt in the part of *system* that every task shares.
+
+        The tools are the same from task to task, so their description
+        goes in front of :data:`~kiss.core.models.model.SYSTEM_CACHE_BREAK`,
+        with the rest of what the CLI caches as its system prompt
+        (:func:`_shared_and_task_instruction`).
+        """
+        shared, marker, per_task = system.partition(SYSTEM_CACHE_BREAK)
+        with_tools = super()._system_with_tools(shared, tools_prompt)
+        return with_tools + "\n" + marker + per_task if marker else with_tools
+
     def _cli_env(self) -> dict[str, str]:
         """The child environment: see :func:`claude_subscription_env`.
 
         Called once per launch, so this is where the turn's billing is
-        decided for good: an environment that holds an API key variable
-        makes the turn API spend, whatever the switch says afterwards.
+        decided: an environment that holds an API key variable makes the
+        turn API spend, whatever the switch says afterwards, until the
+        CLI itself names the credential it used (:meth:`_note_credential`).
         With the switch off it is a copy of the daemon's environment
         taken here, and the billing is read from that same copy, so a
         key saved or deleted during the launch cannot split the two.
@@ -836,13 +957,19 @@ class ClaudeCodeModel(CLITextModel):
 
         A turn launched with ``--effort`` runs without
         :data:`_EFFORT_ENV_VAR`, which would otherwise outrank the flag.
+        :data:`_NO_TRAILING_SYSTEM_MESSAGE` goes in front of whatever
+        :data:`_CAPABILITIES_ENV_VAR` already holds, so an entry the user
+        set still has the last word.
         """
         env = claude_subscription_env()
         self._use_subscription = env is not None
         env = environ_without(()) if env is None else env
         self._api_billed = any(env.get(v) for v in _API_KEY_ENV_VARS)
+        self._bearer_token_billed = bool(env.get("ANTHROPIC_AUTH_TOKEN"))
         if self._effort_level() is not None:
             env.pop(_EFFORT_ENV_VAR, None)
+        capabilities = (_NO_TRAILING_SYSTEM_MESSAGE, env.get(_CAPABILITIES_ENV_VAR))
+        env[_CAPABILITIES_ENV_VAR] = ";".join(filter(None, capabilities))
         return env
 
     def _with_auth_hint(self, error: KISSError, result_json: dict[str, Any]) -> KISSError:
@@ -987,13 +1114,16 @@ class ClaudeCodeModel(CLITextModel):
         events = _iter_stream_json_events(lines)
         for event in events:
             event_type = event.get("type")
-            self._note_api_model(event)
             if draining and (
                 event_type in ("content_block_start", "message_start")
                 or (event_type == "assistant" and not saw_content_block)
             ):
                 # New content after the call: the model imagining its result.
                 break
+            # After the break: a message that is not read names neither
+            # the model nor the payer of the usage that was.
+            self._note_api_model(event)
+            self._note_credential(event)
 
             if event_type == "assistant":
                 msg = event.get("message", {})
@@ -1140,9 +1270,13 @@ class ClaudeCodeModel(CLITextModel):
                 # message_delta snapshots replace.
                 self._close_open_message()
                 self._request_count += 1
-                usage = event.get("message", {}).get("usage")
+                message = event.get("message", {})
+                usage = message.get("usage")
                 if isinstance(usage, dict):
                     _merge_usage(self._open_message_usage, usage, add=False)
+                # The model that served the request prices its usage.
+                if isinstance(message.get("model"), str):
+                    self._open_message_usage["model"] = message["model"]
             elif event_type == "message_delta":
                 usage = event.get("usage")
                 if isinstance(usage, dict):
@@ -1189,7 +1323,7 @@ class ClaudeCodeModel(CLITextModel):
     def _stamp_billing(self, response: dict[str, Any]) -> dict[str, Any]:
         """Record on *response* what prices it, as of this turn.
 
-        ``api_billed`` (an API key paid, decided at launch), ``model``
+        ``api_billed`` (an API key paid: :meth:`_note_credential`), ``model``
         (the API model id the stream named, if any) and ``requests``
         (the API requests the CLI made in the turn, counted from
         ``message_start`` and finished messages; at least 1).  Each field
@@ -1202,8 +1336,9 @@ class ClaudeCodeModel(CLITextModel):
         modifiers (its usage reducer copies ``speed`` / ``inference_geo``
         from the newest message), which say nothing about the earlier
         messages.
-        ``request_usages`` lists each finished message's own usage, so
-        the per-request long-context tier and modifiers can be priced.
+        ``request_usages`` lists each finished message's own usage, with
+        the ``model`` its ``message_start`` named, so the per-request
+        long-context tier, modifiers and model can be priced.
         A later settings change or turn cannot reprice a response that
         carries these.
 
@@ -1257,16 +1392,40 @@ class ClaudeCodeModel(CLITextModel):
         if isinstance(model, str) and model:
             self._api_model = model
 
+    def _note_credential(self, event: dict[str, Any]) -> None:
+        """Take who pays for the turn from the credential the CLI says it used.
+
+        The ``system``/``init`` event names the API key the CLI
+        authenticated with (``apiKeySource``: ``ANTHROPIC_API_KEY``,
+        ``apiKeyHelper``, a Console login's key, ...), or ``none`` for a
+        bearer credential: the subscription's OAuth token, or an
+        ``ANTHROPIC_AUTH_TOKEN``, which only the launch environment
+        tells apart.  The CLI answers after its own settings changed
+        what the environment held (an ``apiKeyHelper``, an ``env`` entry
+        that adds a key or blanks the inherited one), so its answer
+        replaces the launch-time reading of :meth:`_cli_env`: a key the
+        settings supply is API spend with the subscription switch on,
+        and a turn that fell back to the login is not.  A stream without
+        the field keeps the launch-time reading.
+
+        Args:
+            event: One parsed ``stream-json`` event.
+        """
+        source = event.get("apiKeySource")
+        if event.get("type") == "system" and isinstance(source, str):
+            self._api_billed = source != "none" or self._bearer_token_billed
+
     def extract_cost_from_response(self, response: Any) -> float | None:
         """Price the turn at the API model's rate when the API key pays.
 
-        A turn the Claude subscription paid for (the switch was on at
-        launch, or no API key was in the environment) keeps the ``cc/*``
-        catalog price of zero (``None`` here).  A turn an inherited
+        A turn the Claude subscription paid for (no API key in the launch
+        environment, or none the CLI says it used) keeps the ``cc/*``
+        catalog price of zero (``None`` here).  A turn an
         ``ANTHROPIC_API_KEY`` paid for is API spend at the resolved
         model's list price, cache tiers included, so its usage is priced
         through :func:`calculate_cost` under the API model id the stream
-        reported (falling back to the name after ``cc/``); the
+        reported (falling back to the name after ``cc/``), each request
+        under the model that served it (:func:`_served_model`); the
         per-request long-context tier and the fast-mode and US-only
         inference modifiers
         (:func:`~kiss.core.models.anthropic_model.price_modifier_factor`)
@@ -1295,10 +1454,10 @@ class ClaudeCodeModel(CLITextModel):
         if not isinstance(response, dict) or not response.get("api_billed"):
             return None
         counts = self.extract_input_output_token_counts_from_response(response)
+        # A dated snapshot id (``claude-sonnet-4-5-20250929``) prices as
+        # its undated catalog entry.
         model = response.get("model") or self._cli_model
         if not is_known_model(model):
-            # A dated snapshot id (``claude-sonnet-4-5-20250929``) prices
-            # as its undated catalog entry.
             model = _CLAUDE_DATE_SUFFIX_RE.sub("", model)
         reported = response.get("total_cost_usd")
         model_usage = response.get("modelUsage")
@@ -1311,6 +1470,8 @@ class ClaudeCodeModel(CLITextModel):
             usage for usage in response.get("request_usages") or [] if isinstance(usage, dict)
         ]
         if single_request or not request_usages:
+            if len(request_usages) == 1:
+                model = _served_model(request_usages[0], model)
             return calculate_cost(
                 model, *counts, single_request=single_request
             ) * price_modifier_factor(turn_usage, model)
@@ -1332,7 +1493,8 @@ class ClaudeCodeModel(CLITextModel):
             modifiers = {
                 field: usage.get(field, turn_usage.get(field)) for field in PRICE_MODIFIER_FIELDS
             }
-            cost += calculate_cost(model, *request) * price_modifier_factor(modifiers, model)
+            served = _served_model(usage, model)
+            cost += calculate_cost(served, *request) * price_modifier_factor(modifiers, served)
             listed = [have + more for have, more in zip(listed, request, strict=True)]
         rest = [max(0, total - have) for total, have in zip(counts, listed, strict=True)]
         if any(rest):

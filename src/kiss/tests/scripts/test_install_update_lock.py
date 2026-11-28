@@ -72,7 +72,8 @@ ACTIVE_TASKS_SCRIPT = REPO_ROOT / "scripts" / "check-kiss-web-active-tasks.py"
 # Everything the root install.sh (and the stubs below) executes from PATH
 # before it reaches the uv stage.  bash and perl are needed by the
 # new-session re-exec (``/usr/bin/env perl`` and ``exec {"bash"}``), sh
-# by the ``curl … | sh`` uv download.
+# by the ``curl … | sh`` uv download, mktemp by the wgetrc ``ensure_uv``
+# writes before that download.
 WHITELISTED_TOOLS = (
     "bash",
     "sh",
@@ -92,20 +93,24 @@ WHITELISTED_TOOLS = (
     "tar",
     "find",
     "wc",
+    "mktemp",
 )
 
 STUB_GIT = """#!/bin/bash
 # Stand-in for git: the first call (``git rev-parse`` while listing the
 # app files) is the hold point; every call fails so ``find`` lists them.
+# The hold also ends when the test's folder is gone: the installer runs in
+# a session of its own and outlives a pytest that is killed mid-test (two
+# such installers spun here for two days on the Mac, 2026-11-24 to 26).
 echo "$$" >> "$KISS_TEST_MARK_DIR/started"
-while [ ! -e "$KISS_TEST_RELEASE" ]; do sleep 0.05; done
+while [ ! -e "$KISS_TEST_RELEASE" ] && [ -d "$KISS_TEST_MARK_DIR" ]; do sleep 0.05; done
 exit 1
 """
 
 STUB_CURL = """#!/bin/bash
 # Stand-in for curl (reached by ensure_uv): hold, then fail offline.
 echo "$$" >> "$KISS_TEST_MARK_DIR/curl-started"
-while [ ! -e "$KISS_TEST_RELEASE2" ]; do sleep 0.05; done
+while [ ! -e "$KISS_TEST_RELEASE2" ] && [ -d "$KISS_TEST_MARK_DIR" ]; do sleep 0.05; done
 exit 22
 """
 

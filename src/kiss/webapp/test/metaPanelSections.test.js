@@ -248,7 +248,8 @@ function startOnChat(win, tabId) {
 
 /**
  * Take the workspace (Explorer, Source Control) and global (Schedule,
- * Machines, Skills, Connectors, Spend) sections out of the stack (the
+ * Machines, Skills Extensions Plugins, Connectors, Spend) sections out
+ * of the stack (the
  * `hidden` attribute, which the page watches to re-apply the layout),
  * leaving only the two per-task sections: the page itself keeps
  * Recommendations hidden while it has no task.
@@ -299,7 +300,11 @@ async function main() {
     assert.strictEqual(toggleOf(scm).textContent, 'Source Control');
     assert.strictEqual(toggleOf(schedule).textContent, 'Schedule');
     assert.strictEqual(toggleOf(machines).textContent, 'Machines');
-    assert.strictEqual(toggleOf(skills).textContent, 'Skills');
+    // The section keeps the id it had when it was headed "Skills".
+    assert.strictEqual(
+      toggleOf(skills).textContent,
+      'Skills Extensions Plugins',
+    );
     // The section keeps the id it had when it was headed "Apps".
     assert.strictEqual(toggleOf(apps).textContent, 'Connectors');
     assert.strictEqual(apps.getAttribute('aria-label'), 'Connectors');
@@ -346,8 +351,8 @@ async function main() {
         assert.strictEqual(control.getAttribute('aria-controls'), body.id);
       assert.strictEqual(bodyLayout(body), 'equal');
     }
-    // The Skills body scrolls under its search row, which keeps its
-    // own height.
+    // The Skills Extensions Plugins body scrolls under its tab strip
+    // and its search row, which keep their own height.
     assert.strictEqual(
       toggleOf(skills).getAttribute('aria-controls'),
       'meta-skills-body',

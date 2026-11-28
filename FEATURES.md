@@ -261,9 +261,9 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
   - A group strip lists its sub-agent tabs.
   - The desktop page splits into a chat pane and a content pane with a draggable divider.
 - **New subpanels**:
-  - Sidebar: Machines, Schedule, Recommendations and Skills (11-20) subpanels; Apps was renamed Connectors (11-20).
+  - Sidebar: Machines, Schedule, Recommendations and Skills Extensions Plugins (titled Skills on 11-20, renamed 11-27) subpanels; Apps was renamed Connectors (11-20).
   - Settings: Bedrock, Claude Code and Codex subpanels.
-- **Skills subpanel** (11-20): Lists the skills the agent can use, searches the skills.sh registry and adds a found skill after a security check of its files (sections 7 and 16).
+- **Skills Extensions Plugins subpanel** (11-20; **CHANGED** 11-27): Three tabs (**Skills**, **Extensions**, **Plugins**) for listing, searching, security-checking, adding and deleting skills (skills.sh), Gemini CLI extensions (geminicli.com) and Claude Code plugins (Anthropic's marketplaces on GitHub), plus direct GitHub repository lookups (sections 7 and 16).
 - **Projects** (11-21): Groups chats on this machine and gives their tasks settings and API keys of their own, edited on a Projects page and listed as foldable groups in the Chats panel (sections 11 and 16).
 - **Default working directory** (11-21): Settings option (`default_work_dir`) that sets the folder the page switches to when a chat is opened, overridden by a folder picked in the chat header (section 16).
 - **Task Progress** (renamed from **Task update**, 11-19): Is the `/ask` agent's answer (10-03), for tasks on other machines too, and runs only while the panel polls:
@@ -905,17 +905,17 @@ Findings by project:
   - `src/kiss/agents/sorcar` (50 modules, 64,809 lines) holds the agent, its tools and the synchronous client `daemon_client.py`, kept in that layer so that `run_agent` and the cron scheduler submit tasks without importing `kiss.server`.
   - `src/kiss/core` (29 modules, 13,544 lines) and `src/kiss/core/models` (15 modules, 20,164 lines) hold the base agent and the model adapters.
 - **Catalogue**:
-  - 84 commands at the previous inventory, 103 now.
+  - 84 commands at the previous inventory, 108 now.
   - 21 left, among them:
     - The ten that the VS Code extension host consumed and the daemon discarded.
     - The wake-word and frequent-task commands.
     - The commit-message generator.
-  - 40 arrived:
+  - 45 arrived:
     - Four for terminal tabs.
     - Four for machines.
     - Three for the sign-in window.
     - Three for Claude Code and Codex status and login.
-    - Three for the Skills subpanel (11-20).
+    - Eight for the Skills Extensions Plugins subpanel (three for Skills on 11-20, plus `deleteSkill`, `getPackages`, `searchPackages`, `installPackage` and `deletePackage` on 11-27).
     - Five for projects (11-21).
     - Two for the browser tab.
     - `createPrAction` for the pull-request button, and `setPinned` and `setChatPinned` for pins (11-20).
@@ -1088,7 +1088,7 @@ Files a user keeps in `~/.kiss/` (`$KISS_HOME` when set; a white-label brand nam
 - `MY_MODELS.json` (section 8):
   - Model entries that override or extend the bundled catalogue.
   - Top-level keys starting with `_` are comments.
-- `mcp.json` and `skills/`: MCP servers and skills, read together with their project-level and cross-client counterparts (section 7).
+- `mcp.json`, `skills/`, `extensions/` and `plugins/`: MCP servers, skills, installed Gemini CLI extensions and installed Claude Code plugins, read together with project-level and cross-client skills and MCP configs (section 7).
 - `config.json` and `api_keys.env`: Settings and credentials, written by the Settings panel (sections 6 and 16).
 - The personal task-template file (MY_TASK_TEMPLATES.md), auto-created there until 09-26, is read by nothing.
 
@@ -1478,7 +1478,8 @@ Every tool call passes through two stages in order:
   3. The stored `use_memory` key.
 - **`KISS_DISABLE_TASK_CLASSIFIER=1`**: The test suite's switch (section 11).
 - **`KISS_WORKDIR`**: The directory the `sorcar` wrapper was invoked from.
-- **`KISS_SKILLS_REGISTRY_URL`**, **`KISS_SKILLS_ARCHIVE_URL`** and **`KISS_SKILL_JUDGE_MODEL`** **NEW** (11-20): The base URLs a skill install reads the registry (`https://skills.sh`) and the repository archives (`https://codeload.github.com`) from, and the models that check the skill, separated by commas (section 7). All three are read at each call.
+- **`KISS_SKILLS_REGISTRY_URL`**, **`KISS_SKILLS_ARCHIVE_URL`** and **`KISS_SKILL_JUDGE_MODEL`** **NEW** (11-20): The base URLs a skill or package install reads the skills registry (`https://skills.sh`) and repository archives (`https://codeload.github.com`) from, and the models that check them, separated by commas (section 7). All three are read at each call.
+- **`KISS_EXTENSIONS_CATALOG_URL`**, **`KISS_PLUGIN_MARKETPLACES`**, **`KISS_GITHUB_RAW_URL`** and **`KISS_GITHUB_API_URL`** **NEW** (11-27): Override the Gemini CLI extensions catalogue (`https://geminicli.com/extensions.json`), the space- or comma-separated GitHub repositories searched for `.claude-plugin/marketplace.json` (replacing Anthropic's three default marketplaces), GitHub raw file fetches (`https://raw.githubusercontent.com`) and the GitHub API (`https://api.github.com`) used by the Extensions and Plugins tabs (section 7). All four are read at each call.
 - **`KISS_DISABLE_WORKTREE_POOL`**: Removed on 10-09.
 
 #### `~/.kiss/config.json` (`src/kiss/core/user_config.py`, 1,796 lines **NEW**, 10-14)
@@ -1628,10 +1629,11 @@ Every tool call passes through two stages in order:
 ### MCP (2, plus server tools)
 
 - **Tools**: `connect_mcp_server`, `finish_mcp_server_connect`, and the tools of configured MCP servers.
-- **Server configuration precedence** (`stdio`, `http` or `sse`; the later file wins):
-  1. `~/.kiss/mcp.json`
-  2. `<work dir>/.mcp.json`
-  3. `<work dir>/.kiss/mcp.json`
+- **Server configuration precedence** (`stdio`, `http` or `sse`; later sources win):
+  1. Installed extensions (`~/.kiss/extensions/<name>`) and installed plugins (`~/.kiss/plugins/<name>`), with extensions before plugins and the first definition of a name winning among packages. A package's stdio server does not inherit the daemon's environment (so user API keys stay isolated): it gets the minimal baseline (`HOME`, `PATH`, etc.), the package's `.env` file and only the variables its definition names.
+  2. `~/.kiss/mcp.json`
+  3. `<work dir>/.mcp.json`
+  4. `<work dir>/.kiss/mcp.json`
 - **Tool naming, schema and permissions**:
   - After the `mcp_permissions` wildcard rules, each server tool is offered as `<server>_<tool>` (numbered on a clash with a built-in or earlier name), cut to 64 characters ending in a digest when longer **NEW**, with the server's own input schema declared through `@tool_schema` **NEW**.
 - **Deferred servers** (off by default) **NEW** (11-12):
@@ -1656,16 +1658,18 @@ Every tool call passes through two stages in order:
 
 ### Skills (0 or 1)
 
-- **Tools**: `skill` (registered only when a user or project skill exists).
-- `skill(name)` loads the body of a `SKILL.md` and lists up to 50 of its resource files, with a note when the listing is cut; the names and descriptions of the available skills sit in the tool's docstring.
+- **Tools**: `skill` (registered only when a user or project skill exists, or an installed extension or plugin has a part the agent uses).
+- `skill(name)` loads the body of a `SKILL.md` (or a package command, sub-agent or context file) and lists up to 50 of its resource files, with a note when the listing is cut; the names and descriptions of the available skills sit in the tool's docstring.
 - **Discovery precedence** (lowest precedence first):
   1. Claude Code plugins dropped into the git-ignored folder `src/kiss/agents/claude_skills/<plugin>/skills/<name>/` (named `<plugin>:<name>`).
-  2. `~/.claude/skills`.
-  3. `~/.agents/skills`.
-  4. `~/.kiss/skills`.
-  5. The work dir's `.claude/skills`.
-  6. The work dir's `.agents/skills`.
-  7. The work dir's `.kiss/skills`.
+  2. Installed extensions in `~/.kiss/extensions/<name>/` (`<package>:<part>`, or `<package>` for a context file) **NEW** (11-27).
+  3. Installed plugins in `~/.kiss/plugins/<name>/` (`<package>:<part>`) **NEW** (11-27).
+  4. `~/.claude/skills`.
+  5. `~/.agents/skills`.
+  6. `~/.kiss/skills`.
+  7. The work dir's `.claude/skills`.
+  8. The work dir's `.agents/skills`.
+  9. The work dir's `.kiss/skills`.
 - The `skill_permissions` wildcard rules hide denied skills.
 - **Skills from the skills.sh registry** **NEW** (11-20): The web app's Skills subpanel (section 16) searches the registry and adds a found skill to `~/.kiss/skills` after a security check (`skill_registry.py`, `skill_rules.py`, `skill_check.py`, `skill_install.py`):
   - **Search**: A query of two characters or more is the registry's search and a shorter one its all-time leaderboard. At most 50 rows come back, the most installed first, without the registry's duplicates, the skills that are not in a GitHub repository and the names that are not valid skill names.
@@ -1684,6 +1688,11 @@ Every tool call passes through two stages in order:
     - Nothing is installed when the model cannot be called, when every model declines to read the skill or when its reply cannot be read.
   - **Checking model**: The default model of the first configured provider (`get_default_model`). When it declines to read the skill, the first of the `SECOND_OPINION_MODELS` of another family whose provider is configured reads it, and the skill then needs a review. `KISS_SKILL_JUDGE_MODEL` names the models instead.
   - **Limits**: A skill whose name the agent already has is refused, and at most four installs run at once.
+  - **Deletion** **NEW** (11-27): Any user or project skill whose folder sits directly inside one of the six user or project skills directories (`~/.claude/skills`, `~/.agents/skills`, `~/.kiss/skills` and the work dir's three) can be deleted from the Skills tab (a symlink is unlinked rather than followed); bundled skills and parts of extensions or plugins are not directly deletable there.
+- **Extensions and Plugins** **NEW** (11-27): The Extensions and Plugins tabs of the **Skills Extensions Plugins** subpanel install Gemini CLI extensions (`gemini-extension.json`, into `~/.kiss/extensions/<name>/`) and Claude Code plugins (`.claude-plugin/plugin.json` optional, into `~/.kiss/plugins/<name>/`) after a security check (`packages.py`, `package_registry.py`, `package_check.py`, `package_install.py`):
+  - **What the agent uses**: Skills, commands, sub-agents and (for extensions) context files become entries of the `skill` tool; MCP servers load alongside configured servers at the lowest precedence and with an isolated environment. Hooks, LSP servers, themes and similar client-specific features are not executed and are listed in the package row's notes. Folders managed by other clients (`~/.gemini/extensions`, `~/.claude/plugins`) are not read because they did not pass Sorcar's check. Reading a package at agent start is bounded (500 parts, 50 servers, 1 MiB per definition file, 10,000 folder entries, 8 folders deep, 100,000 parse steps) and never raises; a server whose definition cannot be written out within those steps (one for every 8 characters a variable stands for) is not started, nor is any after it of its package.
+  - **Search**: Extensions come from `https://geminicli.com/extensions.json` (cached 1 hour; falls back to GitHub repository search for topic `gemini-cli-extension`), most starred first. Plugins come from `.claude-plugin/marketplace.json` in `anthropics/claude-plugins-official`, `anthropics/claude-plugins-community` and `anthropics/knowledge-work-plugins`. Queries naming a GitHub repository (`owner/repo` or URL) also query that repository directly. Up to 50 rows return within a shared 45 s download budget, accompanied by an explanatory sentence whenever the results may be incomplete (a marketplace did not answer, GitHub search stood in, or only the named repository was reached).
+  - **Download and check**: Only the package's folder is unpacked from the repository archive on `codeload.github.com` into a staging directory (at most 10,000 files and 100 MiB; links, devices, sparse files and unsafe names are refused). The check runs the skill pattern rules, adds package-specific findings (`starts-program` and `remote-server` as `medium` with the environment variables handed over, so any package with an MCP server requires explicit **Add anyway** consent; `server-file-missing`; `large-catalog` above 20,000 characters; `not-used` as `info`), and calls the checking model with given files first. A critical or high rule finding blocks the install, with no override, when its file is one the agent is given (a manifest, a part, a file of a skill's folder, a file one of those names) or one a program of the package uses as far as literal names show: every file a stdio server's definition names (command, arguments, `cwd`, `env` values, by the root variable, by the install place or written out), the files beside such a program, and every file whose path stands in the text of a used file, followed to the end whatever the file is called. In any other file it is shown as `medium`, so the package still needs **Add anyway**. The search for names is bounded and fails closed: past its budget, or for a package unpacked inside its own install place, every file counts as used. A name a program puts together at run time is not followed, which is why a demoted finding still needs the user's consent and the checking model reads the files. Deletion removes the package folder (unlinking symlinks without following them) along with its skills and MCP servers.
 
 ### Interaction (6)
 
@@ -1827,7 +1836,7 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
 - **Entry fields and loading**:
   - **Required fields**: `context_length`, `input_price_per_1M` and `output_price_per_1M` are required and must be finite, non-negative numbers.
   - **Flags**: `gen`, `fc`, `emb` and `dec`.
-  - **Optional fields**: cache-read and cache-write prices, audio input and output prices, `image_output_price_per_1M`, `prompt_tiers` **NEW**, `thinking`, `alias_of`, `fallback`, `use_responses_api`, `extended_thinking` and `adaptive_thinking`.
+  - **Optional fields**: cache-read and cache-write prices, audio input and output prices, `image_output_price_per_1M`, `prompt_tiers` **NEW**, `thinking`, `alias_of`, `fallback`, `openrouter_fallback`, `use_responses_api`, `extended_thinking` and `adaptive_thinking`.
   - **Context window cap**: The updater stores 500,000 for any context window of 1,000,000 tokens or more (587 entries).
   - **Loading precedence** (read once at import):
     1. `KISS_MODEL_INFO_PATH`, when set, decides on an installed copy and in a git checkout alike: the file it names is read, or the bundled file when it names none that exists.
@@ -1949,8 +1958,8 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
     - `get_fast_model` picks the cheap counterpart (`claude-sonnet-5-5`, `gpt-6-luna`).
   - **Fail-over rules** (a run fails over at most once; with no candidate there is no switch; on switch, the conversation is copied over and a warning names both models):
     - **Non-retryable provider error**: Switches to:
-      - The entry's declared `fallback` (12 entries: Fable 5 falls back to Opus 4.8), or
-      - With an OpenRouter key, the model's OpenRouter twin, at the same effort level when that alias exists there and on the base twin otherwise.
+      - The entry's declared `fallback` (6 entries: OpenRouter Fable 5 falls back to Opus 4.8), or
+      - With an OpenRouter key, the model's `openrouter_fallback` (written by `update_models.py` for every direct Anthropic, OpenAI and Gemini model that OpenRouter lists — 229 entries, dated snapshots included — keeping the effort level when OpenRouter has that alias and using the base twin otherwise), or else the twin derived at run time by `openrouter_twin`.
     - **Safety refusal, content-filter stop, output-cap cut-off or repeated empty turn**: Prefers a model of another family **NEW** (11-01, `model_families.py`), trying in order:
       1. The declared `fallback` when it is of another family.
       2. The first configured of 10 second-opinion models that is of another family (the list is headed by `gpt-6-astra`, `claude-opus-5-5` and `gemini-3.1-pro-preview`).
@@ -1978,6 +1987,7 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
     - Routers head the list, followed by custom models.
   - A pick sets the tab's model and the daemon default (`last_model` in `config.json`).
   - With a registered machine selected, the picker shows that machine's list **NEW** (10-30).
+  - When a `cc/` model is selected, hovering over or focusing the model pill queries the `claude` CLI (`getClaudeCodeUsage` / `claudeCodeUsage`, via `claude_code_usage.claude_usage`) on the picker's machine and displays the Claude plan's session, weekly, per-model, and usage-credit bars with reset countdowns **NEW** (11-26).
 - **Picker routers**:
   - Five SEAs register as models (`register_as_model`); a picked router is the first-applied layer of every run of its tab, and the tab runs on the router's starting model:
 
@@ -2056,7 +2066,7 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
     - It never lists MiniMax models, nor OpenAI `-pro` models since 10-18.
   - **Probing and atomic write**:
     1. The script probes each new model for generation, embeddings, decisions, function calling, the Responses API and the highest effort level it accepts, except new `cc/`, `codex/` and `bedrock/` candidates, which are not probed (a CLI name is entered as a function-calling generator, a Bedrock id copies its Claude twin's flags).
-    2. It then writes the alias entries and replaces the file atomically.
+    2. It then writes the alias entries, populates `openrouter_fallback` on every direct Anthropic, OpenAI and Gemini model that OpenRouter serves, and replaces the file atomically.
   - **Options**:
     - `--model-info PATH`, `--dry-run`, `--scrub-only`, `--verbose`.
     - `--skip-test`: new models are not probed; their capabilities are taken from the vendor listings.
@@ -3206,7 +3216,7 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
   - With no password stored the daemon serves only loopback peers and machine links with an enrolled client certificate: other peers get a 403 and no tunnel is started.
   - Five wrong passwords from one address within 60 s lock that address out (`auth_locked` with `retry_after`).
 - **Command catalogue**:
-  - `sorcar.py` `API` lists 103 commands (49 forwarded unchanged to the backend, 54 with their own `ServerApi` handler).
+  - `sorcar.py` `API` lists 108 commands (49 forwarded unchanged to the backend, 59 with their own `ServerApi` handler).
   - Dispatch pipeline:
     1. `validate_command` refuses an unknown name or a missing required field.
     2. `ServerApi.dispatch` routes the command.
@@ -3244,6 +3254,8 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
     - When the browser cannot start, Playwright's bundled Chromium is used instead (11-03) **NEW**.
     - Streams each page as a `browser__*` tab (1280×800, JPEG quality 60, at most 15 frames/s, 90 s open timeout).
     - Relays clicks, keys and viewport changes (`browserOpen`, `browserClose`, `browserNavigate`, `browserInput`, `browserViewport`).
+    - A screencast start or stop that Chrome refuses (it refuses `Page` commands while a navigation swaps the page's renderer) is tried again after 50 ms, then at doubling intervals up to 2 s, while the page is open (11-27) **CHANGED**; before, a tab shown at that moment stayed blank until it was resized.
+    - On Linux, a browser nobody can see (headless, or headed on Xvfb) drops a link to a desktop application (`slack://`) without asking (11-27) **NEW**; see "Display and fingerprint" in section 17.
   - Per-viewer flow control (`frame_flow.py`, 10-31) keeps at most 2 frames unacknowledged per viewer (`browserFrameAck`, 5 s grace) and holds only the newest meanwhile, so a slow link shows a late page instead of losing the tab **NEW**.
   - Agents receive the service as `live_browser`:
     - `show_browser()` moves the agent's headless session into such a tab.
@@ -3263,11 +3275,16 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
 - **Sidebar data**:
   - `getCronJobs` with `cronAction` **NEW**: Schedule (`create`, `update`, `run_now`, `pause`, `resume`, `remove`; section 20).
   - `getAppsStatus`: Connectors, titled Apps until 11-20 (every channel module probed in one subprocess, cached 30 s).
-  - `getSkills`, `searchSkills` and `installSkill` **NEW** (11-20): Skills (section 7). Each may name a `workDir`, the folder whose project skills are listed and count as installed (the page sends the working directory its Explorer shows; without one the daemon uses its own):
-    - `getSkills` is answered with `skills`: the name, description and source of every skill the agent can use, sorted by name.
+  - `getSkills`, `searchSkills`, `installSkill`, `deleteSkill` and `getPackages`, `searchPackages`, `installPackage`, `deletePackage` **NEW** (11-20; **CHANGED** 11-27): Skills Extensions Plugins (section 7). The skill commands may name a `workDir`, the folder whose project skills are listed, counted as installed and eligible for deletion (the page sends the working directory its Explorer shows; without one the daemon uses its own):
+    - `getSkills` is answered with `skills`: the name, description, source, `deletable` flag and `location` of every skill the agent can use, sorted by name.
     - `searchSkills` (`query`, `generation`) is answered with `skillSearch`: the `query`, the registry's rows (`id`, `name`, `source`, `installs`, `url`, and `installed` for a name the agent already has) or an `error`, and the command's `generation`, by which the page shows the answer to its newest search only.
     - `installSkill` (`id`, optional `force`) is answered with `skillInstall`: the `id`, a `status` of `installed`, `review`, `blocked` or `error`, the skill's `name`, a `message` and the `findings` (`severity`, `rule`, `message`, `file`, `line`). A `skills` event follows an install.
-    - A search and an install are answered from a background task, so the connection's next commands do not wait for the registry or the check.
+    - `deleteSkill` (`name`, `source`, optional `workDir`) is answered with `skillDelete`: `name`, `source`, `ok`, `message` and the command's `workDir` when provided.
+    - `getPackages` (`kind`: `extension` or `plugin`) is answered with `packages`: `kind`, `packages` (`name`, `description`, `version`, `source`, `url`, `summary`, `notes`) and `error`.
+    - `searchPackages` (`kind`, `query`, `generation`) is answered with `packageSearch`: `kind`, `query`, `results` (`id`, `name`, `description`, `source`, `url`, `stars`, `repo`, `ref`, `path`, `installed`), `error` (which may accompany partial results) and `generation`.
+    - `installPackage` (`kind`, `id`, `repo`, `ref`, `path`, `name`, optional `force`) is answered with `packageInstall`: `kind`, `id`, `status` (`installed`, `review`, `blocked` or `error`), `name`, `message` and `findings`.
+    - `deletePackage` (`kind`, `name`) is answered with `packageDelete`: `kind`, `name`, `ok` and `message`.
+    - All eight commands are forwarded to a registered remote machine when a tab is bound to one; searches, installs and deletes run in background tasks so other commands do not wait.
   - `getSpendReport`: Spend (total, per day, per model from persisted `cost`/`tokens`, sub-agent rows excluded).
   - `getRecommendations` **NEW**: twenty suggested tasks from the last `/recommendations` run, a default 6-hourly cron job.
   - `getMachines` with `machineAction` **NEW** (section 15).
@@ -3496,15 +3513,15 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
   - Every browser frame is acknowledged (`browserFrameAck`), so at most two frames of each page are in flight on the stream, and to each local connection watching the page.
   - A lost stream ends its terminals with a `terminalError` naming the machine and closes its browser tabs on every surface.
 - **Forwarded requests**:
-  - 42 commands are answered by the machine's daemon when they carry `machine` (`MACHINE_FORWARDERS`), and the page stamps them with the machine the active tab's header shows, so the sidebar, the model picker and the Settings sheet follow the chat in view:
+  - 45 commands are answered by the machine's daemon when they carry `machine` (`MACHINE_FORWARDERS`), and the page stamps them with the machine the active tab's header shows, so the sidebar, the model picker and the Settings sheet follow the chat in view:
     - Explorer, Source Control and editor (`listDir`, `gitStatus`, `gitLog`, `gitShow`, `gitAction`, `fsAction`, `openFile`, `saveFile`, `checkPaths`).
     - Settings sheet (`getConfig`, `saveConfig`, `getMyModels`, `saveMyModel`, `deleteMyModel`, `getClaudeCodeStatus`, `getCodexStatus`, `startCodexLogin`).
-    - Model picker (`getModels`, `selectModel`).
+    - Model picker (`getModels`, `selectModel`, `getClaudeCodeUsage`).
     - `@` picker (`getFiles`, `recordFileUsage`).
     - Schedule, Machines, Skills, Connectors, Spend and Recommendations subpanels (ten commands):
       - A forwarded skill search is waited for 30 s longer than the link's 8 s, and a forwarded skill install 900 s longer (11-20).
       - A machine whose daemon does not know the Skills commands answers with an error, which the subpanel shows.
-    - Task Progress (`getTaskUpdate`), a replayed transcript's pictures (`getReplayImage`), a folded panel's events (`getTaskEvents`), chat sharing (`shareChatTasks`) and the seven CHATS writes below.
+    - Task Progress (`getTaskUpdate`), task tags (`getTaskTags`, `setTaskTags`), a replayed transcript's pictures (`getReplayImage`), a folded panel's events (`getTaskEvents`), chat sharing (`shareChatTasks`) and the seven CHATS writes below.
   - Remote UI behaviour:
     - The Explorer of a bound chat shows the machine's working directory alone and hides **Add Folder to Explorer...**, and a file opened from it saves back to the machine.
     - A remote machine's Settings sheet is headed `Settings of <label>` and hides this daemon's URLs and the **Update**, **Reset Server** and **Update Models** buttons.
@@ -3726,6 +3743,7 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
   - Each row shows its input and output price per million tokens; the five router entries are SEAs and show a cost label.
   - The pick becomes the chat's model and the default of the machine in the chat header, whose list this is **NEW** (10-30).
   - When the agent calls `set_model`, the pill shows the new model until the task ends.
+  - When the pill shows a `cc/` model, hovering over or focusing it displays a fixed-width tooltip with the Claude plan's session, weekly, per-model, and usage-credit bars and reset countdowns, refreshed at most once per minute per machine **NEW** (11-26).
   - Models and routing are section 8.
 
 ### CHATS panel
@@ -3784,7 +3802,7 @@ The left sidebar, a drawer on a phone:
   - With Group by set to Project, a project is a foldable row with the same fold button as a chat row and a **...** button whose popover menu lists **Pin project** or **Unpin project** and **Project settings** **CHANGED** (11-23; the button used to open the settings); unfolding it lists its chats (200 at a time, with **Show more chats**), each of which unfolds to its tasks, while a chat with a running task stays in the Running section at the top.
   - Clicking a project's name starts a new chat in it.
   - The chat header has a Project drop-down listing "Default" first **CHANGED** (11-21; was "No project") and then every project to put the chat on screen into a project or take it out (chats of this machine only; a chat on a registered remote machine is in no project).
-  - On a page served by an older daemon process started before Projects existed and still running after an in-place upgrade of the page files, the page ignores an "Unknown command" answer to the four reads it issues on its own (`getProjects`, `getInputDraft`, `getTaskTags` and, since 11-22, the Skills subpanel's `getSkills`), showing every other error as before **NEW** (11-21). The Skills subpanel of such a page says that the server runs an older version and is to be restarted.
+  - On a page served by an older daemon process started before Projects existed and still running after an in-place upgrade of the page files, the page ignores an "Unknown command" answer to the five reads it issues on its own (`getProjects`, `getInputDraft`, `getTaskTags`, since 11-22 the Skills subpanel's `getSkills` and, since 11-27, its `getPackages`), showing every other error as before **NEW** (11-21). The Skills Extensions Plugins subpanel of such a page says, in each of its tabs, that the server runs an older version and is to be restarted.
 - **Bottom strip** **NEW** (11-19):
   - Sits below the scrolling Chats list with the daemon's OS username on the left and buttons on the right: Dark/Light mode, High contrast, Auto mode, Decrease font size and Increase font size.
   - **CHANGED** (11-20): the buttons are 32 px with 18 px icons (24 px and 16 px before) and are the only place for these actions, which left the `...` menu; Terminal and Browser moved to the strip under the right sidebar.
@@ -3846,15 +3864,17 @@ The left sidebar, a drawer on a phone:
   - **Machines** **NEW** (10-11):
     - **Shows**: Registered machines: reachability dot, address, a `local` badge (section 15).
     - **Actions**: **+** form (name, address, password); copy, delete; refresh pings again.
-  - **Skills** **NEW** (11-20):
+  - **Skills Extensions Plugins** **NEW** (11-20; **CHANGED** 11-27, titled **Skills** before):
+    - **Tabs**: **Skills**, **Extensions** and **Plugins** sit in a single-row WAI-ARIA tab strip under the header (supporting Left, Right, Home and End keys). Each tab keeps its own search query, results, pending installs and scroll position while another tab is shown.
     - **Shows**:
-      - The skills the agent can use in the working directory the Explorer shows: name, a badge for where the skill comes from, description.
-      - After a search, the skills found on skills.sh, the most installed first (the registry's most installed skills for an empty search): name with a link to its registry page, repository and install count.
+      - **Skills**: The skills the agent can use in the working directory the Explorer shows (name, source badge, description) and, after a search, skills from skills.sh (name linking to its registry page, repository, install count).
+      - **Extensions** and **Plugins**: Already added packages (name linking to the source repository, version, description, summary of what Sorcar uses such as skills or MCP servers, and notes for missing `.env` variables, missing server files or unused features) and, after a search, results from the Gemini CLI extensions catalogue, Anthropic's plugin marketplaces or a direct GitHub `owner/repo` lookup (name link, source, star count when known, description).
     - **Actions**:
-      - Enter in the search field or its button searches the registry; Clear removes the results.
-      - **+** on a found skill has the daemon check it and add it (section 7): the row reads "Checking…", then "Added", "Needs review" with the findings and an **Add anyway** button, or "Blocked" with the findings.
-      - A found skill whose name the agent already has reads "Added" and has no **+**.
-      - Refresh reloads the list.
+      - Enter in the active tab's search field or its search button queries the registry; Clear removes the results.
+      - **+** on a found skill, extension or plugin has the daemon download, check and add it (section 7): the row reads "Checking…", then "Added", "Needs review" with the findings plus **Add anyway** and **Cancel**, or "Blocked" with the findings. Adding or deleting an extension or plugin also refreshes the Skills list.
+      - A found item that is already added reads "Added" and has no **+**.
+      - Every added extension, every added plugin and every deletable user/project skill has a trash button that opens an inline **Delete** / **Cancel** confirmation in the row.
+      - Refresh reloads all three lists.
   - **Connectors** **CHANGED** (11-20; titled **Apps** before):
     - **Shows**: Messaging and third-party apps with "N of M connected" (section 19).
     - **Actions**: Connect opens a new chat and sends the sign-in task at once; refresh checks the sign-in state again.
@@ -3933,7 +3953,7 @@ The left sidebar, a drawer on a phone:
   - **Use web tools**: Default on.
   - **Use persistent memory**: Default on (section 13).
   - **Compaction** **NEW** (11-05): Default on (section 6).
-  - **Drive my Chrome** **NEW** (10-28): Default off (section 17); the **?** button next to it pops up the steps that install the Chrome extension **CHANGED** (11-19, they were the checkbox's label before).
+  - **Drive my Chrome** **NEW** (10-28): Default on **CHANGED** (11-27, was off) (section 17); the **?** button next to it pops up the steps that install the Chrome extension **CHANGED** (11-19, they were the checkbox's label before).
   - **Play a sound when a task finishes** **NEW** (11-04; the label was shortened on 11-19): Default on; kept per browser.
   - **Auto submit spoken task**: Default Yes; kept per browser (section 18).
   - **Wake phrase ("Hey Sorcar") sensitivity**: Default 80; slider from 0 to 100; kept per browser.
@@ -4012,6 +4032,7 @@ The left sidebar, a drawer on a phone:
   - "headless", the default, is a headed Chromium on a private Xvfb display (`1920x1080x24`, one per process) on Linux machines with Xvfb, and real headless elsewhere.
   - A real-headless launch passes Chrome's own `--user-agent` switch without the `HeadlessChrome` token **CHANGED** (10-27; before, an in-page rewrite of `navigator.userAgent` that Cloudflare detected).
   - `AutomationControlled` is disabled in every launch and WebAuthn in unattended ones **CHANGED** (10-01), because a passkey request there opens a native dialog that nobody sees and that swallows every click.
+  - An unattended launch on Linux finds a stand-in `xdg-settings` (`~/.kiss/browser-shims/`) first on its `PATH` **NEW** (11-27). It answers "yes" when Chrome asks whether Chrome is a URL scheme's handler and passes every other call to the machine's own `xdg-settings`, so Chrome drops a desktop application's link (`slack://`, which Slack's sign-in page opens by itself) instead of asking "Open xdg-open?" in a native dialog that nobody sees and that takes every click and key from the page. The Browser tab's browser gets the same stand-in. macOS and Windows are not covered.
   - The viewport is 1280×900.
 - **Human-like input**:
   - The pointer glides along a Bézier curve to a random point 35 to 65% into the element, pauses 40 to 160 ms and holds the button 45 to 140 ms.
@@ -4066,7 +4087,7 @@ The left sidebar, a drawer on a phone:
       - Focus-stealing commands are serialised.
       - Each command has a deadline (30 s by default, 120 s at most), and one whose connection closed or whose deadline passed while it queued does not run.
     - Bridge lifecycle:
-      - The daemon serves the bridge from start-up when the Settings checkbox "Drive my Chrome" (`chrome_bridge`, off by default) is ticked (ticking it starts the bridge on save; unticking it leaves a running bridge up until the daemon stops).
+      - The daemon serves the bridge from start-up when the Settings checkbox "Drive my Chrome" (`chrome_bridge`, on by default) is ticked (ticking it starts the bridge on save; unticking it leaves a running bridge up until the daemon stops).
       - Otherwise the first `use_my_chrome` call starts it, waits up to 5 s for the extension, and defers to a bridge another KISS process already serves.
     - Tests: `test_chrome_bridge.py` (a scripted extension peer over a real socket), `test_chrome_extension_js.py` (the page-side JavaScript of `snapshot`, `click` and `type_text`, extracted from the shipped `background.js`), `test_web_devtools_tools.py`.
 - **`show_browser`**:

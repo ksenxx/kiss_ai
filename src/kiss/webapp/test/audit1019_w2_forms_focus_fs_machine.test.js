@@ -5,11 +5,11 @@
 //
 // End-to-end (JSDOM) tests, remote webapp (main.js audit W2, 2026-10-19):
 //
-// * W2-1: the Schedule / Machines in-place forms are rebuilt on every
-//   `cronJobs` / `machines` reply (the 30 s poll, another row's action).
+// * W2-1: a Schedule row's in-place editor is rebuilt on every
+//   `cronJobs` reply (the 30 s poll, another row's action).
 //   The rebuild must not steal the keyboard: a field the user is typing
 //   in keeps focus and its caret, and focus elsewhere (the chat
-//   composer) stays there.  Only the user's click on Edit / `+` focuses
+//   composer) stays there.  Only the user's click on Edit focuses
 //   the form's first field.
 // * W2-2: an fsResult rename / delete follows only the content tabs of
 //   the machine the action ran on (the same path on two machines is two
@@ -259,95 +259,6 @@ function testScheduleEditorKeepsTheKeyboardAcrossAPoll() {
   send(win, {type: 'cronJobs', jobs, action: 'update', error: 'never fires'});
   form = list.children[0].querySelector('form');
   assertCaret(win, form.elements.what, 5, 'a refusal');
-}
-
-function testScheduleAddFormKeepsTheKeyboardAcrossAPoll() {
-  const {win} = boot();
-  showSection(win, 'meta-schedule');
-  const jobs = [job({id: 'a'})];
-  send(win, {type: 'cronJobs', jobs});
-  const list = byId(win, 'meta-schedule-list');
-  click(win, byId(win, 'meta-schedule-add'));
-  let form = list.querySelector('.sched-add-row form');
-  assert.strictEqual(
-    win.document.activeElement,
-    form.elements.name,
-    '+ focuses Name',
-  );
-  form.elements.what.value = 'echo night';
-  focusWithCaret(win, form.elements.what, 4);
-  send(win, {type: 'cronJobs', jobs});
-  form = list.querySelector('.sched-add-row form');
-  assert.ok(form, 'the add form survived the poll');
-  assertCaret(win, form.elements.what, 4, 'the poll');
-  // The kind drop-down keeps focus too (no caret to restore).
-  form.elements.kind.focus();
-  send(win, {type: 'cronJobs', jobs});
-  form = list.querySelector('.sched-add-row form');
-  assert.strictEqual(
-    win.document.activeElement,
-    form.elements.kind,
-    'the select kept focus',
-  );
-  const composer = byId(win, 'task-input');
-  composer.focus();
-  send(win, {type: 'cronJobs', jobs});
-  assert.ok(
-    list.querySelector('.sched-add-row form'),
-    'the add form is still open',
-  );
-  assert.strictEqual(
-    win.document.activeElement,
-    composer,
-    'the composer kept focus',
-  );
-}
-
-function testMachinesAddFormKeepsTheKeyboardAcrossAPoll() {
-  const {win} = boot();
-  showSection(win, 'meta-machines');
-  const list = byId(win, 'meta-machines-list');
-  click(win, byId(win, 'meta-machines-add'));
-  let form = list.querySelector('.machine-add-row form');
-  assert.strictEqual(
-    win.document.activeElement,
-    form.elements.name,
-    '+ focuses Name',
-  );
-  form.elements.address.value = 'https://lab:8787';
-  focusWithCaret(win, form.elements.address, 6);
-  send(win, {type: 'machines', machines: MACHINES, checkedAt: 2});
-  form = list.querySelector('.machine-add-row form');
-  assert.ok(form, 'the add form survived the poll');
-  assert.strictEqual(
-    form.elements.address.value,
-    'https://lab:8787',
-    'with the draft',
-  );
-  assertCaret(win, form.elements.address, 6, 'the poll');
-  // A refused add re-opens the form; the user was in Address.
-  click(win, form.querySelector('.sidebar-inline-form-save'));
-  send(win, {
-    type: 'machines',
-    machines: MACHINES,
-    checkedAt: 3,
-    action: 'add',
-    error: 'lab: unreachable',
-  });
-  form = list.querySelector('.machine-add-row form');
-  assertCaret(win, form.elements.address, 6, 'a refusal');
-  const composer = byId(win, 'task-input');
-  composer.focus();
-  send(win, {type: 'machines', machines: MACHINES, checkedAt: 4});
-  assert.ok(
-    list.querySelector('.machine-add-row form'),
-    'the add form is still open',
-  );
-  assert.strictEqual(
-    win.document.activeElement,
-    composer,
-    'the composer kept focus',
-  );
 }
 
 /** Open the same path as a file of this machine and of gpu-box. */
@@ -774,14 +685,6 @@ const tests = [
   [
     'Compare with Selected reads the selection when clicked',
     testCompareWithSelectedReadsTheSelectionWhenClicked,
-  ],
-  [
-    'Schedule: the add form keeps the keyboard across a poll',
-    testScheduleAddFormKeepsTheKeyboardAcrossAPoll,
-  ],
-  [
-    'Machines: the add form keeps the keyboard across a poll',
-    testMachinesAddFormKeepsTheKeyboardAcrossAPoll,
   ],
   [
     "a rename follows only the machine's editors",

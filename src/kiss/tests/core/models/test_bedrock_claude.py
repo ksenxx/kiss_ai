@@ -283,10 +283,23 @@ def test_geographic_profile_prices_match_the_bedrock_price_table() -> None:
 
 
 def test_get_fallback_model_follows_catalog_entry(monkeypatch) -> None:
-    """With an OpenRouter key the Bedrock model falls back to the catalog twin."""
+    """With an OpenRouter key the Bedrock model falls back to the catalog twin.
+
+    The ``openrouter_fallback`` that ``update_models.py`` writes on a direct
+    ``claude-*`` entry is that entry's alone: a Bedrock id priced through a
+    dated snapshot, listed or not, has no fallback and seeds none.
+    """
     monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "or-key")
     assert model_info.get_fallback_model(_OPUS) == model_info.get_fallback_model("claude-opus-4-6")
     assert model_info.get_fallback_model(_OPUS) is not None
+    dated = "claude-haiku-4-5-20251001"
+    listed, unlisted = f"bedrock/us.anthropic.{dated}-v1:0", f"bedrock/anthropic.{dated}-v1:0"
+    assert listed in model_info.MODEL_INFO and unlisted not in model_info.MODEL_INFO
+    assert model_info.get_fallback_model(dated) == "openrouter/anthropic/claude-haiku-4.5"
+    assert model_info.get_fallback_model(listed) is None
+    assert model_info.get_fallback_model(unlisted) is None
+    assert "openrouter_fallback" in model_info._seed_new_custom_entry(dated)
+    assert "openrouter_fallback" not in model_info._seed_new_custom_entry(unlisted)
     monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "")
     assert model_info.get_fallback_model(_OPUS) is None
 

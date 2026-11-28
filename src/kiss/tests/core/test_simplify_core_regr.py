@@ -10,10 +10,7 @@ are touched by the simplification pass, using only real objects (no
 mocks/patches/fakes).  The relentless_agent-dependent methods (the
 result-panel printer tests and ``RelentlessRegression``) moved to
 ``tests/agents/sorcar/test_simplify_core_regr.py``, which imports the
-shared ``_make_printer`` helper from this module.  The five
-``escape_invalid_template_field_names`` methods moved to
-``tests/agents/obsolete/gepa/test_simplify_core_regr.py`` because that
-helper lives in ``kiss.agents.obsolete.gepa``, outside ``kiss.core``.
+shared ``_make_printer`` helper from this module.
 """
 
 import io

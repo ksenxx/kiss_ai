@@ -4382,7 +4382,7 @@ def _recover_usage(db: sqlite3.Connection, task_id: str) -> list[tuple[str, int,
     * ``steps``/``tokens``/``cost`` are raised, each on its own and
       never lowered, to the most the task's events show the row holds
       (:func:`_recovered_progress_from_events`): what a partial cleanup
-      wrote before the kill stays when it is more, and so does a cost
+      wrote before the kill stays when it is more, and so does a total
       floored above the events' (:func:`_floor_orphan_costs`);
     * ``end_ts`` is raised to the newest event of any type the task
       wrote, the last activity observed.
@@ -4562,7 +4562,7 @@ def _orphan_depth(db: sqlite3.Connection, task_id: str) -> int:
 
 
 def _floor_orphan_costs_at_records(db: sqlite3.Connection, rowids: list[int]) -> None:
-    """Raise each recovered row's ``cost`` to at least what its records show it spent.
+    """Raise each recovered row's cost, tokens and steps to at least what its records show.
 
     A killed task's cost is recovered from its persisted usage events
     (:func:`_recovered_progress_from_events`), which miss the spend
@@ -4573,11 +4573,16 @@ def _floor_orphan_costs_at_records(db: sqlite3.Connection, rowids: list[int]) ->
     plus its sub-agents' spend: a local sub-agent's row cost, and a
     remote one's folded record (``remote_subtasks.cost``; its mirror row
     may be ahead of the record, and the growth past it is charged when
-    reported).  Rows are floored deepest first, so a parent counts the
-    floored cost of a sub-agent recovered with it.  The floor never
-    lowers a cost, and runs after finalization has settled the row's
-    remote charges, so nothing is counted twice.  Best-effort per row, as
-    :func:`_backfill_orphan_progress` is.
+    reported).  Its ``tokens`` are floored the same way.  Its ``steps``
+    are floored at its sub-agents' steps plus the highest step number
+    its own ``llm_call`` records carry: a lower bound of its own steps,
+    never an overcount (a keep-alive ping repeats its step's number, a
+    continuation session counts from one again).  Rows are floored
+    deepest first, so a parent counts the floored totals of a sub-agent
+    recovered with it.  The floor never lowers a column (each is raised
+    on its own), and runs after finalization has settled the row's
+    remote charges, so nothing is counted twice.  Best-effort per row,
+    as :func:`_backfill_orphan_progress` is.
 
     Args:
         db: Active database connection (caller holds the write lock).
@@ -4633,30 +4638,47 @@ def _floor_orphan_costs(db: sqlite3.Connection, ids: list[str]) -> None:
     depths = {task_id: _orphan_depth(db, task_id) for task_id in ids}
     for task_id in sorted(ids, key=lambda tid: -depths[tid]):
         try:
-            own = json.loads(_own_model_costs(db, task_id) or "{}")
-            floor = sum(
-                _safe_float(spend[0]) for spend in own.values()
-                if isinstance(spend, list) and spend
-            )
+            own = [
+                spend for spend in json.loads(_own_model_costs(db, task_id) or "{}").values()
+                if isinstance(spend, list) and len(spend) == 2
+            ]
+            step = db.execute(
+                "SELECT MAX(json_extract(event_json, '$.step')) FROM events "
+                "WHERE task_id = ? AND event_json LIKE '%\"llm_call\"%' "
+                "AND json_valid(event_json) "
+                "AND json_extract(event_json, '$.type') = 'llm_call'",
+                (task_id,),
+            ).fetchone()[0]
+            sums = "COALESCE(SUM(cost), 0), COALESCE(SUM(tokens), 0), COALESCE(SUM(steps), 0)"
             local = db.execute(
-                "SELECT COALESCE(SUM(cost), 0) FROM task_history "
+                f"SELECT {sums} FROM task_history "
                 "WHERE parent_task_id = ? AND id != ? "
                 "AND id NOT IN (SELECT task_id FROM remote_subtasks)",
                 (task_id, task_id),
-            ).fetchone()[0]
+            ).fetchone()
             remote = db.execute(
-                "SELECT COALESCE(SUM(cost), 0) FROM remote_subtasks WHERE parent_task_id = ?",
-                (task_id,),
-            ).fetchone()[0]
-            floor += _safe_float(local) + _safe_float(remote)
-            cursor = db.execute(
-                "UPDATE task_history SET cost = ? WHERE id = ? AND COALESCE(cost, 0) < ?",
-                (floor, task_id, floor),
-            )
-            if cursor.rowcount:
+                f"SELECT {sums} FROM remote_subtasks WHERE parent_task_id = ?", (task_id,),
+            ).fetchone()
+            floors = {
+                "cost": sum(_safe_float(spend[0]) for spend in own)
+                + (_safe_float(local[0]) + _safe_float(remote[0])),
+                "tokens": sum(_safe_int(spend[1]) for spend in own)
+                + _safe_int(local[1]) + _safe_int(remote[1]),
+                "steps": _safe_int(step) + _safe_int(local[2]) + _safe_int(remote[2]),
+            }
+            raised: list[str] = []
+            for column, floor in floors.items():
+                cursor = db.execute(
+                    f"UPDATE task_history SET {column} = ? "
+                    f"WHERE id = ? AND COALESCE({column}, 0) < ?",
+                    (floor, task_id, floor),
+                )
+                if cursor.rowcount:
+                    raised.append(f"{column} raised to {floor}")
+            if raised:
                 logger.warning(
-                    "Task %s: recovered cost raised to $%.6f, its own records and "
-                    "sub-agents' spend", task_id, floor,
+                    "Task %s: recovered %s, its own records and sub-agents' spend",
+                    task_id, ", ".join(raised),
                 )
         except Exception:
             logger.warning(

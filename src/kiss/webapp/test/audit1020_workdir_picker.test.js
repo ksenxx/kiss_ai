@@ -26,8 +26,11 @@ const {
   ofType,
   makeRunner,
   openExplorer,
+  explorerRow,
+  runMenuItem,
   WD,
 } = require('./ui_antipattern_harness');
+const {pick: pickWorkDir, CHOOSE} = require('./workdir_helpers');
 
 const {test, report} = makeRunner();
 
@@ -56,6 +59,14 @@ function explorerLists(posted) {
   return ofType(posted, 'listDir').filter(m => !isPickerListing(m));
 }
 
+/**
+ * Open the "Add Folder to Explorer" dialog: the item of that name in
+ * the context menu of the working directory's row.
+ */
+function openAddFolder(win) {
+  runMenuItem(win, explorerRow(win, WD), 'Add Folder to Explorer...');
+}
+
 /** Answer the folder picker's latest listing with no sub-folders. */
 function answerPickerListing(win, posted) {
   const req = pickerLists(posted).pop();
@@ -82,7 +93,7 @@ function run() {
         ],
       },
     });
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     const picker = byId(win, 'folder-picker');
     assert.ok(!picker.hidden, 'the add dialog is open');
     answerPickerListing(win, posted);
@@ -110,7 +121,8 @@ function run() {
   test("another surface's pick keeps the Open Folder dialog and its listing", () => {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
-    click(win, byId(win, 'explorer-pick-folder'));
+    // "Choose ..." of the chat header's working directory drop-down.
+    pickWorkDir(win, CHOOSE);
     const picker = byId(win, 'folder-picker');
     assert.ok(!picker.hidden, 'the open-folder dialog is open');
     const before = pickerLists(posted).length;
@@ -140,7 +152,7 @@ function run() {
     // newer intent, so the listing only fills the browser.
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     const picker = byId(win, 'folder-picker');
     answerPickerListing(win, posted);
     const input = picker.querySelector('.folder-picker-input');

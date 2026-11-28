@@ -168,11 +168,19 @@ def test_a_converter_that_cannot_be_executed_is_skipped(
 
 
 def _exited(pid: int) -> bool:
-    """Whether *pid* has exited: gone, or a zombie its reaper has not collected yet."""
+    """Whether *pid* has exited: gone, or a zombie its reaper has not collected yet.
+
+    The reaper may collect it between the two probes: the read then
+    fails for a process that is gone, so the first probe decides again.
+    One being collected shows as ``X`` for a moment.
+    """
     if not pid_alive(pid):
         return True
-    stat = Path(f"/proc/{pid}/stat")
-    return stat.exists() and stat.read_text().rpartition(")")[2].split()[0] == "Z"
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:  # collected since the probe above, or no ``/proc`` (macOS)
+        return not pid_alive(pid)
+    return stat.rpartition(")")[2].split()[0] in ("Z", "X")
 
 
 @posix_only("the delegate dies with the converter's POSIX process group")

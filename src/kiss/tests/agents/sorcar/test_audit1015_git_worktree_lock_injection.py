@@ -42,7 +42,7 @@ import pytest
 
 from kiss.agents.sorcar import git_worktree
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, repo_lock
-from kiss.tests.lock_injection import hammer
+from kiss.tests.lock_injection import hammer, inject_stop
 
 
 def _make_repo() -> Path:
@@ -113,7 +113,9 @@ def run_hammer(name: str) -> None:
         }
         contended = git_worktree._repo_locks_guard if name == "lookup" else lock
         # The locks are checked once the contender is gone: it holds them most of the time.
-        hammer(driver, locks, contend=contended)
+        # The interrupts are the runner's Stop itself: these paths start git, and a bare
+        # interrupt raised while git starts loses the child (on Windows, suspended for good).
+        hammer(driver, locks, contend=contended, deliver=inject_stop)
         # The repository still works afterwards: the next task's worktree setup gets the lock.
         GitWorktreeOps.prune(repo)
         assert repo_lock(repo) is lock

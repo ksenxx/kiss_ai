@@ -68,6 +68,7 @@ class ModelInfo:
         use_responses_api: bool | None = None,
         is_decisions_supported: bool = False,
         prompt_tiers: tuple[PromptTier, ...] = (),
+        openrouter_fallback: str | None = None,
     ):
         self.context_length = context_length
         self.input_price_per_1M = input_price_per_million
@@ -86,6 +87,9 @@ class ModelInfo:
         self.image_output_price_per_1M = image_output_price_per_million
         self.thinking = thinking
         self.fallback = fallback
+        # The same model on OpenRouter, written by ``update_models.py``;
+        # see get_fallback_model.
+        self.openrouter_fallback = openrouter_fallback
         self.extended_thinking = extended_thinking
         self.adaptive_thinking = adaptive_thinking
         self.alias_of = alias_of
@@ -426,7 +430,7 @@ def _seed_new_custom_entry(name: str) -> dict[str, Any]:
     profile of a ``claude-*`` entry, or as an ``-xhigh`` alias the
     catalog does not list, which has no level; the one rule of
     :func:`_lookup_model_info`) copies THAT model's context length,
-    ``thinking`` level, capability flags, transport flag, fallback,
+    ``thinking`` level, capability flags, transport flag, fallbacks,
     thinking overrides and prices, cache prices included and scaled by
     a Bedrock profile's premium (see :func:`bedrock_price_factor`) —
     seeding the generic :data:`_CUSTOM_MODEL_DEFAULTS` over e.g.
@@ -453,6 +457,7 @@ def _seed_new_custom_entry(name: str) -> dict[str, Any]:
         "dec": info.is_decisions_supported,
         "use_responses_api": info.use_responses_api,
         "fallback": info.fallback,
+        "openrouter_fallback": info.openrouter_fallback,
         "extended_thinking": info.extended_thinking,
         "adaptive_thinking": info.adaptive_thinking,
     }
@@ -737,17 +742,18 @@ def _build_model_info_entry(entry: dict[str, Any]) -> ModelInfo:
     raise later in arithmetic, at import for the whole catalog or in
     every cost lookup of the entry, and a negative, infinite or
     out-of-range one would bill a negative or ``NaN`` cost or abort the
-    catalog import (see :func:`_require_number`).  ``alias_of``, ``fallback`` and
-    ``thinking`` must be strings (or absent or ``null``):
-    :func:`_strip_thinking_alias` returns the first as a model name, at
-    import for a ``-{level}`` key, :func:`get_fallback_model` the
-    second, and the adapters look the third up among their effort
-    levels and send it.
+    catalog import (see :func:`_require_number`).  ``alias_of``, ``fallback``,
+    ``openrouter_fallback`` and ``thinking`` must be strings (or absent or
+    ``null``): :func:`_strip_thinking_alias` returns the first as a model
+    name, at import for a ``-{level}`` key, :func:`get_fallback_model` the
+    second and the third, and the adapters look the last up among their
+    effort levels and send it.
 
     Raises:
         KeyError: When a required key is missing.
         TypeError: When the context length or a price is not a number,
-            or ``alias_of``, ``fallback`` or ``thinking`` is not a string.
+            or ``alias_of``, ``fallback``, ``openrouter_fallback`` or
+            ``thinking`` is not a string.
         ValueError: When one is negative, infinite, ``NaN`` or outside
             the price range.
     """
@@ -756,7 +762,7 @@ def _build_model_info_entry(entry: dict[str, Any]) -> ModelInfo:
     for key in _PER_1M_PRICE_FIELDS:
         if entry.get(key) is not None:
             _require_number(key, entry[key])
-    for key in ("alias_of", "fallback", "thinking"):
+    for key in ("alias_of", "fallback", "openrouter_fallback", "thinking"):
         if entry.get(key) is not None and not isinstance(entry[key], str):
             raise TypeError(f"{key} must be a string, got {entry[key]!r}")
     return ModelInfo(
@@ -780,6 +786,7 @@ def _build_model_info_entry(entry: dict[str, Any]) -> ModelInfo:
         use_responses_api=entry.get("use_responses_api"),
         is_decisions_supported=entry.get("dec", False),
         prompt_tiers=_parse_prompt_tiers(entry.get("prompt_tiers")),
+        openrouter_fallback=entry.get("openrouter_fallback"),
     )
 
 
@@ -2292,7 +2299,9 @@ def _lookup_model_info(
     name is tried as given, then in its harbor-stripped form (see
     :func:`_strip_provider_prefix`), so callers may pass either; a
     ``bedrock/`` name is priced as its ``claude-*`` catalog key (see
-    :func:`bedrock_catalog_name`).
+    :func:`bedrock_catalog_name`), without that key's
+    ``openrouter_fallback``, which is the direct model's: a Bedrock name
+    has the twin :func:`openrouter_twin` derives, listed or not.
 
     A name outside the loaded catalog is looked up in ``MY_MODELS.json``
     as it is NOW: the catalog is built once at import, so a settings-panel
@@ -2314,7 +2323,9 @@ def _lookup_model_info(
     base id, so the run is sized and billed by the base's entry.  The
     base's ``thinking`` level is left out, as the catalog lists no
     level for the alias (a custom entry seeded from it must not ask
-    for the base's).
+    for the base's), and so is its ``openrouter_fallback``: the alias's
+    twin keeps the level where OpenRouter lists it (see
+    :func:`openrouter_twin`).
 
     Args:
         model_name: Name of the model (with or without provider prefix).
@@ -2356,10 +2367,14 @@ def _lookup_model_info(
         if base == model_name:
             return None
         info = _lookup_model_info(base, registered)
-        if info is not None and info.thinking is not None:
+        if info is not None and (info.thinking is not None or info.openrouter_fallback):
             info = copy.copy(info)
             info.thinking = None
+            info.openrouter_fallback = None
         return info
+    if info.openrouter_fallback and model_name.startswith(BEDROCK_PREFIX):
+        info = copy.copy(info)
+        info.openrouter_fallback = None
     # Resolved through the ``claude-*`` key: a geographic or in-region
     # Bedrock profile pays Bedrock's premium over that entry.
     return _scaled_prices(info, bedrock_price_factor(model_name))
@@ -3169,9 +3184,12 @@ def get_fallback_model(model_name: str) -> str | None:
     Returns:
         The fallback model name declared in ``MODEL_INFO.json`` (or
         ``MY_MODELS.json``) via the ``"fallback"`` key; when none is
-        declared, the model's OpenRouter twin (see
-        :func:`openrouter_twin`) if the OpenRouter key is configured;
-        ``None`` when neither exists or the model is unknown.
+        declared and the OpenRouter key is configured, the same model on
+        OpenRouter: the entry's ``"openrouter_fallback"`` (written by
+        ``update_models.py`` for every Anthropic, OpenAI and Gemini model
+        OpenRouter serves) while the catalog still has that model, else
+        the twin :func:`openrouter_twin` finds; ``None`` when none of
+        them exists or the model is unknown.
     """
     info = _lookup_model_info(model_name)
     if info is None:
@@ -3180,6 +3198,9 @@ def get_fallback_model(model_name: str) -> str | None:
         return info.fallback
     if not getattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", ""):
         return None
+    twin = info.openrouter_fallback
+    if twin and _loaded_model_info(twin) is not None:
+        return twin
     return openrouter_twin(model_name)
 
 
@@ -3189,7 +3210,7 @@ def declared_fallback(model_name: str) -> str | None:
     Unlike :func:`get_fallback_model` this never falls through to the
     OpenRouter twin, so callers can tell a fallback the user chose (which
     lives wherever the user's ``model_config`` points) from the implicit
-    cross-provider twin.
+    cross-provider twin (the entry's ``openrouter_fallback`` included).
 
     Args:
         model_name: The model name reported by the agent.

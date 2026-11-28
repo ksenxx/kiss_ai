@@ -103,7 +103,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 from urllib.parse import urlsplit
 
-from kiss.agents.sorcar import cron_agent, skill_install
+from kiss.agents.sorcar import cron_agent, package_install, skill_install
 
 # The synchronous client half of this API lives in the sorcar layer
 # (``kiss.agents.sorcar.daemon_client``) so sorcar-layer code — the
@@ -262,6 +262,7 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("saveConfig", required=("config",)),
     ApiCommand("getMyModels"),
     ApiCommand("getClaudeCodeStatus"),
+    ApiCommand("getClaudeCodeUsage"),
     ApiCommand("getCodexStatus"),
     ApiCommand("startCodexLogin"),
     ApiCommand("saveMyModel", required=("name",)),
@@ -318,6 +319,14 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("getSkills", handler="get_skills"),
     ApiCommand("searchSkills", handler="search_skills"),
     ApiCommand("installSkill", required=("id",), handler="install_skill"),
+    ApiCommand("deleteSkill", required=("name", "source"), handler="delete_skill"),
+    ApiCommand("getPackages", required=("kind",), handler="get_packages"),
+    ApiCommand("searchPackages", required=("kind",), handler="search_packages"),
+    ApiCommand(
+        "installPackage", required=("kind", "id", "repo", "ref", "path", "name"),
+        handler="install_package",
+    ),
+    ApiCommand("deletePackage", required=("kind", "name"), handler="delete_package"),
     ApiCommand("getSpendReport", handler="get_spend_report"),
     ApiCommand("getRecommendations", handler="get_recommendations"),
     ApiCommand("listDir", handler="list_dir"),
@@ -346,6 +355,7 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand(
         "voiceTranscribe", required=("audio",), handler="voice_transcribe"
     ),
+    ApiCommand("voiceStream", required=("round", "audio"), handler="voice_stream"),
     ApiCommand("tipsOptOut", handler="tips_opt_out"),
     ApiCommand("dismissNotice", required=("id",), handler="dismiss_notice"),
     ApiCommand("signinLogin", required=("provider",), handler="signin_login"),
@@ -723,6 +733,8 @@ class ServerBackend(Protocol):
         self, cmd: dict[str, Any], endpoint: Any,
     ) -> None: ...
 
+    def _handle_voice_stream(self, cmd: dict[str, Any], endpoint: Any) -> None: ...
+
     async def _handle_active_tasks_query(self, endpoint: Any) -> None: ...
 
     def _sanitized_restored_tabs(
@@ -853,8 +865,10 @@ class ServerApi:
         # the same key runs after it.
         self._pending_actions: dict[tuple[str, str], asyncio.Task[None]] = {}
         # The latest read forwarded to a machine per (connection,
-        # machine, queue of ``MACHINE_READ_QUEUES``) (see ``dispatch``):
-        # the next one with the same key is answered after it.
+        # machine, queue) (see ``dispatch``): the next one with the same
+        # key is answered after it.  A queue of ``MACHINE_READ_QUEUES``,
+        # or that of one list of the Skills subpanel (the skills of a
+        # folder, the extensions, the plugins).
         self._pending_reads: dict[tuple[str, str, str], asyncio.Task[None]] = {}
         # The brand's running ``signin login`` (see ``signin_login``).
         self.signin = SigninLogin()
@@ -1017,15 +1031,17 @@ class ServerApi:
             )
             if name in (
                 "cronAction", "machineAction", "startCodexLogin", "recordFileUsage",
-                "shareChatTasks", "searchSkills", "installSkill",
+                "shareChatTasks", "searchSkills", "installSkill", "deleteSkill",
+                "searchPackages", "installPackage", "deletePackage",
             ) or (name == "getTaskUpdate" and cmd.get("refresh")):
                 # A user's own action (the Task update's refresh button
                 # and the share button's history fetch included), never
                 # dropped; slow (the device login's CLI may take a
                 # minute to print its code, the share's reply may be
-                # megabytes of transcripts, a skill's check takes a
-                # model call) but in the background, so it holds up
-                # none of the sender's later commands.
+                # megabytes of transcripts, the check of a skill, an
+                # extension or a plugin takes a model call) but in the
+                # background, so it holds up none of the sender's later
+                # commands.
                 self._spawn_reply(forwarded)
             elif name == "getTaskUpdate":
                 # The Task update's 5 s poll, deduplicated per tab: a
@@ -1047,17 +1063,25 @@ class ServerApi:
                 # but the one for the mention on screen.
                 key = (cmd["connId"], str(cmd.get("tabId") or ""), machine)
                 self._spawn_after(self._pending_files, key, forwarded, newest_only=True)
-            elif name == "getSkills":
-                # The Skills subpanel's poll, deduplicated per folder:
+            elif name in ("getSkills", "getPackages"):
+                # A list of the Skills subpanel, in a queue per folder
+                # (the skills) or kind (the extensions, the plugins):
                 # the list asked when the tab's folder changes is not
-                # the repeat of the one on its way for the folder left.
-                key = (cmd["connId"], f"{name}:{cmd.get('workDir') or ''}", machine)
-                self._spawn_panel_reply(key, forwarded)
+                # the repeat of the one on its way for the folder left,
+                # and the one asked after an install or a delete is
+                # answered after the one on its way, with what the
+                # machine has by then, instead of being dropped as its
+                # repeat.  Of the lists waiting together only the last
+                # is asked.
+                scope = cmd.get("workDir" if name == "getSkills" else "kind") or ""
+                key = (cmd["connId"], machine, f"{name}:{scope}")
+                self._spawn_after(self._pending_reads, key, forwarded, newest_only=True)
             elif name in sidebar_panels.MACHINE_PANEL_REPLIES or name in (
-                "getModels", "getClaudeCodeStatus", "getCodexStatus",
+                "getModels", "getClaudeCodeStatus", "getClaudeCodeUsage", "getCodexStatus",
             ):
                 # A poll, the model picker's list asked anew at every
-                # switch to the machine, or the settings sheet's CLI
+                # switch to the machine, its tooltip's read of the Claude
+                # plan's usage, or the settings sheet's CLI
                 # status probe (up to the machine's 20 s / 30 s CLI
                 # bound; the Codex login polls it every 5 s): a repeat
                 # while one is on its way is not asked again.
@@ -2232,8 +2256,9 @@ class ServerApi:
     async def get_skills(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Send a client the skills the agent can use.
 
-        Feeds the list of the right sidebar's "Skills" subpanel.  The
-        direct reply is the ``skills`` event of
+        Feeds the list of the Skills tab of the right sidebar's "Skills
+        Extensions Plugins" subpanel.  The direct reply is the ``skills``
+        event of
         :func:`kiss.agents.sorcar.skill_install.skills_reply`: the
         bundled and the user's skills plus the project skills of the
         command's ``workDir`` (the daemon's work dir when it has none).
@@ -2341,6 +2366,143 @@ class ServerApi:
                 await self._backend._reply_direct(endpoint, skills, "getSkills")
         except Exception:  # noqa: BLE001 - a background task must not die silently
             logger.warning("installSkill reply failed", exc_info=True)
+
+    async def _reply_from_thread(
+        self, endpoint: Any, command: str, stamp: dict[str, Any],
+        reply_of: Callable[..., dict[str, Any]], *args: Any,
+    ) -> None:
+        """Send *endpoint* the reply to *command* that ``reply_of(*args)`` returns from a thread.
+
+        Args:
+            endpoint: The requesting client's transport endpoint.
+            command: The command that is answered, for the log.
+            stamp: What the reply repeats of the command (a search's
+                ``generation``).
+            reply_of: Builds the reply; it blocks on the network, on a
+                model call or on the disk.
+            args: The arguments of *reply_of*.
+        """
+        try:
+            reply = await asyncio.to_thread(reply_of, *args)
+            await self._backend._reply_direct(endpoint, {**reply, **stamp}, command)
+        except Exception:  # noqa: BLE001 - a background task must not die silently
+            logger.warning("%s reply failed", command, exc_info=True)
+
+    async def delete_skill(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Delete a skill of the user's or of the project.
+
+        The confirmed trash button of a skill in the Skills subpanel.
+        The direct reply is the ``skillDelete`` event of
+        :func:`kiss.agents.sorcar.skill_install.delete_reply`: ``ok``
+        when the folder of the skill ``name`` that the agent takes
+        from ``source`` was removed, else the ``message`` that says
+        why not (a skill that comes with Sorcar, an extension or a
+        plugin is never deleted).  It names the command's ``workDir``
+        when the command has one, and none otherwise: the page drops
+        the answer for another folder than the one it shows by then.
+        No list follows: the page asks for it.  A folder may take a
+        while to remove, so the reply is produced by a background
+        task.
+
+        Args:
+            cmd: The ``deleteSkill`` command (``name``, ``source``,
+                optional ``workDir``).
+            ctx: The transport context of the current call.
+        """
+        self._spawn_reply(self._reply_from_thread(
+            ctx.endpoint, "deleteSkill", sidebar_panels.named_work_dir(cmd),
+            skill_install.delete_reply,
+            str_field(cmd, "name"), str_field(cmd, "source"), self._backend._cmd_work_dir(cmd),
+        ))
+
+    async def get_packages(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Send a client the installed extensions or plugins.
+
+        Feeds the list of the Extensions or of the Plugins tab of the
+        right sidebar's "Skills Extensions Plugins" subpanel.  The direct
+        reply is the ``packages`` event of
+        :func:`kiss.agents.sorcar.package_install.packages_reply`: the
+        packages of ``kind`` (``extension`` or ``plugin``) with what
+        the agent uses of each and what it still needs, or the
+        ``error`` of a kind that is neither.
+
+        Args:
+            cmd: The ``getPackages`` command (``kind``).
+            ctx: The transport context of the current call.
+        """
+        reply = await asyncio.to_thread(package_install.packages_reply, str_field(cmd, "kind"))
+        await self._backend._reply_direct(ctx.endpoint, reply, "getPackages")
+
+    async def search_packages(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Search the catalogue of extensions or the marketplaces of plugins.
+
+        The direct reply is the ``packageSearch`` event of
+        :func:`kiss.agents.sorcar.package_install.search_reply`: the
+        packages of ``kind`` found for ``query`` (each row says where
+        it is installed from and whether it is installed), or its
+        ``error``, and the command's ``generation`` (0 when it had
+        none), as a ``skillSearch`` has it.  The catalogues are
+        downloads, so the reply is produced by a background task.
+
+        Args:
+            cmd: The ``searchPackages`` command (``kind``, optional
+                ``query`` and ``generation``).
+            ctx: The transport context of the current call.
+        """
+        self._spawn_reply(self._reply_from_thread(
+            ctx.endpoint, "searchPackages", {"generation": request_generation(cmd)},
+            package_install.search_reply, str_field(cmd, "kind"), str_field(cmd, "query"),
+        ))
+
+    async def install_package(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Check an extension or a plugin for vulnerabilities and install it.
+
+        The + button of a found package in the Extensions or the
+        Plugins tab.  The direct reply is the ``packageInstall`` event
+        of :func:`kiss.agents.sorcar.package_install.install_reply`,
+        which downloads the folder ``path`` of the GitHub repository
+        ``repo`` at ``ref`` (the fields of the row), checks it (rules,
+        what its MCP servers would run, a model's reading) and installs
+        it only when the check allows; ``force: true`` is the user's
+        answer to a ``review`` reply and installs the files that reply
+        was about.  No list follows: the page asks for it.  The
+        download and the model call take from seconds to minutes, so
+        all of it runs in a background task.
+
+        Args:
+            cmd: The ``installPackage`` command (``kind``, ``id``,
+                ``repo``, ``ref``, ``path``, ``name``, optional
+                ``force``).
+            ctx: The transport context of the current call.
+        """
+        self._spawn_reply(self._reply_from_thread(
+            ctx.endpoint, "installPackage", {}, package_install.install_reply,
+            str_field(cmd, "kind"), str_field(cmd, "id"), str_field(cmd, "repo"),
+            str_field(cmd, "ref"), str_field(cmd, "path"), str_field(cmd, "name"),
+            cmd.get("force") is True,
+        ))
+
+    async def delete_package(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Delete an installed extension or plugin.
+
+        The confirmed trash button of a package in the Extensions or
+        the Plugins tab.  The direct reply is the ``packageDelete``
+        event of
+        :func:`kiss.agents.sorcar.package_install.delete_reply`: ``ok``
+        when the folder of the package ``name`` of ``kind`` was
+        removed, with its skills, commands, sub-agents and MCP servers,
+        else the ``message`` that says why not.  No list follows: the
+        page asks for it.  A folder may take a while to remove, so the
+        reply is produced by a background task.
+
+        Args:
+            cmd: The ``deletePackage`` command (``kind``, ``name``).
+            ctx: The transport context of the current call.
+        """
+        self._spawn_reply(self._reply_from_thread(
+            ctx.endpoint, "deletePackage", {}, package_install.delete_reply,
+            str_field(cmd, "kind"), str_field(cmd, "name"),
+        ))
 
     async def cron_action(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Apply a Schedule subpanel button to a cron job and send the fresh list.
@@ -2929,6 +3091,25 @@ class ServerApi:
             self._pending_voice, ctx.conn_state["conn_id"],
             self._backend._handle_voice_transcribe(cmd, ctx.endpoint),
         )
+
+    async def voice_stream(
+        self, cmd: dict[str, Any], ctx: ApiContext,
+    ) -> None:
+        """Take a piece of the utterance a browser's composer mic is recording.
+
+        The page sends the audio of a dictated utterance as it records
+        it, ahead of the ``voiceTranscribe`` that carries it whole, so
+        that the transcription can start early and the words can be
+        shown while they are spoken
+        (:mod:`kiss.server.dictation`).  The pieces are taken in the
+        order they were sent, at once: they are audio to keep, and
+        nothing here waits for a network.
+
+        Args:
+            cmd: The ``voiceStream`` command carrying the audio.
+            ctx: The transport context of the current call.
+        """
+        self._backend._handle_voice_stream(cmd, ctx.endpoint)
 
     async def active_tasks_query(
         self, cmd: dict[str, Any], ctx: ApiContext,

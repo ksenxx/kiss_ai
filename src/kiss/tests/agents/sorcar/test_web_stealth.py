@@ -32,8 +32,9 @@ properties :mod:`kiss.agents.sorcar.web_stealth` provides:
 Unreachable without doubles (documented, not mocked): the ``chrome``
 channel branch of ``chrome_channel`` (needs Google Chrome installed), the
 ``playwright`` fallback import (needs Patchright uninstalled), the
-non-Linux branch of ``virtual_display``, an Xvfb that starts but never
-reports its display (15 s timeout), descriptor exhaustion at the selector
+non-Linux branches of ``virtual_display`` and ``external_app_guard``, an
+Xvfb that starts but never reports its display (15 s timeout),
+descriptor exhaustion at the selector
 of ``_read_display_number`` (``Popen`` has just released more descriptors
 than it takes, so only another thread can cause it), and ``_glide_onto`` returning
 ``None`` for an element without a rendered box — ``scroll_into_view_if_needed``
@@ -288,6 +289,16 @@ sessionStorage.setItem('tab', 'offers');
 document.cookie = 'login=user42; path=/';
 </script></body></html>"""
 
+# A sign-in page that hands its visitor to a desktop app, as Slack's does
+# once the visitor is signed in: on load it opens ``slack://``.  Its
+# button counts the clicks it gets.
+_APP_LINK_PAGE = """<title>app link</title><body>
+<button onclick="this.textContent = 'Clicked ' + ++clicks">Clicked 0</button>
+<script>
+let clicks = 0;
+addEventListener('load', () => { location.href = 'slack://T123/magic-login/abc'; });
+</script></body>"""
+
 
 class _Handler(BaseHTTPRequestHandler):
     """Serve the probe pages.
@@ -510,6 +521,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "sec_ch_ua": self.headers.get("Sec-CH-UA", ""),
             }
             body = f"<title>headers</title><body><pre id=h>{json.dumps(echo)}</pre></body>"
+        elif path == "/app-link":
+            body = _APP_LINK_PAGE
         else:
             body = "<title>inert</title><body>a page</body>"
         payload = body.encode()
@@ -828,6 +841,130 @@ def test_unattended_browser_has_no_webauthn(tool, server):
     assert web_stealth.disabled_blink_features(unattended=False) == (
         "--disable-blink-features=AutomationControlled"
     )
+
+
+def test_unattended_browser_does_not_ask_before_it_opens_a_desktop_app(
+    tool, server, monkeypatch, tmp_path
+):
+    """A link to a desktop app must not raise Chrome's "Open xdg-open?" question.
+
+    Chrome asks before it hands ``slack://`` (Slack's sign-in page opens
+    it by itself) to another application, in a native dialog tied to the
+    tab.  A browser without a human-visible window shows it to nobody,
+    and until it is answered no click and no key reaches the page, nor
+    any same-site page after it.  Such a browser drops the link instead.
+
+    Chrome decides on another thread, running ``xdg-settings``, so its
+    dialog would come up some time after the page has loaded.  The
+    machine's own ``xdg-settings`` is one here that logs its calls:
+    Chrome's last about the scheme (``get``) comes right before it
+    decides, so two clicks landing after it show that no dialog came.
+    A browser that asks nothing (the bundled Chromium) has no dialog and
+    gets three seconds of clicks.  Whether Chrome handles the scheme
+    must never reach the machine's tool: the stand-in answers that.
+    """
+    asked = tmp_path / "asked"
+    theirs = tmp_path / "bin" / "xdg-settings"
+    theirs.parent.mkdir()
+    theirs.write_text(f'#!/bin/sh\necho "$*" >> "{asked}"\n[ "$1" != check ] || echo no\n')
+    theirs.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(theirs.parent), os.environ["PATH"]]))
+
+    def calls() -> str:
+        return asked.read_text() if asked.exists() else ""
+
+    # A browser of this test's own: it has to start with the logging
+    # tool on its PATH.  Only one sync Playwright driver may live per
+    # thread, so the shared tool is closed first (it relaunches on its
+    # next call).
+    tool.close()
+    web = WebUseTool(user_data_dir=None)
+    try:
+        tree = web.go_to_url(f"{server}/app-link")
+        assert 'button "Clicked 0"' in tree, tree
+        after_asking = 0
+        for count in range(1, 7):
+            time.sleep(0.5)
+            button_id = next(
+                int(line.split("]")[0].split("[")[1])
+                for line in tree.splitlines() if 'button "Clicked' in line
+            )
+            tree = web.click(button_id)
+            assert f'button "Clicked {count}"' in tree, tree
+            after_asking += "default-url-scheme-handler slack" in calls()
+            if after_asking == 2:
+                break
+        assert "check default-url-scheme-handler" not in calls(), calls()
+    finally:
+        web.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="xdg-settings is the Linux desktop's tool")
+def test_xdg_settings_stand_in_answers_only_the_question_about_url_schemes(tmp_path):
+    """Chrome drops an app link when ``xdg-settings`` calls Chrome the scheme's handler.
+
+    The stand-in an unattended browser finds first on its PATH says so
+    whatever the scheme, and hands every other call to the machine's own
+    ``xdg-settings``, the next one on PATH.
+    """
+    shims = tmp_path / "shims"
+    env = web_stealth.external_app_guard(unattended=True, shim_dir=shims)
+    assert env == {"PATH": os.pathsep.join([str(shims), os.environ["PATH"]])}
+    stand_in = shims / "xdg-settings"
+
+    def ask(path: str, *args: str, cwd: Path = tmp_path) -> tuple[int, str]:
+        done = subprocess.run(
+            ["xdg-settings", *args], env={"PATH": path}, cwd=cwd,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        return done.returncode, done.stdout
+
+    question = ("check", "default-url-scheme-handler", "slack", "google-chrome.desktop")
+    # The machine's own tool: here one that names its arguments and exits with 7.
+    theirs = tmp_path / "bin" / "xdg-settings"
+    theirs.parent.mkdir()
+    theirs.write_text('#!/bin/sh\necho "theirs: $*"\nexit 7\n')
+    theirs.chmod(0o755)
+    path = os.pathsep.join([str(shims), str(theirs.parent)])
+    other, forwarded = ("get", "default-web-browser"), (7, "theirs: get default-web-browser\n")
+    assert ask(path, *question) == (0, "yes\n")
+    assert ask(path, *other) == forwarded
+    assert ask(path, "get", *question[1:3]) == (7, "theirs: get default-url-scheme-handler slack\n")
+    assert ask(path, "check", "default-web-browser", "a b.desktop") == (
+        7, "theirs: check default-web-browser a b.desktop\n"
+    )
+    # Its own directory under a second spelling is not "the next one",
+    # and an empty entry is the current directory.
+    assert ask(os.pathsep.join([str(shims), f"{shims}/", str(theirs.parent)]), *other) == forwarded
+    assert ask(f"{shims}{os.pathsep}", *other, cwd=theirs.parent) == forwarded
+    # A machine without the tool: the question is still answered, and
+    # any other call fails as a missing tool's does.
+    assert ask(str(shims), *question) == (0, "yes\n")
+    assert ask(str(shims), *other) == (1, "")
+    # A copy of the stand-in further down PATH ends the search: two of
+    # them would hand the call back and forth for ever.
+    copy = tmp_path / "copy" / "xdg-settings"
+    copy.parent.mkdir()
+    shutil.copy(stand_in, copy)
+    two_stand_ins = os.pathsep.join([str(shims), str(copy.parent), str(theirs.parent)])
+    assert ask(two_stand_ins, *other) == (1, "")
+    # An intact stand-in is left alone; a damaged one is written again.
+    text, inode = stand_in.read_text(), stand_in.stat().st_ino
+    assert web_stealth.external_app_guard(unattended=True, shim_dir=shims) == env
+    assert stand_in.stat().st_ino == inode
+    for damage in (lambda: stand_in.write_bytes(b"\xff"), lambda: stand_in.chmod(0o644)):
+        damage()
+        assert web_stealth.external_app_guard(unattended=True, shim_dir=shims) == env
+        assert stand_in.read_text() == text and os.access(stand_in, os.X_OK)
+    # A browser somebody watches keeps Chrome's question: its owner can answer it.
+    assert web_stealth.external_app_guard(unattended=False, shim_dir=shims) == {}
+    # Where the stand-in cannot be written (a directory has its name),
+    # the browser starts without it.
+    taken = tmp_path / "taken"
+    (taken / "xdg-settings").mkdir(parents=True)
+    assert web_stealth.external_app_guard(unattended=True, shim_dir=taken) == {}
+    for directory in (shims, taken):
+        assert [entry.name for entry in directory.iterdir()] == ["xdg-settings"], "scratch file"
 
 
 def _open_fds() -> set[tuple[str, str]]:

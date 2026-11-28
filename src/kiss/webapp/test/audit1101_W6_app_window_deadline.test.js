@@ -12,9 +12,9 @@
 // deadline: a daemon (or proxy) that accepted the connection but never
 // sent its headers, or sent them and then stalled the JSON body, kept
 // this empty page waiting for the browser's own network timeout
-// (minutes) with no window on screen.  The sibling appStart.html bounds
-// its probe with AbortSignal.timeout(2000), and the Python side asks the
-// same question with a 2 s timeout (standalone_app.ask_app_window_open).
+// (minutes) with no window on screen.  The sibling appStart.html gives
+// its probe two seconds too (of its own running), and the Python side asks
+// the same question with a 2 s timeout (standalone_app.ask_app_window_open).
 //
 // The page's real inline script runs against a real loopback HTTP
 // server with Node's native fetch; only the window surface it touches

@@ -19,7 +19,10 @@ Fix landed:
    ``"not_found_error"``, ``"credit balance is too low"`` so the retry
    loop shortcircuits.
 2. ``MODEL_INFO`` entries may declare a ``fallback`` model name.
-   ``claude-fable-5`` has ``"fallback": "claude-opus-4-8"``.
+   ``claude-fable-5`` declared ``"fallback": "claude-opus-4-8"``;
+   ``update_models.py`` now names the OpenRouter twin of every Anthropic,
+   OpenAI and Gemini model in ``openrouter_fallback`` instead
+   (``openrouter/anthropic/claude-fable-5``).
 3. On a non-retryable error, ``KISSAgent._try_switch_to_fallback``
    rebuilds the model to the registered fallback (preserving the
    conversation history and the caller's ``model_config`` overrides),

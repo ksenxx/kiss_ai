@@ -99,14 +99,14 @@
 
   // tableak-coverage:start
   // The outstanding rounds, oldest first, as `{owner, id}`. `owner` is the
-  // conversation that was on screen when the round's wake word was heard
-  // (see heardWake): a transcript arrives seconds after the words were
-  // spoken and the user may have moved to a different task in the
-  // meantime, so submitting it against whatever tab is visible on arrival
-  // would put one task's words into another task's conversation. `id` is
-  // null while the round is still capturing and becomes the round's tag
-  // once its audio is posted (see finishCapture). Only the newest round
-  // can still be capturing.
+  // conversation the round's words were spoken to, fixed when its wake
+  // word was heard (see heardWake and wakeOwner): a transcript arrives
+  // seconds after the words were spoken and the user may have moved to a
+  // different task in the meantime, so submitting it against whatever
+  // tab is visible on arrival would put one task's words into another
+  // task's conversation. `id` is null while the round is still capturing
+  // and becomes the round's tag once its audio is posted (see
+  // finishCapture). Only the newest round can still be capturing.
   const rounds = [];
 
   // The tag of the round posted last.
@@ -135,7 +135,30 @@
     return owner && owner.tabId ? owner : null;
   }
 
-  /** Record and return a round begun while `owner` was on screen. */
+  /**
+   * The voice chat, as main.js publishes it (`{voiceChat: true, question,
+   * questionId}`, see kissVoiceChat): the one conversation that takes
+   * every task spoken after the wake word, whatever is on screen.  Null
+   * when the page has none.
+   */
+  function voiceChatOwner() {
+    const read = window.kissVoiceChat;
+    return typeof read === 'function' ? read() : null;
+  }
+
+  /**
+   * The conversation the words that follow a wake word heard now are
+   * for: the one on screen while it waits on an answer (they are that
+   * answer), else the voice chat, else -- a page without one -- the one
+   * on screen.
+   */
+  function wakeOwner() {
+    const shown = currentOwner();
+    if (shown && shown.question !== null) return shown;
+    return voiceChatOwner() || shown;
+  }
+
+  /** Record and return a round whose words are for `owner`. */
   function markSpeechStart(owner) {
     const round = {owner: owner, id: null};
     rounds.push(round);
@@ -169,14 +192,16 @@
   }
 
   /**
-   * True when an utterance recorded against `owner` may be typed into the
-   * conversation now on screen.
+   * True when an utterance recorded against `owner` may still be typed
+   * into that conversation: the one now on screen, or the voice chat,
+   * which main.js brings on screen for the words (see composerTakes).
    *
    * Fails CLOSED whenever ownership cannot be proved: a round that was
    * CANCELLED in flight, a page that has stopped publishing an owner, or a
-   * round whose owner is not the conversation now on screen. Two different
-   * tabs showing the SAME task are one conversation, which is the single
-   * exemption -- it matches isForActiveTab() in main.js.
+   * round whose owner is neither the voice chat nor the conversation now
+   * on screen. Two different tabs showing the SAME task are one
+   * conversation, which is the single exemption -- it matches
+   * isForActiveTab() in main.js.
    *
    * The same tab is not enough: the daemon can rebind a tab to another
    * chat while a transcript is on its way (a replay, a run from another
@@ -184,31 +209,36 @@
    * A chat has no id until its first task names it; until then its tab
    * alone tells it, and the id the tab gets is that chat's.
    *
-   * The conversation must also still be waiting on the same thing: the
-   * owner's pending ask_user_question (`question`, null when none, and
-   * `questionId`, which tells two asks of the same words apart) must be
-   * unchanged, so that words spoken as an answer do not answer a later
-   * question, nor words spoken as a task answer one.
+   * The conversation, the voice chat too, must also still be waiting on
+   * the same thing: the owner's pending ask_user_question (`question`,
+   * null when none, and `questionId`, which tells two asks of the same
+   * words apart) must be unchanged, so that words spoken as an answer do
+   * not answer a later question, nor words spoken as a task answer one.
    *
    * UNSCOPED is not a failure: the round began in a page that has no
    * conversations at all, so there is no other one to leak into.
    */
-  function ownerIsOnScreen(owner) {
+  function ownerStands(owner) {
     if (owner === UNSCOPED) return true;
     if (owner === CANCELLED) return false;
-    const now = currentOwner();
+    const now = owner.voiceChat ? voiceChatOwner() : currentOwner();
     if (!now) return false;
     if (owner.question !== now.question) return false;
     if (owner.questionId !== now.questionId) return false;
+    if (owner.voiceChat) return true;
     if (owner.tabId === now.tabId) {
       return !owner.chatId || owner.chatId === now.chatId;
     }
     return !!owner.taskId && owner.taskId === now.taskId;
   }
 
-  /** The tab an utterance was recorded against, or '' when it had none. */
-  function ownerTabId(owner) {
-    return owner.tabId ? owner.tabId : '';
+  /**
+   * What a voice event tells main.js of `owner`: the tab the utterance
+   * was recorded against ('' when it had none), or that its conversation
+   * is the voice chat.
+   */
+  function ownerDetail(owner) {
+    return {tabId: owner.tabId || '', voiceChat: owner.voiceChat === true};
   }
   // tableak-coverage:end
 
@@ -501,13 +531,15 @@
    * (speech.py).
    *
    * The first hearing opens the candidate: the capture as it would begin
-   * right then, with the conversation on screen and the ring (it ends
-   * with the word's own audio), to which the audio that follows is added
-   * (feedCandidate).  The confirmed wake adopts it (beginCapture), so a
-   * command spoken before the confirmation is neither lost nor handed to
-   * a conversation selected meanwhile.  When the candidate's conversation
-   * has left the screen it is dropped together with the final that would
-   * have confirmed it: both heard words spoken there.
+   * right then, with the conversation its words are for (wakeOwner) and
+   * the ring (it ends with the word's own audio), to which the audio
+   * that follows is added (feedCandidate).  The confirmed wake adopts it
+   * (beginCapture), so a command spoken before the confirmation is
+   * neither lost nor handed to a conversation selected meanwhile.  When
+   * the candidate's conversation no longer stands (ownerStands: it left
+   * the screen, or waits on something else) it is dropped together with
+   * the final that would have confirmed it: both heard words spoken
+   * there.
    *
    * @param {boolean} fromGrammar true for the grammar recognizer's
    *   final, false for the grammar-free one's.
@@ -520,14 +552,14 @@
       candidate.fromGrammar !== fromGrammar &&
       now - candidate.heardAt <= WAKE_AGREE_MS
     ) {
-      if (ownerIsOnScreen(candidate.owner) && triggerWake()) return true;
+      if (ownerStands(candidate.owner) && triggerWake()) return true;
       candidate = null;
       return false;
     }
     candidate = {
       fromGrammar: fromGrammar,
       heardAt: now,
-      owner: currentOwner() || UNSCOPED,
+      owner: wakeOwner() || UNSCOPED,
       preamble: preamble.entries.map(entry => entry.chunk),
       chunks: [],
       sinceWakeMs: 0,
@@ -565,7 +597,7 @@
     // conversation that was on screen when the utterance began, and that
     // tab's input is no longer the one in the DOM. Drop the transcript
     // instead of typing it into a stranger's conversation.
-    if (!ownerIsOnScreen(owner)) return false;
+    if (!ownerStands(owner)) return false;
     // tableak-coverage:end
     // The composer read and written by the caller must be this
     // conversation's.  While a file is on screen the composer is hidden,
@@ -573,8 +605,10 @@
     // (kissVoiceOwner) back first, with its own draft and its pending
     // question. It cancels the event when no chat is left to take the
     // words (the file on screen outlived its chats): they are dropped.
+    // The voice chat is brought on screen wherever the user is, in a
+    // tab opened for it when none shows it.
     const compose = new CustomEvent('kiss-voice-compose', {
-      detail: {tabId: ownerTabId(owner)},
+      detail: ownerDetail(owner),
       cancelable: true,
     });
     return window.dispatchEvent(compose);
@@ -625,9 +659,7 @@
       inp.focus();
     } catch (_e) {}
     window.dispatchEvent(
-      new CustomEvent('kiss-voice-submit', {
-        detail: {tabId: ownerTabId(owner)},
-      }),
+      new CustomEvent('kiss-voice-submit', {detail: ownerDetail(owner)}),
     );
     speakWorkingOnIt();
   }
@@ -712,8 +744,8 @@
 
   /**
    * The wake is confirmed: the candidate becomes the capture, its round
-   * owned by the conversation that was on screen when the word was first
-   * heard.
+   * owned by the conversation its words were for when the word was first
+   * heard (wakeOwner).
    */
   function beginCapture() {
     capture = candidate;
@@ -1471,6 +1503,11 @@
   // wake word's fields, and the answer is its English transcript.
   // Nothing is ever submitted.
   //
+  // The daemon also gets the audio while the utterance is recorded
+  // (`voiceStream`): it starts on the transcript before the utterance is
+  // over and tells the words it has made out so far (`voicePartial`),
+  // which are shown dimmed where the transcript will be typed.
+  //
   // Dictation and the voice trigger never listen together, or the same
   // words would be typed twice: the mic pauses a trigger that is on and
   // turns it on again when dictation ends, and turning the trigger on
@@ -1506,6 +1543,73 @@
   // gives the round up.  They outlive the mic: what was said before it
   // was turned off is still typed.
   const dictationRounds = [];
+  // The words made out so far of an utterance whose transcript is not
+  // typed yet, as `{round, owner, text}`, or null.
+  let preview = null;
+  const previewOverlay = document.getElementById('dictation-preview');
+  // The box changes under the words shown (other text, another caret),
+  // so they are laid out again this often, and at once when the box is
+  // given to another conversation (see the `kiss-tab-restored` listener).
+  const PREVIEW_REFRESH_MS = 120;
+  let previewTimer = null;
+
+  /**
+   * Show the words of `preview` dimmed after the text of the box, where
+   * their transcript will be typed, or none: they are not part of the
+   * text.  Words spoken to a conversation that is not on screen are not
+   * shown, nor are words that would be typed in the middle of the text,
+   * over what follows them.
+   */
+  function renderPreview() {
+    clearTimeout(previewTimer);
+    previewTimer =
+      preview === null ? null : setTimeout(renderPreview, PREVIEW_REFRESH_MS);
+    const composer = previewOverlay.parentElement;
+    const caret = inp.selectionStart;
+    const shown =
+      preview !== null &&
+      ownerStands(preview.owner) &&
+      !inp.value.slice(caret).trim();
+    previewOverlay.textContent = '';
+    composer.classList.toggle('dictating', shown);
+    if (!shown) {
+      composer.style.minHeight = '';
+      return;
+    }
+    // The overlay's own text is invisible: it puts the words where a
+    // word typed at the caret would start (see insertAtCursor).
+    const before = inp.value.slice(0, caret);
+    const words = document.createElement('span');
+    words.className = 'dictation-words';
+    words.textContent = preview.text;
+    previewOverlay.append(
+      before && !/\s$/.test(before) ? before + ' ' : before,
+      words,
+    );
+    // Room for the words, up to the height the text box may have.  The
+    // text box itself keeps the height main.js gives it for its text.
+    composer.style.minHeight =
+      Math.min(previewOverlay.scrollHeight, window.innerHeight / 2) + 'px';
+    previewOverlay.scrollTop = inp.scrollTop;
+  }
+
+  /** Forget the words shown for the utterance tagged `id`, if any are. */
+  function dropPreview(id) {
+    if (preview === null || preview.round !== id) return;
+    preview = null;
+    renderPreview();
+  }
+
+  /**
+   * The conversation the utterance tagged `id` is spoken to, while it is
+   * recorded or its transcript awaited; null for any other tag.
+   */
+  function utteranceOwner(id) {
+    const said = dictation && dictation.utterance;
+    if (said && said.round === id) return said.owner;
+    const round = dictationRounds.find(r => r.id === id);
+    return round ? round.owner : null;
+  }
 
   /** Paint the mic button from what dictation is doing. */
   function renderDictation() {
@@ -1538,6 +1642,7 @@
   /** Give the dictation round `round` up: no transcript came in time. */
   function expireDictationRound(round) {
     dictationRounds.splice(dictationRounds.indexOf(round), 1);
+    dropPreview(round.id);
     renderDictation();
   }
 
@@ -1551,8 +1656,25 @@
     if (at === -1) return null;
     const round = dictationRounds.splice(at, 1)[0];
     clearTimeout(round.timer);
+    dropPreview(id);
     renderDictation();
     return round;
+  }
+
+  /**
+   * Send the daemon the audio of the utterance `said` that it has not
+   * had yet, once the utterance has enough loud audio to be speech.
+   * The pieces put together are the audio `endUtterance` sends whole.
+   */
+  function streamUtterance(said) {
+    if (said.loudMs < DICTATION_MIN_SPEECH_MS) return;
+    if (said.round === null) said.round = ++lastRoundId;
+    postToDaemon({
+      type: 'voiceStream',
+      round: said.round,
+      audio: pcmBase64(said.chunks.slice(said.sent)),
+    });
+    said.sent = said.chunks.length;
   }
 
   /**
@@ -1563,7 +1685,8 @@
     const said = held.utterance;
     held.utterance = null;
     if (said.loudMs >= DICTATION_MIN_SPEECH_MS) {
-      const round = {id: ++lastRoundId, owner: said.owner, timer: null};
+      // The tag its audio was streamed under (see streamUtterance).
+      const round = {id: said.round, owner: said.owner, timer: null};
       round.timer = setTimeout(
         expireDictationRound,
         DICTATION_REPLY_TIMEOUT_MS,
@@ -1602,18 +1725,21 @@
         speechStarted: true,
         trailingSilenceMs: 0,
         loudMs: 0,
+        // The tag of the utterance, once its audio is streamed, and how
+        // many of its chunks have been.
+        round: null,
+        sent: 0,
       };
       renderDictation();
     }
     const said = held.utterance;
     if (loud) said.loudMs += blockMs;
-    if (
+    const over =
       feedCapture(said, samples, rms, blockMs, rate) ||
       (said.elapsedMs >= DICTATION_BREATH_AFTER_MS &&
-        said.trailingSilenceMs >= DICTATION_BREATH_MS)
-    ) {
-      endUtterance(held);
-    }
+        said.trailingSilenceMs >= DICTATION_BREATH_MS);
+    streamUtterance(said);
+    if (over) endUtterance(held);
   }
 
   /**
@@ -1708,6 +1834,10 @@
     else startDictation();
   });
 
+  // main.js has put another conversation's draft into the box: words
+  // said to the one that left must not be seen in it for a moment.
+  window.addEventListener('kiss-tab-restored', renderPreview);
+
   btn.addEventListener('click', () => {
     if (dictation) {
       // The trigger takes the microphone over: dictation ends, which
@@ -1727,6 +1857,18 @@
     if (!event || event.source) return;
     const msg = event.data;
     if (!msg || typeof msg !== 'object') return;
+    if (
+      msg.type === 'voicePartial' &&
+      typeof msg.text === 'string' &&
+      typeof msg.round === 'number'
+    ) {
+      const owner = utteranceOwner(msg.round);
+      if (owner) {
+        preview = {round: msg.round, owner: owner, text: msg.text};
+        renderPreview();
+      }
+      return;
+    }
     if (msg.type === 'voiceSpeech' && typeof msg.text === 'string') {
       const dictated = takeDictationRound(msg.round);
       if (dictated) {

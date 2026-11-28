@@ -4,7 +4,8 @@
 // add your name here
 
 // Coverage gate: requires 100% line coverage of the right sidebar's
-// Skills subpanel code in media/main.js (the region fenced by
+// Skills Extensions Plugins subpanel code in media/main.js (the
+// region fenced by
 // `// skillspanel-coverage:start` / `// skillspanel-coverage:end`) when
 // running the functional jsdom suite in test/skillsPanel.test.js.  A
 // line counts as covered only when every byte of its code ran, so an

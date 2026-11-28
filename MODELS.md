@@ -1,6 +1,6 @@
 # Models in the bundled catalog
 
-KISS Sorcar ships a catalog of **1005 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
+KISS Sorcar ships a catalog of **1009 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
 
 The Amazon Bedrock entries (`bedrock/<Bedrock model or inference-profile id>`, such as `bedrock/us.anthropic.claude-opus-4-6-v1` or `bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0`) are the Claude ids the updater found in its AWS region (`AWS_REGION`, default `us-east-1`): the system-defined cross-region inference profiles and any foundation model id that accepts on-demand calls there. Each one is a copy of its `claude-*` entry (same context length, capabilities and `-low`/`-medium`/`-high`/`-max` effort suffixes) with the prices scaled by Bedrock's regional premium: a `global.` profile costs the same as the `claude-*` entry, a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region (`anthropic.`) id of a Claude 4.5-or-later model 10% more. Configure `AWS_BEARER_TOKEN_BEDROCK` or an `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` pair, plus `AWS_REGION`, to use them; re-running the updater on a machine in another region relists the ids that region serves. An id the region serves that is not in the catalog can still be used by name or added under Settings → Custom Models.
 
@@ -10,14 +10,14 @@ The Amazon Bedrock entries (`bedrock/<Bedrock model or inference-profile id>`, s
 | Anthropic | 82 |
 | Amazon Bedrock (`bedrock/*`) | 144 |
 | Gemini | 61 |
-| OpenRouter | 507 |
+| OpenRouter | 511 |
 | Claude Code CLI (`cc/*`) | 79 |
 | Codex CLI (`codex/*`) | 13 |
 
 Current catalog capability totals:
 
-- **954** generation-capable models
-- **805** function-calling-capable models
+- **958** generation-capable models
+- **808** function-calling-capable models
 - **6** embedding models
 - **37** decision models
 
@@ -454,7 +454,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>OpenRouter (507)</strong></summary>
+<summary><strong>OpenRouter (511)</strong></summary>
 
 - `openrouter/aion-labs/aion-2.0`
 - `openrouter/aion-labs/aion-3.0`
@@ -623,6 +623,8 @@ Full model list:
 - `openrouter/inclusionai/ling-3.0-flash-vl`
 - `openrouter/inclusionai/ling-3.0-tiny`
 - `openrouter/inclusionai/ling-3.1-flash`
+- `openrouter/inclusionai/ling-3.2-flash`
+- `openrouter/inclusionai/lingsante-3.1-air-vl`
 - `openrouter/inference-net/schematron-v2-small`
 - `openrouter/inference-net/schematron-v2-turbo`
 - `openrouter/jaredpalmer/kev-4b`
@@ -671,6 +673,8 @@ Full model list:
 - `openrouter/mistralai/voxtral-small-24b-2507`
 - `openrouter/moondream/moondream3-preview`
 - `openrouter/moondream/moondream3.1-9b-a2b`
+- `openrouter/moonshotai/kimi-k2`
+- `openrouter/moonshotai/kimi-k2-0905`
 - `openrouter/moonshotai/kimi-k2.5`
 - `openrouter/moonshotai/kimi-k2.6`
 - `openrouter/moonshotai/kimi-k2.7-code`
@@ -813,7 +817,6 @@ Full model list:
 - `openrouter/qwen/qwen2.5-vl-72b-instruct`
 - `openrouter/qwen/qwen3-14b`
 - `openrouter/qwen/qwen3-235b-a22b-2507`
-- `openrouter/qwen/qwen3-235b-a22b-thinking-2507`
 - `openrouter/qwen/qwen3-30b-a3b`
 - `openrouter/qwen/qwen3-30b-a3b-instruct-2507`
 - `openrouter/qwen/qwen3-32b`
@@ -877,6 +880,7 @@ Full model list:
 - `openrouter/thinkingmachines/inkling-2-mini`
 - `openrouter/thinkingmachines/inkling-2-small`
 - `openrouter/thinkingmachines/inkling-small`
+- `openrouter/tngtech/deepseek-r1t2-chimera`
 - `openrouter/togethercomputer/tev1-4b-experimental`
 - `openrouter/typesafe/jev-1.13`
 - `openrouter/typesafe/jev-1.14`

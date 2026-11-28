@@ -10,7 +10,11 @@ Non-retryable error from model: ... credit balance is too low`` because
 that catalog entry declares no ``fallback`` (only 2 of 664 entries did).
 ``get_fallback_model`` now derives one: the ``openrouter/<vendor>/<name>``
 entry serving the same model, used only when ``OPENROUTER_API_KEY`` is
-configured.  An explicit ``fallback`` still wins.
+configured.  An explicit ``fallback`` still wins.  ``update_models.py``
+also writes the twin of every Anthropic, OpenAI and Gemini model into the
+catalog as ``openrouter_fallback`` (for a dated snapshot the undated
+OpenRouter slug, which the derivation does not find); it is used as the
+derived twin is: only with the OpenRouter key, never as a declared fallback.
 
 The end-to-end case runs a real ``KISSAgent`` against two local HTTP
 servers: the caller's ``base_url`` rejects the primary model with the
@@ -30,18 +34,21 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
+import pytest
+
 from kiss.core import config as config_module
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models import model_info
 from kiss.core.models.model_info import (
     MODEL_INFO,
     ModelInfo,
+    declared_fallback,
     get_fallback_model,
     openrouter_twin,
 )
 
 
-def _entry(fallback: str | None = None) -> ModelInfo:
+def _entry(fallback: str | None = None, **extra: Any) -> ModelInfo:
     return ModelInfo(
         context_length=128_000,
         input_price_per_million=0.0,
@@ -50,6 +57,7 @@ def _entry(fallback: str | None = None) -> ModelInfo:
         is_embedding_supported=False,
         is_generation_supported=True,
         fallback=fallback,
+        **extra,
     )
 
 
@@ -88,8 +96,45 @@ class TestGetFallbackModelDerivesTwin:
         assert get_fallback_model("claude-fable-5-1") is None
 
     def test_explicit_fallback_wins(self, monkeypatch: Any) -> None:
+        """Whatever it names (the twin's spelling and a real id ending in an
+        effort level included), a ``fallback`` is the declared one, key or no key."""
+        twin = "openrouter/anthropic/claude-fable-5.1"
+        for key in ("sk-or-test", ""):
+            monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", key)
+            for fallback in ("claude-opus-4-8", twin, "openrouter/qwen/qwen3.7-max"):
+                entry = _entry(fallback, openrouter_fallback=twin)
+                monkeypatch.setitem(MODEL_INFO, "claude-fable-5-1", entry)
+                assert get_fallback_model("claude-fable-5-1") == fallback
+                assert declared_fallback("claude-fable-5-1") == fallback
+
+    def test_catalog_openrouter_fallback_is_used_like_the_twin(self, monkeypatch: Any) -> None:
+        """The catalog's ``openrouter_fallback`` reaches a dated snapshot the
+        derivation misses; it needs the OpenRouter key, is nobody's declared
+        fallback and counts only while the catalog has the model it names."""
+        dated, twin = "gpt-4.1-mini-2025-04-14", "openrouter/openai/gpt-4.1-mini"
+        assert MODEL_INFO[dated].openrouter_fallback == twin
+        assert openrouter_twin(dated) is None and declared_fallback(dated) is None
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "")
+        assert get_fallback_model(dated) is None
         monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "sk-or-test")
-        assert get_fallback_model("claude-fable-5") == "claude-opus-4-8"
+        assert get_fallback_model(dated) == get_fallback_model(f"openai/{dated}") == twin
+        gone = _entry(openrouter_fallback="openrouter/openai/gone")
+        monkeypatch.setitem(MODEL_INFO, dated, gone)
+        monkeypatch.setitem(MODEL_INFO, "gpt-5.6-sol", gone)
+        assert get_fallback_model(dated) is None
+        assert get_fallback_model("gpt-5.6-sol") == "openrouter/openai/gpt-5.6-sol"
+
+    def test_unlisted_xhigh_alias_keeps_its_level(self, monkeypatch: Any) -> None:
+        """An ``-xhigh`` alias the catalog does not list is not handed its
+        base's ``openrouter_fallback``: its twin is OpenRouter's alias of the
+        same level."""
+        base, twin = "gpt-level-under-test", "openrouter/synthetic/gpt-level-under-test"
+        monkeypatch.setitem(MODEL_INFO, base, _entry(openrouter_fallback=twin))
+        monkeypatch.setitem(MODEL_INFO, twin, _entry())
+        monkeypatch.setitem(MODEL_INFO, f"{twin}-xhigh", _entry(alias_of=twin))
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "sk-or-test")
+        assert get_fallback_model(base) == twin
+        assert get_fallback_model(f"{base}-xhigh") == f"{twin}-xhigh"
 
     def test_unknown_model_is_none(self, monkeypatch: Any) -> None:
         monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "sk-or-test")
@@ -174,13 +219,19 @@ class TestTwinFallbackEndToEnd:
     continues on its OpenRouter twin, through OpenRouter, instead of
     raising ``KISSError``."""
 
-    def test_agent_switches_to_twin_on_the_openrouter_route(self, monkeypatch: Any) -> None:
-        primary = "gpt-twin-primary-under-test"
+    @pytest.mark.parametrize("date", ["", "-2099-01-01"])
+    def test_agent_switches_to_twin_on_the_openrouter_route(
+        self, monkeypatch: Any, date: str
+    ) -> None:
+        """Derived from the name or, for a dated snapshot, named by the
+        catalog's ``openrouter_fallback``, the twin is reached through OpenRouter."""
+        primary = "gpt-twin-primary-under-test" + date
         twin = "openrouter/synthetic/gpt-twin-primary-under-test"
-        monkeypatch.setitem(MODEL_INFO, primary, _entry())
+        monkeypatch.setitem(MODEL_INFO, primary, _entry(openrouter_fallback=twin if date else None))
         monkeypatch.setitem(MODEL_INFO, twin, _entry())
         monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "sk-or-test")
         assert get_fallback_model(primary) == twin
+        assert openrouter_twin(primary) == (None if date else twin)
 
         primary_seen: list[dict[str, Any]] = []
         twin_seen: list[dict[str, Any]] = []

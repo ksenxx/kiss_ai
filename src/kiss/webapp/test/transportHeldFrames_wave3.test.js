@@ -55,8 +55,10 @@ const {test, report} = makeRunner({windows});
 // a worktree, commit, cron or machine action, a sign-in step, a paid
 // transcription or task update, a file or model usage count), or would
 // refuse the second delivery of the very change the first one made (a
-// promptlet edit or delete, a custom model added, a skill checked and
-// installed).  The Explorer and Git actions and a project's save (a
+// promptlet edit or delete, a custom model added, a skill, an
+// extension or a plugin checked and installed, or deleted: the second
+// delete would be refused, or take what was added again since).  The
+// Explorer and Git actions and a project's save (a
 // project created a second time) are once-only too; they are among
 // GIVEN_UP_FRAMES below.
 const ONCE_FRAMES = [
@@ -74,7 +76,11 @@ const ONCE_FRAMES = [
   {type: 'recordFileUsage', path: 'a.txt'},
   {type: 'getTaskUpdate', tabId: 'chat-1', refresh: true},
   {type: 'installSkill', id: 'acme/skills/pdf'},
+  {type: 'deleteSkill', name: 'pdf', source: 'user'},
+  {type: 'installPackage', kind: 'extension', id: 'acme/tools'},
+  {type: 'deletePackage', kind: 'plugin', name: 'hookify'},
   {type: 'voiceTranscribe', audio: 'UklGRg=='},
+  {type: 'voiceStream', round: 1, audio: 'UklGRg=='},
   {type: 'startCodexLogin'},
   {type: 'openExternal', url: 'https://example.test/'},
   {type: 'openInBrowser', path: 'page.html'},
@@ -173,6 +179,7 @@ const REPLAYABLE = [
   'saveConfig',
   'getMyModels',
   'getClaudeCodeStatus',
+  'getClaudeCodeUsage',
   'getCodexStatus',
   'deleteMyModel',
   'setWorkDir',
@@ -189,6 +196,8 @@ const REPLAYABLE = [
   'getAppsStatus',
   'getSkills',
   'searchSkills',
+  'getPackages',
+  'searchPackages',
   'getSpendReport',
   'getRecommendations',
   'listDir',

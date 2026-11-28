@@ -16,6 +16,7 @@ a Docker daemon.
 
 from __future__ import annotations
 
+import functools
 import shlex
 import time
 from typing import Any
@@ -28,6 +29,7 @@ from kiss.agents.sorcar.container_jobs import (
     JOBS_DIR,
     KILL_ALL_SCRIPT,
     LOST_STATUS,
+    BashFn,
     ContainerJobs,
 )
 from kiss.agents.sorcar.docker_manager import DockerManager, ToolScript
@@ -59,6 +61,26 @@ def _ps(manager: DockerManager, needle: str) -> str:
     return manager.Bash(
         f"for d in /proc/[0-9]*; do tr '\\0' ' ' 2>/dev/null < $d/cmdline | grep -E -- {pattern!r} "
         "&& echo; done; true", "ps", 30, 5000)
+
+
+def _late_in_a_second(
+    bash: BashFn, took: list[float], script: str, description: str, timeout: int,
+    max_output_chars: int,
+) -> str:
+    """Run *script* through *bash*, begun in the last 5 ms of a second of the container's clock.
+
+    What the script then took by that clock, in seconds, is appended to *took*.
+    """
+    assert isinstance(script, ToolScript)  # as the registry sends every script of its own
+    clock = "date +%s.%N"
+    out = bash(ToolScript(
+        f"while [ $(date +%N) -lt 995000000 ]; do :; done; {clock}; {script}; {clock}",
+        script.command,
+    ), description, timeout + 1, max_output_chars)
+    began, _, rest = out.partition("\n")
+    report, _, ended = rest.rstrip("\n").rpartition("\n")
+    took.append(float(ended) - float(began))
+    return report + "\n"
 
 
 def _lose(manager: DockerManager, jobs: ContainerJobs, seconds: int) -> str:
@@ -156,6 +178,14 @@ def test_background_jobs_in_a_container() -> None:
         t0 = time.monotonic()
         assert "status: running" in jobs.bash_job(job3, "wait", timeout_seconds=1)
         assert time.monotonic() - t0 >= 1
+        # A wait lasts its deadline wherever in a second of the clock it begins.  The deadline
+        # was counted from the start of that second: a wait begun as the second ended was over
+        # with it, one of a second at once.
+        took: list[float] = []
+        late = ContainerJobs(functools.partial(_late_in_a_second, manager.Bash, took))
+        late.commands[job3] = jobs.commands[job3]
+        assert "status: running" in late.bash_job(job3, "wait", timeout_seconds=1)
+        assert took[-1] >= 1, took
         assert "status: exited killed" in jobs.bash_job(job3, "kill")
         # Audit 2026-11-10 (C13-F5): a job stopped from outside (``pkill -f`` and its command:
         # the job's shell dies with it and writes no exit file) is not running for ever.  The

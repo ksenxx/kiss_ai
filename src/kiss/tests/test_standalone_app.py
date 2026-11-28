@@ -26,6 +26,7 @@ import platform
 import plistlib
 import shlex
 import shutil
+import signal
 import socket
 import socketserver
 import struct
@@ -454,7 +455,11 @@ def test_print_command_does_not_wait_for_the_daemon(tmp_path: Path) -> None:
     proc = _run(["--print-command", "--url", _LOOPBACK], env)
     assert proc.returncode == 0, proc.stderr
     assert shlex.split(proc.stdout)[:2] == [str(stub), _app_flag(_LOOPBACK)]
-    assert time.monotonic() - started < 4
+    # Two starts of the interpreter: 1.3 to 2.5 s run alone, 6.8 s under
+    # the full run (2026-11-26, load 43).  The bound is for a start that
+    # waits, as one without --print-command does for a missing URL file
+    # (--wait, 120 s).
+    assert time.monotonic() - started < 60
     assert not (tmp_path / "browser.log").exists()
 
 
@@ -683,6 +688,94 @@ def test_the_start_page_waits_for_the_daemon_and_then_shows_the_app(tmp_path: Pa
             assert "/landing" in _Hits.paths
         finally:
             browser.close()
+
+
+class _StallingDaemon(http.server.BaseHTTPRequestHandler):
+    """A stand-in daemon, down until told ``stops``, processes it stops before its first answer.
+
+    Down, it drops every request unanswered, which fails the start
+    page's probe at once.
+    """
+
+    paths: list[str] = []
+    stops: list[int] = []
+    stopped = threading.Event()
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        if not self.stops:
+            self.close_connection = True
+            return
+        self.paths.append(self.path)
+        if not self.stopped.is_set():
+            for pid in self.stops:
+                os.kill(pid, signal.SIGSTOP)
+            self.stopped.set()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - http.server API
+        pass
+
+
+def test_the_start_page_takes_an_answer_that_came_while_its_process_did_not_run() -> None:
+    """A probe the daemon answered is not given up for the time the page itself did not run.
+
+    The page gives a probe two seconds.  By the clock they also pass
+    while its own process does not run: Chrome runs a hidden page's
+    (the Mac locked) at background priority, and under the full run it
+    got the CPU for moments 3 to 20 s apart.  The page then gave up
+    every probe the daemon had answered at once before it looked at
+    the answer (2026-11-26: the site asked twice in 30 s, the app never
+    shown).  Here the daemon stops the processes the page needs as it
+    answers, and they run again after those two seconds, the page's
+    own a moment before the network process that holds the answer (so
+    the deadline is what the page sees first): the page takes the
+    answer and does not ask again.
+    """
+    from playwright.sync_api import sync_playwright
+
+    _StallingDaemon.paths = []
+    _StallingDaemon.stops = []
+    _StallingDaemon.stopped.clear()
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StallingDaemon)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    daemon = f"http://127.0.0.1:{httpd.server_port}"
+    renderers: list[int] = []
+    network: list[int] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.goto(standalone_app.start_page_url(f"{daemon}/landing", daemon))
+            cdp = browser.new_browser_cdp_session()
+            processes = cdp.send("SystemInfo.getProcessInfo")["processInfo"]
+            renderers = [x["id"] for x in processes if x["type"] == "renderer"]
+            network = [x["id"] for x in processes if x["type"].endswith("NetworkService")]
+            _StallingDaemon.stops = renderers + network
+            assert _StallingDaemon.stopped.wait(30)
+            time.sleep(2.5)  # the page's two seconds pass with the answer waiting
+            resumed = time.monotonic()
+            for pid in renderers:
+                os.kill(pid, signal.SIGCONT)
+            time.sleep(0.2)
+            for pid in network:
+                os.kill(pid, signal.SIGCONT)
+            if time.monotonic() - resumed > 1:
+                # The page gives its answer 1.5 s more of its own running, and
+                # ran that long without one: asking again is then right.
+                pytest.skip("this process was held up between resuming the page and its answer")
+            page.wait_for_url(f"{daemon}/landing", timeout=30000)
+            asked = _StallingDaemon.paths.count(standalone_app.APP_WINDOW_API)
+            assert asked == 1, _StallingDaemon.paths
+        finally:
+            for pid in renderers + network:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGCONT)
+            browser.close()
+            httpd.shutdown()
+            httpd.server_close()
 
 
 def test_browser_dying_at_once_is_a_failure_with_its_stderr(tmp_path: Path) -> None:
@@ -1081,6 +1174,18 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         httpd.shutdown()
 
 
+_HANDOFF_SECS = 180
+"""How long the start page gets from the site's start to its request for the app.
+
+A watchdog: a healthy handoff takes 0.1 to 1.7 s, and a page that does
+not hand over never asks for the app.  Every step of it needs the
+page's process to run, which Chrome runs at background priority while
+the window is hidden (the Mac locked): under the full run it got the
+CPU for moments 3 to 20 s apart (2026-11-26), and a handoff measured
+with the Mac locked took 30 s, all of the 30 s it had before.
+"""
+
+
 @pytest.mark.skipif(not _MACOS, reason="the brand bundle is macOS-only")
 def test_macos_real_browser_started_before_the_daemon_shows_the_start_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, display_on: None
@@ -1114,11 +1219,13 @@ def test_macos_real_browser_started_before_the_daemon_shows_the_start_page(
     _Hits.paths = []
     _Hits.app_window_open = False
     _Hits.close = False
-    # Bound, not listening, while the daemon is "down": the probe is
-    # refused as it should be, and no other test process can take the
-    # port meanwhile (one did, under the full run: its site answered the
-    # probe and served the app, whose popup then retried its WebSocket
-    # against the site below).
+    # Bound, not listening, while the daemon is "down": the probe gets
+    # no answer (macOS neither accepts nor refuses a connection to such
+    # a port, so the page gives each probe up after its two seconds),
+    # and no other test process can take the port meanwhile (one did,
+    # under the full run: its site answered the probe and served the
+    # app, whose popup then retried its WebSocket against the site
+    # below).
     reserved = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     reserved.bind(("127.0.0.1", port))
     try:
@@ -1146,7 +1253,7 @@ def test_macos_real_browser_started_before_the_daemon_shows_the_start_page(
         reserved.close()
         httpd, _ = _site(port)
         try:
-            assert _wait_for(lambda: "/" in _Hits.paths), _Hits.paths
+            assert _wait_for(lambda: "/" in _Hits.paths, _HANDOFF_SECS), _Hits.paths
             requests = _page_requests()
             page = _start_page_handoff(requests)
             assert requests[page + 1] == standalone_app.APP_WINDOW_API, _Hits.paths
@@ -1179,7 +1286,7 @@ def test_macos_real_browser_started_before_the_daemon_shows_the_start_page(
         assert _wait_for(lambda: standalone_app.macos_windows_on_screen(pid) == 1)
         httpd, _ = _site(port)  # starts a fresh path log
         try:
-            assert _wait_for(lambda: "/" in _Hits.paths), _Hits.paths
+            assert _wait_for(lambda: "/" in _Hits.paths, _HANDOFF_SECS), _Hits.paths
             _start_page_handoff(_page_requests())
             assert _macos_windows(pid, placed) == placed, _Hits.paths
             assert _Hits.paths.count("/") == 1, _Hits.paths

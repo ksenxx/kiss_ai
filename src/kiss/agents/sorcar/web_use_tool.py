@@ -2441,7 +2441,11 @@ class WebUseTool:
                     "--ignore-gpu-blocklist",
                 ],
             }
-            env: dict[str, str] = {}
+            # Without a window anybody sees, Chrome's question before it
+            # opens a desktop application's link would block the page.
+            env = web_stealth.external_app_guard(
+                unattended=self._headless, shim_dir=kiss_home() / web_stealth.SHIM_DIR_NAME
+            )
             if display is not None:
                 env["DISPLAY"] = display
             # A server's UTC clock next to its address's region is a tell:
@@ -4748,7 +4752,8 @@ class WebUseTool:
             script: JavaScript for evaluate.
             uid: Element number from snapshot, for click/type_text.
             text: Replacement value for type_text (empty clears the field).
-            timeout: Seconds to wait for the extension's answer (1 to 120).
+            timeout: Seconds to wait for the extension's answer (1 to 120); a
+                late answer is waited for up to 10 s longer.
 
         Returns:
             The action result, or "Error ..." explaining what to do (e.g.

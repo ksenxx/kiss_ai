@@ -23,6 +23,10 @@ Discovery paths (low → high precedence; later wins on a name clash):
 * **Bundled** — plugins shipped with Sorcar at
   ``kiss/agents/claude_skills/<plugin>/skills/<name>/SKILL.md``,
   namespaced as ``<plugin>:<name>`` (mirrors Claude Code plugin skills).
+* **Packages** — the extensions, then the plugins, the user installed
+  (:mod:`kiss.agents.sorcar.packages`): the skills, commands,
+  sub-agents and context file of each, namespaced as
+  ``<package>:<part>``.
 * ``~/.claude/skills/<name>/SKILL.md`` (respecting
   ``CLAUDE_CONFIG_DIR``) — Claude Code user skills work unchanged.
 * ``~/.agents/skills/<name>/SKILL.md`` — the cross-client convention.
@@ -45,6 +49,7 @@ import fnmatch
 import logging
 import os
 import re
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,29 +70,100 @@ _FRONTMATTER_RE = re.compile(r"\A---[^\S\n]*\n((?:.*\n)*?)---[^\S\n]*\n?")
 #: twice the pairs of the one before it, written out in full.
 _MAX_MERGED_PAIRS = 10_000
 
+#: The characters of one frontmatter block.  Metadata is a few hundred
+#: (the longest of 250 published skills, commands and sub-agents: 3,570),
+#: and the parser takes 4 to 10 ms for each thousand.  The install check
+#: refuses a file with more (``skill_rules``: ``oversized-frontmatter``);
+#: this bounds the files nothing checked: a project's, one put there by hand.
+_MAX_FRONTMATTER_CHARS = 16_384
+
+#: The flow collections (``[...]``, ``{...}``) of one frontmatter block
+#: open at a time.  The scanner goes through all of them for each token
+#: it reads: nested by the hundred, a block takes six times as long.
+_MAX_FLOW_DEPTH = 32
+
+#: The characters of a frontmatter block that one step of a
+#: :class:`ReadBudget` pays for (of a package's TOML and JSON files too).
+_PARSED_CHARS_PER_STEP = 8
+
+
+@dataclass
+class ReadBudget:
+    """What reading the definitions of one package may still take, in steps.
+
+    A step is what a parser does in 14 microseconds at its slowest.
+    Loading a frontmatter block takes one for each token scanned, one
+    for each pair a ``<<`` key merges and one for each
+    :data:`_PARSED_CHARS_PER_STEP` characters of the block; the reader
+    of a package (:mod:`kiss.agents.sorcar.packages`) takes the steps
+    of its other files from the same budget.
+
+    Attributes:
+        steps: The steps left; below zero once more were needed.
+    """
+
+    steps: int
+
 
 class _FrontmatterLoader(yaml.SafeLoader):
-    """A safe loader that refuses a block merging more than :data:`_MAX_MERGED_PAIRS` pairs."""
+    """A safe loader that refuses a block no metadata is: one that takes long to load.
+
+    Such a block merges more than :data:`_MAX_MERGED_PAIRS` pairs,
+    nests more than :data:`_MAX_FLOW_DEPTH` flow collections, or needs
+    more steps than its budget has left.
+    """
 
     flattening = 0  #: the :meth:`flatten_mapping` calls in progress
     merged = 0  #: the pairs the block's ``<<`` keys have merged so far
 
+    def __init__(self, stream: str, budget: ReadBudget) -> None:
+        """Load *stream* on the steps of *budget*: one a token, one a merged pair."""
+        self.budget = budget
+        super().__init__(stream)
+
+    def fetch_more_tokens(self) -> None:
+        """Scan the next tokens as ``SafeLoader`` does, each for a step of the budget.
+
+        Raises:
+            yaml.MarkedYAMLError: The budget has not as many steps left.
+        """
+        scanned = len(self.tokens)
+        super().fetch_more_tokens()
+        self.budget.steps -= len(self.tokens) - scanned
+        if self.budget.steps < 0:
+            raise yaml.MarkedYAMLError(
+                problem="the package's definitions take more steps to read than any package's",
+                problem_mark=self.get_mark())
+
+    def fetch_flow_collection_start(self, TokenClass: Any) -> None:  # noqa: N803 - PyYAML naming
+        """Scan a ``[`` or a ``{`` as ``SafeLoader`` does, unless it is nested too deep.
+
+        Raises:
+            yaml.MarkedYAMLError: :data:`_MAX_FLOW_DEPTH` flow collections are open.
+        """
+        if self.flow_level >= _MAX_FLOW_DEPTH:
+            raise yaml.MarkedYAMLError(
+                problem="the flow collections nest past any metadata's depth",
+                problem_mark=self.get_mark())
+        super().fetch_flow_collection_start(TokenClass)
+
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
-        """Merge the ``<<`` keys of *node* as ``SafeLoader`` does, within the budget.
+        """Merge the ``<<`` keys of *node* as ``SafeLoader`` does, each pair for a step.
 
         ``SafeLoader`` flattens each mapping a key merges through this
         method, then copies its pairs: a call inside another is such a
-        mapping, counted before the copy, so no merge past the budget
-        is built.
+        mapping, counted before the copy, so no merge past
+        :data:`_MAX_MERGED_PAIRS` is built.
 
         Raises:
-            yaml.MarkedYAMLError: The block's merges exceed the budget.
+            yaml.MarkedYAMLError: The block's merges exceed that bound.
         """
         self.flattening += 1
         super().flatten_mapping(node)
         self.flattening -= 1
         if self.flattening:
             self.merged += len(node.value)
+            self.budget.steps -= len(node.value)
             if self.merged > _MAX_MERGED_PAIRS:
                 raise yaml.MarkedYAMLError(
                     problem="the merge keys expand past any metadata's size",
@@ -118,11 +194,16 @@ def _read_regular_file(path: Path) -> str:
         return file.read()
 
 
-def parse_frontmatter(path: Path) -> tuple[dict[str, Any], str] | None:
+def parse_frontmatter(
+    path: Path, budget: ReadBudget | None = None,
+) -> tuple[dict[str, Any], str] | None:
     """Read *path* and split its YAML frontmatter from the Markdown body.
 
     Args:
         path: The Markdown file to read and split.
+        budget: What the frontmatter block may take to load, when the
+            file is one of a package's; its steps are taken, and a
+            block that needs more than it has is empty metadata.
 
     Returns:
         A ``(meta, body)`` pair — *meta* is the frontmatter mapping
@@ -136,19 +217,31 @@ def parse_frontmatter(path: Path) -> tuple[dict[str, Any], str] | None:
     except (OSError, UnicodeDecodeError):
         logger.debug("unreadable definition file: %s", path, exc_info=True)
         return None
+    if budget is None:
+        budget = ReadBudget(sys.maxsize)
     meta: dict[str, Any] = {}
-    match = _FRONTMATTER_RE.match(text)
+    # Not the pattern alone: it reads a block that no line closes to the
+    # end of the text, line by line, to find that out.
+    match = _FRONTMATTER_RE.match(text) if "\n---" in text else None
     body = text
     if match:
         body = text[match.end():]
+        budget.steps -= len(match.group(1)) // _PARSED_CHARS_PER_STEP
         try:
-            loaded = yaml.load(match.group(1), Loader=_FrontmatterLoader)
+            if len(match.group(1)) > _MAX_FRONTMATTER_CHARS:
+                raise yaml.YAMLError("the block is longer than any metadata")
+            loader = _FrontmatterLoader(match.group(1), budget)
+            try:  # what ``yaml.load`` does, with a loader that takes the budget
+                loaded = loader.get_single_data()
+            finally:
+                loader.dispose()
             if isinstance(loaded, dict):
                 meta = loaded
-        # Not only YAMLError (a merge-key bomb is one: :class:`_FrontmatterLoader`):
-        # an impossible date or an over-long integer raises ValueError, a
-        # deeply nested block RecursionError.
-        except (yaml.YAMLError, ValueError, RecursionError):
+        # Not only YAMLError (a block that takes long to load is one:
+        # :class:`_FrontmatterLoader`): an impossible date or an over-long
+        # integer raises ValueError, a base-60 float past a float's range
+        # OverflowError, a deeply nested block RecursionError.
+        except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
             logger.debug("bad frontmatter in %s", path, exc_info=True)
     return meta, body
 
@@ -176,24 +269,34 @@ _RESOURCE_SKIP_DIRS = {".git", "node_modules", "__pycache__"}
 
 @dataclass(frozen=True)
 class Skill:
-    """A skill discovered from a ``SKILL.md`` file.
+    """A skill discovered from a ``SKILL.md`` file, or a part of an installed package.
 
     Attributes:
         name: Unique skill name used to activate it (bundled plugin
-            skills are namespaced ``<plugin>:<name>``).
+            skills are namespaced ``<plugin>:<name>``, the parts of an
+            installed package ``<package>:<part>``).
         description: One-line summary from the frontmatter, shown in
             the catalog so the agent can decide when to load the skill.
-        path: Absolute path of the defining ``SKILL.md`` file.
+        path: Absolute path of the defining ``SKILL.md`` file (of the
+            file that defines a package's command, sub-agent or
+            context).
         source: Where the skill was found — ``"bundled"``,
-            ``"claude-user"``, ``"agents-user"``, ``"user"``,
-            ``"claude-project"``, ``"agents-project"``, or
-            ``"project"``.
+            ``"extension"``, ``"plugin"``, ``"claude-user"``,
+            ``"agents-user"``, ``"user"``, ``"claude-project"``,
+            ``"agents-project"``, or ``"project"``.
+        part: What the skill is: ``"skill"`` (a ``SKILL.md``), or a
+            package's ``"command"``, ``"agent"`` (sub-agent) or
+            ``"context"`` (:mod:`kiss.agents.sorcar.packages`).
+        root: The folder of the package the skill is a part of;
+            ``""`` for a skill of no package.
     """
 
     name: str
     description: str
     path: str
     source: str
+    part: str = "skill"
+    root: str = ""
 
     @property
     def directory(self) -> Path:
@@ -232,6 +335,28 @@ def user_skills_dir() -> Path:
     return kiss_home() / "skills"
 
 
+def _description(raw: object, body: str) -> str:
+    """Return a definition's one-line description: *raw*, else the first paragraph of *body*.
+
+    Args:
+        raw: The ``description`` the definition writes (a frontmatter
+            or TOML value of any type, ``None`` for none).
+        body: The definition's text.
+
+    Returns:
+        The description, ``""`` when the definition has neither.
+    """
+    # A scalar only: an alias tree (lists sharing lists) is a few hundred
+    # bytes of YAML and gigabytes as text.  A scalar with no text counts
+    # as none too: YAML loads a ``0x...`` integer of any length, and
+    # ``str`` refuses one past the interpreter's digit limit (ValueError).
+    try:
+        description = "" if isinstance(raw, (list, dict, set)) else collapse_whitespace(raw)
+    except ValueError:
+        description = ""
+    return description or collapse_whitespace(body.strip().split("\n\n", 1)[0])
+
+
 def _parse_skill_file(path: Path, name: str, source: str) -> Skill | None:
     """Parse one ``SKILL.md`` file into a :class:`Skill`.
 
@@ -254,18 +379,7 @@ def _parse_skill_file(path: Path, name: str, source: str) -> Skill | None:
     if parsed is None:
         return None
     meta, body = parsed
-    # A scalar only: an alias tree (lists sharing lists) is a few hundred
-    # bytes of YAML and gigabytes as text.  A scalar with no text counts
-    # as none too: YAML loads a ``0x...`` integer of any length, and
-    # ``str`` refuses one past the interpreter's digit limit (ValueError).
-    raw = meta.get("description")
-    try:
-        description = "" if isinstance(raw, (list, dict, set)) else collapse_whitespace(raw)
-    except ValueError:
-        description = ""
-    if not description:
-        first_paragraph = body.strip().split("\n\n", 1)[0]
-        description = collapse_whitespace(first_paragraph)
+    description = _description(meta.get("description"), body)
     if not description:
         logger.debug("skill %s has no description; skipping", path)
         return None
@@ -368,15 +482,17 @@ def discover_skills(work_dir: str) -> dict[str, Skill]:
     Claude Code skill directories (``~/.claude/skills`` and
     ``<work_dir>/.claude/skills``) and the cross-client
     ``.agents/skills`` convention are scanned alongside the native
-    ``.kiss`` directories and the skills bundled with Sorcar.  Later
+    ``.kiss`` directories, the skills bundled with Sorcar and the
+    parts of the installed extensions and plugins
+    (:func:`~kiss.agents.sorcar.packages.package_skills`).  Later
     directories override earlier ones on a name clash; the load order
-    (low → high precedence) is: bundled, claude-user, agents-user,
-    user, claude-project, agents-project, project — so project skills
-    win over user skills, and a native ``.kiss`` skill wins over a
-    Claude Code skill at the same level.  The user's home directory as
-    *work_dir* contributes no ``.kiss`` project skills: ``~/.kiss`` is
-    the stock brand's global home, whose live counterpart is
-    :func:`user_skills_dir`.
+    (low → high precedence) is: bundled, extension, plugin,
+    claude-user, agents-user, user, claude-project, agents-project,
+    project — so project skills win over user skills, and a native
+    ``.kiss`` skill wins over a Claude Code skill at the same level.
+    The user's home directory as *work_dir* contributes no ``.kiss``
+    project skills: ``~/.kiss`` is the stock brand's global home, whose
+    live counterpart is :func:`user_skills_dir`.
 
     Skills denied by the ``skill_permissions`` config rules are
     excluded entirely (hidden from the catalog rather than blocked at
@@ -388,8 +504,12 @@ def discover_skills(work_dir: str) -> dict[str, Skill]:
     Returns:
         Mapping of skill name → :class:`Skill`.
     """
+    # Imported here: ``packages`` imports this module.
+    from kiss.agents.sorcar.packages import package_skills
+
     wd = Path(work_dir)
     skills = _load_bundled_skills(bundled_skills_dir())
+    skills.update(package_skills())
     skills.update(_load_skills_dir(claude_user_skills_dir(), "claude-user"))
     skills.update(_load_skills_dir(agents_user_skills_dir(), "agents-user"))
     skills.update(_load_skills_dir(user_skills_dir(), "user"))
@@ -493,28 +613,46 @@ def _is_resource_file(entry: os.DirEntry[str]) -> bool:
         return False
 
 
-def load_skill_content(skill: Skill) -> str:
+def _skill_content(name: str, lines: list[str]) -> str:
+    """Wrap *lines* in the ``<skill_content>`` tags of the skill *name*."""
+    escaped_name = xml_escape(name, {'"': "&quot;"})
+    return "\n".join([f'<skill_content name="{escaped_name}">', *lines, "</skill_content>"])
+
+
+def load_skill_content(skill: Skill, work_dir: str = "") -> str:
     """Load *skill*'s full instructions for injection into the context.
 
     Reads ``SKILL.md`` at activation time (so edits between activations
     are picked up), strips the YAML frontmatter, and wraps the body in
     ``<skill_content>`` tags together with the skill directory and a
-    capped listing of bundled resource files.
+    capped listing of bundled resource files.  In the skill of an
+    installed package the package variables are written out
+    (:func:`~kiss.agents.sorcar.packages.substitute`); a package's
+    command, sub-agent or context is loaded by
+    :func:`~kiss.agents.sorcar.packages.load_part`.
 
     Args:
         skill: The skill to load.
+        work_dir: The directory the agent works in (a package's
+            variable for it stays as written when empty).
 
     Returns:
         The structured skill content string, or an error message when
         the file has become unreadable.
     """
+    # Imported here: ``packages`` imports this module.
+    from kiss.agents.sorcar.packages import load_part, substitute
+
+    if skill.part != "skill":
+        return load_part(skill, work_dir)
     parsed = parse_frontmatter(Path(skill.path))
     if parsed is None:
         return f"Error: skill file is no longer readable: {skill.path}"
     body = parsed[1].strip()
+    if skill.root:
+        body = substitute(skill, body, work_dir)
     skill_dir = skill.directory
-    escaped_name = xml_escape(skill.name, {'"': "&quot;"})
-    parts = [f'<skill_content name="{escaped_name}">', body, ""]
+    parts = [body, ""]
     parts.append(f"Skill directory: {skill_dir}")
     parts.append(
         "Relative paths in this skill are relative to the skill directory."
@@ -527,8 +665,7 @@ def load_skill_content(skill: Skill) -> str:
         if truncated:
             parts.append("<note>listing truncated</note>")
         parts.append("</skill_resources>")
-    parts.append("</skill_content>")
-    return "\n".join(parts)
+    return _skill_content(skill.name, parts)
 
 
 def make_skill_tool(work_dir: str, agent: Any = None) -> Callable[[str], str] | None:
@@ -549,12 +686,13 @@ def make_skill_tool(work_dir: str, agent: Any = None) -> Callable[[str], str] | 
 
     Returns:
         The tool callable, or ``None`` when no user or project skills
-        are configured (per the Agent Skills implementor guide, no tool
-        should be registered when there is nothing to activate).
+        are configured and no installed package has a part (per the
+        Agent Skills implementor guide, no tool should be registered
+        when there is nothing to activate).
         Bundled plugin skills alone do not cause the tool to be
         registered: they are infrastructural defaults that the user
         opts into by creating a skill in their user or project
-        directories.
+        directories, or by installing an extension or a plugin.
     """
     skills = discover_skills(work_dir)
     if not any(s.source != "bundled" for s in skills.values()):
@@ -562,7 +700,8 @@ def make_skill_tool(work_dir: str, agent: Any = None) -> Callable[[str], str] | 
 
     def skill(name: str) -> str:
         live = getattr(agent, "work_dir", None)
-        current = discover_skills(str(live) if live else work_dir)
+        current_dir = str(live) if live else work_dir
+        current = discover_skills(current_dir)
         found = current.get(name)
         if found is None:
             available = ", ".join(sorted(current)) or "(none)"
@@ -570,7 +709,7 @@ def make_skill_tool(work_dir: str, agent: Any = None) -> Callable[[str], str] | 
                 f"Error: unknown or unavailable skill {name!r}. "
                 f"Available skills: {available}"
             )
-        return load_skill_content(found)
+        return load_skill_content(found, current_dir)
 
     skill.__doc__ = (
         "Load a skill's full instructions into the conversation.\n\n"

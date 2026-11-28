@@ -8,10 +8,11 @@
 // subpanels (the sidebarpanels block of media/main.js):
 //
 // * a daemon (re)connect requests getCronJobs + getMachines +
-//   getAppsStatus + getSkills (the Skills subpanel, whose own suite is
-//   skillsPanel.test.js) + getSpendReport + getRecommendations; the
-//   poll timer starts on the first reply, once,
-//   and skips hidden pages;
+//   getAppsStatus + getSkills and a getPackages for the extensions
+//   and one for the plugins (the Skills Extensions Plugins subpanel,
+//   whose own suite is skillsPanel.test.js) + getSpendReport +
+//   getRecommendations; the poll timer starts on the first reply,
+//   once, and skips hidden pages;
 // * spendReport replies render the all-time line, the daily heatmap
 //   (Monday-first week columns back to the oldest day, at least 98
 //   days, more when the panel is wide; shaded by cost), the
@@ -124,6 +125,17 @@ function rowButtonLabels(row) {
   );
 }
 
+/**
+ * The buttons of subpanel *id*'s header, in order: the fold toggle by
+ * its text, the others by their aria-label.
+ */
+function headerButtons(win, id) {
+  return Array.from(
+    el(win, id).querySelectorAll('.meta-section-hdr button'),
+    b => b.getAttribute('aria-label') || b.textContent.trim(),
+  );
+}
+
 /** The Apps subpanel's Connect button for Slack (null once it is connected). */
 function slackButton(win) {
   return win.document.querySelector('.app-row[data-app="slack"] button');
@@ -213,11 +225,15 @@ function appRows(win) {
   return Array.from(win.document.querySelectorAll('#meta-apps-list .app-row'));
 }
 
+// What a connection, a poll or a machine switch asks for, in order
+// (getPackages once for the extensions and once for the plugins).
 const PANEL_COMMANDS = [
   'getCronJobs',
   'getMachines',
   'getAppsStatus',
   'getSkills',
+  'getPackages',
+  'getPackages',
   'getSpendReport',
   'getRecommendations',
 ];
@@ -357,6 +373,8 @@ async function main() {
       {type: 'getMachines'},
       {type: 'getAppsStatus'},
       {type: 'getSkills'},
+      {type: 'getPackages', kind: 'extension'},
+      {type: 'getPackages', kind: 'plugin'},
       {type: 'getSpendReport'},
       {type: 'getRecommendations'},
     ]);
@@ -396,10 +414,13 @@ async function main() {
   await test('the empty Schedule shows a hint; rows show badges, runs and tooltips', () => {
     const {win} = makePage();
     send(win, {type: 'cronJobs', jobs: []});
-    assert.match(
+    // A job is scheduled by asking for it in the chat: the header has
+    // no add button for the hint to point at.
+    assert.strictEqual(
       el(win, 'meta-schedule-status').textContent,
-      /^No scheduled jobs/,
+      'No scheduled jobs. Ask Sorcar to schedule one, e.g. "every morning at 9 summarize my email".',
     );
+    eq(headerButtons(win, 'meta-schedule'), ['Schedule', 'Refresh schedule']);
     assert.strictEqual(el(win, 'meta-schedule-list').children.length, 0);
     send(win, {type: 'cronJobs', jobs: 'bogus'});
     assert.match(
@@ -435,7 +456,12 @@ async function main() {
     });
     assert.strictEqual(el(win, 'meta-schedule-status').textContent, '');
     const rows = Array.from(el(win, 'meta-schedule-list').children);
-    const sub = r => r.querySelector('.sidebar-panel-sub').textContent;
+    // A row's second line: its next (or, paused, last) run alone, never
+    // the job's schedule; null for a row that has no such line.
+    const sub = r => {
+      const line = r.querySelector('.sidebar-panel-sub');
+      return line ? line.textContent : null;
+    };
     const badge = r => {
       const b = r.querySelector('.sidebar-panel-badge');
       return b ? b.textContent : '';
@@ -445,10 +471,7 @@ async function main() {
       rows[0].querySelector('.sidebar-panel-name').textContent,
       'Digest',
     );
-    assert.strictEqual(
-      sub(rows[0]),
-      `every 5m \u00b7 next ${pt(times.a)} (in 5m)`,
-    );
+    assert.strictEqual(sub(rows[0]), `next ${pt(times.a)} (in 5m)`);
     assert.strictEqual(rows[0].dataset.tooltip, 'do it\n\nLast run: ok');
     assert.strictEqual(
       rows[0].title,
@@ -457,27 +480,15 @@ async function main() {
     );
     assert.strictEqual(badge(rows[0]), '');
     assert.strictEqual(badge(rows[1]), 'running');
-    assert.strictEqual(
-      sub(rows[1]),
-      `every 5m \u00b7 next ${pt(times.b)} (in 3h)`,
-    );
+    assert.strictEqual(sub(rows[1]), `next ${pt(times.b)} (in 3h)`);
     assert.strictEqual(rows[1].dataset.tooltip, '$ rsync -a src dst');
-    assert.strictEqual(
-      sub(rows[2]),
-      `every 5m \u00b7 next ${pt(times.c)} (in 3d)`,
-    );
-    assert.strictEqual(
-      sub(rows[3]),
-      `every 5m \u00b7 next ${pt(times.d)} (now)`,
-    );
-    assert.strictEqual(sub(rows[4]), 'every 5m');
+    assert.strictEqual(sub(rows[2]), `next ${pt(times.c)} (in 3d)`);
+    assert.strictEqual(sub(rows[3]), `next ${pt(times.d)} (now)`);
+    assert.strictEqual(sub(rows[4]), null, 'no next run: no second line');
     assert.ok(rows[5].classList.contains('paused'));
     assert.strictEqual(badge(rows[5]), 'paused');
-    assert.strictEqual(
-      sub(rows[5]),
-      `every 5m \u00b7 last ${pt(times.f)} (2h ago)`,
-    );
-    assert.strictEqual(sub(rows[6]), 'every 5m');
+    assert.strictEqual(sub(rows[5]), `last ${pt(times.f)} (2h ago)`);
+    assert.strictEqual(sub(rows[6]), null, 'never ran: no second line');
   });
 
   await test('Schedule run times are Pacific time whatever the viewer zone', () => {
@@ -493,11 +504,8 @@ async function main() {
     const subs = Array.from(el(win, 'meta-schedule-list').children).map(
       r => r.querySelector('.sidebar-panel-sub').textContent,
     );
-    assert.match(
-      subs[0],
-      /^every 5m \u00b7 next Sun, Sep 27, 5:00\s?AM PDT \(/,
-    );
-    assert.match(subs[1], /^every 5m \u00b7 next Tue, Dec 1, 9:00\s?AM PST \(/);
+    assert.match(subs[0], /^next Sun, Sep 27, 5:00\s?AM PDT \(/);
+    assert.match(subs[1], /^next Tue, Dec 1, 9:00\s?AM PST \(/);
   });
 
   await test('Schedule rows: edit, run now, pause / resume, copy and delete buttons', () => {
@@ -680,6 +688,25 @@ async function main() {
     assert.strictEqual(win.document.activeElement, list.children[1]);
     edit(list.children[0]).click();
     form = list.querySelector('form');
+    // The Enter or Escape that picks or drops an IME candidate (a
+    // keydown with `isComposing`, or keyCode 229 alone in Safari)
+    // neither saves nor cancels; a plain Escape cancels.
+    form.elements.name.value = 'よる';
+    posted.length = 0;
+    for (const ime of [{isComposing: true}, {keyCode: 229}]) {
+      for (const key of ['Enter', 'Escape']) {
+        form.elements.name.dispatchEvent(
+          new win.KeyboardEvent('keydown', {
+            key,
+            bubbles: true,
+            cancelable: true,
+            ...ime,
+          }),
+        );
+      }
+    }
+    eq(posted, []);
+    assert.ok(form.isConnected, 'the editor is still open');
     form.elements.schedule.dispatchEvent(
       new win.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}),
     );
@@ -800,7 +827,15 @@ async function main() {
     );
     assert.ok(el(win, 'meta-schedule-status').classList.contains('is-error'));
     assert.strictEqual(form.elements.schedule.value, 'every 3h');
+    // The reconnect's reply rebuilds the editor: no longer in flight.
     send(win, {type: 'daemonStatus', connected: true});
+    send(win, {type: 'cronJobs', jobs});
+    form = list.children[0].querySelector('form');
+    assert.strictEqual(form.elements.schedule.value, 'every 3h');
+    assert.ok(
+      !form.querySelector('.sidebar-inline-form-save').disabled,
+      'Save works after the reconnect',
+    );
     posted.length = 0; // the reconnect re-requests the panels
     form.querySelector('.sidebar-inline-form-save').click();
     eq(posted, [{...update, schedule: 'every 3h', generation: 5}]);
@@ -832,243 +867,6 @@ async function main() {
     assert.strictEqual(list.querySelectorAll('form').length, 0);
     send(win, {type: 'cronJobs', jobs});
     assert.strictEqual(list.querySelectorAll('form').length, 0);
-  });
-
-  await test('Schedule: the header + opens an in-place form that schedules a job', () => {
-    const {win, posted} = makePage();
-    const jobs = [
-      job({id: 'a', name: 'Digest', schedule: '0 9 * * *', what: 'summarize'}),
-      job({id: 'b', name: 'Backup', kind: 'command', what: 'rsync'}),
-    ];
-    send(win, {type: 'cronJobs', jobs: []});
-    assert.match(
-      el(win, 'meta-schedule-status').textContent,
-      /^No scheduled jobs\. Click \+ to schedule one/,
-      'the empty hint points at the +',
-    );
-    send(win, {type: 'cronJobs', jobs});
-    const list = el(win, 'meta-schedule-list');
-    const addBtn = el(win, 'meta-schedule-add');
-    assert.strictEqual(addBtn.getAttribute('aria-label'), 'Add job');
-    assert.strictEqual(
-      addBtn.closest('.meta-section-hdr'),
-      el(win, 'meta-schedule-refresh').closest('.meta-section-hdr'),
-      'the + sits in the Schedule header, next to the refresh button',
-    );
-    const topForm = () =>
-      list.firstElementChild.classList.contains('sched-add-row')
-        ? list.firstElementChild.querySelector('form.sidebar-inline-form')
-        : null;
-    const labels = form =>
-      Array.from(form.querySelectorAll('.sidebar-inline-form-label')).map(
-        l => l.textContent,
-      );
-    addBtn.click();
-    let form = topForm();
-    assert.ok(form, 'the form opens at the top of the list');
-    assert.strictEqual(list.children.length, 3, 'above the two rows');
-    eq(labels(form), ['Name', 'Schedule', 'Run', 'Task']);
-    assert.strictEqual(form.elements.kind.tagName, 'SELECT');
-    eq(
-      Array.from(form.elements.kind.options).map(o => [o.value, o.textContent]),
-      [
-        ['prompt', 'A task (an LLM prompt)'],
-        ['command', 'A shell command'],
-      ],
-    );
-    assert.strictEqual(form.elements.kind.value, 'prompt');
-    assert.strictEqual(form.elements.what.tagName, 'TEXTAREA');
-    assert.strictEqual(win.document.activeElement, form.elements.name);
-    // Picking a shell command relabels the task field.
-    form.elements.kind.value = 'command';
-    form.elements.kind.dispatchEvent(new win.Event('change', {bubbles: true}));
-    eq(labels(form), ['Name', 'Schedule', 'Run', 'Command']);
-    form.elements.kind.value = 'prompt';
-    form.elements.kind.dispatchEvent(new win.Event('change', {bubbles: true}));
-    eq(labels(form), ['Name', 'Schedule', 'Run', 'Task']);
-    // One form at a time: a second press replaces it, blank; a row's
-    // edit button closes it (and the + closes an open editor).
-    form.elements.name.value = 'typed';
-    addBtn.click();
-    assert.strictEqual(list.querySelectorAll('form').length, 1);
-    form = topForm();
-    assert.strictEqual(form.elements.name.value, '');
-    list.children[1].querySelector('[aria-label="Edit the job"]').click();
-    assert.strictEqual(list.querySelectorAll('form').length, 1);
-    assert.strictEqual(topForm(), null, 'the add row is gone');
-    assert.ok(list.children[0].querySelector('form'), 'the editor is open');
-    addBtn.click();
-    assert.strictEqual(list.querySelectorAll('form').length, 1);
-    assert.ok(topForm(), 'the add form replaced the editor');
-    // Cancel closes it and returns the focus to the +.
-    form = topForm();
-    form.querySelector('.sidebar-confirm-no').click();
-    assert.strictEqual(list.querySelectorAll('form').length, 0);
-    assert.strictEqual(list.children.length, 2);
-    assert.strictEqual(win.document.activeElement, addBtn);
-    // The Enter or Escape that picks or drops an IME candidate (a
-    // keydown with `isComposing`, or keyCode 229 alone in Safari)
-    // neither saves nor cancels; a plain Escape cancels.
-    addBtn.click();
-    form = topForm();
-    form.elements.name.value = 'よる';
-    posted.length = 0;
-    for (const ime of [{isComposing: true}, {keyCode: 229}]) {
-      for (const key of ['Enter', 'Escape']) {
-        form.elements.name.dispatchEvent(
-          new win.KeyboardEvent('keydown', {
-            key,
-            bubbles: true,
-            cancelable: true,
-            ...ime,
-          }),
-        );
-      }
-    }
-    eq(posted, []);
-    assert.ok(form.isConnected, 'the form is still open');
-    form.elements.name.dispatchEvent(
-      new win.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}),
-    );
-    assert.ok(!form.isConnected, 'a plain Escape cancels');
-    // Save posts a create with the kind; Enter in an input saves too.
-    addBtn.click();
-    form = topForm();
-    form.elements.name.value = 'Nightly';
-    form.elements.schedule.value = 'every 1d';
-    form.elements.kind.value = 'command';
-    form.elements.what.value = 'echo night';
-    posted.length = 0;
-    // Enter on the Run select works its native picker: it is not
-    // cancelled and saves nothing.
-    const pickerEnter = new win.KeyboardEvent('keydown', {
-      key: 'Enter',
-      bubbles: true,
-      cancelable: true,
-    });
-    form.elements.kind.dispatchEvent(pickerEnter);
-    assert.ok(!pickerEnter.defaultPrevented, 'the picker keeps its Enter');
-    eq(posted, []);
-    assert.ok(!form.querySelector('.sidebar-inline-form-save').disabled);
-    form.elements.schedule.dispatchEvent(
-      new win.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}),
-    );
-    const create = {
-      type: 'cronAction',
-      action: 'create',
-      name: 'Nightly',
-      schedule: 'every 1d',
-      what: 'echo night',
-      kind: 'command',
-    };
-    // Each save is stamped with a fresh generation the daemon echoes.
-    eq(posted, [{...create, generation: 1}]);
-    // The create is in flight: a second click sends nothing more (the
-    // daemon would refuse the duplicate and paint that over the first
-    // create's success).
-    assert.ok(form.querySelector('.sidebar-inline-form-save').disabled);
-    posted.length = 0;
-    form.querySelector('.sidebar-inline-form-save').click();
-    eq(posted, []);
-    // A refused create re-opens the form, at the top, with the typed
-    // values (the kind included); the periodic poll and another job's
-    // action keep it, with whatever was typed meanwhile; the reply
-    // acknowledging the create (the job listed) closes it.
-    send(win, {
-      type: 'cronJobs',
-      jobs,
-      action: 'create',
-      error: 'duplicate: job a',
-    });
-    form = topForm();
-    assert.ok(form, 'the form is back at the top');
-    assert.ok(
-      !form.querySelector('.sidebar-inline-form-save').disabled,
-      'a refusal re-enables Save',
-    );
-    form.querySelector('.sidebar-inline-form-save').click();
-    eq(
-      posted,
-      [{...create, generation: 2}],
-      'the Save button sends the create too',
-    );
-    send(win, {
-      type: 'cronJobs',
-      jobs,
-      action: 'create',
-      error: 'duplicate: job a',
-    });
-    form = topForm();
-    assert.strictEqual(form.elements.kind.value, 'command');
-    assert.strictEqual(form.elements.what.value, 'echo night');
-    eq(
-      labels(form),
-      ['Name', 'Schedule', 'Run', 'Command'],
-      'relabelled for the kind',
-    );
-    assert.strictEqual(
-      el(win, 'meta-schedule-status').textContent,
-      'duplicate: job a',
-    );
-    form.elements.name.value = 'Nightly 2';
-    send(win, {type: 'cronJobs', jobs});
-    form = topForm();
-    assert.ok(form, 'a poll keeps the form open');
-    assert.strictEqual(form.elements.name.value, 'Nightly 2', 'with the draft');
-    send(win, {type: 'cronJobs', jobs, action: 'pause', error: ''});
-    assert.ok(topForm(), "another job's action keeps it");
-    const created = jobs.concat([
-      job({id: 'c', name: 'Nightly 2', kind: 'command', what: 'echo night'}),
-    ]);
-    posted.length = 0;
-    topForm().querySelector('.sidebar-inline-form-save').click();
-    assert.strictEqual(
-      posted[0].name,
-      'Nightly 2',
-      'the retry sends the draft',
-    );
-    send(win, {type: 'cronJobs', jobs: created, action: 'create', error: ''});
-    assert.strictEqual(list.querySelectorAll('form').length, 0);
-    assert.strictEqual(list.children.length, 3);
-    // A create acknowledged after the + already opened a fresh form
-    // (its own create still pending, or never sent) leaves that form
-    // and its draft alone; only the form that sent the create closes.
-    addBtn.click();
-    form = topForm();
-    form.elements.name.value = 'Weekly';
-    form.elements.schedule.value = 'every 7d';
-    form.elements.what.value = 'report';
-    form.querySelector('.sidebar-inline-form-save').click();
-    addBtn.click();
-    form = topForm();
-    form.elements.name.value = 'Fresh';
-    send(win, {type: 'cronJobs', jobs: created, action: 'create', error: ''});
-    form = topForm();
-    assert.ok(form, "an earlier form's acknowledgment keeps the fresh form");
-    assert.strictEqual(form.elements.name.value, 'Fresh', 'with its draft');
-    assert.strictEqual(list.querySelectorAll('form').length, 1);
-    form.elements.schedule.value = 'every 2d';
-    form.elements.what.value = 'f';
-    form.querySelector('.sidebar-inline-form-save').click();
-    send(win, {
-      type: 'cronJobs',
-      jobs: created,
-      action: 'create',
-      error: 'nope',
-    });
-    form = topForm();
-    assert.ok(form, 'its refused create re-opens it');
-    assert.strictEqual(form.elements.name.value, 'Fresh');
-    send(win, {type: 'cronJobs', jobs: created, action: 'create', error: ''});
-    assert.ok(topForm(), 'a stray acknowledgment after the refusal keeps it');
-    form = topForm();
-    form.querySelector('.sidebar-inline-form-save').click();
-    send(win, {type: 'cronJobs', jobs: created, action: 'create', error: ''});
-    assert.strictEqual(
-      list.querySelectorAll('form').length,
-      0,
-      'its own closes it',
-    );
   });
 
   await test('Schedule: a reply answers the form that sent the save it names, not the one open', () => {
@@ -1134,60 +932,18 @@ async function main() {
   });
 
   await test('Schedule: reordered replies answer the save whose generation they echo', () => {
-    // Two creates (same action, no job id) and two updates of the same
-    // job cannot be told apart by what they name: each save is stamped
-    // with a generation the daemon echoes, and the reply answers that
-    // save, however the replies are ordered.  A daemon echoing none
-    // still answers the oldest (the test above).
+    // Two updates of the same job cannot be told apart by what they
+    // name: each save is stamped with a generation the daemon echoes,
+    // and the reply answers that save, however the replies are
+    // ordered.  A daemon echoing none still answers the oldest (the
+    // test above).
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
     const list = el(win, 'meta-schedule-list');
     const jobs = [job({id: 'a', name: 'A'})];
     send(win, {type: 'cronJobs', jobs});
-    const topForm = () => list.firstElementChild.querySelector('form');
     const save = form => form.querySelector('.sidebar-inline-form-save');
     const sent = () => posted.filter(m => m.type === 'cronAction');
-    // The "old" add form is saved and cancelled; the "new" one is saved
-    // in its place.
-    for (const name of ['old', 'new']) {
-      el(win, 'meta-schedule-add').click();
-      const form = topForm();
-      form.elements.name.value = name;
-      form.elements.schedule.value = 'every 5m';
-      form.elements.what.value = 'task ' + name;
-      save(form).click();
-      if (name === 'old') form.querySelector('.sidebar-confirm-no').click();
-    }
-    const [oldAdd, newAdd] = sent();
-    assert.ok(
-      oldAdd.generation && newAdd.generation !== oldAdd.generation,
-      'each create carries its own generation',
-    );
-    // The new create's refusal lands first: it re-arms the new form.
-    send(win, {
-      type: 'cronJobs',
-      jobs,
-      action: 'create',
-      jobId: '',
-      error: 'new refused',
-      generation: newAdd.generation,
-    });
-    assert.ok(!save(topForm()).disabled, "the new form's own refusal re-arms it");
-    assert.strictEqual(topForm().elements.name.value, 'new');
-    // The old create's success then answers the cancelled form: the new
-    // form and its draft stay.
-    const created = jobs.concat([job({id: 'o', name: 'old'})]);
-    send(win, {
-      type: 'cronJobs',
-      jobs: created,
-      action: 'create',
-      jobId: '',
-      error: '',
-      generation: oldAdd.generation,
-    });
-    assert.ok(topForm(), "the old create's success leaves the new form open");
-    assert.strictEqual(topForm().elements.name.value, 'new');
-    topForm().querySelector('.sidebar-confirm-no').click();
     // Two updates of job a: the first editor is cancelled with its
     // update in flight, the second saved; its refusal arrives before
     // the first's success.
@@ -1199,15 +955,17 @@ async function main() {
       save(editor()).click();
       if (what === 'a-first') editor().querySelector('.sidebar-confirm-no').click();
     }
-    const [firstUpdate, secondUpdate] = sent().slice(2);
-    assert.strictEqual(firstUpdate.jobId, 'a');
+    const [firstUpdate, secondUpdate] = sent();
+    eq([firstUpdate.jobId, secondUpdate.jobId], ['a', 'a']);
     assert.ok(
-      secondUpdate.generation && secondUpdate.generation !== firstUpdate.generation,
+      firstUpdate.generation &&
+        secondUpdate.generation &&
+        secondUpdate.generation !== firstUpdate.generation,
       'each update carries its own generation',
     );
     send(win, {
       type: 'cronJobs',
-      jobs: created,
+      jobs,
       action: 'update',
       jobId: 'a',
       error: 'second refused',
@@ -1217,7 +975,7 @@ async function main() {
     assert.strictEqual(editor().elements.what.value, 'a-second');
     send(win, {
       type: 'cronJobs',
-      jobs: created,
+      jobs,
       action: 'update',
       jobId: 'a',
       error: '',
@@ -1229,13 +987,79 @@ async function main() {
     save(editor()).click();
     send(win, {
       type: 'cronJobs',
-      jobs: created,
+      jobs,
       action: 'update',
       jobId: 'a',
       error: '',
-      generation: sent()[4].generation,
+      generation: sent()[2].generation,
     });
     assert.strictEqual(list.querySelectorAll('form').length, 0);
+  });
+
+  await test('Schedule: an update saved as the connection goes is sent once it is back, its editor waiting again with no Save for a second one, and its reply closes the editor', async () => {
+    const sockets = [];
+    const {win} = makePage({sockets});
+    sockets[0].fireOpen();
+    sockets[0].fireMessage({type: 'auth_ok'});
+    sockets[0].fireMessage({type: 'pong'});
+    // The transport hands main.js its events once the page has loaded.
+    await settle();
+    const listing = {type: 'cronJobs', jobs: [job({id: 'a', name: 'Digest'})]};
+    const list = el(win, 'meta-schedule-list');
+    // The updates the daemon was sent, over all sockets.
+    const sent = () =>
+      sockets.flatMap(frames).filter(f => f.type === 'cronAction');
+    const form = () => list.querySelector('form.sidebar-inline-form');
+    const save = () => form().querySelector('.sidebar-inline-form-save');
+    sockets[0].fireMessage(listing);
+    list.querySelector('[aria-label="Edit the job"]').click();
+    form().elements.name.value = 'Nightly';
+    // The update goes out, and its connection dies before the reply.
+    save().click();
+    assert.strictEqual(sent().length, 1);
+    sockets[0].fireClose();
+    assert.ok(!save().disabled);
+    win.dispatchEvent(new win.Event('focus')); // the user is back
+    sockets[1].fireOpen();
+    sockets[1].fireMessage({type: 'auth_ok'});
+    // It went with the connection that died: Save works.
+    assert.ok(!save().disabled);
+    sockets[1].fireMessage({type: 'pong'});
+    // Saved again as the server begins the close handshake (onclose
+    // has not fired, so the page has not heard of the drop), the update
+    // waits in the transport.
+    sockets[1].readyState = win.WebSocket.CLOSING;
+    save().click();
+    assert.strictEqual(sent().length, 1);
+    sockets[1].fireClose();
+    assert.ok(!save().disabled);
+    win.dispatchEvent(new win.Event('focus'));
+    sockets[2].fireOpen();
+    sockets[2].fireMessage({type: 'auth_ok'});
+    // The transport still owes the daemon this update, which will be
+    // answered: its editor waits again, with no Save for another.
+    assert.ok(save().disabled && form().elements.name.disabled);
+    save().click();
+    sockets[2].fireMessage({type: 'pong'});
+    eq(
+      sent().map(f => [f.action, f.name, f.generation]),
+      [
+        ['update', 'Nightly', 1],
+        ['update', 'Nightly', 2],
+      ],
+      'sent once',
+    );
+    // A poll's reply rebuilds the editor: it is still waiting.
+    sockets[2].fireMessage(listing);
+    assert.ok(save().disabled);
+    sockets[2].fireMessage({
+      ...listing,
+      action: 'update',
+      jobId: 'a',
+      error: '',
+      generation: 2,
+    });
+    assert.strictEqual(form(), null, 'the reply closes the editor');
   });
 
   await test('each Schedule row copies its exact task and shows it in the tooltip', async () => {
@@ -1444,11 +1268,12 @@ async function main() {
       'Copy the machine address to clipboard',
       'Delete the machine',
     ]);
+    // Neither a row nor the header has an add button.
     assert.strictEqual(
       rows[1].querySelector('[aria-label="Add a machine"]'),
       null,
-      'a row has no add button: the header has the one +',
     );
+    eq(headerButtons(win, 'meta-machines'), ['Machines', 'Refresh machines']);
     const button = (r, label) => r.querySelector(`[aria-label="${label}"]`);
     const localDel = button(rows[0], 'Delete the machine');
     assert.ok(localDel.disabled, 'the local machine cannot be deleted');
@@ -1495,263 +1320,6 @@ async function main() {
     assert.strictEqual(status.textContent, '');
     assert.ok(!status.classList.contains('is-error'));
   });
-
-  await test('Machines: the header + opens an in-place form that registers a machine', () => {
-    const {win, posted} = makePage();
-    send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
-    const list = el(win, 'meta-machines-list');
-    const addBtn = el(win, 'meta-machines-add');
-    assert.strictEqual(addBtn.getAttribute('aria-label'), 'Add machine');
-    assert.ok(
-      addBtn.closest('.meta-section-hdr'),
-      'the + sits in the Machines header',
-    );
-    const topForm = () =>
-      list.firstElementChild.classList.contains('machine-add-row')
-        ? list.firstElementChild.querySelector('form.sidebar-inline-form')
-        : null;
-    addBtn.click();
-    let form = topForm();
-    assert.ok(form, 'the form opens at the top of the list');
-    assert.strictEqual(list.children.length, 4, 'above the three rows');
-    eq(
-      Array.from(form.querySelectorAll('.sidebar-inline-form-label')).map(
-        l => l.textContent,
-      ),
-      ['Name', 'Address', 'Password'],
-    );
-    assert.strictEqual(form.elements.password.type, 'password');
-    assert.strictEqual(win.document.activeElement, form.elements.name);
-    // One form at a time: a second press replaces it.
-    form.elements.name.value = 'typed';
-    addBtn.click();
-    assert.strictEqual(list.querySelectorAll('form').length, 1);
-    form = topForm();
-    assert.strictEqual(form.elements.name.value, '');
-    form.querySelector('.sidebar-confirm-no').click();
-    assert.strictEqual(list.querySelectorAll('form').length, 0);
-    assert.strictEqual(list.children.length, 3);
-    assert.strictEqual(win.document.activeElement, addBtn);
-    addBtn.click();
-    form = topForm();
-    form.elements.name.value = 'lab';
-    form.elements.address.value = 'https://lab.example.org:8787';
-    form.elements.password.value = 'pw';
-    posted.length = 0;
-    form.elements.address.dispatchEvent(
-      new win.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}),
-    );
-    const addCmd = {
-      type: 'machineAction',
-      action: 'add',
-      name: 'lab',
-      address: 'https://lab.example.org:8787',
-      machinePassword: 'pw',
-      generation: 1,
-    };
-    eq(posted, [addCmd]);
-    // The add is in flight: a repeated Enter sends nothing more.
-    assert.ok(form.querySelector('.sidebar-inline-form-save').disabled);
-    form.elements.address.dispatchEvent(
-      new win.KeyboardEvent('keydown', {key: 'Enter', bubbles: true}),
-    );
-    eq(posted, [addCmd]);
-    // A refused add re-opens the form, at the top, with the typed
-    // values; the periodic poll keeps it (with the draft); the reply
-    // acknowledging the retried add (the machine registered) closes
-    // it, while one acknowledging nothing this form sent (another
-    // window's add) leaves it alone.  The daemon echoes the
-    // generation the add was stamped with; the reply is matched on it.
-    send(win, {
-      type: 'machines',
-      machines: MACHINES,
-      checkedAt: 2,
-      action: 'add',
-      error: 'lab: unreachable',
-      generation: 1,
-    });
-    form = topForm();
-    assert.ok(form, 'the form is back at the top');
-    assert.strictEqual(
-      form.elements.address.value,
-      'https://lab.example.org:8787',
-    );
-    assert.strictEqual(
-      el(win, 'meta-machines-status').textContent,
-      'lab: unreachable',
-    );
-    form.elements.name.value = 'lab2';
-    send(win, {type: 'machines', machines: MACHINES.slice(0, 2), checkedAt: 3});
-    form = topForm();
-    assert.ok(form, 'a poll keeps the form open');
-    assert.strictEqual(form.elements.name.value, 'lab2', 'with the draft');
-    send(win, {
-      type: 'machines',
-      machines: MACHINES,
-      checkedAt: 4,
-      action: 'add',
-      error: '',
-    });
-    form = topForm();
-    assert.ok(form, 'an add this form did not send leaves it open');
-    posted.length = 0;
-    form.querySelector('.sidebar-inline-form-save').click();
-    assert.strictEqual(posted[0].name, 'lab2', 'the retry sends the draft');
-    assert.strictEqual(posted[0].generation, 2, 'under a fresh generation');
-    // An echo of a generation this form did not send leaves it open.
-    send(win, {
-      type: 'machines',
-      machines: MACHINES,
-      checkedAt: 5,
-      action: 'add',
-      error: '',
-      generation: 1,
-    });
-    assert.strictEqual(list.querySelectorAll('form').length, 1);
-    send(win, {
-      type: 'machines',
-      machines: MACHINES,
-      checkedAt: 6,
-      action: 'add',
-      error: '',
-      generation: 2,
-    });
-    assert.strictEqual(list.querySelectorAll('form').length, 0);
-  });
-
-  await test('Schedule and Machines: a dropped daemon re-arms an add form in flight; a save while away is refused', () => {
-    const {win, posted} = makePage();
-    send(win, {type: 'cronJobs', jobs: []});
-    send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
-    const panels = [
-      {
-        list: el(win, 'meta-schedule-list'),
-        add: el(win, 'meta-schedule-add'),
-        status: el(win, 'meta-schedule-status'),
-        values: {name: 'Nightly', schedule: 'every 1d', what: 'echo night'},
-      },
-      {
-        list: el(win, 'meta-machines-list'),
-        add: el(win, 'meta-machines-add'),
-        status: el(win, 'meta-machines-status'),
-        values: {name: 'lab', address: 'https://lab:8787'},
-      },
-    ];
-    const form = p => p.list.querySelector('form.sidebar-inline-form');
-    const save = p => form(p).querySelector('.sidebar-inline-form-save');
-    posted.length = 0;
-    for (const p of panels) {
-      p.add.click();
-      for (const [key, value] of Object.entries(p.values)) {
-        form(p).elements[key].value = value;
-      }
-      save(p).click();
-      assert.ok(save(p).disabled, 'the save is in flight');
-    }
-    eq(types(posted), ['cronAction', 'machineAction']);
-    // The daemon drops: no reply is coming, so each Save works again.
-    send(win, {type: 'daemonStatus', connected: false});
-    for (const p of panels) assert.ok(!save(p).disabled);
-    // A save while away is refused with a note; the draft stays.
-    posted.length = 0;
-    for (const p of panels) save(p).click();
-    eq(posted, []);
-    for (const p of panels) {
-      assert.strictEqual(
-        p.status.textContent,
-        'Not connected: try again when reconnected',
-      );
-      assert.ok(p.status.classList.contains('is-error'));
-      assert.strictEqual(form(p).elements.name.value, p.values.name);
-    }
-    // The reconnect's replies rebuild the forms: no longer in flight.
-    send(win, {type: 'daemonStatus', connected: true});
-    send(win, {type: 'cronJobs', jobs: []});
-    send(win, {type: 'machines', machines: MACHINES, checkedAt: 2});
-    for (const p of panels) {
-      assert.strictEqual(form(p).elements.name.value, p.values.name);
-      assert.ok(!save(p).disabled, 'Save works after the reconnect');
-    }
-  });
-
-  for (const [held, lost] of [
-    ['schedule', 'machines'],
-    ['machines', 'schedule'],
-  ]) {
-    await test(`${held}: an add saved as the connection goes is sent once it is back, its form waiting again with no Save for a second one, and its reply closes the form`, async () => {
-      const sockets = [];
-      const {win} = makePage({sockets});
-      sockets[0].fireOpen();
-      sockets[0].fireMessage({type: 'auth_ok'});
-      sockets[0].fireMessage({type: 'pong'});
-      // The transport hands main.js its events once the page has loaded.
-      await settle();
-      const panels = {
-        schedule: {
-          command: 'cronAction',
-          values: {name: 'Nightly', schedule: 'every 1d', what: 'echo night'},
-          list: {type: 'cronJobs', jobs: []},
-          action: 'create',
-        },
-        machines: {
-          command: 'machineAction',
-          values: {name: 'lab', address: 'https://lab:8787'},
-          list: {type: 'machines', machines: MACHINES, checkedAt: 1},
-          action: 'add',
-        },
-      };
-      // The saves of a panel the daemon was sent, over all sockets.
-      const sent = name =>
-        sockets.flatMap(frames).filter(f => f.type === panels[name].command);
-      const form = name =>
-        el(win, `meta-${name}-list`).querySelector('form.sidebar-inline-form');
-      const save = name =>
-        form(name).querySelector('.sidebar-inline-form-save');
-      for (const name of [lost, held]) {
-        sockets[0].fireMessage(panels[name].list);
-        el(win, `meta-${name}-add`).click();
-        for (const [key, value] of Object.entries(panels[name].values)) {
-          form(name).elements[key].value = value;
-        }
-      }
-      // One add goes out.  Then the server begins the close handshake
-      // (onclose has not fired, so the page has not heard of the drop)
-      // and the other is saved: it waits in the transport.
-      save(lost).click();
-      sockets[0].readyState = win.WebSocket.CLOSING;
-      save(held).click();
-      eq([sent(lost).length, sent(held).length], [1, 0]);
-      sockets[0].fireClose();
-      assert.ok(!save(lost).disabled && !save(held).disabled);
-      win.dispatchEvent(new win.Event('focus')); // the user is back
-      sockets[1].fireOpen();
-      sockets[1].fireMessage({type: 'auth_ok'});
-      // The transport still owes the daemon the second add, which will
-      // be answered: its form waits again, with no Save for another.
-      // The first went with the connection that died: Save works.
-      assert.ok(save(held).disabled && form(held).elements.name.disabled);
-      assert.ok(!save(lost).disabled);
-      save(held).click();
-      sockets[1].fireMessage({type: 'pong'});
-      eq(
-        sent(held).map(f => f.action),
-        [panels[held].action],
-        'sent once',
-      );
-      // A poll's reply rebuilds the form: it is still waiting.
-      sockets[1].fireMessage(panels[held].list);
-      assert.ok(save(held).disabled);
-      sockets[1].fireMessage(
-        Object.assign({}, panels[held].list, {
-          action: panels[held].action,
-          error: '',
-          generation: sent(held)[0].generation,
-        }),
-      );
-      assert.strictEqual(form(held), null, 'the reply closes the form');
-      assert.ok(!save(lost).disabled);
-    });
-  }
 
   await test('Machines: a machine added since the last reply brings the subpanel on screen', () => {
     // Desktop: the section expands and the docked panel slides back
@@ -2014,6 +1582,8 @@ async function main() {
       {type: 'getMachines'},
       {type: 'getAppsStatus', refresh: true},
       {type: 'getSkills'},
+      {type: 'getPackages', kind: 'extension'},
+      {type: 'getPackages', kind: 'plugin'},
       {type: 'getSpendReport'},
       {type: 'getRecommendations'},
     ]);
@@ -2862,21 +2432,19 @@ async function main() {
       'meta-schedule': '/cron every weekday at 9am summarize my unread email',
       'meta-machines': '/machine add user@host',
     };
-    // Rows, and the in-place form over them, go into the lists.
+    // Rows go into the lists.
     send(win, {type: 'cronJobs', jobs: [job({id: 'a'})]});
     send(win, {type: 'machines', machines: MACHINES, checkedAt: NOW});
     for (const [id, command] of Object.entries(EXAMPLES)) {
-      el(win, id + '-add').click();
       const body = el(win, id + '-body');
       const list = el(win, id + '-list');
       const line = body.firstElementChild;
       // The first line of the section's scrolling body, over the list
-      // and whatever it holds; the status line is over the body.
+      // and the rows it holds; the status line is over the body.
       assert.ok(body.classList.contains('meta-section-body'));
       assert.strictEqual(body.previousElementSibling.id, id + '-status');
       assert.strictEqual(line.nextElementSibling, list);
-      assert.ok(list.firstElementChild.querySelector('form'));
-      assert.ok(list.children.length > 1, 'the rows are under the form');
+      assert.ok(list.children.length > 0, 'the rows are under the line');
       assert.strictEqual(line.textContent, 'Example: ' + command);
       const cmd = line.querySelector('.meta-example-cmd');
       eq(
@@ -2965,9 +2533,9 @@ async function main() {
     assert.strictEqual(home[0].tabId, 'home1');
   });
 
-  // ---- The Schedule, Machines, Connectors, Skills, Spend and
-  // Recommendations subpanels show the machine the chat header's
-  // drop-down has picked ----
+  // ---- The Schedule, Machines, Connectors, Skills Extensions
+  // Plugins, Spend and Recommendations subpanels show the machine the
+  // chat header's drop-down has picked ----
 
   const SKILLS = [
     {name: 'docx', description: 'Write Word documents.', source: 'bundled'},
@@ -3076,6 +2644,8 @@ async function main() {
       {type: 'getMachines', machine: 'gpu-box'},
       {type: 'getAppsStatus', machine: 'gpu-box'},
       {type: 'getSkills', machine: 'gpu-box'},
+      {type: 'getPackages', machine: 'gpu-box'},
+      {type: 'getPackages', machine: 'gpu-box'},
       {type: 'getSpendReport', machine: 'gpu-box'},
       {type: 'getRecommendations', machine: 'gpu-box'},
     ]);
@@ -3221,6 +2791,8 @@ async function main() {
       {type: 'getMachines', machine: 'gpu-box'},
       {type: 'getAppsStatus', machine: 'gpu-box'},
       {type: 'getSkills', machine: 'gpu-box'},
+      {type: 'getPackages', machine: 'gpu-box'},
+      {type: 'getPackages', machine: 'gpu-box'},
       {type: 'getSpendReport', machine: 'gpu-box'},
       {type: 'getRecommendations', machine: 'gpu-box'},
       {type: 'getSpendReport', machine: 'gpu-box'},
@@ -3235,6 +2807,8 @@ async function main() {
         {type: 'getMachines', machine: 'gpu-box'},
         {type: 'getAppsStatus', machine: 'gpu-box'},
         {type: 'getSkills', machine: 'gpu-box'},
+        {type: 'getPackages', machine: 'gpu-box'},
+        {type: 'getPackages', machine: 'gpu-box'},
         {type: 'getSpendReport', machine: 'gpu-box'},
         {type: 'getRecommendations', machine: 'gpu-box'},
       ],
@@ -3255,22 +2829,23 @@ async function main() {
         {type: 'cronAction', action: 'pause', jobId: 'g1', machine: 'gpu-box'},
       ],
     );
-    // The add form creates the job on the machine.
+    // The row's editor updates the job on the machine.
     from = posted.length;
-    el(win, 'meta-schedule-add').click();
+    win.document
+      .querySelector('#meta-schedule-list [aria-label="Edit the job"]')
+      .click();
     const form = win.document.querySelector(
       '#meta-schedule-list .sidebar-inline-form',
     );
     form.elements.name.value = 'Nightly';
-    form.elements.schedule.value = 'every 1d';
-    form.elements.what.value = 'clean up';
     form.dispatchEvent(
       new win.Event('submit', {bubbles: true, cancelable: true}),
     );
-    const create = posted.slice(from).find(m => m.type === 'cronAction');
-    assert.strictEqual(create.action, 'create');
-    assert.strictEqual(create.machine, 'gpu-box');
-    assert.strictEqual(create.name, 'Nightly');
+    const update = posted.slice(from).find(m => m.type === 'cronAction');
+    assert.strictEqual(update.action, 'update');
+    assert.strictEqual(update.jobId, 'g1');
+    assert.strictEqual(update.machine, 'gpu-box');
+    assert.strictEqual(update.name, 'Nightly');
   });
 
   await test('Machines: a machine that did not answer is reported on each status line; the Recommendations card goes', () => {
@@ -3434,6 +3009,8 @@ async function main() {
       {type: 'getMachines'},
       {type: 'getAppsStatus'},
       {type: 'getSkills'},
+      {type: 'getPackages'},
+      {type: 'getPackages'},
       {type: 'getSpendReport'},
       {type: 'getRecommendations'},
     ]);
@@ -3528,24 +3105,18 @@ async function main() {
     assert.strictEqual(el(win, 'chat-machine').value, 'office');
   });
 
-  await test('Machines: a machine change keeps a Schedule add draft; a row editor closes', () => {
-    // Audit 2026-10-18: a change the user did not make (the daemon
-    // binding the tab elsewhere, the 30 s poll finding the header on
-    // another machine) threw away a job being typed into the add form.
-    const {win, posted} = pageShowingThisMachine();
+  await test('Machines: a machine change closes a Schedule row editor', () => {
+    // A row's editor edits a job of the machine left behind: it closes,
+    // its draft dropped, whoever changed the machine, and the next
+    // machine's rows open none, not even on a job of the same id.
+    const {win} = pageShowingThisMachine();
     const list = el(win, 'meta-schedule-list');
-    const topForm = () =>
-      list.firstElementChild &&
-      list.firstElementChild.classList.contains('sched-add-row')
-        ? list.firstElementChild.querySelector('form.sidebar-inline-form')
-        : null;
+    const editor = () => list.querySelector('form.sidebar-inline-form');
+    const edit = () =>
+      list.querySelector('[aria-label="Edit the job"]').click();
     const active = win._testApi.getActiveTabId();
-    el(win, 'meta-schedule-add').click();
-    let form = topForm();
-    form.elements.name.value = 'Nightly';
-    form.elements.schedule.value = 'every 1d';
-    form.elements.kind.value = 'command';
-    form.elements.what.value = 'echo night';
+    edit();
+    editor().elements.name.value = 'Typed at home';
     // The daemon binds the tab to office (a submit on another surface).
     send(win, {type: 'tabMachine', tabId: active, machine: 'office'});
     assert.ok(held(win, 'schedule'), 'the subpanel is out of reach');
@@ -3553,81 +3124,27 @@ async function main() {
       type: 'cronJobs',
       forwarded: true,
       machine: 'office',
-      jobs: [job({id: 'o1', name: 'Office job'})],
+      jobs: [job({id: 'home-job', name: 'Office job'})],
     });
-    form = topForm();
-    assert.ok(form, 'REGRESSION: the add form is gone with the draft');
-    eq(
-      [
-        form.elements.name.value,
-        form.elements.schedule.value,
-        form.elements.kind.value,
-        form.elements.what.value,
-      ],
-      ['Nightly', 'every 1d', 'command', 'echo night'],
-      'the typed values are back',
-    );
-    assert.ok(!form.querySelector('.sidebar-inline-form-save').disabled);
-    // Saved now, the job is created on office, where the form shows.
-    posted.length = 0;
-    form.querySelector('.sidebar-inline-form-save').click();
-    eq(
-      posted.map(m => ({
-        type: m.type,
-        action: m.action,
-        machine: m.machine,
-        name: m.name,
-      })),
-      [
-        {
-          type: 'cronAction',
-          action: 'create',
-          machine: 'office',
-          name: 'Nightly',
-        },
-      ],
-    );
-    assert.ok(
-      form.querySelector('.sidebar-inline-form-save').disabled,
-      'the create is in flight',
-    );
-    // A new chat (this machine) while that create is in flight:
-    // office's reply is dropped here, so Save works again once home
-    // answers, with the draft; a second change before any reply
-    // (back to the office chat) keeps it as well.
+    assert.strictEqual(editor(), null, 'no editor on office');
+    eq(jobNames(win), ['Office job']);
+    // A new chat (this machine): the editor opened on office closes,
+    // and one opened at home shows the job as stored.
+    edit();
+    assert.ok(editor(), 'the editor is open');
     win._testApi.createNewTab();
     assert.ok(
       held(win, 'schedule'),
       'nothing can be typed or saved while the machine answers',
     );
-    win._testApi.switchToTab(active);
-    send(win, {
-      type: 'cronJobs',
-      forwarded: true,
-      machine: 'office',
-      jobs: [],
-      action: 'create',
-    });
-    form = topForm();
-    assert.strictEqual(form.elements.name.value, 'Nightly');
-    assert.ok(
-      !form.querySelector('.sidebar-inline-form-save').disabled,
-      'Save works again',
-    );
-    // Cancel drops the draft for good: the next change re-opens nothing.
-    form.querySelector('.sidebar-confirm-no').click();
-    const fresh = win._testApi.openTabs().find(t => t.id !== active).id;
-    win._testApi.switchToTab(fresh);
     send(win, {
       type: 'cronJobs',
       jobs: [job({id: 'home-job', name: 'Home job'})],
     });
-    assert.strictEqual(topForm(), null);
-    // A user's pick keeps the draft too (the job may well be meant for
-    // the machine just picked); a row's editor edits a job of the
-    // machine left behind and closes.
-    el(win, 'meta-schedule-add').click();
-    topForm().elements.name.value = 'Picked';
+    assert.strictEqual(editor(), null, 'no editor at home');
+    edit();
+    assert.strictEqual(editor().elements.name.value, 'Home job');
+    // The user's pick closes it too.
     pickMachine(win, 'gpu-box');
     send(win, {
       type: 'cronJobs',
@@ -3635,26 +3152,8 @@ async function main() {
       machine: 'gpu-box',
       jobs: [job({id: 'g1', name: 'GPU job'})],
     });
-    assert.strictEqual(topForm().elements.name.value, 'Picked');
-    topForm().querySelector('.sidebar-confirm-no').click();
-    list.children[0].querySelector('[aria-label="Edit the job"]').click();
-    assert.ok(
-      list.querySelector('form.sidebar-inline-form'),
-      'the editor is open',
-    );
-    win._testApi.switchToTab(active);
-    send(win, {
-      type: 'cronJobs',
-      forwarded: true,
-      machine: 'office',
-      jobs: [job({id: 'o1', name: 'Office job'})],
-    });
-    assert.strictEqual(
-      list.querySelector('form.sidebar-inline-form'),
-      null,
-      'no editor on office',
-    );
-    eq(jobNames(win), ['Office job']);
+    assert.strictEqual(editor(), null, 'no editor on gpu-box');
+    eq(jobNames(win), ['GPU job']);
   });
 
   await test('Machines: a connect waiting on one machine does not re-probe another, and only its machine ends the wait', () => {
@@ -3973,65 +3472,6 @@ async function main() {
     send(win, {type: 'machines', machines: MACHINES, checkedAt: 4});
     eq(machineNames(win), ['laptop', 'gpu-box', 'office-pc']);
     assert.ok(!held(win, 'machines'));
-  });
-
-  await test("Machines: a machine added from the subpanel is added to the picked machine's registry", () => {
-    const {win, posted} = pageShowingThisMachine();
-    pickMachine(win, 'gpu-box');
-    send(win, gpuMachines());
-    const list = el(win, 'meta-machines-list');
-    el(win, 'meta-machines-add').click();
-    let form = list.querySelector('form.sidebar-inline-form');
-    form.elements.name.value = 'lab2';
-    form.elements.address.value = 'https://lab2:8787';
-    form.elements.password.value = 'pw';
-    const from = posted.length;
-    form.querySelector('.sidebar-inline-form-save').click();
-    eq(posted.slice(from).filter(m => m.type === 'machineAction'), [
-      {
-        type: 'machineAction',
-        action: 'add',
-        name: 'lab2',
-        address: 'https://lab2:8787',
-        machinePassword: 'pw',
-        generation: 1,
-        machine: 'gpu-box',
-      },
-    ]);
-    // gpu-box's answer (the daemon names the action even when the
-    // machine's registry push came first) closes the form.
-    send(
-      win,
-      gpuMachines({
-        machines: GPU_REGISTRY.concat([
-          Object.assign({}, GPU_REGISTRY[1], {name: 'lab2', label: ''}),
-        ]),
-        action: 'add',
-      }),
-    );
-    assert.strictEqual(list.querySelectorAll('form').length, 0);
-    eq(machineNames(win), ['gpu-host', 'lab-pc', 'lab2']);
-    // A draft typed for gpu-box survives a move to this machine: the
-    // form comes back with it (not saving) once this machine's list is
-    // in.
-    el(win, 'meta-machines-add').click();
-    form = list.querySelector('form.sidebar-inline-form');
-    form.elements.name.value = 'draft';
-    form.querySelector('.sidebar-inline-form-save').click();
-    assert.ok(form.querySelector('.sidebar-inline-form-save').disabled);
-    pickMachine(win, '');
-    assert.ok(held(win, 'machines'), 'the form waits out of reach');
-    // A second move before any reply (to gpu-box and back) keeps it too.
-    pickMachine(win, 'gpu-box');
-    pickMachine(win, '');
-    send(win, {type: 'machines', machines: MACHINES, checkedAt: 5});
-    form = list.querySelector('form.sidebar-inline-form');
-    assert.ok(form, 'the add form is back');
-    assert.strictEqual(form.elements.name.value, 'draft');
-    assert.ok(
-      !form.querySelector('.sidebar-inline-form-save').disabled,
-      'the add in flight went to gpu-box: Save works again',
-    );
   });
 
   report('sidebarPanels');

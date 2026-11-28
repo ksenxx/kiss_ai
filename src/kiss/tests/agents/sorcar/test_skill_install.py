@@ -2,10 +2,10 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests: the Skills panel's list, registry search, security check and install.
+"""End-to-end tests: the Skills tab's list, registry search, security check, install and delete.
 
 Each test calls what the daemon calls (``skills_reply``, ``search_reply``,
-``install_reply``) with a ``HOME`` and a ``KISS_HOME`` of its own, against a
+``install_reply``, ``delete_reply``) with a ``HOME`` and a ``KISS_HOME`` of its own, against a
 local HTTP server that stands in for skills.sh, for GitHub's archive host
 and for the model that judges a skill
 (:mod:`kiss.tests.agents.sorcar.skill_registry_server`).  The repositories
@@ -35,8 +35,18 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar import skill_check, skill_install
-from kiss.agents.sorcar.skill_install import install_reply, search_reply, skills_reply
-from kiss.agents.sorcar.skills import user_skills_dir
+from kiss.agents.sorcar.packages import packages_dir
+from kiss.agents.sorcar.skill_install import (
+    delete_reply,
+    install_reply,
+    search_reply,
+    skills_reply,
+)
+from kiss.agents.sorcar.skills import (
+    agents_user_skills_dir,
+    claude_user_skills_dir,
+    user_skills_dir,
+)
 from kiss.core.models.model_families import same_family
 from kiss.core.models.model_info import get_default_model
 from kiss.tests.agents.sorcar.local_model_server import text_body
@@ -76,6 +86,7 @@ def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Regist
     (tmp_path / "work").mkdir()
     monkeypatch.chdir(tmp_path / "work")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # what Path.home() reads on Windows
     monkeypatch.setenv("KISS_HOME", str(home / ".kiss"))
     skill_install._reviews.clear()  # what an earlier test left for review
     with serve_registry() as registry, register_judge(registry):
@@ -159,7 +170,10 @@ def test_harmless_skill_installs_and_is_listed(registry: Registry, tmp_path: Pat
 
     assert skills_reply(str(tmp_path)) == {
         "type": "skills", "error": "",
-        "skills": [{"name": "hello", "description": "Says hello to the user.", "source": "user"}],
+        "skills": [{
+            "name": "hello", "description": "Says hello to the user.", "source": "user",
+            "deletable": True, "location": str(Path("~", ".kiss", "skills", "hello")),
+        }],
     }
     # A name that is taken is neither overwritten nor downloaded again.
     again = install(registry, {"skills/hello/SKILL.md": skill_md("hello", "Changed.\n")})
@@ -741,6 +755,103 @@ def test_name_the_agent_already_has_is_not_installed_over(registry: Registry) ->
     assert (registry.paths, installed()) == ([], [])
 
 
+def own_skill(directory: Path, name: str) -> Path:
+    """Write a skill *name* into the skills directory *directory*; return its folder."""
+    folder = directory / name
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_bytes(skill_md(name))
+    return folder
+
+
+def test_delete_removes_the_one_skill_the_agent_uses(registry: Registry, tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    directories = {
+        "claude-user": claude_user_skills_dir(), "agents-user": agents_user_skills_dir(),
+        "user": user_skills_dir(), "claude-project": work / ".claude" / "skills",
+        "agents-project": work / ".agents" / "skills", "project": work / ".kiss" / "skills",
+    }
+    for source, directory in directories.items():
+        own_skill(directory, source)  # one of its own
+        own_skill(directory, "shared")  # and one that every directory has
+    rows = {row["name"]: row for row in skills_reply(str(work))["skills"]}
+    assert sorted(rows) == sorted([*directories, "shared"])
+    assert all(row["deletable"] for row in rows.values())
+    assert rows["user"]["location"] == str(Path("~", ".kiss", "skills", "user"))
+    assert rows["agents-user"]["location"] == str(Path("~", ".agents", "skills", "agents-user"))
+    assert rows["project"]["location"] == str(work / ".kiss" / "skills" / "project")
+    # Six skills are named shared; the agent uses one of them, and only that one is deleted.
+    for source in (
+        "project", "agents-project", "claude-project", "user", "agents-user", "claude-user",
+    ):
+        (row,) = [row for row in skills_reply(str(work))["skills"] if row["name"] == "shared"]
+        assert row["source"] == source
+        other = "user" if source == "claude-user" else "claude-user"
+        assert delete_reply("shared", other, str(work)) == {
+            "type": "skillDelete", "name": "shared", "source": other, "ok": False,
+            "message": "There is no skill named shared to delete.",
+        }
+        assert delete_reply("shared", source, str(work)) == {
+            "type": "skillDelete", "name": "shared", "source": source, "ok": True,
+            "message": "Deleted the skill shared.",
+        }
+        assert os.listdir(directories[source]) == [source]  # its neighbour stays
+    assert delete_reply("shared", "user", str(work))["message"] == (
+        "There is no skill named shared to delete."
+    )
+    # A name that is no skill's is any text: the reply says it in one short line.
+    odd = "no\nsuch\u202e skill " + "x" * 200
+    reply = delete_reply(odd, "user", str(work))
+    assert (reply["name"], reply["ok"]) == (odd, False)
+    shown = "no such<U+202E> skill " + "x" * 58
+    assert reply["message"] == f"There is no skill named {shown} to delete."
+
+
+def test_delete_unlinks_a_link_and_leaves_what_is_not_the_users(
+    registry: Registry, tmp_path: Path,
+) -> None:
+    elsewhere = own_skill(tmp_path / "elsewhere", "linked")
+    user_skills_dir().mkdir()
+    (user_skills_dir() / "linked").symlink_to(elsewhere, target_is_directory=True)
+    assert delete_reply("linked", "user", WORK)["ok"] is True
+    assert installed() == [] and (elsewhere / "SKILL.md").is_file()  # what it named stays
+    # A skill of a plugin goes with the plugin.
+    plugin = packages_dir("plugin") / "tools"
+    own_skill(plugin / "skills", "hello")
+    (plugin / ".claude-plugin").mkdir()
+    (plugin / ".claude-plugin" / "plugin.json").write_text('{"name": "tools"}')
+    (row,) = skills_reply(WORK)["skills"]
+    assert (row["name"], row["source"], row["deletable"], row["location"]) == (
+        "tools:hello", "plugin", False,
+        str(Path("~", ".kiss", "plugins", "tools", "skills", "hello")),
+    )
+    assert delete_reply("tools:hello", "plugin", WORK) == {
+        "type": "skillDelete", "name": "tools:hello", "source": "plugin", "ok": False,
+        "message": "The skill tools:hello cannot be deleted: it comes with Sorcar, an extension "
+        "or a plugin.",
+    }
+    assert (plugin / "skills" / "hello" / "SKILL.md").is_file()
+    assert delete_reply("hello", "user", "a\x00b") == {
+        "type": "skillDelete", "name": "hello", "source": "user", "ok": False,
+        "message": "The skill hello could not be deleted (embedded null character in the path "
+        "of the work folder).",
+    }
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="no folder is read-only for this user",
+)
+def test_skill_that_cannot_be_removed_is_kept_and_reported(registry: Registry) -> None:
+    folder = own_skill(user_skills_dir(), "kept")
+    folder.chmod(0o555)
+    try:
+        reply = delete_reply("kept", "user", WORK)
+    finally:
+        folder.chmod(0o755)
+    assert reply["ok"] is False
+    assert reply["message"].startswith("The skill kept could not be deleted (")
+    assert (folder / "SKILL.md").is_file()
+
+
 UNAVAILABLE = "The skill could not be checked: the checking model ({}) is unavailable."
 UNREAD = (
     "The skill could not be checked: the reply of the checking model (skill-judge) could not be "
@@ -957,7 +1068,7 @@ def test_installs_in_flight_are_bounded_and_never_doubled(registry: Registry) ->
             "one is already being installed."
         )
         assert install_reply("acme/five/five", False, WORK)["message"] == (
-            "4 skills are being installed; try again when one has finished."
+            "4 installs are running; try again when one has finished."
         )
     finally:
         release.set()

@@ -179,9 +179,9 @@ def test_the_logo_is_twice_its_former_width_where_the_pane_has_room() -> None:
             short = _logo_box(browser, 1200, 520)
         finally:
             browser.close()
-    # One of the two colourings is on show; the art is 1600 x 760.
+    # One of the two colourings is on show; the art is 840 x 657.
     assert desktop["shown"] == 1
-    assert (desktop["width"], desktop["height"]) == (560, 266)
+    assert (desktop["width"], desktop["height"]) == (560, 438)
     assert desktop["width"] <= desktop["room"]
     assert not desktop["scrolls"]
     # A phone has no room for 560px: the logo fills its pane and no more.
@@ -189,9 +189,9 @@ def test_the_logo_is_twice_its_former_width_where_the_pane_has_room() -> None:
     assert 280 < phone["width"] < 560
     assert abs(phone["width"] - phone["room"]) < 0.5
     assert not phone["pageOverflows"]
-    # A short window draws it smaller (four fifths of the window's height
-    # wide): the greeting under it is in sight without scrolling.
-    assert short["width"] == 416
+    # A short window draws it smaller (no taller than the window less
+    # 330px): the greeting under it is in sight without scrolling.
+    assert abs(short["width"] - (520 - 330) * 1.28) < 0.5
     assert not short["scrolls"]
 
 

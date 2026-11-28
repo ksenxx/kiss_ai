@@ -12,6 +12,9 @@ never answers (a host that drops packets):
   the machine is dropped -- one reply per in-flight poll, so the
   executor threads the forwards hold stay bounded by the number of
   connections -- and the next poll after the reply is forwarded again;
+* a list of the Skills subpanel asked again meanwhile is asked of the
+  machine after the one in flight, the last of those waiting only: the
+  list asked after an install or a delete is not the one from before it;
 * a ``cronAction`` (a user's action) is never dropped;
 * the daemon's stop does not wait for a forward still in flight.
 """
@@ -95,6 +98,20 @@ class TestPanelForwardDedup(RemoteMachineCase):
         self.assertLess(time.monotonic() - started, 3.0)
         self.assertEqual(again["machine"], "hole")
         self.assertIn("unreachable", again["error"])
+
+    async def test_a_repeated_skills_panel_list_is_asked_again_after_the_one_in_flight(
+        self,
+    ) -> None:
+        for _ in range(3):
+            await self._send({"type": "getPackages", "kind": "plugin", "machine": "hole"})
+        # The first waits on the hole until its dial gives up.  The third is asked once
+        # that one is answered (and refused at once, the machine being backed off); the
+        # second, which the third superseded while both waited, is not asked at all.
+        replies = await self._hole_replies("packages", mach.REQUEST_TIMEOUT + 6)
+        self.assertEqual(len(replies), 2, replies)
+        for reply in replies:
+            self.assertEqual((reply["kind"], reply["packages"]), ("plugin", []))
+            self.assertIn("unreachable", str(reply["error"]))
 
     async def test_cron_actions_are_never_dropped(self) -> None:
         for name in ("box one", "box two"):

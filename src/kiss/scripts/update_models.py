@@ -32,6 +32,14 @@ key pair, or boto3's default chain) and ``AWS_REGION`` select the listing;
 without them the Bedrock step is skipped and the existing ``bedrock/``
 entries are kept.
 
+Every direct Anthropic, OpenAI and Gemini entry whose model the catalog
+also lists in the vendor's OpenRouter namespace is written with an
+``"openrouter_fallback"``: that ``openrouter/<vendor>/<id>`` entry (see
+``_normalize_openrouter_fallbacks``), which an agent switches to when the
+vendor rejects a request for a billing or availability reason and
+``OPENROUTER_API_KEY`` is configured (see
+``kiss.core.models.model_info.get_fallback_model``).
+
 By default the script writes the source-of-truth
 ``src/kiss/core/models/MODEL_INFO.json`` in the repo.  The ``--model-info``
 option points it at a different catalog file instead — most importantly the
@@ -3325,9 +3333,16 @@ def _normalize_thinking_splits(data: dict[str, dict]) -> None:
 
 
 def _has_thinking_normalization_changes(data: dict[str, dict]) -> bool:
-    """Return True when ``data`` needs generated thinking-alias normalization."""
+    """Return True when ``data`` needs generated thinking-alias normalization.
+
+    A regenerated alias copies its base's ``openrouter_fallback``, which the
+    write then points at the alias's own OpenRouter twin
+    (:func:`_normalize_openrouter_fallbacks`), so the comparison is made
+    after that step too.
+    """
     normalized = {name: dict(entry) for name, entry in data.items()}
     _normalize_thinking_splits(normalized)
+    _normalize_openrouter_fallbacks(normalized)
     return normalized != data
 
 
@@ -3382,11 +3397,117 @@ def _normalize_context_caps(data: dict[str, dict]) -> None:
             entry["context_length"] = _cap_context_length(entry["context_length"])
 
 
+# The OpenRouter namespace serving each direct vendor's models, keyed by the
+# provider label of :func:`kiss.core.models.model_info.get_model_provider`.
+_FALLBACK_OR_PREFIX: dict[str, str] = {
+    "Anthropic": _VENDOR_OR_PREFIX["anthropic"],
+    "OpenAI": _VENDOR_OR_PREFIX["openai"],
+    "Gemini": _VENDOR_OR_PREFIX["gemini"],
+}
+
+
+def _openrouter_base_index(data: dict[str, dict]) -> dict[str, dict[str, str]]:
+    """Index the OpenRouter base entries of ``data`` by vendor namespace and model id.
+
+    Args:
+        data: The catalog, name -> entry dict.
+
+    Returns:
+        ``{prefix: {twin key: catalog key}}`` for every prefix of
+        :data:`_FALLBACK_OR_PREFIX`, the twin key being the id after the
+        prefix normalised by :func:`kiss.core.models.model_info._twin_key`.
+        Generated ``-{level}`` aliases are left out.
+    """
+    from kiss.core.models.model_info import _twin_key
+
+    index: dict[str, dict[str, str]] = {prefix: {} for prefix in _FALLBACK_OR_PREFIX.values()}
+    for key, entry in data.items():
+        for prefix, ids in index.items():
+            if key.startswith(prefix) and _alias_base_name(key, entry) is None:
+                ids[_twin_key(key[len(prefix) :])] = key
+    return index
+
+
+def _openrouter_fallback(
+    data: dict[str, dict], index: dict[str, dict[str, str]], name: str
+) -> str | None:
+    """Return the OpenRouter entry of ``data`` serving the vendor model ``name``.
+
+    Only a direct Anthropic, OpenAI or Gemini key (no ``/``: not
+    ``bedrock/``, ``cc/``, ``codex/`` or ``openrouter/``) has one.  The
+    model id is matched against the base entries of the vendor's own
+    OpenRouter namespace with dots and dashes alike
+    (``claude-opus-4-8`` == ``openrouter/anthropic/claude-opus-4.8``); a
+    dated snapshot without a dated OpenRouter slug matches its undated
+    one (``claude-opus-4-5-20251101`` ->
+    ``openrouter/anthropic/claude-opus-4.5``).  A generated ``-{level}``
+    alias gets the OpenRouter alias at the same level when that exists,
+    else the twin's base entry.
+
+    Args:
+        data: The catalog, name -> entry dict.
+        index: :func:`_openrouter_base_index` of ``data``.
+        name: A catalog key of ``data``.
+
+    Returns:
+        The OpenRouter catalog key, or ``None`` when there is none.
+    """
+    from kiss.core.models.model_info import _twin_key, get_model_provider
+
+    if "/" in name:
+        return None
+    prefix = _FALLBACK_OR_PREFIX.get(get_model_provider(name))
+    if prefix is None:
+        return None
+    base = _alias_base_name(name, data[name]) or name
+    by_key = index[prefix]
+    twin = by_key.get(_twin_key(base)) or by_key.get(_twin_key(_strip_date_suffix(base)))
+    if twin is None:
+        return None
+    leveled = twin + name[len(base) :]
+    if leveled != twin and leveled in data and _alias_base_name(leveled, data[leveled]) == twin:
+        return leveled
+    return twin
+
+
+def _normalize_openrouter_fallbacks(data: dict[str, dict]) -> None:
+    """Give every vendor model its OpenRouter twin as ``openrouter_fallback``.
+
+    Every direct Anthropic, OpenAI and Gemini entry with an OpenRouter
+    twin (:func:`_openrouter_fallback`) names it in ``openrouter_fallback``,
+    so a model the vendor stops serving to the user (no credit, gated,
+    withdrawn) keeps running through OpenRouter, and declares no
+    ``fallback`` of its own, which would be used instead (see
+    :func:`kiss.core.models.model_info.get_fallback_model`).  The key is
+    this function's alone: no other entry carries it, and an entry whose
+    twin left the catalog loses it.  An entry without a twin keeps its
+    ``fallback``.
+    """
+    index = _openrouter_base_index(data)
+    for name, entry in data.items():
+        twin = _openrouter_fallback(data, index, name)
+        if twin is None:
+            entry.pop("openrouter_fallback", None)
+        else:
+            entry["openrouter_fallback"] = twin
+            entry.pop("fallback", None)
+
+
+def _has_openrouter_fallback_changes(data: dict[str, dict]) -> bool:
+    """Return True when an entry's ``openrouter_fallback`` is not what a write publishes."""
+    normalized = {name: dict(entry) for name, entry in data.items()}
+    _normalize_openrouter_fallbacks(normalized)
+    return normalized != data
+
+
 def _write_model_info_json(path: Path, data: dict[str, dict]) -> None:
     """Write ``data`` to ``path`` as sorted, pretty-printed JSON.
 
     Context lengths of 1000000 or above are capped at 500000 before
-    writing so the on-disk catalog never advertises a >=1M context window.
+    writing so the on-disk catalog never advertises a >=1M context window,
+    and every Anthropic, OpenAI and Gemini model that has an OpenRouter
+    twin names it as its ``openrouter_fallback``
+    (:func:`_normalize_openrouter_fallbacks`).
 
     The publish is **atomic**: the ~200 KB catalog is written to a
     sibling temp file and then ``os.replace``d over the target.  A plain
@@ -3403,6 +3524,7 @@ def _write_model_info_json(path: Path, data: dict[str, dict]) -> None:
     from kiss.core.utils import atomic_write_text
 
     _normalize_context_caps(data)
+    _normalize_openrouter_fallbacks(data)
     sorted_data = dict(sorted(data.items()))
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(path, json.dumps(sorted_data, indent=2) + "\n")
@@ -3971,6 +4093,7 @@ def main() -> None:
     on_disk = _read_model_info_json(MODEL_INFO_PATH)
     needs_thinking_normalization = _has_thinking_normalization_changes(on_disk)
     needs_context_cap = _has_context_cap_changes(on_disk)
+    needs_fallbacks = _has_openrouter_fallback_changes(on_disk)
     if (  # pragma: no branch
         not updates
         and not new_models
@@ -3978,6 +4101,7 @@ def main() -> None:
         and not args.test_existing
         and not needs_thinking_normalization
         and not needs_context_cap
+        and not needs_fallbacks
     ):
         print("\nEverything is up to date!")
         return

@@ -141,11 +141,16 @@ INNER_SCRIPT = (
 )
 #: Polls while the job runs, until the log matches ``until`` or the deadline
 #: passes, then prints the status line and the log tail (:data:`REPORT_SCRIPT`).
+#: The deadline has passed after as many sleeps of a second as it has seconds,
+#: or once the clock, which counts whole seconds, is past the deadline's second
+#: (the bound of a long wait, whose polls take time too).  Taken as passed when
+#: that second began, a wait ended up to a second early: one of a second at once.
 WAIT_SCRIPT = SETTLE_FN + (
-    "end=$(( $(date +%s) + {timeout} )); "
+    "end=$(( $(date +%s) + {timeout} )); slept=0; "
     "while running {id}; do "
     "{match}"
-    "[ $(date +%s) -ge $end ] && break; sleep 1; done; "
+    "[ $slept -ge {timeout} ] && break; [ $(date +%s) -gt $end ] && break; "
+    "sleep 1; slept=$(( slept + 1 )); done; "
 )
 MATCH_CLAUSE = "grep -qE -- {pattern} {d}/{id}.log 2>/dev/null && break; "
 #: Runs the ``until`` pattern through the engine that :data:`MATCH_CLAUSE`

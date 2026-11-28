@@ -12,7 +12,11 @@ from pathlib import Path
 import pytest
 
 from kiss.core.models.claude_code_model import ClaudeCodeModel, _system_prompt_file
-from kiss.core.models.model import Attachment
+from kiss.core.models.model import (
+    SYSTEM_CACHE_BREAK,
+    Attachment,
+    _build_text_based_tools_prompt,
+)
 from kiss.core.models.model_info import MODEL_INFO, model
 from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 from kiss.tests.core.models.test_cli_subprocess_lifecycle import install_cli
@@ -212,8 +216,15 @@ _CLAUDE_RECORDS_ITS_INPUT = """
     import os
     import sys
 
+    argv = sys.argv[1:]
+    system = None
+    if "--system-prompt-file" in argv:
+        with open(argv[argv.index("--system-prompt-file") + 1], encoding="utf-8") as f:
+            system = f.read()
+    record = {"argv": argv, "stdin": sys.stdin.read(), "system": system,
+              "capabilities": os.environ.get("CLAUDE_CODE_MODEL_CAPABILITIES")}
     with open(os.environ["KISS_TEST_INPUT_LOG"], "a", encoding="utf-8") as log:
-        log.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\\n")
+        log.write(json.dumps(record) + "\\n")
     print(json.dumps({"type": "assistant",
                       "message": {"id": "m1", "content": [{"type": "text", "text": "seen"}]}}),
           flush=True)
@@ -244,7 +255,11 @@ def test_user_attachments_reach_the_cli(tmp_path: Path, monkeypatch: pytest.Monk
     prompt as not shown, and a turn without attachments is plain text as
     before.  ``application/pdf; version=1.7`` is such a type: the block
     builder reads only the bare ``application/pdf`` as a PDF, so a label
-    for it would name a file the model never gets.
+    for it would name a file the model never gets.  Each file goes in
+    front of the transcript block that names it, so one attached later
+    leaves the blocks of the earlier turns where the prompt cache has
+    them; one that no block names (its message is not part of the
+    transcript) leads them all, and is sent too when no message is.
     """
     install_cli(tmp_path, monkeypatch, "claude", _CLAUDE_RECORDS_ITS_INPUT)
     log = tmp_path / "input.jsonl"
@@ -260,12 +275,19 @@ def test_user_attachments_reach_the_cli(tmp_path: Path, monkeypatch: pytest.Monk
 
     assert m.generate()[0] == "seen"
     m.add_message_to_conversation("user", "and this one", attachments=[png])
+    m.conversation.append({"role": "developer", "content": "aside", "attachments": [pdf]})
     m.generate()
     plain = ClaudeCodeModel("cc/opus")
     plain.initialize("no files")
     plain.generate()
+    wordless = ClaudeCodeModel("cc/opus")
+    wordless.conversation = [
+        {"role": "system", "content": "rules"},
+        {"role": "developer", "content": "aside", "attachments": [png]},
+    ]
+    wordless.generate()
 
-    first, second, third = (json.loads(line) for line in log.read_text().splitlines())
+    first, second, third, fourth = (json.loads(line) for line in log.read_text().splitlines())
     shown = [
         {"type": "text", "text": "[Image #1]"},
         _block("image", png),
@@ -287,15 +309,139 @@ def test_user_attachments_reach_the_cli(tmp_path: Path, monkeypatch: pytest.Monk
     }
     assert json.loads(second["stdin"])["message"]["content"] == [
         *shown,
+        {"type": "text", "text": "[Document #4]"},
+        _block("document", pdf),
+        {"type": "text", "text": f"[User]: {task}"},
         {"type": "text", "text": "[Image #3]"},
         _block("image", png),
-        {
-            "type": "text",
-            "text": f"[User]: {task}\n\n[Assistant]: seen\n\n[User]: and this one\n[Image #3]",
-        },
+        {"type": "text", "text": "\n\n[Assistant]: seen\n\n[User]: and this one\n[Image #3]"},
     ]
     assert "--input-format" not in third["argv"]
     assert third["stdin"] == "no files"
+    assert json.loads(fourth["stdin"])["message"]["content"] == [
+        {"type": "text", "text": "[Image #1]"},
+        _block("image", png),
+    ]
+
+
+def _probe(query: str) -> str:
+    """Look *query* up.
+
+    Args:
+        query: What to look up.
+    """
+    return query
+
+
+def test_the_per_task_instruction_opens_the_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the part of the system instruction every task shares is the CLI's system prompt.
+
+    The CLI caches its system prompt as one block, so with the work
+    directory and the task's settings at its end no task read what another
+    had written: the first call of 19 ``cc/`` tasks out of 19 read nothing
+    from the cache, where a second ``claude`` process with the same system
+    prompt reads all of it (14,107 tokens for $0.003 instead of $0.071,
+    Opus 5.5, 2026-11-26).  The text after ``SYSTEM_CACHE_BREAK`` now opens
+    the user message, the tools prompt stays with the shared part, and an
+    instruction with no marker or no shared part is sent whole, as before.
+
+    The task of a tool loop goes out as the first block of the transcript
+    its later turns send (``[User]: ...``): as bare text, the second turn
+    wrote the task to the cache again under its label.  A prompt outside a
+    tool loop, or one that is not a user's message, stays bare.
+    """
+    install_cli(tmp_path, monkeypatch, "claude", _CLAUDE_RECORDS_ITS_INPUT)
+    log = tmp_path / "input.jsonl"
+    monkeypatch.setenv("KISS_TEST_INPUT_LOG", str(log))
+    tools = {"probe": _probe}
+    instruction = f"shared rules\n{SYSTEM_CACHE_BREAK}- Work dir: /w\n"
+    split = ClaudeCodeModel("cc/opus", model_config={"system_instruction": instruction})
+    split.initialize("task")
+    split.generate_and_process_with_tools(tools)
+    whole = ClaudeCodeModel("cc/opus", model_config={"system_instruction": "rules"})
+    whole.initialize("task")
+    whole.generate_and_process_with_tools(tools)
+    unshared = ClaudeCodeModel(
+        "cc/opus", model_config={"system_instruction": f"{SYSTEM_CACHE_BREAK}- Work dir: /w"}
+    )
+    unshared.initialize("task")
+    unshared.generate()
+    aside = ClaudeCodeModel("cc/opus")
+    aside.conversation = [{"role": "developer", "content": "aside"}]
+    aside.generate_and_process_with_tools(tools)
+
+    first, second, third, fourth = (json.loads(line) for line in log.read_text().splitlines())
+    tools_prompt = _build_text_based_tools_prompt(tools).strip()
+    assert first["system"].startswith("shared rules\n")
+    assert first["system"].rstrip().endswith(tools_prompt)
+    assert "Work dir" not in first["system"] and SYSTEM_CACHE_BREAK not in first["system"]
+    reminder = (
+        "<system-reminder>\nThe rest of your system instructions, specific to this task:\n"
+        "- Work dir: /w\n</system-reminder>\n"
+    )
+    assert json.loads(first["stdin"])["message"]["content"] == [
+        {"type": "text", "text": reminder},
+        {"type": "text", "text": "[User]: task"},
+    ]
+    assert split.model_config["system_instruction"] == instruction
+    assert second["system"] == f"rules\n\n\n{tools_prompt}" and second["stdin"] == "[User]: task"
+    assert third["system"] == "- Work dir: /w" and third["stdin"] == "task"
+    assert fourth["stdin"] == "aside"
+
+
+def test_a_turn_appends_one_block_to_the_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later turn sends the earlier turns' text blocks, and one more.
+
+    Anthropic's prompt cache is keyed on content blocks and is read back
+    at most twenty blocks from the breakpoint the CLI puts on the last
+    one.  The transcript went out as one text block that grew every turn,
+    with the breakpoint on a system message the CLI appended after it, so
+    a ``cc/`` task read 11-20% of its prompt tokens from the cache where
+    a direct Claude task reads 92-97% (history.db, 2026-11-26): every
+    turn paid to write the whole transcript again.  Each turn of the
+    agent loop is now one block, however many tool results it holds, and
+    the capability switch keeps the CLI's breakpoint on the last of them
+    while leaving what the user set in the same variable in force.
+
+    The API reads a prompt's last text block without its trailing
+    whitespace, so a block is sent that way once another follows it: with
+    the space that ends Sorcar's step footer left in place, a real 7-step
+    task still read only its system prompt (89.5% of its prompt tokens
+    against 97.9% now, Opus 5.5, 2026-11-26).
+    """
+    install_cli(tmp_path, monkeypatch, "claude", _CLAUDE_RECORDS_ITS_INPUT)
+    log = tmp_path / "input.jsonl"
+    monkeypatch.setenv("KISS_TEST_INPUT_LOG", str(log))
+    monkeypatch.delenv("CLAUDE_CODE_MODEL_CAPABILITIES", raising=False)
+    m = ClaudeCodeModel("cc/opus")
+    m.initialize("task")
+    m.conversation.insert(0, {"role": "developer", "content": "not part of a transcript"})
+
+    prompts = []
+    for turn in range(3):
+        prompts.append(m._build_prompt())
+        m.generate()
+        results = [("probe", {"result": f"result {turn}.{i}, "}) for i in range(25)]
+        m.add_function_results_to_conversation_and_return(results)
+        monkeypatch.setenv("CLAUDE_CODE_MODEL_CAPABILITIES", "claude-opus-5-5=mid_conv_system")
+
+    first, second, third = (json.loads(line) for line in log.read_text().splitlines())
+    assert "--input-format" not in first["argv"] and first["stdin"] == "[User]: task"
+    sent = [json.loads(turn["stdin"])["message"]["content"] for turn in (second, third)]
+    assert all(block["type"] == "text" for content in sent for block in content)
+    blocks = [[block["text"] for block in content] for content in sent]
+    assert ["".join(texts) for texts in blocks] == prompts[1:]
+    assert len(blocks[0]) == 2 and len(blocks[1]) == 3
+    assert blocks[0][0] == "[User]: task" and blocks[0][1].endswith("result 0.24, ")
+    assert blocks[1][:2] == [text.rstrip() for text in blocks[0]]
+    assert blocks[0][1].startswith("\n\n[Assistant]: seen\n\n[Tool Result]: result 0.0, ")
+    assert blocks[1][2].startswith(" \n\n[Assistant]: seen\n\n[Tool Result]: result 1.0, ")
+    assert first["capabilities"] == "-mid_conv_system"
+    assert third["capabilities"] == "-mid_conv_system;claude-opus-5-5=mid_conv_system"
 
 
 class TestModelInfoEntries:

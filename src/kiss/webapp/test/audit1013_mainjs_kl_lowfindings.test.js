@@ -5,13 +5,15 @@
 //
 // Audit 2026-10-13 (reports K and L on media/main.js), the low findings:
 //
-// * the Schedule and Machines `+` forms had no in-flight guard: a
-//   repeated Enter sent a second identical create/add, which the daemon
-//   refused as a duplicate, and that refusal was painted over the first
-//   request's success;
-// * `scheduleAdd.saving` never cleared when the connection dropped
-//   before the reply, and a save sent while disconnected waited for a
-//   reply that could never come;
+// * an in-place sidebar form had no in-flight guard: a repeated Enter
+//   sent a second identical request, which the daemon refused as a
+//   duplicate, and that refusal was painted over the first request's
+//   success;
+// * its saving state never cleared when the connection dropped before
+//   the reply, and a save sent while disconnected waited for a reply
+//   that could never come (both found on the Schedule and Machines `+`
+//   forms, since removed, and tested here on the form that is left,
+//   the Schedule row editor);
 // * the Machines / Apps refresh buttons (and the Recommendations one,
 //   since removed) started their spin on a click made while already
 //   disconnected (the request is never answered on its own);
@@ -32,8 +34,9 @@
 // * the Schedule editor's in-flight guard lived in the DOM only: the
 //   poll's rebuild re-enabled Save before the update was answered;
 // * a `history` reply's relabel repaint replayed the cached `machines`
-//   reply, `action: 'add'` included, which the retry of a refused add
-//   took as its own acknowledgement.
+//   reply, its `action` included, which the retry of a refused action
+//   took as its own answer (found on the `+` form's add, since removed;
+//   tested here on a row's removal).
 'use strict';
 
 const assert = require('assert');
@@ -51,7 +54,14 @@ const {
   captureTimers,
   ofType,
 } = require('./simplify2_harness');
-const {makeRunner, key} = require('./ui_antipattern_harness');
+const {
+  makeRunner,
+  key,
+  openExplorer,
+  explorerRow,
+  runMenuItem,
+  WD,
+} = require('./ui_antipattern_harness');
 const {
   writeReport,
   reportRequests,
@@ -112,202 +122,11 @@ function pressEnter(win, input) {
   key(win, input, 'Enter');
 }
 
-function openForm(list) {
-  return list.querySelector('form.sidebar-inline-form');
-}
-
 function saveButton(form) {
   return form.querySelector('.sidebar-inline-form-save');
 }
 
-/** Open the Schedule `+` form with a job typed in; returns the form. */
-function typedScheduleForm(win) {
-  send(win, {type: 'cronJobs', jobs: []});
-  click(win, byId(win, 'meta-schedule-add'));
-  const form = openForm(byId(win, 'meta-schedule-list'));
-  form.elements.name.value = 'Digest';
-  form.elements.schedule.value = 'every 30m';
-  form.elements.what.value = 'summarize my email';
-  return form;
-}
-
-/** Open the Machines `+` form with a machine typed in; returns the form. */
-function typedMachineForm(win) {
-  send(win, {type: 'machines', machines: [], checkedAt: 1});
-  click(win, byId(win, 'meta-machines-add'));
-  const form = openForm(byId(win, 'meta-machines-list'));
-  form.elements.name.value = 'gpu';
-  form.elements.address.value = 'me@gpu';
-  return form;
-}
-
 async function main() {
-  await test('Schedule +: a repeated Enter sends one create; the reply closes or re-arms the form', () => {
-    const {win, posted} = makePage();
-    const list = byId(win, 'meta-schedule-list');
-    const form = typedScheduleForm(win);
-    posted.length = 0;
-    pressEnter(win, form.elements.name);
-    pressEnter(win, form.elements.name);
-    click(win, saveButton(form));
-    const creates = ofType(posted, 'cronAction');
-    assert.strictEqual(creates.length, 1, 'exactly one create goes out');
-    assert.strictEqual(creates[0].action, 'create');
-    assert.strictEqual(creates[0].name, 'Digest');
-    assert.ok(
-      saveButton(form).disabled,
-      'Save is disabled while the create is in flight',
-    );
-    // The periodic poll re-renders the list: the form comes back with
-    // its draft and still refuses a second submit.
-    send(win, {type: 'cronJobs', jobs: []});
-    const again = openForm(list);
-    assert.ok(again && again !== form, 'the poll rebuilt the form');
-    assert.strictEqual(again.elements.name.value, 'Digest');
-    assert.ok(saveButton(again).disabled, 'still in flight after a re-render');
-    pressEnter(win, again.elements.name);
-    assert.strictEqual(
-      ofType(posted, 'cronAction').length,
-      1,
-      'no second create',
-    );
-    // The daemon refuses: the form re-opens, typed values kept, Save
-    // enabled, and a new submit sends again.
-    send(win, {
-      type: 'cronJobs',
-      jobs: [],
-      action: 'create',
-      error: 'bad schedule',
-    });
-    const reopened = openForm(list);
-    assert.ok(reopened, 'a refused create keeps the form open');
-    assert.strictEqual(reopened.elements.schedule.value, 'every 30m');
-    assert.ok(!saveButton(reopened).disabled, 'a refusal re-enables Save');
-    assert.strictEqual(
-      byId(win, 'meta-schedule-status').textContent,
-      'bad schedule',
-    );
-    pressEnter(win, reopened.elements.schedule);
-    assert.strictEqual(ofType(posted, 'cronAction').length, 2);
-    // The daemon accepts: the form closes.
-    send(win, {
-      type: 'cronJobs',
-      action: 'create',
-      jobs: [
-        {
-          id: 'a',
-          name: 'Digest',
-          schedule: 'every 30m',
-          what: 'x',
-          enabled: true,
-        },
-      ],
-    });
-    assert.strictEqual(
-      openForm(list),
-      null,
-      'an accepted create closes the form',
-    );
-    win.close();
-  });
-
-  await test('Machines +: a repeated Enter sends one add; the reply closes or re-arms the form', () => {
-    const {win, posted} = makePage();
-    const list = byId(win, 'meta-machines-list');
-    const form = typedMachineForm(win);
-    posted.length = 0;
-    pressEnter(win, form.elements.address);
-    pressEnter(win, form.elements.address);
-    const adds = ofType(posted, 'machineAction');
-    assert.strictEqual(adds.length, 1, 'exactly one add goes out');
-    assert.strictEqual(adds[0].action, 'add');
-    assert.strictEqual(adds[0].address, 'me@gpu');
-    assert.ok(saveButton(form).disabled);
-    // A plain machines reply (the poll) rebuilds the form, still armed.
-    send(win, {type: 'machines', machines: [], checkedAt: 2});
-    const again = openForm(list);
-    assert.ok(again && again !== form);
-    assert.strictEqual(again.elements.address.value, 'me@gpu');
-    assert.ok(saveButton(again).disabled, 'still in flight after a re-render');
-    pressEnter(win, again.elements.address);
-    assert.strictEqual(
-      ofType(posted, 'machineAction').length,
-      1,
-      'no second add',
-    );
-    send(win, {
-      type: 'machines',
-      machines: [],
-      checkedAt: 3,
-      action: 'add',
-      error: 'unreachable',
-    });
-    const reopened = openForm(list);
-    assert.ok(reopened, 'a refused add keeps the form open');
-    assert.ok(!saveButton(reopened).disabled, 'a refusal re-enables Save');
-    assert.strictEqual(
-      byId(win, 'meta-machines-status').textContent,
-      'unreachable',
-    );
-    pressEnter(win, reopened.elements.address);
-    assert.strictEqual(ofType(posted, 'machineAction').length, 2);
-    send(win, {
-      type: 'machines',
-      machines: [{name: 'gpu', address: 'me@gpu', status: 'reachable'}],
-      checkedAt: 4,
-      action: 'add',
-    });
-    assert.strictEqual(openForm(list), null, 'an accepted add closes the form');
-    win.close();
-  });
-
-  await test('a dropped connection re-arms the + forms; a save while disconnected is refused with a note', () => {
-    const {win, posted} = makePage();
-    const scheduleList = byId(win, 'meta-schedule-list');
-    const machinesList = byId(win, 'meta-machines-list');
-    const sched = typedScheduleForm(win);
-    const mach = typedMachineForm(win);
-    posted.length = 0;
-    pressEnter(win, sched.elements.name);
-    pressEnter(win, mach.elements.name);
-    assert.ok(saveButton(sched).disabled && saveButton(mach).disabled);
-    send(win, {type: 'daemonStatus', connected: false});
-    assert.ok(
-      !saveButton(sched).disabled,
-      'the Schedule form is released: no reply is coming',
-    );
-    assert.ok(!saveButton(mach).disabled, 'the Machines form is released too');
-    // Disconnected: the save is refused on the status line, nothing
-    // is sent, the typed values stay.
-    pressEnter(win, sched.elements.name);
-    pressEnter(win, mach.elements.name);
-    assert.strictEqual(ofType(posted, 'cronAction').length, 1);
-    assert.strictEqual(ofType(posted, 'machineAction').length, 1);
-    assert.match(
-      byId(win, 'meta-schedule-status').textContent,
-      /^Not connected/,
-    );
-    assert.match(
-      byId(win, 'meta-machines-status').textContent,
-      /^Not connected/,
-    );
-    assert.ok(!saveButton(sched).disabled && !saveButton(mach).disabled);
-    // Back: the reconnect's own re-render keeps the drafts, Save works.
-    send(win, {type: 'daemonStatus', connected: true});
-    send(win, {type: 'cronJobs', jobs: []});
-    send(win, {type: 'machines', machines: [], checkedAt: 5});
-    const sched2 = openForm(scheduleList);
-    const mach2 = openForm(machinesList);
-    assert.strictEqual(sched2.elements.name.value, 'Digest');
-    assert.strictEqual(mach2.elements.name.value, 'gpu');
-    assert.ok(!saveButton(sched2).disabled && !saveButton(mach2).disabled);
-    pressEnter(win, sched2.elements.name);
-    pressEnter(win, mach2.elements.name);
-    assert.strictEqual(ofType(posted, 'cronAction').length, 2);
-    assert.strictEqual(ofType(posted, 'machineAction').length, 2);
-    win.close();
-  });
-
   await test('the refresh buttons neither send nor spin while disconnected', () => {
     const {win, posted} = makePage();
     send(win, {type: 'cronJobs', jobs: []});
@@ -344,12 +163,10 @@ async function main() {
 
   await test('the folder picker lists its folder again on reconnect', () => {
     const {win, posted} = makePage();
-    send(win, {
-      type: 'configData',
-      config: {work_dir: '/ws/repo'},
-      apiKeys: {},
-    });
-    click(win, byId(win, 'explorer-add-folder'));
+    // The picker opens from the context menu of the working directory's
+    // row in the Explorer.
+    openExplorer(win, posted, []);
+    runMenuItem(win, explorerRow(win, WD), 'Add Folder to Explorer...');
     const picker = byId(win, 'folder-picker');
     assert.ok(picker && !picker.hidden, 'the picker is open');
     const pickerListings = () =>
@@ -372,14 +189,14 @@ async function main() {
     send(win, {
       type: 'dirListing',
       token: first[0].token,
-      path: '/ws/repo',
+      path: WD,
       entries: [{name: 'stale', isDir: true}],
     });
     assert.match(list.textContent, /Loading/);
     send(win, {
       type: 'dirListing',
       token: after[1].token,
-      path: '/ws/repo',
+      path: WD,
       entries: [{name: 'sub', isDir: true}],
     });
     assert.strictEqual(list.querySelectorAll('.folder-picker-item').length, 1);
@@ -520,7 +337,7 @@ async function main() {
     win.close();
   });
 
-  await test('Schedule editor: the poll keeps an update in flight; a refusal or a drop releases it', () => {
+  await test('Schedule editor: one update per save, across a repeated Enter and the poll; a refusal or a drop releases it; a save while disconnected is refused with a note', () => {
     const {win, posted} = makePage();
     const list = byId(win, 'meta-schedule-list');
     const jobs = [
@@ -532,25 +349,46 @@ async function main() {
     editor().elements.schedule.value = 'every 2h';
     posted.length = 0;
     pressEnter(win, editor().elements.schedule);
-    assert.strictEqual(ofType(posted, 'cronAction').length, 1);
-    assert.ok(saveButton(editor()).disabled);
+    pressEnter(win, editor().elements.schedule);
+    click(win, saveButton(editor()));
+    const updates = ofType(posted, 'cronAction');
+    assert.strictEqual(updates.length, 1, 'exactly one update goes out');
+    assert.strictEqual(updates[0].action, 'update');
+    assert.strictEqual(updates[0].schedule, 'every 2h');
+    assert.ok(
+      saveButton(editor()).disabled,
+      'Save is disabled while the update is in flight',
+    );
     // The poll rebuilds the editor: the update is still unanswered.
     send(win, {type: 'cronJobs', jobs});
     assert.strictEqual(editor().elements.schedule.value, 'every 2h');
     assert.ok(saveButton(editor()).disabled, 'still in flight after the poll');
     pressEnter(win, editor().elements.schedule);
     assert.strictEqual(ofType(posted, 'cronAction').length, 1, 'no resend');
-    // The refusal re-arms it.
+    // The refusal re-arms it, the typed values kept.
     send(win, {type: 'cronJobs', jobs, action: 'update', error: 'no'});
     assert.ok(!saveButton(editor()).disabled);
+    assert.strictEqual(editor().elements.schedule.value, 'every 2h');
+    assert.strictEqual(byId(win, 'meta-schedule-status').textContent, 'no');
     pressEnter(win, editor().elements.schedule);
     assert.strictEqual(ofType(posted, 'cronAction').length, 2);
     assert.ok(saveButton(editor()).disabled);
     // So does a dropped connection (no reply is coming).
     send(win, {type: 'daemonStatus', connected: false});
     assert.ok(!saveButton(editor()).disabled, 'released by the drop');
+    // Disconnected: the save is refused on the status line, nothing
+    // is sent, the typed values stay.
+    pressEnter(win, editor().elements.schedule);
+    assert.strictEqual(ofType(posted, 'cronAction').length, 2);
+    assert.match(
+      byId(win, 'meta-schedule-status').textContent,
+      /^Not connected/,
+    );
+    assert.ok(!saveButton(editor()).disabled);
+    // Back: the reconnect's own re-render keeps the draft, Save works.
     send(win, {type: 'daemonStatus', connected: true});
     send(win, {type: 'cronJobs', jobs});
+    assert.strictEqual(editor().elements.schedule.value, 'every 2h');
     assert.ok(!saveButton(editor()).disabled);
     pressEnter(win, editor().elements.schedule);
     assert.strictEqual(ofType(posted, 'cronAction').length, 3);
@@ -559,23 +397,28 @@ async function main() {
     win.close();
   });
 
-  await test('Machines +: a relabel repaint does not replay a refusal as the retry ack', () => {
+  await test('Machines: a relabel repaint does not replay a refused removal as the answer to its retry', () => {
     const {win, posted} = makePage();
     const list = byId(win, 'meta-machines-list');
-    const form = typedMachineForm(win);
+    const machines = [{name: 'gpu', address: 'me@gpu', status: 'reachable'}];
+    send(win, {type: 'machines', machines, checkedAt: 1});
+    const confirmDelete = () => list.querySelector('.sidebar-confirm-yes');
     posted.length = 0;
-    pressEnter(win, form.elements.address);
+    click(win, list.querySelector('.sidebar-item-delete'));
+    click(win, confirmDelete());
+    // The removal is refused, and the user's second Delete is in flight.
     send(win, {
       type: 'machines',
-      machines: [],
+      machines,
       checkedAt: 2,
-      action: 'add',
-      error: 'unreachable',
+      action: 'remove',
+      name: 'gpu',
+      error: 'busy',
     });
-    pressEnter(win, openForm(list).elements.address);
+    click(win, confirmDelete());
     assert.strictEqual(ofType(posted, 'machineAction').length, 2);
-    assert.ok(saveButton(openForm(list)).disabled);
-    // A history reply relabels a machine: the Machines list repaints
+    assert.ok(confirmDelete().disabled);
+    // A history reply relabels the machine: the Machines list repaints
     // from the cached reply, which must not count as a second answer.
     send(win, {
       type: 'history',
@@ -584,23 +427,30 @@ async function main() {
       generation: 1,
       machineLabels: {gpu: 'gpu.local'},
     });
-    const again = openForm(list);
-    assert.ok(again, 'the form survives the repaint');
-    assert.strictEqual(again.elements.address.value, 'me@gpu');
-    assert.ok(saveButton(again).disabled, 'the retry is still in flight');
-    pressEnter(win, again.elements.address);
+    assert.strictEqual(
+      list.querySelector('.sidebar-panel-name').textContent,
+      'gpu.local',
+      'the list was repainted',
+    );
+    assert.ok(confirmDelete().disabled, 'the retry is still in flight');
+    click(win, confirmDelete());
     assert.strictEqual(
       ofType(posted, 'machineAction').length,
       2,
-      'no third add',
+      'no third removal',
     );
     send(win, {
       type: 'machines',
-      machines: [{name: 'gpu', address: 'me@gpu', status: 'reachable'}],
+      machines: [],
       checkedAt: 3,
-      action: 'add',
+      action: 'remove',
+      name: 'gpu',
     });
-    assert.strictEqual(openForm(list), null, 'the retry ack closes it');
+    assert.strictEqual(
+      list.children.length,
+      0,
+      "the retry's answer removes the row",
+    );
     win.close();
   });
 

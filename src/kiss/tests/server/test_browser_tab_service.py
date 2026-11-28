@@ -372,6 +372,20 @@ if (window.PublicKeyCredential) {
   onclick="document.title = 'Other options'">Other options</button>
 </body></html>"""
 
+# A sign-in page that hands its visitor to a desktop app, as Slack's does
+# once the visitor is signed in: on load it opens ``slack://``.  Its
+# button (where ``_click_other_options`` clicks) counts its clicks in the
+# title.
+_APP_LINK_PAGE = b"""<html><head><title>Clicks: 0</title></head>
+<body style='margin:0'>
+<script>
+let clicks = 0;
+addEventListener('load', () => { location.href = 'slack://T123/magic-login/abc'; });
+</script>
+<button style='position:absolute;left:100px;top:100px;width:200px;height:50px'
+  onclick="document.title = 'Clicks: ' + ++clicks">Open in the browser</button>
+</body></html>"""
+
 
 def _strip(name: str, top: int, left: int, style: str = "overflow-x:auto") -> str:
     """A 300px box *top* px down the page: a 1200px line in it, scrolled *left* px sideways."""
@@ -520,6 +534,8 @@ class _Page(http.server.BaseHTTPRequestHandler):
         )
         if self.path == "/security-key":
             body = _SECURITY_KEY_PAGE
+        elif self.path == "/app-link":
+            body = _APP_LINK_PAGE
         elif self.path in _DOCUMENTS:
             body = _DOCUMENTS[self.path].encode()
         elif self.path == "/scrollers":
@@ -972,6 +988,47 @@ def test_headed_launch_falls_back_to_headless(
     _wait(lambda: _events(printer, "browserState", tab_id=opened["tab_id"], title="Tall"), "state")
 
 
+#: A browser that loses its window server while it writes a new profile's first
+#: ``Local State`` and leaves that file empty; told to run headless, it is
+#: Playwright's own headless shell.
+_DIES_HEADED = """#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --headless*) exec "%s" "$@" ;;
+    --user-data-dir=*) profile="${arg#--user-data-dir=}" ;;
+  esac
+done
+: > "$profile/Local State"
+exit 1
+"""
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_headless_fallback_starts_on_a_profile_the_headed_browser_left_half_written(
+    daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, tmp_path: Path
+) -> None:
+    """The headless start that finds an empty ``Local State`` is tried again.
+
+    Chromium's headless shell moves an unreadable ``Local State`` aside and
+    exits instead of starting.  With every core busy, the headed Chromium of
+    the test above left one behind in 94 of 960 runs (its exit killed the
+    thread that had just created the file), and the tab failed with "Target
+    page, context or browser has been closed".
+    """
+    server, printer = daemon
+    shell = sorted(_PLAYWRIGHT_CACHE.glob("chromium_headless_shell-*/*/chrome-headless-shell"))[-1]
+    browser = _fake_binary(tmp_path, "dies-headed", _DIES_HEADED % shell)
+    monkeypatch.delenv("KISS_HEADLESS", raising=False)
+    monkeypatch.setenv("DISPLAY", ":99")  # a desktop session: the headed start comes first
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setenv("KISS_BROWSER", str(browser))
+    server._handle_command({"type": "browserOpen", "url": page_server, "connId": "c1"})
+    opened = _wait(lambda: _events(printer, "openBrowserTab"), "openBrowserTab", timeout=90)[0]
+    # This browser came up, headless: nothing fell back to the bundled Chromium.
+    assert opened["browser"] == "dies-headed" and opened["note"] == ""
+    _wait(lambda: _events(printer, "browserState", tab_id=opened["tab_id"], title="Tall"), "state")
+
+
 @pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
 @pytest.mark.skipif(shutil.which("Xvfb") is None, reason="Xvfb not installed")
 def test_headless_environment_runs_a_headed_browser_on_xvfb(
@@ -1047,6 +1104,116 @@ def test_security_key_prompt_does_not_wedge_the_streamed_tab(
     )
 
 
+def _machine_xdg_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Put an ``xdg-settings`` that logs its calls first on PATH, as the machine's own.
+
+    It answers like a machine on which no application handles the
+    scheme asked about.  Returns the log.
+    """
+    log = tmp_path / "xdg-settings.log"
+    (tmp_path / "xdg").mkdir()
+    script = f'#!/bin/sh\necho "$*" >> "{log}"\n[ "$1" != check ] || echo no\n'
+    _fake_binary(tmp_path / "xdg", "xdg-settings", script)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "xdg"), os.environ["PATH"]]))
+    return log
+
+
+def _assert_app_link_page_stays_clickable(
+    server: AgentServer, printer: MemoryPrinter, tab_id: str, url: str, asked: Path
+) -> None:
+    """Open the page at *url*, which opens ``slack://``, and click its button until Chrome decided.
+
+    Chrome decides what to do with the link on another thread, running
+    ``xdg-settings``, so its dialog would come up some time after the
+    page has loaded.  *asked* is the log of :func:`_machine_xdg_settings`:
+    Chrome's last call about the scheme (``get``) comes right before it
+    decides, so two clicks that land after it show that no dialog came.
+    A browser that asks nothing (the bundled Chromium) has no dialog and
+    gets three seconds of clicks.  Whether Chrome handles the scheme
+    must never reach the machine's tool: the stand-in answers that.
+    """
+    service = server.browser_tabs
+    go = {"type": "browserNavigate", "tab_id": tab_id, "action": "go", "url": url}
+    server._handle_command(go)
+    _wait(lambda: _events(printer, "browserState", tab_id=tab_id, url=url), "state")
+
+    def calls() -> str:
+        return asked.read_text() if asked.exists() else ""
+
+    after_asking = 0
+    for count in range(1, 7):
+        time.sleep(0.5)
+        _click_other_options(server, tab_id)
+        title = f"Clicks: {count}"
+        _wait(
+            lambda: _evaluate(service, tab_id, "document.title") == title,
+            f"click {count} to reach the page",
+            timeout=10,
+        )
+        after_asking += "default-url-scheme-handler slack" in calls()
+        if after_asking == 2:
+            break
+    assert "check default-url-scheme-handler" not in calls(), calls()
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(shutil.which("Xvfb") is None, reason="Xvfb not installed")
+def test_a_link_to_a_desktop_app_does_not_wedge_the_streamed_tab(
+    daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, tmp_path: Path
+) -> None:
+    """A page that opens a desktop app's link stays clickable in the Browser tab.
+
+    Slack's sign-in page opens ``slack://`` once its visitor is signed
+    in.  Chrome asks first ("Open xdg-open?"), in a native dialog tied
+    to the tab: the screencast does not carry it, nobody sees it on an
+    Xvfb display, and until it is answered Chrome gives the page no
+    click and no key, there and on every same-site page after it.
+    Slack's "Allow" button could not be pressed that way.  An unattended
+    browser therefore drops such a link without asking.
+    """
+    server, printer = daemon
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    web_stealth.stop_virtual_display()
+    asked = _machine_xdg_settings(monkeypatch, tmp_path)
+    assert server.browser_tabs.open_for_user(page_server) is True
+    tab_id = _events(printer, "openBrowserTab")[0]["tab_id"]
+    assert web_stealth.virtual_display() is not None, "the browser runs headed on Xvfb"
+    _assert_app_link_page_stays_clickable(server, printer, tab_id, page_server + "app-link", asked)
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_tab_shown_while_its_page_navigates_still_gets_frames(
+    daemon: Any, page_server: str
+) -> None:
+    """A viewer that turns up in the middle of a navigation is not left with a blank tab.
+
+    Chrome refuses ``Page.startScreencast`` ("Not attached to an active
+    page") for the moment in which a navigation swaps the page's
+    renderer.  The refused start used to count as done, so no frame
+    came until the viewer resized the tab or hid and showed it again.
+    """
+    server, printer = daemon
+    service = server.browser_tabs
+    assert service.open_for_user("about:blank") is True
+    tab_id = _events(printer, "openBrowserTab")[0]["tab_id"]
+    # A size the page does not have yet: resizing it is what lets the
+    # navigation overtake the start of the screencast.
+    for width, height in ((965, 989), (800, 600), (640, 480)):
+        seen = len(_events(printer, "browserFrame", tab_id=tab_id))
+        shown = {"type": "browserViewport", "tab_id": tab_id, "connId": "c1", "visible": True}
+        server._handle_command({**shown, "width": width, "height": height})
+        go = {"type": "browserNavigate", "tab_id": tab_id, "action": "go"}
+        server._handle_command({**go, "url": f"{page_server}?{width}"})
+        _wait(
+            lambda: len(_events(printer, "browserFrame", tab_id=tab_id)) > seen,
+            f"a frame for the {width}px viewer",
+            timeout=15,
+        )
+        server._handle_command({**shown, "visible": False})
+        server._handle_command({**go, "url": "about:blank"})
+        _wait(lambda: service._pages[tab_id].page.url == "about:blank", "the blank page")
+
+
 @pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
 def test_without_xvfb_the_tab_falls_back_to_masked_headless(
     daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, tmp_path: Path
@@ -1066,6 +1233,7 @@ def test_without_xvfb_the_tab_falls_back_to_masked_headless(
                 (bin_dir / exe.name).symlink_to(exe)
     monkeypatch.setenv("PATH", str(bin_dir))
     assert shutil.which("Xvfb") is None
+    asked = _machine_xdg_settings(monkeypatch, tmp_path)
     assert service.open_for_user(page_server) is True
     tab_id = _events(printer, "openBrowserTab")[0]["tab_id"]
     _wait(lambda: _events(printer, "browserState", tab_id=tab_id, title="Tall"), "state")
@@ -1074,6 +1242,8 @@ def test_without_xvfb_the_tab_falls_back_to_masked_headless(
     assert _evaluate(service, tab_id, "navigator.webdriver") is False
     # Headless Chrome shows the same invisible security-key dialog.
     assert _evaluate(service, tab_id, "typeof window.PublicKeyCredential") == "undefined"
+    # And the same invisible question before it opens a desktop app.
+    _assert_app_link_page_stays_clickable(server, printer, tab_id, page_server + "app-link", asked)
 
 
 @pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")

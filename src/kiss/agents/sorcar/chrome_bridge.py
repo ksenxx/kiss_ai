@@ -27,10 +27,10 @@ Protocol (JSON text frames), a mutual challenge-response handshake:
   ``{"type": "pong"}`` (WebSocket activity keeps the MV3 service worker
   alive).
 - server -> extension: ``{"id": N, "cmd": "<name>", "args": {...}, "timeout_ms": T}``;
-  *T* is how long the server still waits for the reply, a little less than
-  its own timeout, and is the command's deadline in the extension (counted
-  from its arrival), so a command that runs over is answered with an error
-  while the server still listens.
+  *T*, a little less than what is left of the server's own timeout, is the
+  command's deadline in the extension (counted from its arrival), so a
+  command that runs over is answered with an error while the server still
+  listens (it does so for ``_LATE_REPLY_SECS`` past its timeout at most).
 - extension -> server: ``{"id": N, "ok": true, "result": ...}`` or
   ``{"id": N, "ok": false, "error": "<message>"}``.
 
@@ -42,7 +42,7 @@ unpacked extension can read them from (it re-reads the file on every
 connection attempt, so a restarted daemon on a new port is found
 without touching Chrome).  The socket is loopback-only.
 
-The daemon (opt-in ``chrome_bridge`` setting) starts the bridge at boot
+The daemon (``chrome_bridge`` setting, on by default) starts the bridge at boot
 and takes the config file over; any other KISS process starts it lazily
 on the first ``use_my_chrome`` call and leaves the file alone while the
 bridge it names is still alive, so a CLI run beside the daemon never
@@ -90,6 +90,12 @@ _REPLY_MARGIN_SECS = 1.0  # the extension's deadline runs at most this much shor
 # ... and at least this much: Chrome on macOS fires the timer of an extension's
 # service worker up to 0.15 s late (Linux 1 ms, Windows 8 ms).
 _REPLY_MARGIN_MIN_SECS = 0.3
+# A reply that has not come by the caller's timeout is waited for this much longer (the
+# timeout again at most) before the extension is taken for dead.  Chromium keeps the process
+# of an extension's service worker at background priority (priority 4 on macOS): with every
+# core busy its "deadline exceeded" reply came more than _REPLY_MARGIN_SECS after the
+# deadline in 24 rounds of 200 (load average 16 to 41) and up to 7.9 s after it (16 to 50).
+_LATE_REPLY_SECS = 10.0
 _PONG_TIMEOUT_SECS = 5.0  # a pong not written by then: the extension stopped reading
 _SERVER_EXIT_SECS = 5.0  # a shut-down server's thread leaves its accept loop within moments
 
@@ -547,7 +553,9 @@ class ChromeBridge:
             cmd: Command name handled by the extension (e.g. "list_tabs",
                 "evaluate").
             args: Command arguments.
-            timeout: Seconds to wait for the extension's reply.
+            timeout: Seconds to wait for the extension's reply.  A reply still
+                missing by then is waited for up to _LATE_REPLY_SECS longer (the
+                timeout again at most): an extension short of CPU answers late.
 
         Returns:
             The extension's ``result`` value.
@@ -598,7 +606,7 @@ class ChromeBridge:
                     f"'{cmd}' was not sent"
                 ) from None
             try:
-                return _result_before(fut, deadline)
+                return _result_before(fut, deadline + min(timeout, _LATE_REPLY_SECS))
             except TimeoutError:
                 # A peer that stops answering would wedge every later command
                 # behind its stuck socket; drop it so the extension reconnects

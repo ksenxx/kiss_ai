@@ -10,8 +10,11 @@ it): the search, the all-time leaderboard, the audits of a skill and a
 repository's tarball, each from what the test put into the
 :class:`Registry`.  A path in ``replies`` gets that canned reply
 instead: an HTTP error, a body that is not JSON, a redirect, a reply
-held back until the test lets it go.  Given a directory for its
-certificates, the server speaks HTTPS.
+held back until the test lets it go.  That is also how it stands in
+for what the Extensions and Plugins tabs ask (the gallery's catalogue,
+GitHub's raw files and its repository search): a JSON document
+(:func:`json_reply`) under the path it is asked at.  Given a directory
+for its certificates, the server speaks HTTPS.
 
 Its ``/v1`` is an OpenAI-compatible endpoint that answers every chat
 completion with the scripted replies of ``Registry.judge``; a model
@@ -71,7 +74,8 @@ class Registry:
         searches: Query -> the ``skills`` of ``/api/search``.
         leaderboard: The ``skills`` of ``/api/skills/all-time/0``.
         audits: Skill id -> the ``audits`` of its audit (HTTP 404 without one).
-        archives: ``owner/repo`` -> its tarball (HTTP 404 without one).
+        archives: ``owner/repo`` -> its tarball at ``HEAD``, ``owner/repo@ref``
+            -> the one at another commit, tag or branch (HTTP 404 without one).
         replies: Path with query -> the canned reply served instead.
         paths: Every path requested with GET, in order.
         judge: The model's replies in order, the last repeating; a
@@ -92,7 +96,8 @@ class Registry:
     judged: list[dict[str, Any]] = field(default_factory=list)
 
 
-def _json(value: object) -> Reply:
+def json_reply(value: object) -> Reply:
+    """Return the reply whose body is *value* as JSON."""
     return Reply(json.dumps(value).encode())
 
 
@@ -112,15 +117,16 @@ class _RegistryHandler(BaseHTTPRequestHandler):
         if url.path == "/api/search":
             query = parse_qs(url.query)
             found = registry.searches.get(query["q"][0], [])
-            return _json({"skills": found[: int(query["limit"][0])]})
+            return json_reply({"skills": found[: int(query["limit"][0])]})
         if url.path == "/api/skills/all-time/0":
-            return _json({"skills": registry.leaderboard, "hasMore": True})
+            return json_reply({"skills": registry.leaderboard, "hasMore": True})
         skill = url.path.removeprefix("/api/v1/skills/audit/")
         if skill in registry.audits:
-            return _json({"audits": registry.audits[skill]})
-        source = url.path.removesuffix("/tar.gz/HEAD").strip("/")
-        if source in registry.archives:
-            return Reply(registry.archives[source])
+            return json_reply({"audits": registry.audits[skill]})
+        source, _, ref = url.path.strip("/").partition("/tar.gz/")
+        archive = source if ref == "HEAD" else f"{source}@{ref}"
+        if archive in registry.archives:
+            return Reply(registry.archives[archive])
         return Reply(b'{"error":"not_found"}', 404)
 
     def _send(self, reply: Reply) -> None:

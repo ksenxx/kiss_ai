@@ -379,7 +379,8 @@ def claude_prompt_after_tool_result(
         result: The ``result_dict`` a tool produced.
 
     Returns:
-        The prompt text the stand-in CLI received on stdin.
+        What the stand-in CLI received on stdin: the transcript, as the
+        text blocks of one ``stream-json`` user message.
     """
     install_cli(tmp_path, monkeypatch, "claude", _CLAUDE_ECHOES_THE_PROMPT)
     echo = tmp_path / "claude-prompt.txt"
@@ -536,7 +537,7 @@ class TestAStructuredToolResultNeverCrashes:
         prompt = claude_prompt_after_tool_result(
             tmp_path, monkeypatch, dict(self._STRUCTURED)
         )
-        assert '"count": 1' in prompt
+        assert '"count": 1' in prompt.replace('\\"', '"')
 
     def test_codex(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Codex must accept a dict result."""

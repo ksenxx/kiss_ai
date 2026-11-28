@@ -153,7 +153,6 @@ def test_machine_pick_shows_the_machines_explorer_and_source_control(
         )
         names = page.evaluate(FILE_NAMES)
         assert "README.md" not in names, names
-        assert page.is_hidden("#explorer-add-folder")
         _show(page, "meta-scm")
         _wait_branch(page, "box-main")
         page.wait_for_function(
@@ -169,7 +168,6 @@ def test_machine_pick_shows_the_machines_explorer_and_source_control(
         page.wait_for_function(
             "() => (" + FILE_NAMES + ")().includes('README.md')", timeout=15000,
         )
-        assert page.is_visible("#explorer-add-folder")
     finally:
         page.context.close()
 

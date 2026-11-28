@@ -41,8 +41,9 @@ mocks of production code, no synthetic buffers:
    checked to contain audible speech well above the noise floor.
 
 The suite skips itself when the acoustic loop is unavailable (no
-input device, not macOS, jsdom missing, or the calibration playback
-is inaudible to the microphone — muted speakers, headphones, etc.).
+input device, not macOS, jsdom missing, the output muted or its
+volume at zero, or the calibration playback inaudible to the
+microphone — headphones, etc.).
 """
 
 from __future__ import annotations
@@ -325,6 +326,20 @@ class TestTalkIosMobileSpeakerE2E(unittest.TestCase):
             sd.query_devices(kind="input")
         except Exception as exc:  # noqa: BLE001 - any device error
             raise unittest.SkipTest(f"no audio input device: {exc}")
+        # Asked of the system, not only heard: with the output muted the
+        # calibration below hears the room alone, whose loudest frames are
+        # about three times its average, so it took the room for speech
+        # in one run and the test then failed for hearing none.
+        volume = subprocess.run(
+            ["osascript", "-e", "get volume settings"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout
+        if "output muted:true" in volume or "output volume:0," in volume:
+            raise unittest.SkipTest(
+                f"the output is muted or its volume is zero ({volume.strip()})"
+            )
         recording = record_while(
             lambda: subprocess.run(
                 ["say", "calibration check one two three"],

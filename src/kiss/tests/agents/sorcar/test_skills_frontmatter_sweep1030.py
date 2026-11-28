@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -112,3 +113,25 @@ def test_a_merge_key_bomb_is_empty_metadata_at_once(tmp_path: Path) -> None:
     assert parse_frontmatter(path) == ({
         "base": {"license": "MIT"}, "meta": {"license": "MIT", "name": "demo"},
         "both": {"license": "MIT", "name": "two"}}, "Body.\n")
+
+
+def test_a_block_longer_or_deeper_than_metadata_is_empty_metadata_at_once(tmp_path: Path) -> None:
+    """A block is parsed up to 16,384 characters and 32 flow collections, one in the other.
+
+    The YAML parser takes 4 to 10 ms for a thousand characters, and six times that when
+    they nest flow collections by the hundred: a megabyte of those in one command of an
+    installed extension or plugin held every agent start for 50 seconds.
+    """
+    path = tmp_path / "SKILL.md"
+    bomb = "bomb: [" + ("[" * 400 + "]" * 400 + ",") * 100 + "]"
+    for block in (bomb, "long: " + "x" * 16_378, "deep: " + "[" * 33 + "]" * 33):
+        path.write_text(f"---\n{block}\n---\nThe body.\n")
+        started = time.process_time()
+        assert parse_frontmatter(path) == ({}, "The body.\n")
+        assert time.process_time() - started < 0.5
+    deepest: Any = []
+    for _ in range(31):
+        deepest = [deepest]
+    longest = "x" * 16_306
+    path.write_text(f"---\nlong: {longest}\ndeep: {'[' * 32}{']' * 32}\n---\nBody.\n")
+    assert parse_frontmatter(path) == ({"long": longest, "deep": deepest}, "Body.\n")

@@ -19,7 +19,10 @@ Fix landed:
    ``"not_found_error"``, ``"credit balance is too low"`` so the retry
    loop shortcircuits.
 2. ``MODEL_INFO`` entries may declare a ``fallback`` model name.
-   ``claude-fable-5`` has ``"fallback": "claude-opus-4-8"``.
+   ``claude-fable-5`` declared ``"fallback": "claude-opus-4-8"``;
+   ``update_models.py`` now names the OpenRouter twin of every Anthropic,
+   OpenAI and Gemini model in ``openrouter_fallback`` instead
+   (``openrouter/anthropic/claude-fable-5``).
 3. On a non-retryable error, ``KISSAgent._try_switch_to_fallback``
    rebuilds the model to the registered fallback (preserving the
    conversation history and the caller's ``model_config`` overrides),
@@ -48,8 +51,13 @@ from kiss.core.models.model_info import (
 class TestGetFallbackModel:
     """``get_fallback_model`` MODEL_INFO lookup."""
 
-    def test_claude_fable_5_falls_back_to_opus_4_8(self) -> None:
-        assert get_fallback_model("claude-fable-5") == "claude-opus-4-8"
+    def test_claude_fable_5_falls_back_to_its_openrouter_twin(self, monkeypatch: Any) -> None:
+        """The catalog's OpenRouter fallback needs the OpenRouter key."""
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "sk-or-test")
+        assert get_fallback_model("claude-fable-5") == "openrouter/anthropic/claude-fable-5"
+        assert get_fallback_model("claude-fable-5-max") == "openrouter/anthropic/claude-fable-5-max"
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "")
+        assert get_fallback_model("claude-fable-5") is None
 
     def test_unknown_model_returns_none(self) -> None:
         assert get_fallback_model("does-not-exist-xyz") is None
@@ -60,10 +68,13 @@ class TestGetFallbackModel:
         monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "")
         assert get_fallback_model("claude-opus-4-8") is None
 
-    def test_harbor_prefix_is_stripped(self) -> None:
+    def test_harbor_prefix_is_stripped(self, monkeypatch: Any) -> None:
         """``get_fallback_model`` accepts harbor-style ``provider/name``
         input (matching the behavior of ``get_max_context_length``)."""
-        assert get_fallback_model("anthropic/claude-fable-5") == "claude-opus-4-8"
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "sk-or-test")
+        assert get_fallback_model("anthropic/claude-fable-5") == (
+            "openrouter/anthropic/claude-fable-5"
+        )
 
 
 class TestModelInfoJsonHasFallback:
@@ -74,7 +85,8 @@ class TestModelInfoJsonHasFallback:
 
     def test_claude_fable_5_entry_has_fallback(self) -> None:
         info = MODEL_INFO["claude-fable-5"]
-        assert info.fallback == "claude-opus-4-8"
+        assert info.fallback is None
+        assert info.openrouter_fallback == "openrouter/anthropic/claude-fable-5"
 
     def test_openrouter_fable_5_entry_has_fallback(self) -> None:
         """The OpenRouter mirror of fable-5 is a separate MODEL_INFO key

@@ -300,6 +300,25 @@ _OPENAI_FAST_EXCEPTIONS = (
 _OPENAI_ULTRAFAST_PROMO_PREFIX = "gpt-6.2-"
 _OPENAI_ULTRAFAST_PROMO_MULTIPLIER = 3.0
 _OPENAI_ULTRAFAST_PROMO_END = datetime(2027, 3, 1, 8, tzinfo=UTC)
+# The endpoint uplift (pricing page of 2026-11-26, note under the tables):
+# "Regional processing (data residency) endpoints are charged a 10% uplift
+# for models released on or after March 5, 2026. FedRAMP endpoints are also
+# charged a 10% uplift."  The regional endpoints are the ten domain prefixes of
+# https://developers.openai.com/api/docs/guides/data-residency ("Data
+# residency endpoints are charged a 10% uplift ..."); the FedRAMP one is
+# https://gov.api.openai.com/v1 (https://help.openai.com/en/articles/20001070).
+# GPT-5.4 is the model released on March 5, 2026 (changelog; snapshot
+# gpt-5.4-2026-03-05) and no numbered GPT model below it is newer, so the
+# date reads "GPT-5.4 or later".  gpt-image-2 (April 2026) is newer too,
+# but only the Images API serves it.
+_OPENAI_ENDPOINT_UPLIFT = 1.1
+_OPENAI_REGIONAL_HOSTS = frozenset(
+    f"{region}.api.openai.com"
+    for region in ("us", "eu", "au", "ca", "jp", "in", "sg", "kr", "gb", "ae")
+)
+_OPENAI_FEDRAMP_HOST = "gov.api.openai.com"
+_OPENAI_FIRST_UPLIFTED_GPT = (5, 4)
+_OPENAI_GPT_VERSION = re.compile(r"gpt-(\d+)(?:\.(\d+))?")
 
 
 def _openai_tier_bare_name(model_name: str) -> str:
@@ -362,6 +381,27 @@ def _openai_ultrafast_multiplier(model_name: str, now: datetime | None = None) -
     ):
         return _OPENAI_ULTRAFAST_PROMO_MULTIPLIER
     return _OPENAI_ULTRAFAST_MULTIPLIER
+
+
+def _openai_endpoint_uplift(host: str, model_name: str) -> float:
+    """Return OpenAI's endpoint factor over the global rate for *model_name* at *host*.
+
+    Args:
+        host: The endpoint's host name, lower case.
+        model_name: The catalog model name (thinking aliases and
+            provider prefixes are ignored).
+
+    Returns:
+        :data:`_OPENAI_ENDPOINT_UPLIFT` on the FedRAMP host for every
+        model and on a regional host for GPT-5.4 and later, else 1.0.
+    """
+    if host == _OPENAI_FEDRAMP_HOST:
+        return _OPENAI_ENDPOINT_UPLIFT
+    if host in _OPENAI_REGIONAL_HOSTS:
+        version = _OPENAI_GPT_VERSION.match(_openai_tier_bare_name(model_name))
+        if version and (int(version[1]), int(version[2] or 0)) >= _OPENAI_FIRST_UPLIFTED_GPT:
+            return _OPENAI_ENDPOINT_UPLIFT
+    return 1.0
 
 
 def _usd_amount(value: Any) -> float | None:
@@ -1504,7 +1544,7 @@ class OpenAICompatibleBase(Model):
         return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
     def cost_multiplier_for_response(self, response: Any) -> float:
-        """Return OpenAI's processing-tier factor for the tier that served *response*.
+        """Return OpenAI's price factor for the tier and endpoint that served *response*.
 
         OpenAI prices every token rate of a model by processing tier
         (https://developers.openai.com/api/docs/pricing, tier switcher):
@@ -1518,6 +1558,15 @@ class OpenAICompatibleBase(Model):
         ``default`` and bills Standard.
         Endpoints without tiers never send the field and bill Standard.
 
+        The endpoint multiplies the tier's rate
+        (https://developers.openai.com/api/docs/pricing, note under the
+        tables): OpenAI's regional (data residency) hosts such as
+        ``us.api.openai.com`` charge 10% more for models released on or
+        after March 5, 2026, its FedRAMP host 10% more for every model
+        (see :func:`_openai_endpoint_uplift`).  The host is the one in
+        this adapter's ``base_url``; ``api.openai.com`` and every other
+        endpoint add nothing.
+
         Args:
             response: A chat completion, Responses object, final stream
                 chunk, or the dict form of any of them.
@@ -1527,12 +1576,15 @@ class OpenAICompatibleBase(Model):
         """
         tier = _get_attr_or_key(response, "service_tier")
         if tier == "flex":
-            return _OPENAI_FLEX_MULTIPLIER
-        if tier in ("fast", "priority"):
-            return _openai_fast_multiplier(self.model_name)
-        if tier == "ultrafast":
-            return _openai_ultrafast_multiplier(self.model_name)
-        return 1.0
+            factor = _OPENAI_FLEX_MULTIPLIER
+        elif tier in ("fast", "priority"):
+            factor = _openai_fast_multiplier(self.model_name)
+        elif tier == "ultrafast":
+            factor = _openai_ultrafast_multiplier(self.model_name)
+        else:
+            factor = 1.0
+        host = urlparse(self.base_url or "").hostname or ""
+        return factor * _openai_endpoint_uplift(host, self.model_name)
 
     def extract_cost_from_response(self, response: Any) -> float | None:
         """Return the USD amount OpenRouter reports it charged for *response*.

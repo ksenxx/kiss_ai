@@ -66,11 +66,14 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import quote, urlsplit
 
 from kiss.agents.sorcar.web_stealth import (
+    SHIM_DIR_NAME,
     disabled_blink_features,
+    external_app_guard,
     headed_user_agent,
     virtual_display,
 )
 from kiss.core.browser_handoff import is_headless_environment
+from kiss.core.config import kiss_home
 from kiss.core.default_browser import ResolvedBrowser, resolve_browser
 from kiss.core.locked import locked_call
 from kiss.core.tool_interrupt import call_without_injection
@@ -89,6 +92,10 @@ _FALLBACK_HOME = "https://www.google.com"
 _DEFAULT_VIEWPORT = (1280, 800)
 _JPEG_QUALITY = 60
 _MIN_FRAME_INTERVAL = 1 / 15
+# How soon a screencast change that Chrome refused is tried again, and
+# the longest pause between two tries (it doubles): see ``_sync_cast``.
+_CAST_RETRY_MIN = 0.05
+_CAST_RETRY_MAX = 2.0
 _OPEN_TIMEOUT = 90.0
 _CALL_TIMEOUT = 30.0
 # How long attaching a CDP session to a new page gets (_register): two
@@ -235,7 +242,10 @@ class _PageRecord:
     # Per viewer, the frames in flight and the one held back (see
     # frame_flow); set by _reserve, which creates the record.
     flow: FrameFlow[dict[str, Any]] = field(init=False)
+    # Whether Chrome is screencasting the page, and the lock under which
+    # ``_sync_cast`` changes that, one command at a time.
     casting: bool = False
+    cast_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_frame_at: float = 0.0
     pending_frame: dict[str, Any] | None = None
     pending_session: int | None = None
@@ -954,8 +964,15 @@ class BrowserTabService:
         except Exception:
             if headless:
                 raise
-            # A desktop session without a reachable window server (a Mac
-            # reached over ssh, for instance): fall back to headless.
+        # A desktop session without a reachable window server (a Mac
+        # reached over ssh, for instance): fall back to headless.
+        try:
+            return await self._launch_context(playwright, True, None)
+        except Exception:
+            # The headed browser can die while it writes a new profile's
+            # first ``Local State`` and leave that file empty.  Chromium's
+            # headless shell moves an unreadable one aside and exits
+            # instead of starting, so its second start finds none.
             return await self._launch_context(playwright, True, None)
 
     async def _launch_context(
@@ -963,18 +980,25 @@ class BrowserTabService:
     ) -> BrowserContext:
         assert self._browser is not None
         width, height = _DEFAULT_VIEWPORT
+        # No one can see this browser's own window: a dialog Chrome puts
+        # up in it, over the page, reaches no viewer of the tab and is
+        # answered by nobody, so Chrome is kept from raising one.
+        unattended = headless or display is not None
+        # Chrome's question before it opens a desktop application's link.
+        env = external_app_guard(unattended, kiss_home() / SHIM_DIR_NAME)
+        if display:
+            env["DISPLAY"] = display
         return await playwright.chromium.launch_persistent_context(
             str(self._profile_dir),
             executable_path=self._browser.executable,
             headless=headless,
             viewport={"width": width, "height": height},
-            env={**os.environ, "DISPLAY": display} if display else None,
+            env={**os.environ, **env} if env else None,
             args=[
                 # Clears navigator.webdriver (dropping --enable-automation
-                # is not enough) and, when no one can see this browser's
-                # own window, WebAuthn: its native security-key dialog
-                # would block the streamed page invisibly.
-                disabled_blink_features(unattended=headless or display is not None),
+                # is not enough) and, in an unattended browser, WebAuthn
+                # with its native security-key dialog.
+                disabled_blink_features(unattended=unattended),
                 "--no-first-run",
                 "--no-default-browser-check",
                 # The debugging port lets an agent attach a second CDP
@@ -1543,32 +1567,37 @@ class BrowserTabService:
             if rec.viewers.pop(conn_id, None) is not None:
                 await self._sync_cast(rec)
 
-    async def _sync_cast(self, rec: _PageRecord) -> None:
-        """Start or stop the screencast to match whether anyone is watching."""
+    async def _sync_cast(self, rec: _PageRecord, retry_in: float = _CAST_RETRY_MIN) -> None:
+        """Start or stop the screencast to match whether anyone is watching.
+
+        One change at a time (``cast_lock``), and ``casting`` follows
+        what Chrome did, not what it was asked to do: Chrome refuses the
+        ``Page`` commands ("Not attached to an active page") for the
+        moment in which a navigation swaps the page's renderer.  A tab
+        shown in that moment used to stay blank, its refused start
+        counted as done, until the viewer resized it.  A refused change
+        is tried again after *retry_in* seconds, then after twice that
+        and so on up to ``_CAST_RETRY_MAX``, for as long as the page is
+        open: a closed page has nothing left to change, which ends the
+        retries.
+        """
         if rec.cdp is None:
             return
-        want = bool(rec.viewers) and not rec.page.is_closed()
-        if want == rec.casting:
-            if want:
-                # A new or resized viewer needs a fresh frame right away.
-                await self._restart_cast(rec)
-            return
-        rec.casting = want
-        try:
-            if want:
-                await self._start_cast(rec)
-            else:
-                await rec.cdp.send("Page.stopScreencast")
-        except Exception as exc:  # noqa: BLE001 — page may be closing
-            logger.debug("browser tab: screencast toggle: %s", exc)
-
-    async def _restart_cast(self, rec: _PageRecord) -> None:
-        assert rec.cdp is not None
-        try:
-            await rec.cdp.send("Page.stopScreencast")
-            await self._start_cast(rec)
-        except Exception as exc:  # noqa: BLE001 — page may be closing
-            logger.debug("browser tab: screencast restart: %s", exc)
+        async with rec.cast_lock:
+            try:
+                if rec.casting and not rec.page.is_closed():
+                    # Also ahead of a start: a new or resized viewer
+                    # needs a fresh frame right away.
+                    await rec.cdp.send("Page.stopScreencast")
+                    rec.casting = False
+                if rec.viewers and not rec.page.is_closed():
+                    await self._start_cast(rec)
+                    rec.casting = True
+                return
+            except Exception as exc:  # noqa: BLE001 — the page is navigating, or closing
+                logger.debug("browser tab: screencast toggle: %s", exc)
+        again_in = min(2 * retry_in, _CAST_RETRY_MAX)
+        self._call_later(retry_in, lambda: self._schedule(self._sync_cast(rec, again_in)))
 
     async def _start_cast(self, rec: _PageRecord) -> None:
         assert rec.cdp is not None
