@@ -26,7 +26,9 @@ import gzip
 import http.client
 import io
 import json
+import math
 import os
+import posixpath
 import re
 import socket
 import tarfile
@@ -35,8 +37,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from collections import Counter
 from collections.abc import Buffer, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -83,6 +88,30 @@ _NAME_RE = re.compile(r"(?=.{1,64}$)[a-z0-9]+(?:-[a-z0-9]+)*")
 # In a file name: a Windows separator or drive, a control character, or
 # a byte that is not UTF-8 (which tarfile reads as a lone surrogate).
 _UNSAFE_NAME_RE = re.compile(r"[\\:\x00-\x1f\x7f\ud800-\udfff]")
+# What reading a hostile archive raises.  ValueError: tarfile's own, on
+# a malformed sparse-file header; RecursionError: on a thousand
+# long-name or PAX headers in a row.
+_ARCHIVE_ERRORS = (tarfile.TarError, EOFError, zlib.error, OSError, ValueError, RecursionError)
+
+
+@dataclass(frozen=True)
+class _Unpack:
+    """What :func:`_unpack` writes of a folder, and how it takes the rest.
+
+    Attributes:
+        what: The word for what is unpacked in an error ("skill").
+        files: The most files it may have.
+        size: The most bytes its files may have together.
+        lenient: Leave out what a strict walk fails on (an entry that
+            is no plain file, an unsafe name, a file over
+            :data:`_MAX_FILE_BYTES`), and write a symbolic link to a
+            file of the folder as a copy of that file.
+    """
+
+    what: str = "skill"
+    files: int = _MAX_SKILL_FILES
+    size: int = _MAX_SKILL_BYTES
+    lenient: bool = False
 
 
 class RegistryError(Exception):
@@ -144,6 +173,27 @@ class _BoundedGzip(gzip.GzipFile):
 # urllib and http.client build the connections and replies of a download
 # themselves, so this is how those learn it.
 _deadline: ContextVar[float] = ContextVar("skill_download_deadline")
+# When all the downloads of the block this thread is in must have ended
+# (:func:`downloads_within`); never, outside of one.
+_block_deadline: ContextVar[float] = ContextVar("skill_downloads_deadline", default=math.inf)
+
+
+@contextmanager
+def downloads_within(seconds: float) -> Iterator[None]:
+    """Give all that this thread downloads inside the block *seconds* from now together.
+
+    A download under way when they are over ends then, as one that
+    outlives its own :data:`_DOWNLOAD_SECONDS` does, and one started
+    after that fails at once.
+
+    Args:
+        seconds: How long the downloads of the block may take in all.
+    """
+    token = _block_deadline.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _block_deadline.reset(token)
 
 
 def _time_left() -> float:
@@ -319,10 +369,11 @@ def _copy_url(url: str, service: str, limit: int, out: BinaryIO) -> None:
     Raises:
         RegistryError: An HTTP error (its ``status`` set), an
             unreachable or stalled server, a download (its redirects
-            included) that takes longer than :data:`_DOWNLOAD_SECONDS`,
-            or a body over *limit*.
+            included) that takes longer than :data:`_DOWNLOAD_SECONDS`
+            or than its block has left (:func:`downloads_within`), or
+            a body over *limit*.
     """
-    _deadline.set(time.monotonic() + _DOWNLOAD_SECONDS)
+    _deadline.set(min(time.monotonic() + _DOWNLOAD_SECONDS, _block_deadline.get()))
     try:
         request = urllib.request.Request(url, headers=_HEADERS)
         with _opener().open(request) as response:
@@ -345,22 +396,32 @@ def _copy_url(url: str, service: str, limit: int, out: BinaryIO) -> None:
         raise RegistryError(f"{service} could not be reached ({reason}).") from error
 
 
-def _get_json(path: str) -> Any:
-    """Return the JSON document at *path* of the registry."""
+def _get_json(url: str, service: str = "skills.sh", limit: int = _MAX_JSON_BYTES) -> Any:
+    """Return the JSON document at *url*.
+
+    Args:
+        url: The URL to GET.
+        service: What to call the server in an error.
+        limit: The most bytes the document may have.
+
+    Raises:
+        RegistryError: The download failed (see :func:`_copy_url`) or
+            the body is not JSON.
+    """
     body = io.BytesIO()
-    _copy_url(registry_url() + path, "skills.sh", _MAX_JSON_BYTES, body)
+    _copy_url(url, service, limit, body)
     try:
         return json.loads(body.getvalue())
     # RecursionError: a reply of nothing but opening brackets.
     except (ValueError, RecursionError) as error:
-        raise RegistryError("skills.sh sent a reply that could not be read.") from error
+        raise RegistryError(f"{service} sent a reply that could not be read.") from error
 
 
-def _listed(reply: Any, key: str) -> list[dict[str, Any]]:
-    """Return the objects of the list *key* of the registry's *reply*."""
+def _listed(reply: Any, key: str, service: str = "skills.sh") -> list[dict[str, Any]]:
+    """Return the objects of the list *key* of the *reply* that *service* sent."""
     items = reply.get(key) if isinstance(reply, dict) else None
     if not isinstance(items, list):
-        raise RegistryError("skills.sh sent a reply that could not be read.")
+        raise RegistryError(f"{service} sent a reply that could not be read.")
     return [item for item in items if isinstance(item, dict)]
 
 
@@ -397,7 +458,7 @@ def search(query: str) -> list[dict[str, Any]]:
     else:
         path = "/api/skills/all-time/0"
     rows = []
-    for item in _listed(_get_json(path), "skills"):
+    for item in _listed(_get_json(registry_url() + path), "skills"):
         skill = f"{item.get('source')}/{item.get('skillId')}"
         parsed = None if item.get("isDuplicate") else parse_skill_id(skill)
         if parsed:
@@ -427,7 +488,7 @@ def audits(skill: str) -> list[dict[str, Any]] | None:
         RegistryError: The registry could not be asked.
     """
     try:
-        reply = _get_json(f"/api/v1/skills/audit/{skill}")
+        reply = _get_json(f"{registry_url()}/api/v1/skills/audit/{skill}")
     except RegistryError as error:
         if error.status == 404:
             return None
@@ -435,8 +496,15 @@ def audits(skill: str) -> list[dict[str, Any]] | None:
     return _listed(reply, "audits")
 
 
-def _members(archive: tarfile.TarFile, stream: _BoundedGzip) -> Iterator[tarfile.TarInfo]:
+def _members(
+    archive: tarfile.TarFile, stream: _BoundedGzip, what: str = "skill",
+) -> Iterator[tarfile.TarInfo]:
     """Yield the members of *archive*, which reads *stream*, within the limits of a walk.
+
+    Args:
+        archive: The archive, opened by :func:`_open`.
+        stream: The stream *archive* reads.
+        what: The word for what the archive holds in an error.
 
     Raises:
         RegistryError: A member path is absolute or has a ``..`` part,
@@ -454,13 +522,13 @@ def _members(archive: tarfile.TarFile, stream: _BoundedGzip) -> Iterator[tarfile
             member.size < 0 or archive.offset <= member.offset
             or member.name.startswith("/") or ".." in member.name.split("/")
         ):
-            raise RegistryError("The skill's archive holds an unsafe entry.")
+            raise RegistryError(f"The {what}'s archive holds an unsafe entry.")
         count += 1
         if (
             count > _MAX_ARCHIVE_MEMBERS or archive.offset > _MAX_UNPACKED_BYTES
             or len(archive.pax_headers) > _MAX_GLOBAL_RECORDS or time.monotonic() > deadline
         ):
-            raise RegistryError("The skill's repository is too large to unpack.")
+            raise RegistryError(f"The {what}'s repository is too large to unpack.")
         yield member
         stream.budget = _MAX_HEADER_BYTES
 
@@ -519,47 +587,130 @@ def _skill_folder(path: Path, name: str) -> str:
     return best[2]
 
 
-def _unpack(path: Path, folder: str, dest: Path) -> None:
+def _unsafe_name(relative: str) -> bool:
+    """Return whether no file is written under the name *relative*.
+
+    A name with a backslash, a colon, a control or invisible character
+    or bytes that are not UTF-8.
+    """
+    return bool(_UNSAFE_NAME_RE.search(relative)) or reveal_hidden(relative) != relative
+
+
+def _write(dest: Path, relative: str, data: bytes, mode: int) -> None:
+    """Write *data* as the file *relative* of *dest*, executable when *mode* says its owner may."""
+    target = dest.joinpath(*relative.split("/"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    target.chmod(0o755 if mode & 0o100 else 0o644)
+
+
+def _unpack(path: Path, folder: str, dest: Path, rules: _Unpack = _Unpack()) -> Counter[str]:
     """Write the files of *folder* of the archive at *path* into the new directory *dest*.
 
+    Args:
+        path: The archive.
+        folder: The folder of the archive to write.
+        dest: The directory to make for its files.
+        rules: The limits, and whether the walk is lenient.
+
+    Returns:
+        What a lenient walk left out, counted by what it is: ``link``
+        (a symbolic link that names no file written from the folder),
+        ``special`` (another entry that is no plain file: a hard link,
+        a device, a sparse file), ``name`` (an unsafe file name) and
+        ``large`` (a file over :data:`_MAX_FILE_BYTES`).  A strict
+        walk leaves nothing out.
+
     Raises:
-        RegistryError: The folder holds something other than plain
-            files and directories (a symbolic or hard link, a device,
-            a sparse file), a file name with a backslash, a colon, a
+        RegistryError: The folder holds more than *rules* accept, or,
+            for a strict walk, something other than plain files and
+            directories, a file name with a backslash, a colon, a
             control or invisible character or bytes that are not
-            UTF-8, or more than a skill may have.
+            UTF-8, or a file over :data:`_MAX_FILE_BYTES`.
     """
     prefix = folder + "/"
+    one_file = "" if rules.lenient else f"{_MAX_FILE_BYTES >> 20} MB in one file, "
+    too_large = RegistryError(
+        f"The {rules.what} is too large to install (more than {rules.files:,} files, {one_file}"
+        f"{rules.size >> 20} MB in all or {_MAX_SKILL_DEPTH} folders inside one another)."
+    )
+    left_out: Counter[str] = Counter()
+    links: dict[str, str] = {}
     files = size = 0
     dest.mkdir()
     with _BoundedGzip(path) as stream, _open(stream) as archive:
-        for member in _members(archive, stream):
+        for member in _members(archive, stream, rules.what):
             if not member.name.startswith(prefix) or member.isdir():
                 continue
             relative = member.name[len(prefix):]
-            if (
-                not _plain(member) or _UNSAFE_NAME_RE.search(relative)
-                or reveal_hidden(relative) != relative
-            ):
+            unsafe = _unsafe_name(relative)
+            if rules.lenient and (unsafe or not _plain(member) or member.size > _MAX_FILE_BYTES):
+                if member.issym() and not unsafe:
+                    links[relative] = member.linkname
+                else:
+                    left_out["name" if unsafe else "large" if _plain(member) else "special"] += 1
+                continue
+            if unsafe or not _plain(member):
                 raise RegistryError(
-                    f"The skill holds {relative[:80]!r}, which is not a plain file (a link, a "
-                    "device or an unsafe name)."
+                    f"The {rules.what} holds {relative[:80]!r}, which is not a plain file (a "
+                    "link, a device or an unsafe name)."
                 )
             files += 1
             size += member.size
             if (
-                files > _MAX_SKILL_FILES or member.size > _MAX_FILE_BYTES
-                or size > _MAX_SKILL_BYTES or relative.count("/") > _MAX_SKILL_DEPTH
+                files > rules.files or member.size > _MAX_FILE_BYTES
+                or size > rules.size or relative.count("/") > _MAX_SKILL_DEPTH
             ):
-                raise RegistryError(
-                    f"The skill is too large to install (more than {_MAX_SKILL_FILES} files, "
-                    f"{_MAX_FILE_BYTES >> 20} MB in one file, {_MAX_SKILL_BYTES >> 20} MB in all "
-                    f"or {_MAX_SKILL_DEPTH} folders inside one another)."
-                )
-            target = dest.joinpath(*relative.split("/"))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(_content(stream, member, member.size))
-            target.chmod(0o755 if member.mode & 0o100 else 0o644)
+                raise too_large
+            _write(dest, relative, _content(stream, member, member.size), member.mode)
+    # A link is a copy of the file it names: one the walk wrote from
+    # the folder, never another link nor anything outside the folder.
+    for relative, linkname in sorted(links.items()):
+        named = posixpath.normpath(posixpath.join(posixpath.dirname(relative), linkname))
+        source = dest.joinpath(*named.split("/"))
+        if (
+            linkname.startswith("/") or named.split("/")[0] == ".." or named in links
+            or _unsafe_name(named) or not source.is_file()
+        ):
+            left_out["link"] += 1
+            continue
+        data = source.read_bytes()
+        files += 1
+        size += len(data)
+        if files > rules.files or size > rules.size or relative.count("/") > _MAX_SKILL_DEPTH:
+            raise too_large
+        _write(dest, relative, data, source.stat().st_mode)
+    return left_out
+
+
+def _download(source: str, ref: str, directory: Path) -> Path:
+    """Download the archive of the GitHub repository *source* into *directory*.
+
+    Args:
+        source: The repository, ``owner/repo``.
+        ref: A commit, tag or branch of it; ``""`` for its default branch.
+        directory: An existing directory.
+
+    Returns:
+        The archive, ``directory / "archive.tar.gz"``.
+
+    Raises:
+        RegistryError: The download failed (see :func:`_copy_url`), or
+            GitHub has no such repository or version of it.
+    """
+    archive = directory / "archive.tar.gz"
+    url = f"{archive_url()}/{source}/tar.gz/{ref or 'HEAD'}"
+    try:
+        with open(archive, "wb") as out:
+            _copy_url(url, "GitHub", _MAX_ARCHIVE_BYTES, out)
+    except RegistryError as error:
+        if error.status == 404:
+            version = f", or its version {ref}," if ref else ""
+            raise RegistryError(
+                f"The repository {source}{version} was not found on GitHub."
+            ) from error
+        raise
+    return archive
 
 
 def fetch_skill(source: str, name: str, directory: Path) -> Path:
@@ -579,20 +730,9 @@ def fetch_skill(source: str, name: str, directory: Path) -> Path:
             such skill, or its archive is refused (see :func:`_members`
             and :func:`_unpack`).
     """
-    archive = directory / "archive.tar.gz"
-    try:
-        with open(archive, "wb") as out:
-            _copy_url(f"{archive_url()}/{source}/tar.gz/HEAD", "GitHub", _MAX_ARCHIVE_BYTES, out)
-    except RegistryError as error:
-        if error.status == 404:
-            raise RegistryError(f"The repository {source} was not found on GitHub.") from error
-        raise
+    archive = _download(source, "", directory)
     try:
         _unpack(archive, _skill_folder(archive, name), directory / name)
-    # ValueError: tarfile's own, on a malformed sparse-file header;
-    # RecursionError: on a thousand long-name or PAX headers in a row.
-    except (
-        tarfile.TarError, EOFError, zlib.error, OSError, ValueError, RecursionError,
-    ) as error:
+    except _ARCHIVE_ERRORS as error:
         raise RegistryError("The skill's archive could not be unpacked.") from error
     return directory / name

@@ -117,6 +117,22 @@ def inject(thread: threading.Thread) -> int:
     ))
 
 
+def inject_stop(thread: threading.Thread) -> int:
+    """Deliver ``KeyboardInterrupt`` to *thread* with the product's injector: the runner's Stop.
+
+    A thread inside ``call_without_injection`` (the start of a child
+    process, a slice of a wait) raises it as that call ends, where
+    :func:`inject` has it raised at once: inside ``Popen.__init__``
+    that is before the child's pid is stored, and nothing can end that
+    child.  On Windows the product creates a child suspended, so one
+    lost there stays for good (293 ``git.exe`` after one run of the
+    worktree hammer): a path that starts processes is hammered with
+    this one.
+    """
+    assert thread.ident is not None
+    return tool_interrupt.inject_async_exception(thread.ident, KeyboardInterrupt)
+
+
 def ignore_thread_interrupt(args: threading.ExceptHookArgs) -> None:
     """``threading.excepthook`` for hammered workers: their interrupts are expected."""
     if args.exc_type is not KeyboardInterrupt and args.exc_value is not None:
@@ -189,6 +205,7 @@ def hammer(
     call: Callable[[], object],
     locks: dict[str, object],
     contend: object | None = None,
+    deliver: Callable[[threading.Thread], int] = inject,
 ) -> None:
     """Inject ``INJECTIONS`` interrupts into a thread looping *call*; *locks* stay free.
 
@@ -203,6 +220,9 @@ def hammer(
         call: The code path to hammer, invoked repeatedly on the worker.
         locks: Name → lock; every one must come free after the hammer.
         contend: A lock to keep contended during the run, or ``None``.
+        deliver: Delivers one interrupt to the worker and returns 1 when it
+            did: :func:`inject`, or :func:`inject_stop` when *call* starts
+            child processes.
     """
     previous_hook = threading.excepthook
     threading.excepthook = ignore_thread_interrupt
@@ -229,7 +249,7 @@ def hammer(
                 worker = Hammered(call)
                 worker.start()
             if worker.in_call:
-                delivered += inject(worker)
+                delivered += deliver(worker)
         worker.stop.set()
         worker.join(5.0)
         if contender is not None:

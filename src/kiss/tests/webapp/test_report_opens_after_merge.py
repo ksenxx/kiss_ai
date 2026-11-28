@@ -281,6 +281,24 @@ def _stall_at_report_item(context, page, url: str):
     return window, debugger, name, sent
 
 
+def _hear_of_storage_changes(page, debugger) -> None:
+    """Wait until the window *debugger* has stopped holds the localStorage items *page* does.
+
+    Each window is a process with a copy of localStorage of its own.
+    What *page* changed reaches the stopped window a moment later, and
+    a command of the debugger that has arrived by then can be handled
+    first: a window that got on at once could still read an item
+    *page* has removed.
+    """
+    names = "JSON.stringify(Object.keys(localStorage).sort())"
+    for _ in range(300):
+        held = debugger.send("Runtime.evaluate", {"expression": names})["result"]["value"]
+        if held == page.evaluate(names):
+            return
+        page.wait_for_timeout(100)
+    raise AssertionError("the stopped window did not hear of the other window's changes")
+
+
 def _drop_reports_while_another_window_stores(context, page, other, tab_id: str) -> int:
     """Have *page* drop the pending reports of *tab_id* while *other* stores reports of its own.
 
@@ -566,7 +584,8 @@ class TestReportOpensAfterMerge:
         debugger stops a second window at the first of them it reads;
         meanwhile another window removes that item, as it does for a
         report it shows, and every item that is no report's.  The
-        stopped window gets on and asks the daemon for the other two."""
+        stopped window hears of it, gets on and asks the daemon for the
+        other two."""
         _seed(harness, "write three reports", "all three written")
         context, page, sent = _open_page(browser, harness)
         try:
@@ -590,6 +609,7 @@ class TestReportOpensAfterMerge:
                    })""",
                 shown,
             )
+            _hear_of_storage_changes(page, debugger)
             debugger.send("Debugger.disable")
             assert sorted(
                 request["path"] for request in _report_requests(stalled, asked, 2)
@@ -646,6 +666,8 @@ class TestReportOpensAfterMerge:
 
             assert _drop_reports_while_another_window_stores(context, page, other, tab_id) > 0
             other.evaluate("() => localStorage.removeItem('filler')")
+            # The third window is another process: it hears of the room a moment later.
+            late.wait_for_function("() => !('filler' in localStorage)", timeout=30000)
             last = "reports/of-a-later-task.md"
             _deliver(late, ended, *_write_events(tab_id, last, "# Draft\n"), ended)
 
@@ -712,8 +734,13 @@ class TestReportOpensAfterMerge:
     def test_report_of_a_discarded_worktree_never_opens(self, browser, harness) -> None:
         """Discarding the worktree drops its report: nothing opens, not
         even the older copy of that report the repository already held."""
+        # A task of its own to run in.  The tab a page loads with is none to run in here: the
+        # page gives it up, and the report with it, for the chat tab the other tests left
+        # with the module's daemon, whenever the daemon's list of tabs gets there.
+        _seed(harness, "write a report to discard", "written to discard")
         context, page, sent = _open_page(browser, harness)
         try:
+            _open_task(page, "write a report to discard", "written to discard")
             tab_id = _start_run(harness, page)
             older = _older_checkout_copy(harness, "dropped.md")
             report = _worktree_report(harness, tab_id, "dropped.md", "# Dropped Draft\n")

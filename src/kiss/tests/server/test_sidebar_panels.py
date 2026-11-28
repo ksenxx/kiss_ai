@@ -23,9 +23,17 @@ Not covered in-process: the probe-failure branch of
 printing no JSON) cannot be
 forced without replacing the interpreter or the probe module;
 ``auth_status.main`` only runs as the probe subprocess (it ends in
-``os._exit``) and is exercised through ``apps_status``; and the
+``os._exit``) and is exercised through ``apps_status``; the
 Muse-auth-on branch of ``vault_services`` needs the credential daemon,
-which the suite switches off (``KISS_MUSE_AUTH=0`` in conftest).
+which the suite switches off (``KISS_MUSE_AUTH=0`` in conftest); and
+the ``except Exception`` of ``ServerApi._reply_from_thread``, the
+background task behind the Skills panel's commands, has nothing to
+catch: each reply function of ``skill_install`` and
+``package_install`` answers a failure with a reply of its own (a work
+folder no path can hold, a registry that is down and a folder that
+cannot be removed have their tests there) and ``_reply_direct`` logs a
+failed send itself, so only a fault of the interpreter, such as the
+thread pool shut down under the task, reaches it.
 """
 
 from __future__ import annotations
@@ -57,6 +65,7 @@ from kiss.server import sidebar_panels
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.agents.sorcar.skill_registry_server import (
     JUDGE,
+    json_reply,
     register_judge,
     serve_registry,
     skill_md,
@@ -523,8 +532,8 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         by_name = {a["name"]: a for a in event["apps"]}
         self.assertIs(by_name["brave"]["authenticated"], True)
 
-    def test_skills_are_searched_checked_installed_and_listed(self) -> None:
-        """The three Skills commands against a local registry, archive host and judge."""
+    def test_skills_are_searched_checked_installed_listed_and_deleted(self) -> None:
+        """The four Skills commands against a local registry, archive host and judge."""
         with (
             tempfile.TemporaryDirectory() as tmp,
             pytest.MonkeyPatch.context() as patch,
@@ -532,6 +541,7 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         ):
             # A home without skills, and the two hosts and the judge served locally.
             patch.setenv("HOME", tmp)
+            patch.setenv("USERPROFILE", tmp)  # what Path.home() reads on Windows
             patch.setenv("KISS_HOME", os.path.join(tmp, "kiss-home"))
             patch.setenv("KISS_SKILLS_REGISTRY_URL", registry.url)
             patch.setenv("KISS_SKILLS_ARCHIVE_URL", registry.url)
@@ -563,6 +573,16 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
                 (odd,) = self._ask(
                     {"type": "searchSkills", "query": "\ud800hello", "generation": 9, **here},
                 )
+                # A delete answers with its outcome alone: the page asks for the list.
+                (other,) = self._ask(
+                    {"type": "deleteSkill", "name": "hello", "source": "project", **here},
+                )
+                (deleted,) = self._ask(
+                    {"type": "deleteSkill", "name": "hello", "source": "user", **here},
+                )
+                (left,) = self._ask({"type": "getSkills", **here})
+                (unplaced,) = self._ask({"type": "deleteSkill", "name": "hello", "source": "user"})
+                (unsourced,) = self._ask({"type": "deleteSkill", "name": "hello", **here})
         row = {
             "id": "acme/tools/hello", "name": "hello", "source": "acme/tools", "installs": 7,
             "url": registry.url + "/acme/tools/hello", "installed": False,
@@ -577,9 +597,15 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
             (done["type"], done["id"], done["status"], done["name"]),
             ("skillInstall", "acme/tools/hello", "installed", "hello"),
         )
-        hello = {"name": "hello", "description": "Says hello to the user.", "source": "user"}
+        # Each row says whether its skill can be deleted and where it is (the home is the test's).
+        hello = {
+            "name": "hello", "description": "Says hello to the user.", "source": "user",
+            "deletable": True, "location": str(Path("~", "kiss-home", "skills", "hello")),
+        }
         notes_row = {
             "name": "local-notes", "description": "Keeps notes.", "source": "claude-project",
+            "deletable": True,
+            "location": str(Path("~", "project", ".claude", "skills", "local-notes")),
         }
         # The list names the folder its command did: the page drops another folder's.
         self.assertEqual(
@@ -602,6 +628,148 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
             {"type": "skillSearch", "query": "\ud800hello", "results": [], "error": "",
              "generation": 9},
         )
+        # The skill of that name the agent uses is the user's, and only that one is deleted.
+        # Refused or done, the reply names the folder its command did: the page drops the
+        # answer for a folder it has left.
+        self.assertEqual(
+            other,
+            {"type": "skillDelete", "name": "hello", "source": "project", "ok": False,
+             "message": "There is no skill named hello to delete.", "workDir": str(project)},
+        )
+        self.assertEqual(
+            deleted,
+            {"type": "skillDelete", "name": "hello", "source": "user", "ok": True,
+             "message": "Deleted the skill hello.", "workDir": str(project)},
+        )
+        self.assertEqual(left["skills"], [notes_row])
+        # A command that names no folder is answered without one.
+        self.assertEqual(
+            unplaced,
+            {"type": "skillDelete", "name": "hello", "source": "user", "ok": False,
+             "message": "There is no skill named hello to delete."},
+        )
+        self.assertEqual(unsourced["type"], "error")
+        self.assertIn("source", unsourced["text"])
+
+    def test_packages_are_searched_checked_installed_listed_and_deleted(self) -> None:
+        """The four commands of the Extensions and Plugins tabs against local hosts and a judge."""
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            pytest.MonkeyPatch.context() as patch,
+            serve_registry() as registry,
+        ):
+            # A home with nothing installed; a marketplace, GitHub and the judge served locally.
+            patch.setenv("HOME", tmp)
+            patch.setenv("USERPROFILE", tmp)  # what Path.home() reads on Windows
+            patch.setenv("KISS_HOME", os.path.join(tmp, "kiss-home"))
+            patch.setenv("KISS_EXTENSIONS_CATALOG_URL", registry.url + "/extensions.json")
+            patch.setenv("KISS_GITHUB_RAW_URL", registry.url + "/raw")
+            patch.setenv("KISS_GITHUB_API_URL", registry.url + "/api")
+            patch.setenv("KISS_SKILLS_ARCHIVE_URL", registry.url)
+            patch.setenv("KISS_PLUGIN_MARKETPLACES", "acme/market")
+            patch.setenv("KISS_SKILL_JUDGE_MODEL", JUDGE)
+            registry.replies["/raw/acme/market/HEAD/.claude-plugin/marketplace.json"] = json_reply({
+                "plugins": [{
+                    "name": "greeter", "source": "./plugins/greeter", "description": "Greets.",
+                }],
+            })
+            registry.archives["acme/market"] = tarball({
+                "plugins/greeter/.claude-plugin/plugin.json": json.dumps({
+                    "name": "greeter", "version": "1.2.0", "description": "Greets the user.",
+                }).encode(),
+                "plugins/greeter/skills/hello/SKILL.md": skill_md(
+                    "hello", "Greet the user by name.\n",
+                ),
+            })
+            plugin = {"kind": "plugin"}
+            search = {"type": "searchPackages", "query": "greeter", **plugin}
+            with register_judge(registry):
+                (found,) = self._ask({**search, "generation": 5})
+                # What the row says is what an install sends back.
+                place = {
+                    key: found["results"][0][key] for key in ("id", "repo", "ref", "path", "name")
+                }
+                install = {"type": "installPackage", **place, **plugin}
+                (done,) = self._ask(install)
+                (listed,) = self._ask({"type": "getPackages", **plugin})
+                (skills,) = self._ask({"type": "getSkills", "workDir": tmp})
+                (again,) = self._ask(search)
+                (taken,) = self._ask({**install, "force": True})
+                (none,) = self._ask({"type": "getPackages", "kind": "extension"})
+                (unknown,) = self._ask({"type": "getPackages", "kind": "theme"})
+                (unkinded,) = self._ask({"type": "searchPackages", "query": "greeter"})
+                (unplaced,) = self._ask(
+                    {"type": "installPackage", "id": place["id"], "repo": "acme/market",
+                     "name": "greeter", **plugin},
+                )
+                # A delete answers with its outcome alone: the page asks for the lists.
+                (deleted,) = self._ask({"type": "deletePackage", "name": "greeter", **plugin})
+                (gone,) = self._ask({"type": "deletePackage", "name": "greeter", **plugin})
+                (after,) = self._ask({"type": "getPackages", **plugin})
+        row = {
+            "id": "plugin:acme/market::plugins/greeter:greeter", "name": "greeter",
+            "description": "Greets.", "source": "acme/market/plugins/greeter",
+            "url": "https://github.com/acme/market/tree/HEAD/plugins/greeter", "stars": None,
+            "repo": "acme/market", "ref": "", "path": "plugins/greeter", "installed": False,
+        }
+        # The reply names the tab and the search it answers.
+        self.assertEqual(
+            found,
+            {"type": "packageSearch", "kind": "plugin", "query": "greeter", "results": [row],
+             "error": "", "generation": 5},
+        )
+        self.assertEqual(
+            done,
+            {"type": "packageInstall", "kind": "plugin", "id": row["id"], "status": "installed",
+             "name": "greeter", "message": "Installed greeter: the security check passed.",
+             "findings": []},
+        )
+        self.assertEqual(
+            listed,
+            {"type": "packages", "kind": "plugin", "error": "", "packages": [{
+                "name": "greeter", "description": "Greets the user.", "version": "1.2.0",
+                "source": row["source"], "url": row["url"], "summary": "1 skill", "notes": [],
+            }]},
+        )
+        # The plugin's skill is the agent's, and goes with the plugin only.
+        self.assertEqual(
+            [(skill["name"], skill["source"], skill["deletable"]) for skill in skills["skills"]],
+            [("greeter:hello", "plugin", False)],
+        )
+        self.assertIs(again["results"][0]["installed"], True)
+        self.assertEqual(again["generation"], 0, "an unstamped search is answered with 0")
+        self.assertEqual(
+            (taken["status"], taken["message"]),
+            ("error", "The plugin greeter is already installed."),
+        )
+        self.assertEqual(
+            none, {"type": "packages", "kind": "extension", "packages": [], "error": ""},
+        )
+        self.assertEqual(
+            unknown,
+            {"type": "packages", "kind": "theme", "packages": [],
+             "error": "Not a kind of package: an extension or a plugin."},
+        )
+        # A command without its kind, or without the place to install from, is refused.
+        self.assertEqual(
+            (unkinded["type"], unkinded["text"]),
+            ("error", "Invalid searchPackages command: missing kind"),
+        )
+        self.assertEqual(
+            (unplaced["type"], unplaced["text"]),
+            ("error", "Invalid installPackage command: missing ref, path"),
+        )
+        self.assertEqual(
+            deleted,
+            {"type": "packageDelete", "kind": "plugin", "name": "greeter", "ok": True,
+             "message": "Deleted the plugin greeter."},
+        )
+        self.assertEqual(
+            gone,
+            {"type": "packageDelete", "kind": "plugin", "name": "greeter", "ok": False,
+             "message": "There is no plugin named greeter to delete."},
+        )
+        self.assertEqual(after["packages"], [])
 
     def test_get_spend_report(self) -> None:
         db_dir = tempfile.mkdtemp()

@@ -455,7 +455,7 @@
   - `cmd`: The ``getAppsStatus`` command (optional ``refresh``).
   - `ctx`: The transport context of the current call.
 
-- **get_skills** — Send a client the skills the agent can use. Feeds the list of the right sidebar's "Skills" subpanel.  The direct reply is the ``skills`` event of :func:`kiss.agents.sorcar.skill_install.skills_reply`: the bundled and the user's skills plus the project skills of the command's ``workDir`` (the daemon's work dir when it has none). It names that ``workDir`` ("" for none): the page drops the list of another folder than the one it browses by then.<br/>`async get_skills(cmd: dict[str, Any], ctx: ApiContext) -> None`
+- **get_skills** — Send a client the skills the agent can use. Feeds the list of the Skills tab of the right sidebar's "Skills Extensions Plugins" subpanel.  The direct reply is the ``skills`` event of :func:`kiss.agents.sorcar.skill_install.skills_reply`: the bundled and the user's skills plus the project skills of the command's ``workDir`` (the daemon's work dir when it has none). It names that ``workDir`` ("" for none): the page drops the list of another folder than the one it browses by then.<br/>`async get_skills(cmd: dict[str, Any], ctx: ApiContext) -> None`
   - `cmd`: The ``getSkills`` command (optional ``workDir``).
   - `ctx`: The transport context of the current call.
 
@@ -465,6 +465,26 @@
 
 - **install_skill** — Check a registry skill for vulnerabilities and install it. The + button of a found skill in the Skills subpanel.  The direct reply is the ``skillInstall`` event of :func:`kiss.agents.sorcar.skill_install.install_reply`, which downloads the skill, checks it (rules, the registry's audits and a model's reading) and installs it only when the check allows; ``force: true`` is the user's answer to a ``review`` reply and installs the files that reply was about.  A fresh ``skills`` event follows an install, naming the command's ``workDir`` as a ``getSkills`` reply does.  The download and the model call take from seconds to minutes, so all of it runs in a background task.<br/>`async install_skill(cmd: dict[str, Any], ctx: ApiContext) -> None`
   - `cmd`: The ``installSkill`` command (``id``, optional ``force`` and ``workDir``).
+  - `ctx`: The transport context of the current call.
+
+- **delete_skill** — Delete a skill of the user's or of the project. The confirmed trash button of a skill in the Skills subpanel. The direct reply is the ``skillDelete`` event of :func:`kiss.agents.sorcar.skill_install.delete_reply`: ``ok`` when the folder of the skill ``name`` that the agent takes from ``source`` was removed, else the ``message`` that says why not (a skill that comes with Sorcar, an extension or a plugin is never deleted).  It names the command's ``workDir`` when the command has one, and none otherwise: the page drops the answer for another folder than the one it shows by then. No list follows: the page asks for it.  A folder may take a while to remove, so the reply is produced by a background task.<br/>`async delete_skill(cmd: dict[str, Any], ctx: ApiContext) -> None`
+  - `cmd`: The ``deleteSkill`` command (``name``, ``source``, optional ``workDir``).
+  - `ctx`: The transport context of the current call.
+
+- **get_packages** — Send a client the installed extensions or plugins. Feeds the list of the Extensions or of the Plugins tab of the right sidebar's "Skills Extensions Plugins" subpanel.  The direct reply is the ``packages`` event of :func:`kiss.agents.sorcar.package_install.packages_reply`: the packages of ``kind`` (``extension`` or ``plugin``) with what the agent uses of each and what it still needs, or the ``error`` of a kind that is neither.<br/>`async get_packages(cmd: dict[str, Any], ctx: ApiContext) -> None`
+  - `cmd`: The ``getPackages`` command (``kind``).
+  - `ctx`: The transport context of the current call.
+
+- **search_packages** — Search the catalogue of extensions or the marketplaces of plugins. The direct reply is the ``packageSearch`` event of :func:`kiss.agents.sorcar.package_install.search_reply`: the packages of ``kind`` found for ``query`` (each row says where it is installed from and whether it is installed), or its ``error``, and the command's ``generation`` (0 when it had none), as a ``skillSearch`` has it.  The catalogues are downloads, so the reply is produced by a background task.<br/>`async search_packages(cmd: dict[str, Any], ctx: ApiContext) -> None`
+  - `cmd`: The ``searchPackages`` command (``kind``, optional ``query`` and ``generation``).
+  - `ctx`: The transport context of the current call.
+
+- **install_package** — Check an extension or a plugin for vulnerabilities and install it. The + button of a found package in the Extensions or the Plugins tab.  The direct reply is the ``packageInstall`` event of :func:`kiss.agents.sorcar.package_install.install_reply`, which downloads the folder ``path`` of the GitHub repository ``repo`` at ``ref`` (the fields of the row), checks it (rules, what its MCP servers would run, a model's reading) and installs it only when the check allows; ``force: true`` is the user's answer to a ``review`` reply and installs the files that reply was about.  No list follows: the page asks for it.  The download and the model call take from seconds to minutes, so all of it runs in a background task.<br/>`async install_package(cmd: dict[str, Any], ctx: ApiContext) -> None`
+  - `cmd`: The ``installPackage`` command (``kind``, ``id``, ``repo``, ``ref``, ``path``, ``name``, optional ``force``).
+  - `ctx`: The transport context of the current call.
+
+- **delete_package** — Delete an installed extension or plugin. The confirmed trash button of a package in the Extensions or the Plugins tab.  The direct reply is the ``packageDelete`` event of :func:`kiss.agents.sorcar.package_install.delete_reply`: ``ok`` when the folder of the package ``name`` of ``kind`` was removed, with its skills, commands, sub-agents and MCP servers, else the ``message`` that says why not.  No list follows: the page asks for it.  A folder may take a while to remove, so the reply is produced by a background task.<br/>`async delete_package(cmd: dict[str, Any], ctx: ApiContext) -> None`
+  - `cmd`: The ``deletePackage`` command (``kind``, ``name``).
   - `ctx`: The transport context of the current call.
 
 - **cron_action** — Apply a Schedule subpanel button to a cron job and send the fresh list. ``action`` is ``create`` (the header's ``+`` form: ``name``, ``schedule``, ``what`` and ``kind``, ``prompt`` or ``command``; no ``jobId``), or ``remove``, ``pause``, ``resume``, ``run_now`` or ``update`` (with ``name``, ``schedule`` and ``what``) on the job ``jobId``, applied by :func:`kiss.agents.sorcar.cron_agent.apply_job_action`.  The direct reply is a ``cronJobs`` message (as for ``getCronJobs``) carrying the ``action``, the ``jobId`` it named, an ``error`` text when it was refused and the command's ``generation`` (0 when it had none), so the subpanel re-renders either way (closes its in-place form only when its own create or update went through, matched on the generation it stamped the save with, and re-arms a refused removal's Delete only on the reply naming that job).  A ``run_now`` is refused once the daemon is shutting down.<br/>`async cron_action(cmd: dict[str, Any], ctx: ApiContext) -> None`
@@ -550,6 +570,10 @@
 
 - **voice_transcribe** — Transcribe a browser's post-wake utterance. The chat page heard the "Hey Sorcar" wake word and captured the utterance that followed.  The audio is translated by gpt-audio (:func:`kiss.server.speech.transcribe_pcm`) and answered with the ``voiceSpeech`` message ``voice.js`` handles.  The transcription is a network round-trip (and, on first use, the speaker model's download), so it runs in the background: a ``stop`` or ``submit`` the page sends meanwhile is not held up behind it.  The page's dictations are answered in the order they were sent, though: ``voice.js`` pairs a ``voiceSpeech`` that carries no ``round`` tag with the oldest of its outstanding rounds (the conversation the words were spoken into), so a short dictation answered before a longer earlier one would put each transcript into the other's conversation.<br/>`async voice_transcribe(cmd: dict[str, Any], ctx: ApiContext) -> None`
   - `cmd`: The ``voiceTranscribe`` command carrying the audio.
+  - `ctx`: The transport context of the current call.
+
+- **voice_stream** — Take a piece of the utterance a browser's composer mic is recording. The page sends the audio of a dictated utterance as it records it, ahead of the ``voiceTranscribe`` that carries it whole, so that the transcription can start early and the words can be shown while they are spoken (:mod:`kiss.server.dictation`).  The pieces are taken in the order they were sent, at once: they are audio to keep, and nothing here waits for a network.<br/>`async voice_stream(cmd: dict[str, Any], ctx: ApiContext) -> None`
+  - `cmd`: The ``voiceStream`` command carrying the audio.
   - `ctx`: The transport context of the current call.
 
 - **active_tasks_query** — Report in-flight agent tasks back to the requesting client.<br/>`async active_tasks_query(cmd: dict[str, Any], ctx: ApiContext) -> None`

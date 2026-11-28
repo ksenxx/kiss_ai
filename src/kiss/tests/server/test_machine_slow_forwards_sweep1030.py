@@ -25,7 +25,8 @@ where it waited for the machine's app probe at every click on a chat.
 The slow subpanel request here is the machine's own ``add`` of an
 address that accepts the connection and never answers.
 
-The settings sheet's ``getClaudeCodeStatus`` / ``getCodexStatus`` are
+The settings sheet's ``getClaudeCodeStatus`` / ``getCodexStatus`` and
+the model picker's ``getClaudeCodeUsage`` are
 waited for as long as the machine's own bound on ``claude auth status``
 / ``codex login status`` (20 s / 30 s).  A CLI that slow cannot be had
 end to end: it takes a stand-in ``claude`` / ``codex`` executable (a
@@ -165,6 +166,7 @@ class TestSlowMachineForwards(RemoteMachineCase):
     async def test_cli_status_probes_are_the_machines_answers(self) -> None:
         for cmd_type, reply_type in (
             ("getClaudeCodeStatus", "claudeCodeStatus"), ("getCodexStatus", "codexStatus"),
+            ("getClaudeCodeUsage", "claudeCodeUsage"),
         ):
             reply = await self._ask_box({"type": cmd_type}, reply_type)
             self.assertEqual(reply["machine"], "box")

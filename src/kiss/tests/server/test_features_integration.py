@@ -186,8 +186,11 @@ class TestChromeBridgeToggle:
         ChromeBridge.shutdown()
         server = AgentServer()
         try:
-            # Off (the default): saving leaves the bridge alone.
-            server._handle_command({"type": "saveConfig", "config": {"max_budget": 100}})
+            # On by default; turned off, saving leaves the bridge alone.
+            assert load_config()["chrome_bridge"] is True
+            server._handle_command(
+                {"type": "saveConfig", "config": {"max_budget": 100, "chrome_bridge": False}}
+            )
             assert load_config()["chrome_bridge"] is False
             assert ChromeBridge._instance is None
 
@@ -284,6 +287,16 @@ class TestChromeBridgeToggle:
                 page.click("#more-btn")
                 page.click("#settings-btn")
                 page.wait_for_selector("#settings-panel.open", state="attached")
+                assert not extension_dir().exists()
+                # Ticked by default; cleared and saved, it starts nothing.
+                assert page.is_checked("#cfg-chrome-bridge")
+                page.uncheck("#cfg-chrome-bridge")
+                page.click("#settings-panel-close")
+                page.wait_for_function(f"!({settings_open})()")
+                page.click("#more-btn")
+                page.click("#settings-btn")
+                page.wait_for_selector("#settings-panel.open", state="attached")
+                assert not page.is_checked("#cfg-chrome-bridge")
                 assert not extension_dir().exists()
                 page.check("#cfg-chrome-bridge")  # "Tick this box"
                 page.click("#settings-panel-close")  # "and close Settings"

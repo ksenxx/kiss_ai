@@ -4,8 +4,7 @@
 # add your name here
 """Targeted integration tests to cover partial branches across the codebase.
 
-Core-only tests (depending only on ``kiss.core``) moved here from
-``kiss.tests.test_partial_branch_coverage``; the non-core tests remain there.
+The tests here depend only on ``kiss.core``.
 """
 
 from __future__ import annotations

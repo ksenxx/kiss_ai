@@ -52,6 +52,7 @@ from kiss.agents.sorcar.container_jobs import ContainerJobs
 from kiss.agents.sorcar.decide_tool import decisions_tool_available
 from kiss.agents.sorcar.docker_tools import DockerTools
 from kiss.benchmarks.terminal_bench.exec_bridge_server import SERVER_THREAD_NAME, ExecBridgeServer
+from kiss.core import config as config_module
 from kiss.core import stop_signal
 from kiss.core.event_sink import bind_printer
 from kiss.core.kiss_error import KISSError
@@ -1538,7 +1539,9 @@ def test_the_pinned_retry_needs_neither_a_container_nor_a_second_family(
     assert author["cost_usd"] > 0
 
 
-def test_a_credential_failure_at_the_last_step_is_not_exhaustion(tmp_path: Path) -> None:
+def test_a_credential_failure_at_the_last_step_is_not_exhaustion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An author whose model fails at its last allowed step is not retried on another family.
 
     The scripted server answers ``Bash`` calls until the step before the
@@ -1546,7 +1549,11 @@ def test_a_credential_failure_at_the_last_step_is_not_exhaustion(tmp_path: Path)
     model's error, not the step cap, although the step counter stands at
     the cap.  A model failure is the author stage's error, which another
     family does not answer, so there is one run and the stage records it.
+    The OpenRouter key is cleared: with it the scripted model has an
+    OpenRouter fallback, and the switch to it at the last step runs into
+    the step cap, which is exhaustion.
     """
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "")
     if other_family_model(SCRIPTED_MODEL) is None:
         pytest.skip("no model of another family is configured")
     live = _live_container("python:3.11-slim", "mkdir -p /app && printf hello > /app/out.txt")

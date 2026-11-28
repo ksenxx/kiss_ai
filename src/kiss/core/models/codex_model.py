@@ -1275,8 +1275,11 @@ class CodexModel(CLITextModel):
         # made and, when known, the catalog model the key pays for (only
         # when it is not the name after ``codex/``).  The CLI reports no request count;
         # every tool item (command, file change, MCP call, ...) cost at
-        # least one more request after the first, so 1 + tool items
-        # bounds it from above, which is all the long-context rule needs.
+        # least one more request after the first, so a turn with one made
+        # several, which is all the long-context rule asks.  A turn
+        # without one is taken for a single request, though the CLI can
+        # make a second its events do not show (it answers a call to a
+        # function it does not have by itself).
         result_json: dict[str, Any] = {"api_billed": self._api_billed, "requests": 1}
         if self._priced_model != self._cli_model:
             result_json["priced_model"] = self._priced_model
@@ -1418,7 +1421,10 @@ class CodexModel(CLITextModel):
         turn bills at the short-context rates: the sum cannot tell which
         requests crossed the line, and the CLI may compact the transcript
         mid-turn, so even a long first request does not make the later
-        ones long.
+        ones long.  A request the events do not show (see
+        :meth:`_parse_stream_events`) is not counted: two requests the
+        stream shows as one are tiered on their sum, at most the long
+        rate for a turn that was short.
 
         Args:
             response: The dict returned by :meth:`generate`.

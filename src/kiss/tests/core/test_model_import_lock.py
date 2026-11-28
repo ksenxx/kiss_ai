@@ -28,6 +28,9 @@ thread building its OpenAI client found the module half initialised and
 died with ``AttributeError: partially initialized module 'httpx2' has no
 attribute 'URL'``.  ``HALF_IMPORTED_HTTPX2_CHILD`` holds the prewarm inside
 that import, should it still start one once the daemon's modules are loaded.
+The composer's mic (``kiss.server.dictation``) builds an OpenAI client of
+its own on an executor thread; ``DICTATION_DURING_HTTPX2_IMPORT_CHILD``
+holds another thread inside that import while an utterance is transcribed.
 """
 
 from __future__ import annotations
@@ -88,15 +91,15 @@ CHILD = textwrap.dedent(
 )
 
 
-HALF_IMPORTED_HTTPX2_CHILD = textwrap.dedent(
+#: The start of a child script: ``PauseHttpx2``, a finder that holds the
+#: first import of ``httpx2`` half done (the module is in ``sys.modules``,
+#: still empty) from ``entered`` until ``release`` is set.
+PAUSE_HTTPX2 = textwrap.dedent(
     """
     import importlib.abc
     import importlib.util
     import sys
     import threading
-
-    import kiss.server.server as server  # what the daemon has loaded when it starts
-    from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 
     entered, release = threading.Event(), threading.Event()
 
@@ -120,6 +123,13 @@ HALF_IMPORTED_HTTPX2_CHILD = textwrap.dedent(
             spec = importlib.util.find_spec(name)
             spec.loader = PausedLoader(spec.loader)
             return spec
+    """
+)
+
+HALF_IMPORTED_HTTPX2_CHILD = PAUSE_HTTPX2 + textwrap.dedent(
+    """
+    import kiss.server.server as server  # what the daemon has loaded when it starts
+    from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 
     sys.meta_path.insert(0, PauseHttpx2())
     prewarm = threading.Thread(target=server._prewarm_task_dependencies)
@@ -137,6 +147,39 @@ HALF_IMPORTED_HTTPX2_CHILD = textwrap.dedent(
 )
 
 
+DICTATION_DURING_HTTPX2_IMPORT_CHILD = PAUSE_HTTPX2 + textwrap.dedent(
+    """
+    import concurrent.futures
+    import importlib
+    import os
+
+    # The daemon has the SDK loaded by now; httpx2 comes with another SDK.
+    import openai.resources.audio
+
+    from kiss.server import dictation
+    from kiss.tests.server.test_dictation import SpeechApi
+    from kiss.tests.server.test_voice_dual_check import _tone_pcm
+
+    api = SpeechApi(heard={"text": "Run the tests.", "languages": [{"code": "en"}]})
+    os.environ["OPENAI_BASE_URL"] = f"http://127.0.0.1:{api.port}/v1"
+    os.environ["OPENAI_API_KEY"] = "sk-kiss-dictation-test"
+    sys.meta_path.insert(0, PauseHttpx2())
+    importer = threading.Thread(target=importlib.import_module, args=("httpx2",))
+    importer.start()
+    assert entered.wait(60), "httpx2 was imported before the utterance came"
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        answer = pool.submit(dictation.transcribe_english, _tone_pcm(0.5))
+        # The import ends when the utterance has its answer (it did not
+        # wait for the module) or has waited this long for the module.
+        concurrent.futures.wait([answer], timeout=2)
+        release.set()
+        print(answer.result(60))
+    importer.join(60)
+    api.close()
+    """
+)
+
+
 def test_task_builds_its_openai_client_while_the_prewarm_imports_httpx2() -> None:
     proc = subprocess.run(
         [sys.executable, "-c", HALF_IMPORTED_HTTPX2_CHILD],
@@ -144,6 +187,16 @@ def test_task_builds_its_openai_client_while_the_prewarm_imports_httpx2() -> Non
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "ok", proc.stdout + proc.stderr
+
+
+def test_dictation_is_transcribed_while_another_thread_imports_httpx2() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-c", DICTATION_DURING_HTTPX2_IMPORT_CHILD],
+        capture_output=True, text=True, timeout=300,
+    )
+    assert proc.returncode == 0, proc.stderr
+    heard = "{'text': 'Run the tests.', 'language': 'en'}"
+    assert proc.stdout.strip() == heard, proc.stdout + proc.stderr
 
 
 @pytest.mark.parametrize(

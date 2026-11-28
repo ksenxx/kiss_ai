@@ -6,14 +6,16 @@
 // The Git Commit button and the voice trigger follow the chat header's
 // drop-downs: a tab picked onto a registered machine commits that
 // machine's folder (the `autocommitAction` is stamped `machine` and
-// carries the machine's working directory), and a dictated task
-// submits to that machine; a tab back on this machine commits and
-// submits here.
+// carries the machine's working directory), and words spoken to that
+// tab's chat submit to that machine; a tab back on this machine commits
+// and submits here.  A task of the voice chat (spoken after the wake
+// word) is this daemon's whatever the pick: it runs on this machine.
 
 'use strict';
 
 const assert = require('assert');
 const {
+  makePage,
   runTests,
   send,
   byId,
@@ -107,6 +109,52 @@ function testTheVoiceTriggerSubmitsToTheMachine() {
   );
 }
 
+// The daemon's config, as a `ready` gets it: the pick and its voice chat.
+function nameVoiceChat(win, pick) {
+  send(win, {
+    type: 'configData',
+    config: {work_dir: '/work/ws', last_machine: pick, voice_chat_id: 'vc'},
+    machine: 'laptop',
+  });
+}
+
+// A task is spoken to the voice chat; `onceOpen` runs when its tab is on
+// screen, before the words are sent.
+function speakToVoiceChat(win, onceOpen) {
+  const spoken = {detail: {tabId: '', voiceChat: true}};
+  win.dispatchEvent(new win.CustomEvent('kiss-voice-compose', spoken));
+  onceOpen();
+  byId(win, 'task-input').value = 'Speaker #1 says that: what time is it';
+  win.dispatchEvent(new win.CustomEvent('kiss-voice-submit', spoken));
+}
+
+function testATaskOfTheVoiceChatRunsOnThisMachine() {
+  const {win, posted} = bootOnGpuBox();
+  const onGpuBox = tabId(win);
+  nameVoiceChat(win, 'gpu-box');
+  speakToVoiceChat(win, () => {});
+  const submits = msgs(posted, 'submit');
+  assert.strictEqual(submits.length, 1, 'one submit');
+  assert.notStrictEqual(submits[0].tabId, onGpuBox, 'from the voice chat');
+  assert.strictEqual(submits[0].voiceChat, true);
+  assert.strictEqual(submits[0].machine, '', 'on this machine');
+  assert.strictEqual(byId(win, 'chat-machine').value, '', 'which it shows');
+
+  // Nor does a pick made on another surface once the voice chat's tab is
+  // open, before the words are sent, take the task to that machine.
+  const here = makePage();
+  nameVoiceChat(here.win, '');
+  send(here.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  speakToVoiceChat(here.win, () =>
+    send(here.win, {type: 'machineChanged', machine: 'gpu-box'}),
+  );
+  assert.deepStrictEqual(
+    msgs(here.posted, 'submit').map(m => [m.voiceChat, m.machine]),
+    [[true, '']],
+  );
+  assert.strictEqual(byId(here.win, 'chat-machine').value, '');
+}
+
 const tests = [
   [
     "the button commits the picked machine's folder",
@@ -119,6 +167,10 @@ const tests = [
   [
     'the voice trigger submits to the picked machine',
     testTheVoiceTriggerSubmitsToTheMachine,
+  ],
+  [
+    'a task of the voice chat runs on this machine',
+    testATaskOfTheVoiceChatRunsOnThisMachine,
   ],
 ];
 

@@ -1622,12 +1622,13 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
         _deliver(page, _spend_report())
         _deliver(page, _TWO_TASKS)
         geo = page.evaluate(_GLOBAL_GEOMETRY_JS)
-        # No running task: Task Info, Schedule, Machines, Skills,
-        # Connectors (the Apps section's header), Spend and, last, the
-        # pinned Recommendations are on screen under their headers.
+        # No running task: Task Info, Schedule, Machines, Skills
+        # Extensions Plugins, Connectors (the Apps section's header),
+        # Spend and, last, the pinned Recommendations are on screen
+        # under their headers.
         assert geo["headers"] == [
-            "Task Info", "Schedule", "Machines", "Skills", "Connectors", "Spend",
-            "Recommendations",
+            "Task Info", "Schedule", "Machines", "Skills Extensions Plugins", "Connectors",
+            "Spend", "Recommendations",
         ], geo
         # The six bodies that share are equally tall and Apps scrolls;
         # the pinned Recommendations body, last, is its card (cut at an
@@ -2074,8 +2075,8 @@ _FONTS_JS = """
       '#meta-info-content h1', '#meta-info-content h2', '#meta-info-content h4',
     ]),
     fields: fonts([
-      '#history-search', '.sidebar-inline-form input', '.sidebar-inline-form select',
-      '.sidebar-inline-form textarea', '#meta-skills-query',
+      '#history-search', '.sidebar-inline-form input', '.sidebar-inline-form textarea',
+      '#meta-skills-query',
     ]),
   };
 }
@@ -2181,7 +2182,7 @@ def test_the_panel_text_is_set_like_the_chats_sidebar(
     recommendation, a skill, a section's status line or its example
     line) has the font of a chat's summary: the same family, size,
     weight, style and line height.
-    What is secondary to a row (a job's schedule line, a badge, an
+    What is secondary to a row (a job's next-run line, a badge, an
     app's state, a group label, a form's label, what a skill's check
     found) has the family and size of a day label, and a form's field
     and the Skills search field are set as the Chats search field.
@@ -2196,7 +2197,8 @@ def test_the_panel_text_is_set_like_the_chats_sidebar(
         page.evaluate(f"() => {{ {setup} }}")
         page.evaluate(_LIST_ONE_CHAT_JS)
         _deliver_global_sections(page)
-        page.click("#meta-schedule-add")
+        # A job's editor is the panel's one inline form.
+        page.locator(".sched-row button[aria-label='Edit the job']").first.click()
         # Every section is expanded until a task starts; the task then
         # folds all but Task Info and Task update, which it fills.
         idle = shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL)

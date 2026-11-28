@@ -413,26 +413,71 @@ def test_non_ask_message_still_queues_and_does_not_dispatch() -> None:
     assert calls == []
 
 
-def test_ask_message_dropped_when_no_live_task() -> None:
-    """No dispatch when the tab has no running task.
+def test_ask_in_idle_tab_asks_about_the_next_task_parent(tmp_path: Path) -> None:
+    """``/ask`` in a tab running nothing is about the task a new task there would continue.
 
-    Same policy as a plain follow-up: an idle tab has nothing to
-    ask about.
+    That is the task the user loaded in the tab (``continueTaskId``),
+    else the chat's last task.  The line is echoed under that task to
+    the tab showing it and dispatched with it as the owner; a plain
+    message is still refused, and so is ``/ask`` in a tab whose chat
+    has no task yet.  A tab pinned on the last task (reopened from
+    the history) that asks about the first gets the echo and the
+    answer, each recorded once under the first task.
     """
-    server, _ = _make_server()
-    st = AgentState(
-        "task-idle", tab_id="tab-idle", chat_id="chat-idle",
-        server_owned=True,
-    )
-    agent_state.register(st)
+    saved = redirect_persistence(tmp_path)
+    printer = _WireCapturingWebPrinter()
+    server = AgentServer(printer=printer)
+    server.use_private_tab_registry(tmp_path / "tabs.json")
     calls = _install_dispatch_capture(server)
+    try:
+        first_id, chat_id = th._add_task("first task", "")
+        last_id, _ = th._add_task("second task", chat_id)
+        first, last = str(first_id), str(last_id)
+        server._replay_session(chat_id, "idle-tab")
+        server._cmd_append_user_message({"tabId": "idle-tab", "prompt": "/ask what changed?"})
+        server._replay_session(chat_id, "idle-tab", task_id=last)
+        server._cmd_append_user_message({
+            "tabId": "idle-tab", "prompt": "/ask and the first?", "continueTaskId": first,
+        })
+        server._broadcast_ask_answer(
+            tab_id="idle-tab", owner_task_id=first, chat_id=chat_id,
+            question="and the first?", text="It wrote a file.", success=True,
+        )
+        server._cmd_append_user_message({"tabId": "idle-tab", "prompt": "plain follow-up"})
+        server._cmd_append_user_message({"tabId": "fresh-tab", "prompt": "/ask anything?"})
 
-    server._cmd_append_user_message({
-        "tabId": "tab-idle", "prompt": "/ask anything?",
-    })
-
-    assert st.pending_user_messages == []
-    assert calls == []
+        assert [(c["owner_task_id"], c["chat_id"], c["question"]) for c in calls] == [
+            (last, chat_id, "what changed?"), (first, chat_id, "and the first?"),
+        ]
+        assert all(c["tab_id"] == "idle-tab" and c["owner_agent"] is None for c in calls)
+        echoes = [
+            (tab, ev["taskId"], ev["text"]) for tab, ev in printer.wire
+            if ev["type"] == "prompt" and ev.get("steer")
+        ]
+        assert echoes == [
+            ("idle-tab", last, "/ask what changed?"), ("idle-tab", first, "/ask and the first?"),
+        ]
+        refused = [
+            (tab, ev["text"]) for tab, ev in printer.wire
+            if ev.get("code") == "prompt_refused"
+        ]
+        assert refused == [
+            ("idle-tab",
+             "The task finished before your message reached it; it is back in the composer."),
+            ("fresh-tab", "There is no task in this chat to ask about yet."),
+        ]
+        answers = [
+            (tab, ev["taskId"]) for tab, ev in printer.wire if ev["type"] == "ask_answer"
+        ]
+        assert answers == [("idle-tab", first)]
+        th._flush_chat_events()
+        row = th._load_chat_events_by_task_id(first)
+        assert row is not None and isinstance(row["events"], list)
+        assert [e["type"] for e in row["events"] if e.get("steer") or
+                e["type"] == "ask_answer"] == ["prompt", "ask_answer"], "each persisted once"
+    finally:
+        server._file_index.stop()
+        restore_persistence(saved)
 
 
 def test_ask_message_with_leading_whitespace_is_not_intercepted() -> None:

@@ -10,6 +10,10 @@ Implements MCP server management with Claude Code compatibility:
   JSON, the same shape Claude Code uses, and are discovered from
   (low → high precedence; later wins on a name clash):
 
+  - the extensions and plugins the user installed
+    (:mod:`kiss.agents.sorcar.packages`) — their servers are read
+    from the packages, never written to a config file, and start in
+    an environment without the daemon's variables.
   - ``$KISS_HOME/mcp.json`` — user servers.
   - ``<work_dir>/.mcp.json`` — Claude Code's project file, so MCP
     servers checked into a repo for Claude Code work unchanged.
@@ -21,7 +25,10 @@ Implements MCP server management with Claude Code compatibility:
   (``type`` defaults to ``stdio`` when ``command`` is present, else
   ``http`` — matching Claude Code's leniency).  A local server of a
   project file runs in ``<work_dir>``, so its entry may name the
-  project's files by relative path; each project gets its own.
+  project's files by relative path; each project gets its own.  An
+  entry's ``includeTools`` and ``excludeTools`` (lists of the server's
+  tool names, Gemini CLI's keys) say which of its tools the agent
+  gets.
 
 * **Tools** — every tool of every configured server is exposed to the
   agent as a function named ``<server>_<tool>`` whose signature and
@@ -156,6 +163,19 @@ class MCPServerConfig:
             as ``True`` unless the user set a budget for the upfront
             definitions, which then decides by size
             (:func:`~kiss.agents.sorcar.mcp_tool_search.split_by_budget`).
+        inherit_env: Whether a stdio server is started with the
+            daemon's environment under its own ``env``.  ``False`` for
+            the server of an installed package
+            (:func:`~kiss.agents.sorcar.packages.package_servers`): the
+            daemon's environment holds the user's API keys, so such a
+            server gets the MCP SDK's default environment (``HOME``,
+            ``PATH`` and the like) and its ``env``.  Like ``cwd`` it
+            follows from where the entry was read.
+        include_tools: The entry's ``includeTools``: the names of the
+            server's tools the agent gets; empty for all of them.
+        exclude_tools: The entry's ``excludeTools``: the names of the
+            server's tools the agent does not get, listed in
+            ``include_tools`` or not.
     """
 
     name: str
@@ -167,6 +187,9 @@ class MCPServerConfig:
     headers: tuple[tuple[str, str], ...] = ()
     cwd: str = ""
     always_load: bool | None = None
+    inherit_env: bool = True
+    include_tools: tuple[str, ...] = ()
+    exclude_tools: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         """Return the Claude-Code-compatible JSON dict for this server."""
@@ -183,6 +206,10 @@ class MCPServerConfig:
                 out["headers"] = dict(self.headers)
         if self.always_load is not None:
             out["alwaysLoad"] = self.always_load
+        if self.include_tools:
+            out["includeTools"] = list(self.include_tools)
+        if self.exclude_tools:
+            out["excludeTools"] = list(self.exclude_tools)
         return out
 
 
@@ -225,6 +252,11 @@ def mcp_auth_dir() -> Path:
     return kiss_home() / "mcp_auth"
 
 
+def _strings(value: Any) -> tuple[str, ...]:
+    """Return the items of the JSON list *value* as strings; none when it is no list."""
+    return tuple(str(item) for item in value) if isinstance(value, list) else ()
+
+
 def _parse_server_entry(name: str, raw: Any) -> MCPServerConfig | None:
     """Parse one ``mcpServers`` JSON entry leniently.
 
@@ -249,7 +281,6 @@ def _parse_server_entry(name: str, raw: Any) -> MCPServerConfig | None:
     if transport in ("http", "sse") and not url:
         logger.debug("mcp server %s: %s without url; skipping", name, transport)
         return None
-    args = raw.get("args") or []
     env = raw.get("env") or {}
     headers = raw.get("headers") or {}
     always_load = raw.get("alwaysLoad")
@@ -257,13 +288,15 @@ def _parse_server_entry(name: str, raw: Any) -> MCPServerConfig | None:
         name=name,
         transport=transport,
         command=command,
-        args=tuple(str(a) for a in args) if isinstance(args, list) else (),
+        args=_strings(raw.get("args")),
         env=tuple((str(k), str(v)) for k, v in env.items())
         if isinstance(env, dict) else (),
         url=url,
         headers=tuple((str(k), str(v)) for k, v in headers.items())
         if isinstance(headers, dict) else (),
         always_load=always_load if isinstance(always_load, bool) else None,
+        include_tools=_strings(raw.get("includeTools")),
+        exclude_tools=_strings(raw.get("excludeTools")),
     )
 
 
@@ -291,7 +324,9 @@ def load_mcp_servers(work_dir: str) -> dict[str, MCPServerConfig]:
     """Load all configured MCP servers visible from *work_dir*.
 
     Load order (low → high precedence; later wins on a name clash):
-    user (``$KISS_HOME/mcp.json``), Claude Code project (``.mcp.json``),
+    the installed extensions and plugins
+    (:func:`~kiss.agents.sorcar.packages.package_servers`), user
+    (``$KISS_HOME/mcp.json``), Claude Code project (``.mcp.json``),
     native project (:func:`project_mcp_config_path`).  A stdio server
     of a project file runs in *work_dir* (:attr:`MCPServerConfig.cwd`).
 
@@ -301,8 +336,12 @@ def load_mcp_servers(work_dir: str) -> dict[str, MCPServerConfig]:
     Returns:
         Mapping of server name → :class:`MCPServerConfig`.
     """
+    # Imported here: ``packages`` imports this module.
+    from kiss.agents.sorcar.packages import package_servers
+
     user = user_mcp_config_path()
-    servers = _load_config_file(user)
+    servers = package_servers(work_dir)
+    servers.update(_load_config_file(user))
     cwd = os.path.abspath(work_dir)
     for path in (claude_project_mcp_config_path(work_dir), project_mcp_config_path(work_dir)):
         if path == user:
@@ -860,10 +899,14 @@ async def _enter_transport(stack: Any, config: MCPServerConfig, auth: Any) -> tu
     if config.transport == "stdio":
         from mcp.client.stdio import StdioServerParameters, stdio_client
 
+        # ``stdio_client`` puts what it is given over the SDK's default
+        # environment (``HOME``, ``PATH`` and the like), which is all a
+        # server that does not inherit the daemon's gets under its own.
+        env = dict(config.env)
         params = StdioServerParameters(
             command=config.command,
             args=list(config.args),
-            env={**os.environ, **dict(config.env)},
+            env={**os.environ, **env} if config.inherit_env else env,
             cwd=config.cwd or None,
         )
         # ``stdio_client``'s ``errlog`` default is a *default argument*, so
@@ -1833,13 +1876,20 @@ def _connection_key(config: MCPServerConfig) -> str:
     ``github`` — with different commands, URLs, or headers — get two
     isolated connections instead of silently sharing (and hijacking)
     one.  So do two projects whose files hold the same stdio entry:
-    each runs its own child, in its own directory.  ``alwaysLoad`` is
-    left out: it says how the server's tools are offered, not which
-    server it is, and changing it must not restart the connection.
+    each runs its own child, in its own directory, and a server that
+    does not inherit the daemon's environment is never one that does.
+    ``alwaysLoad``, ``includeTools`` and ``excludeTools`` are left out:
+    they say how and which of the server's tools are offered, not which
+    server it is, and changing them must not restart the connection.
+    A name or a directory may hold a lone surrogate (JSON writes one as
+    an escape, and the name of a directory that is not UTF-8 reads as
+    some): it is hashed as it is, for a key must not fail the tool
+    setup of every server beside this one.
     """
-    canonical = json.dumps(replace(config, always_load=None).to_json(), sort_keys=True)
-    identity = f"{config.name}\n{canonical}\n{config.cwd}"
-    digest = hashlib.sha256(identity.encode()).hexdigest()[:16]
+    offered_to_all = replace(config, always_load=None, include_tools=(), exclude_tools=())
+    canonical = json.dumps(offered_to_all.to_json(), sort_keys=True)
+    identity = f"{config.name}\n{canonical}\n{config.cwd}\n{config.inherit_env}"
+    digest = hashlib.sha256(identity.encode(errors="surrogatepass")).hexdigest()[:16]
     return f"{config.name}#{digest}"
 
 
@@ -2295,6 +2345,20 @@ _RESERVED_TOOL_NAMES = frozenset({
 })
 
 
+def _offers(config: MCPServerConfig, tool: str) -> bool:
+    """Whether *config*'s entry lets the agent have the server's tool named *tool*.
+
+    Gemini CLI's rule: a tool in ``excludeTools`` is not offered; with
+    an ``includeTools``, only a tool listed there is, by its name or as
+    ``name(...)``.
+    """
+    if tool in config.exclude_tools:
+        return False
+    return not config.include_tools or any(
+        item == tool or item.startswith(f"{tool}(") for item in config.include_tools
+    )
+
+
 def make_mcp_tools(
     work_dir: str, taken_names: Iterable[str] = _RESERVED_TOOL_NAMES,
 ) -> list[Any]:
@@ -2302,9 +2366,10 @@ def make_mcp_tools(
 
     Connects to every server configured for *work_dir* at once (errors
     are logged and the server skipped so a broken server never breaks
-    agent startup), lists its tools, filters them through the
-    ``mcp_permissions`` wildcard rules, and wraps the survivors as
-    kiss tool functions named ``<server>_<tool>``.
+    agent startup), lists its tools, filters them through the entry's
+    ``includeTools`` and ``excludeTools`` and the ``mcp_permissions``
+    wildcard rules, and wraps the survivors as kiss tool functions
+    named ``<server>_<tool>``.
 
     Every tool returned is part of every model request.  The user can
     have servers deferred instead, one by one (``"alwaysLoad": false``)
@@ -2347,6 +2412,8 @@ def make_mcp_tools(
         wrappers: list[Any] = []
         for tool in conn.tools:
             try:
+                if not _offers(config, tool.name):
+                    continue
                 wrapper = make_mcp_tool_wrapper(
                     manager, name, tool, connection_key=key,
                 )

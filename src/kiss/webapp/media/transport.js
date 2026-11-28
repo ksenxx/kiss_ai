@@ -269,9 +269,11 @@
   // update, a Git, worktree, commit, pull request or machine action, a
   // sign-in step,
   // a paid transcription or forced task update, a file or model usage
-  // count), or refuse the second delivery of the change the first one
-  // made (a promptlet edited or deleted, a custom model added, a skill
-  // checked and installed).  Posted
+  // count), take a piece of a dictated utterance's audio for the next
+  // one (the pieces must also stay ahead of the ``voiceTranscribe`` that
+  // ends them), or refuse the second delivery of the change the first one
+  // made (a promptlet edited or deleted, a custom model added, a skill,
+  // an extension or a plugin checked and installed, or deleted).  Posted
   // while the daemon is unreachable (main.js holds prompts back once it
   // hears of the drop, but a socket is CLOSING before ``onclose`` says
   // so) such a frame waits in ``_held``, never in ``_pending``.  Every
@@ -294,7 +296,11 @@
     'recordFileUsage',
     'getTaskUpdate',
     'installSkill',
+    'deleteSkill',
+    'installPackage',
+    'deletePackage',
     'voiceTranscribe',
+    'voiceStream',
     'startCodexLogin',
     'openExternal',
     'openInBrowser',

@@ -17,7 +17,8 @@ the Spend panel sums) reopened as "Cost: $3,515.19".
 The rule is now what the page does: its header takes the cost of each
 ``usage_info`` and ``result`` event that carries one, so the replay of
 a finished task ends on the row's cost whenever its last such event
-shows less.
+shows less.  Since 2026-11-26 the sweep raises a killed row's tokens
+and steps too, so the same holds for each of those two figures.
 """
 
 from __future__ import annotations
@@ -31,13 +32,18 @@ from kiss.server.json_printer import with_synthesized_events
 TASK = "a" * 32
 
 
-def _session(cost: float, end_ts: int = 1795280341000) -> dict[str, Any]:
-    """A loader session of a task whose row holds *cost* (1,300 tokens, 13 steps)."""
+def _session(
+    cost: float, end_ts: int = 1795280341000, tokens: int = 1000, steps: int = 10,
+) -> dict[str, Any]:
+    """A loader session of a task whose row holds *cost*, *tokens* and *steps*.
+
+    The default tokens and steps are those the events of this module show.
+    """
     extra = {
         "model": "claude-opus-5-5",
         "cost": cost,
-        "tokens": 1300,
-        "steps": 13,
+        "tokens": tokens,
+        "steps": steps,
         "startTs": 1795255807000,
         "endTs": end_ts,
     }
@@ -61,7 +67,7 @@ def _usage(cost: float) -> dict[str, Any]:
 
 
 def _result(cost: float | None) -> dict[str, Any]:
-    event: dict[str, Any] = {"type": "result", "text": "done", "taskId": TASK, "step_count": 9}
+    event: dict[str, Any] = {"type": "result", "text": "done", "taskId": TASK, "step_count": 10}
     if cost is not None:
         event.update(cost=f"${cost:.4f}", cost_usd=cost)
     return event
@@ -80,7 +86,9 @@ class ReplayCostAfterResult(unittest.TestCase):
         """The 2026-11-21 case: result of session 1, later steps, row raised by the sweep."""
         events = [_settings(), _usage(3253.49), _result(3253.49), _usage(3515.19)]
 
-        replay = with_synthesized_events(list(events), _session(3972.21))
+        replay = with_synthesized_events(
+            list(events), _session(3972.21, tokens=1300, steps=13)
+        )
 
         self.assertEqual(replay[:-1], events)
         self.assertEqual(
@@ -142,7 +150,44 @@ class ReplayCostAfterResult(unittest.TestCase):
     def test_a_row_below_its_events_never_lowers_the_header(self) -> None:
         events = [_settings(), _usage(3.0), _result(3.0), _usage(4.0)]
 
-        self.assertEqual(with_synthesized_events(list(events), _session(3.5)), events)
+        for session in (_session(3.5), _session(4.0, tokens=900, steps=9)):
+            self.assertEqual(with_synthesized_events(list(events), session), events)
+        # A row above its events in one figure and below them in another raises the one alone.
+        for (cost, tokens, steps), header in (
+            ((3.5, 1300, 13), (4.0, 1300, 13)),
+            ((4.0, 900, 13), (4.0, 1000, 13)),
+            ((4.0, 1300, 9), (4.0, 1300, 10)),
+        ):
+            with self.subTest(row=(cost, tokens, steps)):
+                replay = with_synthesized_events(
+                    list(events), _session(cost, tokens=tokens, steps=steps)
+                )
+
+                self.assertEqual(replay[:-1], events)
+                self.assertEqual(
+                    replay[-1],
+                    {**_usage(header[0]), "total_tokens": header[1], "total_steps": header[2]},
+                )
+
+    def test_a_row_raised_in_tokens_or_steps_alone_reopens_on_the_row_totals(self) -> None:
+        """A killed parent of sub-agents that cost nothing (a subscription CLI model).
+
+        The sweep raises its row's tokens and steps by theirs and leaves its
+        cost, so the cost alone does not tell that the stream ends stale.  The
+        tokens the page shows are the usage event's, the steps the result's.
+        """
+        events = [_settings(), _usage(4.0), _result(4.0)]
+        for tokens, steps in ((1300, 10), (1000, 13), (1300, 13)):
+            with self.subTest(tokens=tokens, steps=steps):
+                replay = with_synthesized_events(
+                    list(events), _session(4.0, tokens=tokens, steps=steps)
+                )
+
+                self.assertEqual(replay[:-1], events)
+                self.assertEqual(
+                    replay[-1],
+                    {**_usage(4.0), "total_tokens": tokens, "total_steps": steps},
+                )
 
     def test_events_without_a_cost_are_passed_over(self) -> None:
         """An event that sets no cost keeps the header: the one before it is compared."""
@@ -154,19 +199,51 @@ class ReplayCostAfterResult(unittest.TestCase):
         # No event of the stream carries a cost: nothing is known to be stale.
         bare = [_settings(), _result(None)]
         self.assertEqual(with_synthesized_events(list(bare), _session(223.5)), bare)
+        # The page reads a usage event without a cost field from its text, so it does
+        # not show the tokens of this one.
+        unread = {"type": "usage_info", "text": "", "taskId": TASK, "total_tokens": 1200}
+        events = [_settings(), _usage(4.0), unread]
+        self.assertEqual(with_synthesized_events(list(events), _session(4.0)), events)
+        replay = with_synthesized_events(list(events), _session(4.0, tokens=1100))
+        self.assertEqual(replay[-1], {**_usage(4.0), "total_tokens": 1100})
 
     def test_an_older_usage_event_is_compared_by_its_text_after_a_result(self) -> None:
-        text_only = {
-            "type": "usage_info",
-            "text": "Steps: 3/100, Total tokens: 1,000, Budget: $4.0000/$500.00, ",
-            "taskId": TASK,
-        }
-        events = [_settings(), _result(3.0), text_only]
+        """The page takes from such a text the context's size, the cost and the session's steps."""
+        for tokens_text in (
+            "Context: 800/200,000 tokens, Total tokens: 1,000",
+            "Tokens: 800/200000",
+        ):
+            text_only = {
+                "type": "usage_info",
+                "text": f"Steps: 3/100, {tokens_text}, Budget: $4.0000/$500.00, ",
+                "taskId": TASK,
+            }
+            events = [_settings(), _result(3.0), text_only]
+            for row, appended in (
+                ((4.0, 800, 3), None),
+                ((223.5, 800, 3), (223.5, 800, 3)),
+                # The row's task totals replace the context's size and the session's steps.
+                ((4.0, 1000, 10), (4.0, 1000, 10)),
+                ((3.0, 700, 10), (4.0, 800, 10)),
+            ):
+                with self.subTest(text=tokens_text, row=row):
+                    cost, tokens, steps = row
+                    replay = with_synthesized_events(
+                        list(events), _session(cost, tokens=tokens, steps=steps)
+                    )
 
-        self.assertEqual(with_synthesized_events(list(events), _session(4.0)), events)
-        replay = with_synthesized_events(list(events), _session(223.5))
-        self.assertEqual(replay[-1]["cost_usd"], 223.5)
-        self.assertEqual(len(replay), len(events) + 1)
+                    if appended is None:
+                        self.assertEqual(replay, events)
+                        continue
+                    self.assertEqual(replay[:-1], events)
+                    self.assertEqual(
+                        replay[-1],
+                        {
+                            **_usage(appended[0]),
+                            "total_tokens": appended[1],
+                            "total_steps": appended[2],
+                        },
+                    )
 
     def test_a_stream_without_cost_events_still_gets_the_row_totals(self) -> None:
         """Unchanged: neither a usage_info nor a result, finished or running."""

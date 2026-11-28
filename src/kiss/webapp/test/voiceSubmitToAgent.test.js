@@ -16,6 +16,11 @@ const windows = [];
 
 // A chat page with the voice pipeline live: voice.js types only the
 // transcript of a round it posted, so every test dictates a real one.
+// No config has named a voice chat to this page, so the words go to the
+// chat on screen; which chat takes them once one is named is
+// crossTabTextLeak's ("Leak 7c").  Pinned here is what the words become
+// in the chat that takes them: a task, a message to its running task,
+// the speaker prefix, the draft they join.
 async function makePage() {
   const page = makeVoicePage();
   windows.push(page.win);

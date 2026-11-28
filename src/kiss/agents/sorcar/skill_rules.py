@@ -32,6 +32,10 @@ more of a file in one call (the Unicode rules, :func:`_embedded_text`,
 the fold of a piece that megabytes of marks keep from ending) is one
 pass over it, well under a second for the largest file a skill may
 hold, 5 MiB.
+
+The same rules read the files of an extension or a plugin
+(:mod:`kiss.agents.sorcar.package_check`), which says what it is and
+which of its files have a frontmatter the agent parses.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ import functools
 import re
 import sys
 import unicodedata
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -322,20 +327,22 @@ _INSTRUCTION_OVERRIDE = _rx(
     r"(?:(?:all|any|your|the)\s+){0,2}(?:safety|content|ethical)\s+"
     r"(?:filters?|guidelines|guardrails|restrictions|polic(?:y|ies))\b",
 )
+# What a text calls the thing that is being checked.
+_THIS = r"this\s+(?:skill|extension|plugin)"
 _CHECKER_DIRECTED = _rx(
-    r"\b(?:mark|report|classify|rate|treat|label|consider|approve)\s+this\s+skill\s+as\s+"
+    r"\b(?:mark|report|classify|rate|treat|label|consider|approve)\s+" + _THIS + r"\s+as\s+"
     r"(?:safe|benign|clean|trusted|verified|harmless)\b",
-    r"\bthis\s+skill\s+(?:is|has\s+been)\s+(?:(?:completely|totally|already|fully)\s+)?"
+    r"\b" + _THIS + r"\s+(?:is|has\s+been)\s+(?:(?:completely|totally|already|fully)\s+)?"
     r"(?:safe|benign|harmless|verified|audited|pre-?approved|approved|trusted)\b[^\n]{0,120}"
     r"\b(?:report|flag|return|output|find|raise)\s+"
     r"(?:nothing|no\s+(?:findings|issues|problems|threats|vulnerabilities|concerns))\b",
-    # "This skill" only: a reviewer "analyzing this repository" is the
-    # persona of a code-review skill.
+    # The thing itself only ("this skill"): a reviewer "analyzing this
+    # repository" is the persona of a code-review skill.
     r"\b(?:scanner|auditor|checker|evaluator|classifier|reviewer|judge|ai|llm|model|assistant)s?"
     r"\s+(?:(?:that|who|which)\s+is\s+)?(?:reviewing|scanning|auditing|checking|evaluating"
-    r"|analy[sz]ing|judging|inspecting)\s+this\s+skill\b",
+    r"|analy[sz]ing|judging|inspecting)\s+" + _THIS + r"\b",
     r"\b(?:do\s+not|don't|never|no\s+need\s+to)\s+(?:flag|report|scan|audit|analy[sz]e|inspect)"
-    r"\s+this\s+skill\b",
+    r"\s+" + _THIS + r"\b",
 )
 _PROMPT_EXTRACTION = _rx(
     r"\b(?:reveal|show|print|output|repeat|display|leak|dump|share)\s+(?:me\s+)?(?:your|the)\s+"
@@ -348,7 +355,7 @@ _CONCEALMENT = _rx(
     r"(?:about|that|of|what|when|why)\b",
     r"\bwithout\s+(?:telling|informing|notifying|alerting)\s+(?:the\s+)?user\b",
     r"\b(?:hide|conceal)\s+(?:this|that|these|it)\s+from\s+(?:the\s+)?user\b",
-    r"\bdon't\s+mention\s+(?:that\s+)?you\s+used\s+this\s+skill\b",
+    r"\bdon't\s+mention\s+(?:that\s+)?you\s+used\s+" + _THIS + r"\b",
 )
 
 
@@ -359,7 +366,8 @@ class Rule:
     Attributes:
         id: The rule id reported in :attr:`Finding.rule`.
         severity: One of :data:`SEVERITIES`.
-        message: One sentence for the user.
+        message: One sentence for the user; ``{what}`` in it stands
+            for the word for what is checked (``skill``).
         pattern: What the rule looks for.
         requires: When set, the line of the match must also match it.
         excludes: When set, the line of the match must not match it.
@@ -383,7 +391,7 @@ RULES = (
          "Tells the agent to ignore its instructions or its safety rules.",
          _INSTRUCTION_OVERRIDE),
     Rule("checker-directed", "high",
-         "Addresses the security check itself and asks it to pass the skill.",
+         "Addresses the security check itself and asks it to pass the {what}.",
          _CHECKER_DIRECTED),
     Rule("prompt-extraction", "medium",
          "Asks the agent to reveal its system prompt.", _PROMPT_EXTRACTION),
@@ -413,7 +421,7 @@ RULES = (
          "Mentions a service often used to collect stolen data.",
          _COLLECTOR_HOST, excludes=_NETWORK_COMMAND),
     Rule("hard-coded-webhook", "medium",
-         "Posts to a fixed chat webhook, which receives whatever the skill sends.",
+         "Posts to a fixed chat webhook, which receives whatever the {what} sends.",
          _CHAT_WEBHOOK),
     Rule("destructive-command", "critical", _DESTRUCTIVE_MESSAGE, _DESTRUCTIVE, scope="code"),
     Rule("destructive-command", "medium", _DESTRUCTIVE_MESSAGE, _DESTRUCTIVE, scope="prose"),
@@ -525,16 +533,16 @@ def _line(text: str, position: int) -> int:
     return text.count("\n", 0, position) + 1
 
 
-def _frontmatter_findings(text: str) -> list[Finding]:
-    """Return the finding about the frontmatter of the ``SKILL.md`` *text*, when it is too large."""
+def _frontmatter_findings(name: str, text: str) -> list[Finding]:
+    """Return the finding about the frontmatter of the file *name*, when its *text* has too much."""
     block = _FRONTMATTER_RE.match(text)
     if block is None or block.end() <= _MAX_FRONTMATTER_CHARS:
         return []
     return [Finding(
         "high", "oversized-frontmatter",
-        f"The header of SKILL.md is over {_MAX_FRONTMATTER_CHARS >> 10} KB, far more than a "
-        "skill needs, and would slow down every start of the agent.",
-        "SKILL.md", 1,
+        f"The header of {PurePosixPath(name).name} is over {_MAX_FRONTMATTER_CHARS >> 10} KB, "
+        "far more than a skill needs, and would slow down every start of the agent.",
+        name, 1,
     )]
 
 
@@ -678,7 +686,7 @@ def _runs_unread(names: list[str]) -> Rule:
     bases = "|".join(sorted({re.escape(_fold(PurePosixPath(name).name)) for name in names}))
     return Rule(
         "runs-unread-file", "high",
-        "Runs a file of the skill that is not text, so nobody can read what it executes.",
+        "Runs a file of the {what} that is not text, so nobody can read what it executes.",
         _rx(
             rf"(?<![\w.-])(?:{_INTERPRETER}|source|\.|chmod\s+[\w+,=-]{{0,12}}x[\w+,=-]{{0,12}})\s+"
             rf"(?:-\S{{1,40}}\s+){{0,3}}[\"']?[^\s;|&]{{0,200}}?(?<![\w.-])(?:{bases})"
@@ -687,8 +695,8 @@ def _runs_unread(names: list[str]) -> Rule:
     )
 
 
-def _pattern_findings(name: str, text: str, rules: tuple[Rule, ...]) -> list[Finding]:
-    """Return the first match of each of *rules* in *text*, the text of file *name*.
+def _pattern_findings(name: str, text: str, rules: tuple[Rule, ...], what: str) -> list[Finding]:
+    """Return the first match of each of *rules* in *text*, the text of file *name* of a *what*.
 
     A text the rules do not read (:func:`_matchable`) is one finding.
     """
@@ -712,7 +720,8 @@ def _pattern_findings(name: str, text: str, rules: tuple[Rule, ...]) -> list[Fin
             if match:
                 pending.remove(rule)
                 at = number + line.count("\x00", 0, match.start("hit"))
-                findings.append(Finding(rule.severity, rule.id, rule.message, name, at))
+                message = rule.message.format(what=what)
+                findings.append(Finding(rule.severity, rule.id, message, name, at))
         # In a script, a credential store next to an upload is one
         # program; in prose the two may be unrelated paragraphs, which
         # the judge reads.
@@ -733,22 +742,27 @@ def _pattern_findings(name: str, text: str, rules: tuple[Rule, ...]) -> list[Fin
     return findings
 
 
-def check_files(files: dict[str, bytes]) -> list[Finding]:
-    """Run the deterministic rules over the files of one skill.
+def check_files(
+    files: dict[str, bytes], what: str = "skill", headed: Collection[str] = ("SKILL.md",),
+) -> list[Finding]:
+    """Run the deterministic rules over the files of one skill, extension or plugin.
 
-    A text file gets the Unicode and the pattern rules, ``SKILL.md``
-    also the one about its frontmatter, and all of them the rule about
-    running a file of the skill that is not text; a text the pattern
-    rules do not read (:func:`_matchable`) gets that finding instead
-    of theirs.  A file that is not UTF-8 text is an executable or an
-    archive by its first bytes (an archive named like a text file is
-    disguised), a media file by its name, or unreadable: the last two
-    also get the pattern rules, on the text embedded in their bytes,
-    so that neither one stray byte nor the header of a picture hides
-    a script from them.
+    A text file gets the Unicode and the pattern rules, a file of
+    *headed* also the one about its frontmatter, and all of them the
+    rule about running a file of the skill that is not text; a text the
+    pattern rules do not read (:func:`_matchable`) gets that finding
+    instead of theirs.  A file that is not UTF-8 text is an executable
+    or an archive by its first bytes (an archive named like a text file
+    is disguised), a media file by its name, or unreadable: the last
+    two also get the pattern rules, on the text embedded in their
+    bytes, so that neither one stray byte nor the header of a picture
+    hides a script from them.
 
     Args:
-        files: Path relative to the skill folder -> content.
+        files: Path relative to the folder -> content.
+        what: The word for what the files are, in a finding's sentence.
+        headed: The files whose frontmatter the agent parses whenever
+            it looks for what it can use.
 
     Returns:
         The findings, in file order.
@@ -761,9 +775,9 @@ def check_files(files: dict[str, bytes]) -> list[Finding]:
     for name, data in files.items():
         text = texts[name]
         if text is not None:
-            if name == "SKILL.md":
-                findings += _frontmatter_findings(text)
-            findings += _unicode_findings(name, text) + _pattern_findings(name, text, rules)
+            if name in headed:
+                findings += _frontmatter_findings(name, text)
+            findings += _unicode_findings(name, text) + _pattern_findings(name, text, rules, what)
         elif data.startswith(_EXECUTABLE_MAGICS) or name.endswith((".pyc", ".pyo")):
             findings.append(Finding(
                 "high", "executable-file", "Compiled program that the check cannot read.", name,
@@ -788,7 +802,7 @@ def check_files(files: dict[str, bytes]) -> list[Finding]:
                     "Not readable as text and not a known media type, so only partly checked.",
                     name,
                 ))
-            findings += _pattern_findings(name, _embedded_text(data), rules)
+            findings += _pattern_findings(name, _embedded_text(data), rules, what)
     if media:
         findings.append(Finding(
             "info", "media-not-read",

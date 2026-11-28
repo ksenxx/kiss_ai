@@ -392,14 +392,19 @@ _LEAVING_LAUNCHER = textwrap.dedent(
 
 
 def _running(pid: int) -> bool:
-    """Whether *pid* still runs: it exists and, where ``/proc`` tells, is no zombie."""
+    """Whether *pid* still runs: it exists and, where ``/proc`` tells, is no zombie.
+
+    A zombie may be reaped between the two probes: the read then fails
+    for a process that is gone, so the first probe decides again.  One
+    being reaped shows as ``X`` for a moment.
+    """
     if not processes.pid_alive(pid):
         return False
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return True
-    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:  # reaped since the probe above, or no ``/proc`` (macOS, Windows)
+        return processes.pid_alive(pid)
+    return stat.rsplit(")", 1)[1].split()[0] not in ("Z", "X")
 
 
 def test_a_descendant_outliving_a_launcher_that_exited_is_ended_by_the_turn(

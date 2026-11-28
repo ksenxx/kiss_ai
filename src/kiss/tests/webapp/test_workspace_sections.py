@@ -950,16 +950,33 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
         context.close()
 
 
-def _set_work_dir(page, work_dir: str) -> None:
-    """Change the workspace through the chat header's working directory
-    drop-down ("Choose ..." opens the folder picker, whose path box takes
-    the directory) and wait for the docked task-info panel to show it."""
+def _open_workdir_picker(page) -> None:
+    """Open the folder picker that changes the working directory: the
+    "Choose ..." entry of the chat header's working directory drop-down."""
     # The label a browser matches is the one the drop-down shows: every
     # entry between two left-to-right marks (main.js renderChatWorkDir),
     # which keep "/" and "..." in place where a phone lays the shown
     # path out right to left.
     page.select_option("#chat-workdir", label="\u200eChoose ...\u200e")
     page.wait_for_selector("#folder-picker:not([hidden])", timeout=15000)
+
+
+def _open_add_folder_picker(page) -> None:
+    """Open the folder picker that adds a top-level folder to the
+    Explorer: "Add Folder to Explorer..." in the context menu of the
+    working directory's row."""
+    page.locator("#explorer-tree > .explorer-row.is-workdir").click(button="right")
+    page.locator(
+        "#sidebar-context-menu .tree-ctx-item", has_text="Add Folder to Explorer...",
+    ).click()
+    page.wait_for_selector("#folder-picker:not([hidden])", timeout=15000)
+
+
+def _set_work_dir(page, work_dir: str) -> None:
+    """Change the workspace through the chat header's working directory
+    drop-down ("Choose ..." opens the folder picker, whose path box takes
+    the directory) and wait for the docked task-info panel to show it."""
+    _open_workdir_picker(page)
     page.fill("#folder-picker .folder-picker-input", work_dir)
     # The top-right notification container may cover the picker's
     # controls while a toast is up.
@@ -986,7 +1003,7 @@ def test_folder_picker_taller_than_the_screen_scrolls_to_its_buttons(browser, ha
     context, page, _ = _open_page(browser, harness)
     try:
         _show_section(page, "meta-explorer")
-        page.click("#explorer-add-folder")
+        _open_add_folder_picker(page)
         page.wait_for_selector(
             "#folder-picker .folder-picker-recent:not([hidden]) .workdir-item", timeout=15000,
         )

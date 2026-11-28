@@ -5,7 +5,8 @@
 """End-to-end test: a machine's CLI status probe holds up none of the sender's commands.
 
 The settings sheet asks the machine the chat header picked for
-``getClaudeCodeStatus`` / ``getCodexStatus``, and the daemon waits for
+``getClaudeCodeStatus`` / ``getCodexStatus`` (and the model picker's
+tooltip for ``getClaudeCodeUsage``), and the daemon waits for
 the machine's answer up to the machine's own CLI bound (20 s / 30 s).
 The forward ran inline in the sender's command loop, so every command
 the sender sent after it (a submit, a stop) waited that long too, and
@@ -70,6 +71,7 @@ class TestCliStatusForwardInBackground(RemoteMachineCase):
         for _ in range(2):
             await self._send({"type": "getCodexStatus", "machine": "hole"})
             await self._send({"type": "getClaudeCodeStatus", "machine": "hole"})
+            await self._send({"type": "getClaudeCodeUsage", "machine": "hole"})
         started = time.monotonic()
         reply = await self._ask({"type": "getConfig"}, "configData")
         self.assertLess(time.monotonic() - started, mach.REQUEST_TIMEOUT / 2)
@@ -78,5 +80,7 @@ class TestCliStatusForwardInBackground(RemoteMachineCase):
         # while it does were dropped.
         api = self.server._server_api
         pending = sorted(key[1] for key, task in api._panel_replies.items() if not task.done())
-        self.assertEqual(pending, ["getClaudeCodeStatus", "getCodexStatus"])
-        self.assertEqual(len(api._background_replies), 2)
+        self.assertEqual(
+            pending, ["getClaudeCodeStatus", "getClaudeCodeUsage", "getCodexStatus"],
+        )
+        self.assertEqual(len(api._background_replies), 3)

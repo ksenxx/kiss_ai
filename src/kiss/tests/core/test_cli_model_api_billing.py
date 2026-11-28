@@ -89,11 +89,13 @@ def _claude_turn(
     init_model: str | None = "claude-opus-5-5",
     model_usage: dict[str, Any] | None = None,
     total_cost_usd: float | None = None,
+    key_source: str | None = None,
 ) -> list[dict[str, Any]]:
     """A complete ``stream-json`` turn: optional init event, text, result."""
     events: list[dict[str, Any]] = []
     if init_model:
-        events.append({"type": "system", "subtype": "init", "model": init_model})
+        init = {"type": "system", "subtype": "init", "model": init_model}
+        events.append(init if key_source is None else {**init, "apiKeySource": key_source})
     events.append({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
     result: dict[str, Any] = {"type": "result", "result": text, "usage": _CLAUDE_USAGE}
     if model_usage is not None:
@@ -283,6 +285,84 @@ def test_cc_api_key_turn_cut_at_tool_calls_is_billed_from_the_partial_usage(
     )
 
 
+@pytest.mark.parametrize(("call_text", "haiku_read"), [("```json\n{}\n```", False), ("{}", True)])
+def test_cc_request_is_priced_under_the_model_that_served_it(
+    fake_claude: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    call_text: str,
+    haiku_read: bool,
+) -> None:
+    """A request's usage is priced under its own model, not the turn's last one.
+
+    After a fenced tool call the stream is read on for the message's
+    final usage and ends at the next ``message_start``; that request is
+    not read, yet its model replaced the model of the usage kept: an
+    Opus request billed at Haiku's rate, $0.0004 for $0.0167 (real CLI
+    2.1.332 against a stand-in API, 2026-11-26).  After a bare call the
+    next request is read too, and both were priced under the second's
+    model.
+    """
+    monkeypatch.setattr(DEFAULT_CONFIG, "claude_code_use_subscription", False)
+    tool_calls = json.dumps({"tool_calls": [{"name": "echo", "arguments": {"result": "hi"}}]})
+    text = call_text.format(tool_calls)
+    opus_request = [
+        {"type": "message_start", "message": {"model": "claude-opus-5-5", "usage": {}}},
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "max_tokens"},
+            "usage": {"input_tokens": 1000, "output_tokens": 500},
+        },
+    ]
+    fake_claude.write_text(json.dumps(opus_request + _haiku_request(9, with_start=True)))
+    model = ClaudeCodeModel("cc/opus", {"work_dir": str(tmp_path), "timeout": 30})
+    model.conversation = [{"role": "user", "content": TASK}]
+    _calls, _content, response = model.generate_and_process_with_tools({"echo": _finish})
+    expected = calculate_cost("claude-opus-5-5", 1000, 500)
+    if haiku_read:
+        expected += calculate_cost("claude-haiku-5-5", 9, 200)
+    assert response["requests"] == 1 + haiku_read
+    assert model.extract_cost_from_response(response) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("served", "priced_as"),
+    [
+        ("claude-haiku-5-5", "claude-haiku-5-5"),
+        ("claude-haiku-5-5-20261001", "claude-haiku-5-5"),
+        ("claude-unlisted-9", "claude-opus-5-5"),
+    ],
+)
+def test_cc_single_request_is_priced_under_the_model_that_served_it(
+    served: str,
+    priced_as: str,
+    fake_claude: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model a ``message_start`` names outranks the key of the result's ``modelUsage``.
+
+    The CLI keys ``modelUsage`` by the model it asked for, the API names
+    the one that answered, as a dated snapshot or not.  The one request
+    of a turn was priced under the first, where each of several is priced
+    under the second.  A name the catalog does not know leaves the
+    request with the turn's model.
+    """
+    monkeypatch.setattr(DEFAULT_CONFIG, "claude_code_use_subscription", False)
+    result = {
+        "type": "result",
+        "result": "word",
+        "usage": {"input_tokens": 9, "output_tokens": 200},
+        "modelUsage": {"claude-opus-5-5": {"inputTokens": 9}},
+    }
+    start, delta = _haiku_request(9, with_start=True)
+    start["message"]["model"] = served
+    fake_claude.write_text(json.dumps([start, delta, result]))
+    agent = _run_agent("cc/opus", tmp_path)
+    assert agent.budget_used == pytest.approx(calculate_cost(priced_as, 9, 200))
+
+
 def test_cc_usage_recovered_from_a_failed_turn_is_priced_like_a_whole_turn(
     fake_claude: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -312,7 +392,9 @@ def test_cc_usage_recovered_from_a_failed_turn_is_priced_like_a_whole_turn(
         "model": "claude-opus-5-5",
         "api_billed": True,
         "requests": 1,
-        "request_usages": [{"input_tokens": 10, "output_tokens": 20}],
+        "request_usages": [
+            {"input_tokens": 10, "output_tokens": 20, "model": "claude-opus-5-5"}
+        ],
     }
     assert model.extract_cost_from_response(partial) == pytest.approx(
         calculate_cost("claude-opus-5-5", 10, 20)
@@ -503,6 +585,41 @@ def test_cc_turn_billing_is_fixed_when_the_cli_is_launched(
     model.token_callback = None
     _text, response = model.generate()
     assert model.extract_cost_from_response(response) is None
+
+
+@pytest.mark.parametrize(
+    ("use_subscription", "env_var", "key_source", "billed"),
+    [
+        (True, "ANTHROPIC_API_KEY", "apiKeyHelper", True),
+        (False, "ANTHROPIC_API_KEY", "none", False),
+        (False, "ANTHROPIC_AUTH_TOKEN", "none", True),
+    ],
+)
+def test_cc_billing_follows_the_credential_the_cli_reports(
+    fake_claude: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_subscription: bool,
+    env_var: str,
+    key_source: str,
+    billed: bool,
+) -> None:
+    """The CLI's ``apiKeySource`` says which credential paid, after its settings.
+
+    Claude's ``settings.json`` can supply a key (``apiKeyHelper``, ``env``)
+    the launch environment never held, and blank one it did.  Read from
+    the environment alone, a helper's key was API spend recorded as $0
+    with the subscription switch on, and a turn that fell back to the
+    login was billed $0.0167 it did not cost (real CLI 2.1.332 against a
+    stand-in API, 2026-11-26).  ``none`` is a bearer credential: the
+    subscription, unless the environment held ``ANTHROPIC_AUTH_TOKEN``.
+    """
+    monkeypatch.setattr(DEFAULT_CONFIG, "claude_code_use_subscription", use_subscription)
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv(env_var, "credential")
+    fake_claude.write_text(json.dumps(_claude_turn(key_source=key_source)))
+    expected = calculate_cost("claude-opus-5-5", *_CLAUDE_COUNTS) if billed else 0.0
+    assert _run_agent("cc/opus", tmp_path).budget_used == pytest.approx(expected)
 
 
 def test_cc_switch_off_without_an_api_key_still_bills_the_subscription(

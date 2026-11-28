@@ -6,9 +6,9 @@
 // End-to-end (jsdom) tests for the remote webapp's multi-root Explorer
 // (media/main.js); the chat-grouped task history is historyGroups.test.js:
 //
-// * "Add Folder to Explorer..." (header button / root context menu)
-//   opens the folder picker in `add` mode and shows the pick as another
-//   top-level folder, remembered in localStorage,
+// * "Add Folder to Explorer..." (root context menu) opens the folder
+//   picker in `add` mode and shows the pick as another top-level
+//   folder, remembered in localStorage,
 // * every top-level folder row carries "Set as Working Directory" /
 //   "Remove Folder from Explorer" buttons (a check mark on the working
 //   directory), also reachable from its context menu and the Delete key,
@@ -36,13 +36,19 @@ const {
 } = require('./simplify2_harness');
 
 const {test, report} = require('./ui_antipattern_harness').makeRunner();
-const {rootRows, answerWorkDirCheck, pick} = require('./workdir_helpers');
+const {
+  rootRows,
+  answerWorkDirCheck,
+  pick,
+  CHOOSE,
+} = require('./workdir_helpers');
 const {MACHINES} = require('./settings_helpers');
 const {
   all,
   showSection,
   menuItem,
   rightClick,
+  runMenuItem,
   key,
   openExplorer,
   forbidNativeDialogs,
@@ -125,11 +131,19 @@ function lastPickerListing(posted) {
 }
 
 /**
+ * Open the folder picker in `add` mode: "Add Folder to Explorer..." in
+ * the context menu of the working directory's row.
+ */
+function openAddFolder(win) {
+  runMenuItem(win, rootRows(win)[0], 'Add Folder to Explorer...');
+}
+
+/**
  * Add the folder *p* by typing it into the picker and pressing Select;
  * answer the picker's (empty) listing of it.  Returns the picker.
  */
 function addFolderByPath(win, posted, p) {
-  click(win, byId(win, 'explorer-add-folder'));
+  openAddFolder(win);
   const picker = byId(win, 'folder-picker');
   picker.querySelector('.folder-picker-input').value = p;
   click(win, picker.querySelector('.folder-picker-select'));
@@ -140,9 +154,9 @@ function addFolderByPath(win, posted, p) {
   return picker;
 }
 
-/** Add OTHER through the header button and the picker; answer its listing. */
+/** Add OTHER through the root menu and the picker; answer its listing. */
 function addOtherFolder(win, posted, entries) {
-  click(win, byId(win, 'explorer-add-folder'));
+  openAddFolder(win);
   const picker = byId(win, 'folder-picker');
   assert.ok(picker && !picker.hidden, 'picker open');
   assert.strictEqual(
@@ -302,7 +316,7 @@ async function main() {
       0,
     );
     // Picking a file-system root in add mode is refused with a note.
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     const picker = byId(win, 'folder-picker');
     picker.querySelector('.folder-picker-input').value = '/';
     click(win, picker.querySelector('.folder-picker-select'));
@@ -480,9 +494,9 @@ async function main() {
       picker.querySelector('#folder-picker-title').textContent,
       'Add Folder to Explorer',
     );
-    // ... while the Open Folder button keeps its own title.
+    // ... while the chat header's "Choose ..." keeps its own title.
     key(win, win.document, 'Escape');
-    click(win, byId(win, 'explorer-pick-folder'));
+    pick(win, CHOOSE);
     assert.strictEqual(
       picker.querySelector('#folder-picker-title').textContent,
       'Open Folder as Working Directory',
@@ -765,7 +779,7 @@ async function main() {
     // A name ending in a space is requested as typed (only a blank box
     // falls back to the folder on screen).
     const spaced = '/data/spaced ';
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     input.value = spaced;
     key(win, input, 'Enter');
     const req = lastPickerListing(posted);
@@ -785,7 +799,7 @@ async function main() {
       [WD, odd, spaced],
     );
     // A blank box means "the folder on screen".
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     input.value = '   ';
     key(win, input, 'Enter');
     assert.strictEqual(
@@ -928,7 +942,7 @@ async function main() {
     await sleep(0);
     assert.strictEqual(copied[copied.length - 1], 'f.txt');
     // Picker: Up from /tmp/lit\name goes to /tmp.
-    click(win, byId(win, 'explorer-pick-folder'));
+    pick(win, CHOOSE);
     const picker = byId(win, 'folder-picker');
     assert.strictEqual(lastPickerListing(posted).path, A);
     click(win, picker.querySelector('.folder-picker-up'));
@@ -944,7 +958,7 @@ async function main() {
     // tab in the content pane and slide the task-info panel off).
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
-    click(win, byId(win, 'explorer-pick-folder'));
+    pick(win, CHOOSE);
     const picker = byId(win, 'folder-picker');
     send(win, {
       type: 'dirListing',
@@ -1130,7 +1144,7 @@ async function main() {
       config: {work_dir: WD, recent_work_dirs: RECENTS},
     });
     const before = posted.length;
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     const picker = byId(win, 'folder-picker');
     // The dialog asks for the daemon's latest list, as the panel does.
     assert.strictEqual(ofType(posted.slice(before), 'getConfig').length, 1);
@@ -1178,7 +1192,7 @@ async function main() {
       'adding never touches the working directory',
     );
     // Reopened, the list no longer offers the folder just added.
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     assert.deepStrictEqual(
       recentRows(picker).map(r => r.dataset.path),
       ['/data/newer', '/data/old'],
@@ -1207,7 +1221,7 @@ async function main() {
       type: 'configData',
       config: {work_dir: WD, recent_work_dirs: RECENTS},
     });
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     const picker = byId(win, 'folder-picker');
     // Enter on a focused row picks it like a click.
     const row = recentRows(picker).find(r => r.dataset.path === '/data/old');
@@ -1247,7 +1261,7 @@ async function main() {
       type: 'configData',
       config: {work_dir: WD, recent_work_dirs: RECENTS},
     });
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     const picker = byId(win, 'folder-picker');
     const row = recentRows(picker).find(r => r.dataset.path === OTHER);
     row.focus();
@@ -1296,7 +1310,7 @@ async function main() {
         recent_work_dirs: [{path: WD + '/sub', ts: NOW_S}],
       },
     });
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     const picker = byId(win, 'folder-picker');
     const req = lastPickerListing(posted);
     assert.strictEqual(
@@ -1330,7 +1344,7 @@ async function main() {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
     // No recents at all.
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     const picker = byId(win, 'folder-picker');
     assert.ok(picker.querySelector('.folder-picker-recent').hidden);
     click(win, picker.querySelector('.folder-picker-cancel'));
@@ -1339,7 +1353,7 @@ async function main() {
       type: 'configData',
       config: {work_dir: WD, recent_work_dirs: [{path: WD, ts: NOW_S}]},
     });
-    click(win, byId(win, 'explorer-add-folder'));
+    openAddFolder(win);
     assert.ok(picker.querySelector('.folder-picker-recent').hidden);
     assert.strictEqual(recentRows(picker).length, 0);
     click(win, picker.querySelector('.folder-picker-cancel'));
@@ -1351,7 +1365,7 @@ async function main() {
       config: {work_dir: WD, recent_work_dirs: RECENTS},
     });
     const before = posted.length;
-    click(win, byId(win, 'explorer-pick-folder'));
+    pick(win, CHOOSE);
     assert.strictEqual(
       picker.querySelector('#folder-picker-title').textContent,
       'Open Folder as Working Directory',

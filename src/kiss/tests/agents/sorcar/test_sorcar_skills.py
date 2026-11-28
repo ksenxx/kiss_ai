@@ -29,6 +29,7 @@ import pytest
 import yaml
 
 from kiss.agents.sorcar import skills, useful_tools
+from kiss.agents.sorcar.packages import packages_dir
 from kiss.agents.sorcar.skills import (
     Skill,
     bundled_skills_dir,
@@ -182,6 +183,14 @@ def test_bundled_plugin_skills_namespaced(isolated_homes: Path) -> None:
         skills = discover_skills(str(isolated_homes / "project"))
         assert "test-plugin-xyz:demo-skill" in skills
         assert skills["test-plugin-xyz:demo-skill"].source == "bundled"
+        # The skill of an installed extension of that name is over the bundled one.
+        extension = packages_dir("extension") / "test-plugin-xyz"
+        _write_skill(extension / "skills", "demo-skill", "Installed demo")
+        (extension / "gemini-extension.json").write_text(
+            '{"name": "test-plugin-xyz"}', encoding="utf-8",
+        )
+        skills = discover_skills(str(isolated_homes / "project"))
+        assert skills["test-plugin-xyz:demo-skill"].source == "extension"
     finally:
         import shutil
 
@@ -191,6 +200,29 @@ def test_bundled_plugin_skills_namespaced(isolated_homes: Path) -> None:
         except OSError:
             pass
 
+
+
+def test_package_parts_rank_between_bundled_and_user_skills(isolated_homes: Path) -> None:
+    """On a name clash a plugin's part is over an extension's, and a user's skill over both.
+
+    An installed package alone gets the ``skill`` tool registered: its
+    parts are not bundled defaults.
+    """
+    project = str(isolated_homes / "project")
+    extension = packages_dir("extension") / "kit"
+    _write_skill(extension / "skills", "lint", "The extension's.")
+    (extension / "gemini-extension.json").write_text('{"name": "kit"}', encoding="utf-8")
+    (extension / "GEMINI.md").write_text("Kit rules.", encoding="utf-8")
+    found = discover_skills(project)
+    assert (found["kit:lint"].source, found["kit:lint"].part) == ("extension", "skill")
+    assert (found["kit"].source, found["kit"].part) == ("extension", "context")
+    assert make_skill_tool(project) is not None
+
+    _write_skill(packages_dir("plugin") / "kit" / "skills", "lint", "The plugin's.")
+    assert discover_skills(project)["kit:lint"].source == "plugin"
+    _write_skill(isolated_homes / ".claudehome" / "skills", "kit", "The user's own.")
+    own = discover_skills(project)["kit"]
+    assert (own.source, own.part, own.root) == ("claude-user", "skill", "")
 
 
 def test_description_falls_back_to_first_paragraph(isolated_homes: Path) -> None:
@@ -216,16 +248,26 @@ def test_skill_without_any_description_skipped(isolated_homes: Path) -> None:
 
 
 def test_bad_yaml_frontmatter_tolerated(isolated_homes: Path) -> None:
-    """Unparseable YAML frontmatter falls back to the body description."""
+    """Unparseable YAML frontmatter falls back to the body description.
+
+    So does a float in YAML's base 60 past a float's range: ``SafeLoader``
+    reads it into an ``OverflowError``, which stopped the discovery of
+    every skill.
+    """
     project = isolated_homes / "project"
-    root = project / ".kiss" / "skills" / "badyaml"
-    root.mkdir(parents=True)
-    (root / "SKILL.md").write_text(
-        "---\ndescription: broken: yaml: here\n---\nBody description here.",
-        encoding="utf-8",
-    )
-    skills = discover_skills(str(project))
-    assert skills["badyaml"].description == "Body description here."
+    blocks = {
+        "badyaml": "description: broken: yaml: here",
+        "overflow": "description: D\nratio: " + "1:" * 174 + "1.5",
+    }
+    for name, block in blocks.items():
+        root = project / ".kiss" / "skills" / name
+        root.mkdir(parents=True)
+        (root / "SKILL.md").write_text(
+            f"---\n{block}\n---\nBody description here.", encoding="utf-8",
+        )
+    assert {name: skill.description for name, skill in discover_skills(str(project)).items()} == {
+        "badyaml": "Body description here.", "overflow": "Body description here.",
+    }
 
 
 def test_name_derived_from_directory(isolated_homes: Path) -> None:
@@ -389,6 +431,9 @@ def test_denied_skills_hidden_from_discovery(isolated_homes: Path) -> None:
     project = isolated_homes / "project"
     _write_skill(project / ".kiss" / "skills", "internal-secret", "Hidden")
     _write_skill(project / ".kiss" / "skills", "public-tool", "Visible")
+    # The parts of an installed package are judged by the same rules.
+    _write_skill(packages_dir("plugin") / "internal-kit" / "skills", "leak", "Hidden too")
+    _write_skill(packages_dir("plugin") / "public-kit" / "skills", "lint", "Visible too")
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     original = CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
     try:
@@ -401,6 +446,8 @@ def test_denied_skills_hidden_from_discovery(isolated_homes: Path) -> None:
         skills = discover_skills(str(project))
         assert "internal-secret" not in skills
         assert "public-tool" in skills
+        assert "internal-kit:leak" not in skills
+        assert "public-kit:lint" in skills
     finally:
         if original is None:
             CONFIG_PATH.unlink()

@@ -1,34 +1,38 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/logo/kiss-sorcar-logo-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/logo/kiss-sorcar-logo-light.png">
-  <img alt="KISS Sorcar" src="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/logo/kiss-sorcar-logo-light.png" width="520">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/KISS-Sorcar-Logo-Dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/KISS-Sorcar-Logo.png">
+  <img alt="KISS Sorcar" src="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/KISS-Sorcar-Logo.png">
 </picture>
 
 <p>
-  <a href="https://github.com/ksenxx/kiss_ai/raw/main/installers/KISS-Sorcar.pkg"><img alt="Download KISS Sorcar for Mac" src="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/download-for-mac.png" width="330"></a>
+  <a href="https://github.com/ksenxx/kiss_ai/raw/main/installers/KISS-Sorcar.pkg"><img alt="Download KISS Sorcar for Mac" src="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/download-for-mac.png" width="300"></a>
   <br>
-  System Settings → Privacy &amp; Security, click Open Anyway.
+  System Settings → Privacy &amp; Security,
   <br>
-  <sub>macOS 14 or later &middot; Apple silicon and Intel &middot; <a href="#mac-installer-package">how to open it</a></sub>
+  click Open Anyway.
+  <br>
+  <sub>macOS 14 or later &middot; Apple silicon and Intel<br><a href="#mac-installer-package">how to open it</a></sub>
 </p>
 <p>
-  <a href="https://github.com/ksenxx/kiss_ai/raw/main/installers/KISS-Sorcar-Setup.exe"><img alt="Download KISS Sorcar for Windows" src="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/download-for-windows.png" width="330"></a>
+  <a href="https://github.com/ksenxx/kiss_ai/raw/main/installers/KISS-Sorcar-Setup.exe"><img alt="Download KISS Sorcar for Windows" src="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/download-for-windows.png" width="267"></a>
   <br>
   Click More info, then Run anyway.
   <br>
   <sub>Windows 10 or 11, 64-bit &middot; <a href="#windows-setup-program">how to run it</a></sub>
 </p>
 <p>
-  <a href="https://github.com/ksenxx/kiss_ai/raw/main/installers/KISS-Sorcar-Linux.run"><img alt="Download KISS Sorcar for Linux" src="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/download-for-linux.png" width="330"></a>
+  <a href="https://github.com/ksenxx/kiss_ai/raw/main/installers/KISS-Sorcar-Linux.run"><img alt="Download KISS Sorcar for Linux" src="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/download-for-linux.png" width="346"></a>
   <br>
-  Open a terminal and run <code>bash ~/Downloads/KISS-Sorcar-Linux.run</code>
+  Open a terminal and run
+  <br>
+  <code>bash ~/Downloads/KISS-Sorcar-Linux.run</code>
   <br>
   <sub>64-bit Linux &middot; x86-64 and ARM64 &middot; <a href="#linux-installer">how to install it</a></sub>
 </p>
 
-[![Version](https://img.shields.io/badge/version-2026.11.20-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
+[![Version](https://img.shields.io/badge/version-2026.11.21-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13-blue?style=flat-square)](https://www.python.org/)
 [![Website](https://img.shields.io/badge/website-kisssorcar.github.io-1976d2?style=flat-square)](https://kisssorcar.github.io/)
@@ -340,11 +344,12 @@ Open the web app in a browser and type or speak your task. The chat interface pr
 - **`@` file and folder mentions**: Provides ranked completion from a persistent index of your working directory and home directory.
 - **Git worktree isolation**: Managed automatically by the agent inside a git checkout, with no setting to toggle.
 - **Checkpoints and rollbacks**: Top-level tasks in a git checkout provide **`checkpoint(name)`** and **`rollback(name)`**.
-- **Model picker**: Lists the available models and default model for the machine shown in the chat header's drop-down.
+- **Model picker**: Lists the available models and default model for the machine shown in the chat header's drop-down. When a `cc/` model is selected, hovering over or focusing the model pill shows the Claude plan's session, weekly, per-model, and usage-credit limits along with how long until each window resets.
 - **Per-task budget caps**: Sets maximum spend limits for individual tasks.
 - **Chat history**: Organizes chats and tasks with tags, editable summaries, sorting, filtering, and live metrics.
 - **Wake-word voice chat**
-  - Speak "Hey Sorcar, …" via **Voice trigger** in the "…" menu to talk to Sorcar or steer a running agent by voice.
+  - Speak "Hey Sorcar, …" via **Voice trigger** in the "…" menu to talk to Sorcar.
+  - Every task spoken after the wake word runs in one dedicated voice chat, whichever chat is on screen. Words spoken while that chat's task is still running reach it as a message, and words spoken while the chat on screen waits for an answer are that answer.
 - **Voice dictation**: Click the mic button below the composer (where **Inject promptlet** used to be) to listen without a wake word.
 - **Live steering**
   - Inject a message into a running agent or switch its model mid-run.
@@ -663,28 +668,37 @@ Additional bundled SEA rules and registration:
 
 ### Skills, MCP servers, and customization
 
-#### Agent Skills
+#### Agent Skills, Extensions, and Plugins
 
-- Loaded from the following locations:
-  - `~/.kiss/skills`
-  - `<project>/.kiss/skills`
-  - Claude skill directories
-  - `.agents/skills`
+- **Skills** are loaded from:
+  - `~/.kiss/skills` and `<project>/.kiss/skills`
+  - Installed extensions (`~/.kiss/extensions/<name>/`) and installed plugins (`~/.kiss/plugins/<name>/`)
+  - Claude skill directories (`~/.claude/skills`, `<project>/.claude/skills`)
+  - `.agents/skills` (user and project)
   - The git-ignored `src/kiss/agents/claude_skills/` folder of the checkout, where Claude Code plugins can be dropped (`<plugin>/skills/<name>/SKILL.md`, loaded as `<plugin>:<name>`).
 - A `SKILL.md` file whose YAML frontmatter does not parse still loads without metadata, using its first paragraph as the description.
 - No skills ship with the repository itself.
-- The web app's **Skills** panel adds a skill from the [skills.sh](https://skills.sh) registry to `~/.kiss/skills` after a security check:
+- The web app's **Skills Extensions Plugins** panel has three tabs. Each lists what is added, searches, adds a found item after a security check, and deletes an added one with the trash button of its row.
+- The **Skills** tab adds a skill from the [skills.sh](https://skills.sh) registry to `~/.kiss/skills`:
   - Only a skill kept in a GitHub repository can be added, and one whose name the agent already has is refused.
   - A skill may hold at most 500 files, 5 MiB in one file, and 20 MiB in all, in folders at most 32 deep, and nothing but plain files (no links, no sparse files).
   - The skill is taken from the default branch of its repository. The repository archive may be at most 256 MiB, with 100,000 entries and 2 GiB unpacked, and a download may take 5 minutes.
   - A file name with a backslash, a colon, a control or invisible character, or bytes that are not UTF-8 is refused.
   - The model that reads the skill is the default model of the first configured provider. If it declines, a model of another family is asked and the skill needs your review. `KISS_SKILL_JUDGE_MODEL` names the models to ask instead, separated by commas.
   - `KISS_SKILLS_REGISTRY_URL` and `KISS_SKILLS_ARCHIVE_URL` replace the addresses the registry (`https://skills.sh`) and the repository archives (`https://codeload.github.com`) are read from.
+  - A skill of yours or of the project can be deleted; a skill that comes with Sorcar, an extension or a plugin cannot.
+- The **Extensions** tab adds a Gemini CLI extension (a repository with a `gemini-extension.json`) to `~/.kiss/extensions/<name>/`, and the **Plugins** tab a Claude Code plugin to `~/.kiss/plugins/<name>/`:
+  - Extensions are searched in the [gallery of Gemini CLI extensions](https://geminicli.com/extensions/), plugins in Anthropic's marketplaces on GitHub (`anthropics/claude-plugins-official`, `anthropics/claude-plugins-community`, `anthropics/knowledge-work-plugins`). A query that names a repository (`owner/repo`) is also asked of that repository.
+  - The agent uses an added one's skills, commands, sub-agents and context file through the `skill` tool, and its MCP servers. Hooks, themes and language servers are not used; the row says so.
+  - An MCP server of an extension or plugin does not see your API keys: it is started with `HOME`, `PATH` and the like, the variables in the `.env` file of its folder, and the variables its definition names. The row says which variables are still to be set there.
+  - One with an MCP server is added only after you have seen what the server runs and pressed **Add anyway**. One the check blocks is never added.
+  - It may hold at most 10,000 files and 100 MiB. Checking a large one takes minutes.
+  - `KISS_EXTENSIONS_CATALOG_URL`, `KISS_PLUGIN_MARKETPLACES` (repositories separated by spaces or commas), `KISS_GITHUB_RAW_URL` and `KISS_GITHUB_API_URL` replace the catalogue, the marketplaces and GitHub's addresses.
 
 #### MCP servers
 
 - **Discovery**:
-  - Discovers server configurations from `~/.kiss/mcp.json`, `<project>/.kiss/mcp.json`, and `<project>/.mcp.json`.
+  - Discovers server configurations from installed extensions (`~/.kiss/extensions/`), installed plugins (`~/.kiss/plugins/`), `~/.kiss/mcp.json`, `<project>/.mcp.json`, and `<project>/.kiss/mcp.json` (later sources override earlier ones).
 - **Authentication**:
   - Signs into remote servers that follow the MCP authorization spec (Notion, Linear, Asana, or any URL) directly from chat via the `connect_mcp_server` tool (`zoom` is also supported using a pre-registered app named by `KISS_MCP_ZOOM_CLIENT_ID`).
   - Stores tokens under `~/.kiss/mcp_auth/`, one file per server name and URL, so a server with the same name at another URL is never handed another server's token.
@@ -806,7 +820,7 @@ KISS Sorcar includes 44 third-party agents that act on messaging services, mailb
 
 ## Models Supported
 
-KISS Sorcar ships a catalog of **1005 models** across **7 provider categories**:
+KISS Sorcar ships a catalog of **1009 models** across **7 provider categories**:
 
 - **Catalog metadata**:
   - **Built-in prices**: Standard token rates, plus `image_output_price_per_1M` for generated image tokens on image-generation models (Gemini image models bill generated image tokens well above their text output rate; models without `image_output_price_per_1M` bill image tokens at their text output rate).

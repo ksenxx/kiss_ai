@@ -72,7 +72,7 @@ def _plant_legacy_duplicates(db_path: Path, task_id: str, dups: int) -> None:
 
 
 def _duplicate_hammer(
-    db_path: str, task_id: str, stop_file: str, report_file: str,
+    db_path: str, task_id: str, stop_file: str, report_file: str, refused_file: str,
 ) -> None:
     """Child process: insert duplicate ``(task_id, seq)`` rows in a loop.
 
@@ -80,7 +80,8 @@ def _duplicate_hammer(
     autocommit INSERTs, no knowledge of the migration.  Runs until the
     parent creates *stop_file*.  Once ``idx_ev_task_seq`` exists the
     inserts start failing with ``IntegrityError`` — counted, expected,
-    and proof the index actually blocks duplicates cross-process.
+    and proof the index actually blocks duplicates cross-process; the
+    first one creates *refused_file*, which the parent waits for.
     """
     conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
     conn.execute("PRAGMA busy_timeout=30000")
@@ -98,6 +99,7 @@ def _duplicate_hammer(
                 inserted += 1
             except sqlite3.IntegrityError:
                 refused += 1
+                Path(refused_file).touch()
                 if Path(stop_file).exists():  # pragma: no cover — timing
                     break
                 time.sleep(0.001)
@@ -181,11 +183,12 @@ class TestMigrationVsConcurrentDuplicateWriter(_MigrationRaceBase):
         ctx = multiprocessing.get_context()
         stop_file = self.tmp / "stop"
         report_file = self.tmp / "report"
+        refused_file = self.tmp / "refused"
         proc = ctx.Process(
             target=_duplicate_hammer,
             args=(
                 str(th._DB_PATH), self.task_id,
-                str(stop_file), str(report_file),
+                str(stop_file), str(report_file), str(refused_file),
             ),
         )
         proc.start()
@@ -214,6 +217,18 @@ class TestMigrationVsConcurrentDuplicateWriter(_MigrationRaceBase):
             finally:
                 raw.close()
             th._get_db()  # runs _init_tables → repair + index, atomically
+            # The hammer is stopped only once the index has refused one
+            # of its inserts.  (Stopped right after the migration, a
+            # hammer the scheduler had kept between two inserts for the
+            # length of it saw the stop file first and never tried
+            # again: ``refused`` was 0 under parallel-suite load.)
+            deadline = time.monotonic() + 30
+            while not refused_file.exists():
+                self.assertLess(
+                    time.monotonic(), deadline,
+                    "the index refused no insert of the hammer",
+                )
+                time.sleep(0.01)
         finally:
             stop_file.write_text("stop")
             proc.join(timeout=60)
