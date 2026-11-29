@@ -122,6 +122,17 @@ def seed_file_atomically(path: Path, content: str) -> None:
             # is left behind rather than reported as a failed seed.
             with contextlib.suppress(PermissionError):
                 unlink_waiting_for_holders(Path(staged))
+        except BaseException:
+            # A Stop raised inside the call, before it removed anything
+            # (see :func:`_staging_path`): the removal is made again, the
+            # wait for a reader included, and whatever comes of it the
+            # Stop goes on.
+            try:
+                os.unlink(staged)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    unlink_waiting_for_holders(Path(staged))
+            raise
 
 
 def atomic_write_text(
@@ -214,6 +225,15 @@ def atomic_write_text(
             os.unlink(tmp)
         except FileNotFoundError:
             pass
+        except BaseException:
+            # A Stop raised inside the call, before it removed anything
+            # (see :func:`_staging_path`): the removal is made again, and
+            # whatever comes of it the Stop goes on.
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         raise
 
 
@@ -480,6 +500,17 @@ def _staging_path(target: Path) -> str:
     there, a second one in a handler or the only one in a ``finally``
     reached without an exception, skipped the removal and left the
     staging file behind.
+
+    The call into C has a check point of its own in a process with a
+    Python audit hook (``sys.addaudithook``; importing ``filelock``
+    registers one): ``os.unlink`` raises the audit event ``os.remove``
+    before it removes anything, and the hook's entry raises a pending
+    Stop, which comes out of the call with the file still in place.  An
+    exception that comes out of the removal is therefore followed by a
+    second removal, the first call of its handler, before it goes on:
+    that Stop is raised by then, and no other can be set before the
+    second call enters the hook (the thread neither passes a check
+    point nor lets go of the GIL in between).
 
     On Windows a folder deeper than 224 UTF-16 units has no room for
     the 35 of the shortest staging name (:func:`_staging_prefix`),

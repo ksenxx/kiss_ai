@@ -61,9 +61,11 @@
 #         supported in their VS Code window, print it, and have the web
 #         app show it (see "Retire the VS Code extension" below).
 #
-# The daemon serves the directory this script is run from, except that a
-# run from inside ~/.kiss (the curl bootstrap's clone, the app) serves
-# $HOME (see daemon_work_dir).
+# The daemon is started in the directory this script is run from ($HOME
+# for a run from inside ~/.kiss: the curl bootstrap's clone, the app; see
+# daemon_work_dir).  That is only its process's current directory: its
+# tasks run in the default working directory of Settings (config.json
+# ``work_dir``), which a first installation sets to the home directory.
 #
 # Usage:
 #   ./install.sh                  at a terminal: Ctrl-C twice aborts the install
@@ -453,12 +455,13 @@ BRAND_PRODUCT_NAME="${BRAND_PRODUCT_NAME:-KISS Sorcar}"
 # progress file below must land here, not in a hard-coded $HOME/.kiss, or
 # a custom-KISS_HOME install never sees them.
 KISS_HOME_DIR="${KISS_HOME:-$HOME/$BRAND_HOME_DIR_NAME}"
-# The directory the kiss-web daemon serves (its Sorcar tasks default
-# their work dir to it): where this script was run from, unless that is
-# inside a state directory -- the daemon's own update runs the curl
-# bootstrap from its clone, ~/.kiss/kiss_ai, and the retired VS Code
-# extension's Update button did the same, and neither should turn the
-# clone into the user's work dir.  Those runs serve $HOME instead.
+# The current directory the kiss-web daemon is started in: where this
+# script was run from, unless that is inside a state directory -- the
+# daemon's own update runs the curl bootstrap from its clone,
+# ~/.kiss/kiss_ai, and the retired VS Code extension's Update button did
+# the same.  Those runs start it in $HOME instead.  The directory its
+# tasks run in is not this one but the stored ``work_dir`` (the home
+# directory until the user chooses another in Settings).
 daemon_work_dir() {
     # Physical paths: a symlinked $HOME (macOS /var -> /private/var) must
     # still match.
@@ -2099,6 +2102,15 @@ fi
         echo "   Set a new remote-access password (shown at the end)."
     fi
 
+    # The Chrome extension of the "Drive my Chrome" setting, as files in
+    # $KISS_HOME_DIR/chrome_extension (Settings names the folder for
+    # Chrome's "Load unpacked").  The daemon writes them when it starts,
+    # but an update can leave the old daemon running (tasks in flight,
+    # KISS_SKIP_LAUNCH), so the installer writes them itself.
+    KISS_HOME="$KISS_HOME_DIR" "$APP_DIR/.venv/$VENV_BIN/python" -c \
+        'from kiss.agents.sorcar.chrome_bridge import install_extension; install_extension()' 9>&- \
+        || warn "could not install the Chrome extension files into $KISS_HOME_DIR/chrome_extension."
+
     # Other brand homes.  A white-label brand (Seamless Loop, say) keeps
     # its own state directory ~/.<brand> with its own app copy in
     # ~/.<brand>/<brand> and a post-install hook that re-brands it, and its
@@ -2157,8 +2169,8 @@ fi
     # far moved, into that home, before its daemon comes up and reads them.
     [ -z "$RESTART_HOME" ] || move_problems_to "$RESTART_HOME"
 
-    # The daemon serves the directory this script was run from (see
-    # daemon_work_dir).
+    # The daemon is started in the directory this script was run from
+    # (see daemon_work_dir).
     if [ -z "${KISS_SKIP_LAUNCH:-}" ]; then
         if [ -n "$RESTART_HOME" ]; then
             echo "   $RESTART_WHY"

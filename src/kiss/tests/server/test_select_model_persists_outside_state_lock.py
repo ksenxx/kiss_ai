@@ -4,55 +4,101 @@
 # add your name here
 """E2E: a ``selectModel`` waiting for the history database does not stall the daemon.
 
-``_cmd_select_model`` persists the pick with ``_record_model_usage``,
+``_cmd_select_model`` counts the pick with ``_record_model_usage``,
 which takes the database's writer lock.  It used to do so while
-holding ``STATE_LOCK`` (so that ``_refresh_default_model``, which
-re-read the file under the same lock, could never revert the pick with
-a stale file), and ``STATE_LOCK`` is on the path of every tab's
-commands: while a long ``getHistory`` held the reader lock, one model
-pick froze every connection's ``newChat`` / ``getModels`` (V3-3).
+holding ``STATE_LOCK``, and ``STATE_LOCK`` is on the path of every
+tab's commands: while a long ``getHistory`` held the reader lock, one
+model pick froze every connection's ``newChat`` / ``getModels`` (V3-3).
+Now the pick sets its tab's model under the lock and is counted after
+releasing it.
 
-Now the pick bumps a counter under the lock and persists after
-releasing it; ``_refresh_default_model`` reads the file outside the
-lock and adopts it only when the counter did not move meanwhile.
+The default model is not the pick's business: ``_refresh_default_model``
+re-reads it from ``config.json`` under the lock a ``saveConfig`` writes
+the file under (never under ``STATE_LOCK``), so a default read before
+a save is never adopted after it.
+
+The pick itself is kept on its tab's row of the tab registry, which
+writes ``tabs.json`` under its own lock.  Nothing asks the registry
+while holding ``STATE_LOCK``: a run that starts or ends in another tab
+while the file is being written waits for the registry alone.
 
 Real daemon over its local WSS endpoint, two real client connections;
 the reader holding the database lock is a thread holding the very
-``_rw_lock`` the daemon's write waits on.
+``_rw_lock`` the daemon's write waits on, and a write of ``tabs.json``
+is held at its entry (``Pause``).
 """
 
 from __future__ import annotations
 
+import functools
+import json
 import threading
 import time
+from typing import Any
 
-from kiss.agents.sorcar import persistence
-from kiss.tests.server.pause import Pause
-from kiss.tests.server.two_client_harness import TwoClientHarness
+from kiss.agents.sorcar import channel_workspace, persistence, sea_commands
+from kiss.core import user_config, utils
+from kiss.server.server import AgentServer
+from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 HOLD = 6.0
 """Seconds the reader holds the lock: well past what a free daemon needs to answer."""
+
+_HELP = {"prompt": "/sh help", "useWorktree": False, "autoCommit": False, "classifyTasks": False}
+"""A task the daemon answers itself (a command's help): a real run that asks no model."""
+
+
+def _entered_by(thread: threading.Thread, _locals: dict[str, Any]) -> bool:
+    """Whether the function just entered was entered by *thread*."""
+    return threading.current_thread() is thread
+
+
+def _always(_locals: dict[str, Any]) -> bool:
+    """Hold whichever thread enters."""
+    return True
+
+
+def _saves_pick(model: str, entered: dict[str, Any]) -> bool:
+    """Whether the ``atomic_write_text`` just entered writes a ``tabs.json`` with *model* picked."""
+    return f'"pickedModel": "{model}"' in str(entered.get("content"))
 
 
 class SelectModelOutsideStateLockTest(TwoClientHarness):
     """Another tab's ``newChat`` is answered while the pick waits for the writer lock."""
 
+    def _show_a_tab(self, page: Client) -> None:
+        """Announce *page* and register the tab it shows, as ``main.js`` does at boot.
+
+        A pick is kept on its tab's row of the registry (``openTab``
+        makes the row).  Both are over when this returns: a
+        connection's frames are handled in order, so the ``pong`` comes
+        once what was sent before the ``ping`` is done.  ``models`` is
+        only the first reply to ``ready``: ``getInputHistory`` and
+        ``getSeaCommands`` then read the database, and such a read
+        arriving behind a pick's pending write would wait with it.
+        """
+        pongs = len(page.of_type("pong"))
+        page.ready()
+        page.send({"type": "openTab", "tabId": page.tab_id, "title": "new chat"})
+        page.send({"type": "ping"})
+        self.wait_for(lambda: len(page.of_type("pong")) > pongs, what=f"{page.name}: its tab shown")
+
+    def _state_lock_is_free(self) -> bool:
+        """Whether a command that needs ``STATE_LOCK`` gets it (a busy daemon frees it at once)."""
+        lock = self.server._agent_server._state_lock
+        free = lock.acquire(timeout=2.0)
+        if free:
+            lock.release()
+        return free
+
     def test_new_chat_is_answered_while_a_pick_waits_for_the_database(self) -> None:
+        agent_server = self.server._agent_server
+        default = agent_server._default_model
         a = self.open_client("a")
         b = self.open_client("b")
-        a.ready()
-        b.ready()
-        # Both ``ready`` fan-outs are over before the reader takes the
-        # lock.  ``models`` is only their first reply: ``getInputHistory``
-        # and ``getSeaCommands`` then read the database, and such a read
-        # arriving behind the pick's pending write waits for the reader,
-        # with b's ``newChat`` queued behind b's ``ready``.  A connection's
-        # frames are handled in order, so its ``pong`` comes once the
-        # ``ready`` sent before the ``ping`` is done.
-        a.send({"type": "ping"})
-        b.send({"type": "ping"})
-        self.wait_event(a, "pong")
-        self.wait_event(b, "pong")
+        self._show_a_tab(a)
+        self._show_a_tab(b)
 
         release = threading.Event()
         held = threading.Event()
@@ -81,82 +127,92 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
             time.monotonic() - started, HOLD / 2,
             "newChat waited for the pick's database write",
         )
-        # The in-memory default is the pick, not a stale file: the
-        # welcome of the new chat already names the picked model.
-        self.assertEqual(welcome.get("model"), "gpt-4o-mini")
+        # The pick is its tab's already, and its tab's alone: the new
+        # chat of the other page starts on the default model.
+        self.assertEqual(agent_server._tab_model(a.tab_id), "gpt-4o-mini")
+        self.assertEqual(welcome.get("model"), default)
+        self.assertNotEqual(default, "gpt-4o-mini")
 
         release.set()
         self.wait_for(
-            lambda: persistence._load_last_model() == "gpt-4o-mini",
-            what="the pick persisted once the reader left",
+            lambda: persistence._load_model_usage().get("gpt-4o-mini") == 1,
+            what="the pick counted once the reader left",
         )
 
-    def test_a_pick_landing_while_the_file_is_read_is_kept(self) -> None:
-        """A pick between the refresh's file read and its re-check wins over the stale file.
+    def test_a_run_starts_and_ends_while_another_tabs_picks_are_being_saved(self) -> None:
+        """A slow write of ``tabs.json`` holds up nothing that waits for ``STATE_LOCK``.
 
-        The refresh is held at the file read (``Pause`` on
-        ``_load_last_model``); the pick lands meanwhile and its own
-        write waits for the database, so the refresh wakes up with the
-        OLD file in hand and a newer in-memory default.
+        The registry writes the file under its own lock.  A run asked
+        it for its tab's pick while holding ``STATE_LOCK``, for the
+        model it runs on (``_tab_model``) and at its end (the hand-back
+        of the tab's model picker): a pick of ANOTHER tab being written
+        then made every command that needs ``STATE_LOCK`` wait for the
+        disk.  Here b's run is held before each of the two, a pick of
+        a's tab is held in its write each time, and the run is let go:
+        it waits for the registry, with ``STATE_LOCK`` free.
         """
-        agent_server = self.server._agent_server
-        a = self.open_client("a")
-        a.ready()
-        self.wait_event(a, "models")
-        a.send({"type": "selectModel", "tabId": a.tab_id, "model": "gpt-5.5"})
-        self.wait_for(lambda: persistence._load_last_model() == "gpt-5.5", what="first pick")
-
-        with Pause(persistence._load_last_model.__code__, lambda _locals: True) as pause:
-            refresh = threading.Thread(target=agent_server._refresh_default_model, daemon=True)
-            refresh.start()
-            self.assertTrue(pause.paused.wait(5.0), "the refresh reached the file read")
-            with persistence._rw_lock.read_lock():  # the pick's write waits behind this
-                a.send({"type": "selectModel", "tabId": a.tab_id, "model": "gpt-4o-mini"})
-                self.wait_for(
-                    lambda: agent_server._model_picks_pending == 1,
-                    what="the pick waiting for the writer lock",
-                )
-                pause.release()
-                refresh.join(5.0)
-                self.assertFalse(refresh.is_alive())
-                self.assertEqual(persistence._load_last_model(), "gpt-5.5", "the file is stale")
-                self.assertEqual(agent_server._default_model, "gpt-4o-mini")
-        self.wait_for(
-            lambda: persistence._load_last_model() == "gpt-4o-mini",
-            what="the pick persisted once the reader left",
-        )
-
-    def test_an_older_pick_held_at_its_write_does_not_revert_a_newer_one(self) -> None:
-        """Two overlapping picks: the file ends with the newest, however late the older writes.
-
-        Client A's pick is held just before its file write; client B's
-        pick lands meanwhile (the default is B's at once) and is saved
-        after A's, once A's write is released.  The old write must not
-        leave the file (and the next refresh) on A's model.
-        """
+        self.assertIsNotNone(sea_commands.get_command("sh"), "the run would be a task for a model")
         agent_server = self.server._agent_server
         a = self.open_client("a")
         b = self.open_client("b")
+        self._show_a_tab(a)
+        self._show_a_tab(b)
+        b.events.clear()
+        write = utils.atomic_write_text.__code__
+        steps = (
+            (Pause(AgentServer._run_task_inner.__code__, _always), "gpt-4o-mini"),
+            (Pause(channel_workspace.held_workspace.__code__, _always), "gpt-5.5"),
+        )
+        saves = [Pause(write, functools.partial(_saves_pick, model)) for _at, model in steps]
+        with Pauses(*(at for at, _model in steps), *saves):
+            # The run is admitted (the ``pong``) before a write is held:
+            # what is left of it is its worker thread's.
+            b.send({"type": "run", "tabId": b.tab_id} | _HELP)
+            b.send({"type": "ping"})
+            self.wait_event(b, "pong")
+            for (at, model), saving in zip(steps, saves, strict=True):
+                self.assertTrue(at.paused.wait(30.0), "the run of b's tab")
+                a.send({"type": "selectModel", "tabId": a.tab_id, "model": model})
+                self.assertTrue(saving.paused.wait(30.0), "the pick being written")
+                at.release()
+                time.sleep(0.5)  # a run that asked the registry under the lock holds it by now
+                self.assertTrue(self._state_lock_is_free(), f"waited for the write of {model}")
+                saving.release()
+            self.wait_event(b, "status", tabId=b.tab_id, running=False)
+        self.assertEqual(agent_server._tab_model(a.tab_id), "gpt-5.5")
+        self.assertEqual(agent_server._tab_model(b.tab_id), agent_server._default_model)
+
+    def test_a_default_read_before_a_save_is_not_adopted_after_it(self) -> None:
+        """A refresh holding what it read from the file ends before a save writes a new default.
+
+        The refresh is held right after its file read (``Pause`` on the
+        ``sanitize_config`` of what it read) while the Settings sheet
+        saves another default model.  Were the save to write meanwhile,
+        the refresh would wake up with the OLD default in hand and
+        adopt it after the save's own.  It cannot: the save waits for
+        the refresh, then its ``models`` reply names the new default.
+        """
+        agent_server = self.server._agent_server
+        a = self.open_client("a")
         a.ready()
-        b.ready()
-        self.wait_event(a, "models")
-        self.wait_event(b, "models")
-        with Pause(
-            persistence._save_last_model.__code__,
-            lambda frame_locals: frame_locals["model"] == "gpt-5.5",
-        ) as pause:
-            a.send({"type": "selectModel", "tabId": a.tab_id, "model": "gpt-5.5"})
-            self.assertTrue(pause.paused.wait(5.0), "the first pick reached its file write")
-            b.send({"type": "selectModel", "tabId": b.tab_id, "model": "gpt-4o-mini"})
-            self.wait_for(
-                lambda: agent_server._default_model == "gpt-4o-mini",
-                what="the second pick landed",
-            )
-            pause.release()
-            self.wait_for(
-                lambda: agent_server._model_picks_pending == 0, what="both picks finished",
-            )
-        self.assertEqual(persistence._load_last_model(), "gpt-4o-mini")
-        b.send({"type": "newChat", "tabId": b.tab_id})
-        welcome = self.wait_event(b, "showWelcome", tabId=b.tab_id)
-        self.assertEqual(welcome.get("model"), "gpt-4o-mini")
+        listed = [model["name"] for model in self.wait_event(a, "models")["models"]]
+        if len(listed) < 3:
+            self.skipTest("the daemon lists models only with a provider credential")
+        usual = listed[-3]
+        self.assertNotEqual(usual, agent_server._default_model)
+        refresh = threading.Thread(
+            target=agent_server._refresh_default_model, args=(agent_server._offered_models(),),
+            daemon=True,
+        )
+        held = Pause(user_config.sanitize_config.__code__, functools.partial(_entered_by, refresh))
+        with held:
+            refresh.start()
+            self.assertTrue(held.paused.wait(5.0), "the refresh read the file")
+            a.send({"type": "saveConfig", "config": {"default_model": usual}, "generation": 7})
+            time.sleep(0.5)  # a save that did not wait would have written by now
+            self.assertNotIn("default_model", json.loads(user_config.CONFIG_PATH.read_text()))
+            held.release()
+            refresh.join(5.0)
+            self.assertFalse(refresh.is_alive())
+        self.assertEqual(self.wait_event(a, "models", generation=7)["selected"], usual)
+        self.assertEqual(agent_server._default_model, usual)

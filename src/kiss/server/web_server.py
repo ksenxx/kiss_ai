@@ -131,12 +131,12 @@ from kiss.core.user_config import (
     apply_config_to_env,
     load_api_keys,
     load_config,
+    startup_work_dir,
     voice_chat_id,
 )
 from kiss.core.utils import (
     atomic_write_text,
     default_route_ip,
-    is_root_dir,
     read_bytes_waiting_for_writer,
 )
 from kiss.server import agent_state, deferred_restart, html_views, standalone_app
@@ -6033,7 +6033,9 @@ class RemoteAccessServer:
             configured in the Cloudflare dashboard.  Only meaningful
             when *tunnel_token* is set.  When provided, this URL is
             returned to clients once the tunnel registers a connection.
-        work_dir: Working directory for the agent (default cwd).
+        work_dir: The default working directory of the daemon's tasks
+            (default: the stored one, else the home directory; see
+            :func:`kiss.core.user_config.startup_work_dir`).
         certfile: Path to a PEM certificate file for TLS.
         keyfile: Path to a PEM private key file for TLS.
         ntfy_base_url: Base URL of the ntfy server the active tunnel
@@ -6076,17 +6078,14 @@ class RemoteAccessServer:
         self._ssl_context: ssl.SSLContext | None = None
         self._url_file: Path = Path(url_file) if url_file else remote_url_file()
 
-        if not work_dir:
-            work_dir = cfg.get("work_dir", "") or None
-        if work_dir and is_root_dir(work_dir):
-            # A filesystem root (persisted by a pre-guard client, or a
-            # degenerate launcher cwd) must never become the instance
-            # work dir: it would root every unstamped command — and
-            # the @-mention file scan — at the whole disk.  Drop it and
-            # let ``AgentServer`` supply its own (also root-guarded)
-            # fallback.
-            work_dir = None
-        self.work_dir: str = work_dir or ""
+        # The default working directory: *work_dir*, else the stored
+        # one, else the home directory (stored on that first start).  A
+        # filesystem root (persisted by a pre-guard client, or a
+        # degenerate launcher argument) never becomes it: it would root
+        # every unstamped command — and the @-mention file scan — at
+        # the whole disk.  ``""`` (a home directory that is a root)
+        # leaves ``AgentServer`` its own (also root-guarded) fallback.
+        self.work_dir: str = startup_work_dir(work_dir)
         # Whether this daemon owns the cron scheduler (see
         # :meth:`_serve_async`).  ``False`` for a private daemon that
         # must never run the user's scheduled jobs nor take part in the
@@ -10514,7 +10513,10 @@ class RemoteAccessServer:
             # about it (``task_runner._prompt_of``).
             "promptId": cmd.get("promptId"),
             "model": cmd.get("model", ""),
-            "workDir": work_dir,
+            # The submit's own folder: one that names none takes its
+            # project's default, else the daemon's
+            # (``TaskRunner._apply_project_defaults``).
+            "workDir": self._cmd_str(cmd, "workDir"),
             "tabId": tab_id,
             # The file tab the user viewed last (the page's Monaco
             # editor), named in the run's system prompt.

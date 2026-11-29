@@ -1031,26 +1031,26 @@
   // would only queue the commands and burst them out on reconnect,
   // ahead of the `ready` whose replay the user is waiting for.
   let daemonConnected = true;
-  // The model the user last picked in the picker. It is what a submit
-  // runs with and what the picker shows, EXCEPT while a running agent
-  // has switched models on itself -- that transient override lives in
-  // `agentModel` and is dropped the moment the task ends, so the user's
-  // own choice is never silently replaced by the agent's.
-  let selectedModel = '';
+  // The model a submit runs with and the picker shows is the model of
+  // the chat on screen (chatModel), EXCEPT while a running agent has
+  // switched models on itself -- that transient override lives in
+  // `agentModel` and is dropped the moment the task ends, so the
+  // chat's own model is never silently replaced by the agent's.
   let agentModel = '';
   let allModels = [];
   // The picker is the picker of the machine the chat header's drop-down
   // shows (see syncModelPickerMachine): every machine's last `models`
-  // reply as {models, selected, pickedAt} ('' = this daemon, seeded
-  // with the template's model), and the machine whose list `allModels`
-  // is.  Every getModels (and every ready and saveConfig of this
-  // daemon, which the daemon answers with its list too) carries the
-  // next `modelsAsked` as its `generation`, which the reply echoes;
-  // `pickedAt` is the count when the user last picked on that machine
-  // (noteMachineModels).
+  // reply as {models, selected} ('' = this daemon, seeded with the
+  // template's model), `selected` being the machine's default model,
+  // and the machine whose list `allModels` is.
   const machineModels = new Map();
   let modelsMachine = '';
-  let modelsAsked = 0;
+  // The picker's drop-down (its search box and its list) is one
+  // element.  It opens over the composer's pill for the model of the
+  // chat on screen, and under a "Default model" button of the Settings
+  // sheet or of a project's panel (wireModelField), where a pick is
+  // that button's: the button it is open for, null for the pill.
+  let modelDDField = null;
   let modelDDIdx = -1;
   let attachments = [];
   // Human-readable reasons why a picked file could not be attached (an
@@ -1306,10 +1306,33 @@
   // standing here.
   let reportedChatTabId = '';
 
+  // The folder a chat of this machine runs its tasks in unless its
+  // project or the user says otherwise (workDirForTab): the daemon's
+  // `work_dir`, the Settings sheet's "Default working directory".
   let configWorkDir = '';
-  // The folder a new chat starts in (config.json `default_work_dir`,
-  // the Settings sheet's "Default working directory"); '' for none.
-  let defaultWorkDir = '';
+  // Per chat tab, the folder of this machine the user picked for it in
+  // the chat header's drop-down: where its tasks run, whatever the
+  // defaults say.  A chat without an entry follows the defaults.  The
+  // pick is the tab's in the daemon's tab registry (the `pickedWorkDir`
+  // of its `tabs_state` row), where every surface reads it: this map
+  // is the page's copy of the rows (adoptRegistryPicks), ahead of them
+  // only by the picks made here that the daemon has yet to answer
+  // (pendingPicks).  Nothing of it is persisted by the page.
+  const tabWorkDirPicks = new Map();
+  // Per chat tab, the model the user picked for it in the composer's
+  // picker and the machine whose model it is ('' for this one):
+  // {model, machine}.  It counts while the chat's next task goes to
+  // that machine (chatModel); a chat without one follows the defaults.
+  // Kept like tabWorkDirPicks (the row's `pickedModel` and
+  // `pickedModelMachine`).
+  const tabModelPicks = new Map();
+  // The picks made on this page that the daemon has not answered yet:
+  // 'workDir <tabId>' or 'model <tabId>' -> the token sent with the
+  // pick's command (armPick), which the daemon echoes in the `acks` of
+  // the `tabs_state` that covers it.  Until then the pick stands here
+  // whatever older snapshots say; a reconnect drops the entries whose
+  // command the transport no longer owes (`daemonStatus`).
+  const pendingPicks = new Map();
   // This daemon's settings and API keys as its last configData reply
   // gave them: what a project's panel shows for every setting the
   // project does not override (paintProjectsPage).
@@ -1433,13 +1456,6 @@
       statusBudgetText: '',
       statusStepsText: '',
       welcomeVisible: true,
-      selectedModel: selectedModel,
-      // The user picked selectedModel by hand in this window
-      // (selectModel): a `modelPick` restore, which the daemon may have
-      // computed before the pick reached it, does not replace it.
-      modelPicked: false,
-      // The machine whose model selectedModel is (syncModelPickerMachine).
-      modelMachine: modelsMachine,
       agentModel: '',
       attachments: [],
       attachErrors: [],
@@ -1529,6 +1545,31 @@
     return tabs.find(t => t.id === id) || null;
   }
 
+  // chatdefaults-coverage:start
+  /**
+   * The model the next task of the chat in tab *tabId* runs on: the
+   * one the user picked for the chat in the composer's picker
+   * (tabModelPicks), while the chat's tasks go to the machine it was
+   * picked for; else, for a chat of this machine, the default model of
+   * the chat's project; else the default model of the machine the
+   * tasks go to (its last `models` reply).
+   *
+   * @param {string} tabId The tab.
+   * @returns {string} The model; '' until the machine has named one.
+   */
+  function chatModel(tabId) {
+    const machine = tabMachine(tabId);
+    const pick = tabModelPicks.get(tabId);
+    if (pick && pick.machine === machine) return pick.model;
+    const tab = getTab(tabId);
+    const own =
+      !machine && tab && projectSetting(tabProjectId(tab), 'default_model');
+    if (own) return own;
+    const known = machineModels.get(machine);
+    return known ? known.selected : '';
+  }
+  // chatdefaults-coverage:end
+
   // modelpick-coverage:start
   /** Repaint the picker's label and tooltip from the active tab's model state. */
   function refreshModelLabel() {
@@ -1539,7 +1580,7 @@
     // reorder inside the RTL line.
     if (modelName)
       modelName.textContent =
-        '\u200e' + (agentModel || selectedModel) + '\u200e';
+        '\u200e' + (agentModel || chatModel(activeTabId)) + '\u200e';
     refreshModelTooltip();
   }
 
@@ -1548,44 +1589,27 @@
    *
    * `source` says what the model means:
    *   'agent'   - a running agent switched models; show it while the
-   *               task lasts without touching the user's own pick.
-   *   'restore' - the task ended: drop the override and show the pick
-   *               the user made in that tab again -- `model`, unless
-   *               the user picked by hand in this window
-   *               (tab.modelPicked): the event may be older than
-   *               that pick.
+   *               task lasts without touching the chat's own model.
+   *   'restore' - the task ended: drop the override, so that the
+   *               picker shows the chat's own model again
+   *               (chatModel).  The model the event names is not
+   *               taken for a pick: a chat that has none follows its
+   *               defaults, also when they changed while the task
+   *               ran.
    *
-   * Either is a model of the machine the tab's task runs on (its
-   * binding): a tab whose picker shows another machine -- the chat
-   * header's drop-down moved while the task ran -- keeps its model.
+   * Either is about the machine the tab's task runs on (its binding):
+   * a tab whose picker shows another machine -- the chat header's
+   * drop-down moved while the task ran -- shows no override.
    */
   function applyModelPick(tabId, model, source) {
     if (!model || !tabId) return;
-    const isAgent = source === 'agent';
+    const override = source === 'agent' ? model : '';
     const t = getTab(tabId);
     if (t && tabMachine(tabId) !== tabBoundMachine(tabId)) return;
-    // The model a restore hands the picker back to.
-    let pick = model;
-    if (t) {
-      if (isAgent) {
-        t.agentModel = model;
-      } else {
-        t.agentModel = '';
-        if (!t.modelPicked) t.selectedModel = model;
-        pick = t.selectedModel;
-      }
-    }
+    if (t) t.agentModel = override;
     if (tabId !== activeTabId) return;
-    if (isAgent) {
-      agentModel = model;
-    } else {
-      agentModel = '';
-      selectedModel = pick;
-    }
+    agentModel = override;
     refreshModelLabel();
-    if (modelDropdown && modelDropdown.classList.contains('open')) {
-      renderModelList(modelSearch ? modelSearch.value : '');
-    }
   }
 
   /** Drop *tab*'s agent override; its picker shows the user's pick again. */
@@ -1629,7 +1653,7 @@
 
   /** Whether the picker shows a model that runs on a Claude plan. */
   function pickerShowsClaudeCode() {
-    return (agentModel || selectedModel).startsWith('cc/');
+    return (agentModel || chatModel(activeTabId)).startsWith('cc/');
   }
 
   /**
@@ -1733,7 +1757,7 @@
       modelDropdown.classList.contains('open')
     )
       return MODEL_BTN_TOOLTIP;
-    const lines = [agentModel || selectedModel];
+    const lines = [agentModel || chatModel(activeTabId)];
     if (!state.report) {
       lines.push('Reading the Claude plan\u2019s usage\u2026');
       return lines.join('\n');
@@ -1979,18 +2003,40 @@
   const WORK_DIR_ROOT_REFUSED =
     'A file-system root cannot be the working directory; pick a folder.';
 
+  // chatdefaults-coverage:start
   /**
-   * The directory a tab browses and its next task runs in: the global
-   * working directory (configWorkDir, the daemon's one value every task
-   * on every surface uses), or, until the daemon has reported one, the
-   * folder the tab's last task ran in.
+   * The folder of this machine a tab's chat runs in while the user has
+   * picked none for it: the default folder of the chat's project, else
+   * the Settings sheet's "Default working directory" (configWorkDir).
+   *
+   * @param {string} tabId The tab.
+   * @returns {string} The folder; '' until the daemon has named one.
+   */
+  function defaultWorkDirForTab(tabId) {
+    const tab = getTab(tabId);
+    const own = tab && projectSetting(tabProjectId(tab), 'default_work_dir');
+    if (own) return own;
+    return configWorkDir && !isRootDir(configWorkDir) ? configWorkDir : '';
+  }
+
+  /**
+   * The folder of this machine a tab browses and its next task runs
+   * in: the one the user picked for the chat in the header's drop-down
+   * (tabWorkDirPicks), else the chat's default (defaultWorkDirForTab),
+   * else, until the daemon has named a default, the folder the tab's
+   * last task ran in.
+   *
+   * @param {string} tabId The tab.
+   * @returns {string} The folder, '' when none is known.
    */
   function workDirForTab(tabId) {
-    if (configWorkDir && !isRootDir(configWorkDir)) return configWorkDir;
+    const dir = tabWorkDirPicks.get(tabId) || defaultWorkDirForTab(tabId);
+    if (dir) return dir;
     const tab = getTab(tabId);
     if (tab && tab.workDir && !isRootDir(tab.workDir)) return tab.workDir;
     return '';
   }
+  // chatdefaults-coverage:end
 
   function saveCurrentTab() {
     const tab = getTab(activeTabId);
@@ -2046,7 +2092,6 @@
         ? statusSteps.textContent
         : '';
     // visibletask-coverage:end
-    tab.selectedModel = selectedModel;
     tab.agentModel = agentModel;
     tab.attachments = attachments;
     tab.attachErrors = attachErrors;
@@ -2233,7 +2278,6 @@
         welcome.style.display = 'none';
       }
     }
-    selectedModel = tab.selectedModel || '';
     agentModel = tab.agentModel || '';
     refreshModelLabel();
     attachments = tab.attachments || [];
@@ -3766,14 +3810,16 @@
   /**
    * Forget the per-tab state of a chat tab that closed here (closeTab)
    * or on another surface (reconcileTabs): its pending file links, its
-   * machine pick and binding (both maps are persisted) and the ready
-   * reports it had not delivered.
+   * machine pick and binding, the project, folder and model picked for
+   * it and the ready reports it had not delivered.
    * @param {string} id The closed tab's id.
    */
   function forgetClosedTabState(id) {
     forgetPendingFileLinks(id);
     tabMachinePicks.delete(id);
     tabProjectPicks.delete(id);
+    tabWorkDirPicks.delete(id);
+    tabModelPicks.delete(id);
     tabBoundMachines.delete(id);
     discardReadyReports(id);
   }
@@ -4698,6 +4744,7 @@
       tab.contentViewEl.parentNode.removeChild(tab.contentViewEl);
     }
     tab.contentViewEl = null;
+    reclaimModelDD();
     if (tab.contentBlobUrl) {
       try {
         URL.revokeObjectURL(tab.contentBlobUrl);
@@ -7845,7 +7892,6 @@
         persistTabState();
       }
       retireIdleChat(left, true);
-      applyDefaultWorkDir(getTab(activeTabId));
       return;
     }
     const draft = inp.value || '';
@@ -7859,7 +7905,6 @@
     if (draftMoved && left) takeAttachmentsFrom(left);
     retireIdleChat(left, draftMoved);
     focusInputWithRetry();
-    applyDefaultWorkDir(fresh);
   }
 
   /**
@@ -8062,6 +8107,79 @@
     });
   }
 
+  // chatdefaults-coverage:start
+  /**
+   * The user picked a folder or a model (*kind*) for the chat of tab
+   * *tabId* on this page.  The pick is the tab's in the daemon's
+   * registry, so a chat the registry does not list yet (the
+   * placeholder of an empty registry) is announced first; a
+   * sub-agent's tab and a file's are no chats of the registry, and the
+   * daemon keeps no pick for them.  Until the daemon answers, the pick
+   * stands on this page (pendingPicks).
+   *
+   * @param {string} tabId The tab the pick was made for.
+   * @param {string} kind 'workDir' or 'model'.
+   * @returns {string} The token to send with the pick's command.
+   */
+  function armPick(tabId, kind) {
+    const tab = getTab(tabId);
+    if (tab && !tab.inRegistry && !tab.isSubagentTab && !tab.isContentTab)
+      registerTab(tab);
+    const ack = newTabAck();
+    pendingPicks.set(kind + ' ' + tabId, ack);
+    return ack;
+  }
+
+  /**
+   * A `tabs_state` that answers the tokens *acked* arrived: the picks
+   * made here that it answers are the daemon's from now on, and its
+   * rows say what became of them (adoptRegistryPicks).  A snapshot
+   * that echoes no tokens at all (an older daemon's) answers none.
+   *
+   * @param {Set<string>|null} acked The tokens the snapshot echoes.
+   */
+  function settlePicks(acked) {
+    pendingPicks.forEach((ack, key) => {
+      if (acked && acked.has(ack)) pendingPicks.delete(key);
+    });
+  }
+
+  /**
+   * Take the folder and the model the daemon's registry keeps for the
+   * tab of *row* (its `pickedWorkDir`, `pickedModel` and
+   * `pickedModelMachine`; a row without them has no pick): what every
+   * surface shows for the tab and its next task runs with.  A pick
+   * made here that the daemon has yet to answer stands (pendingPicks):
+   * the row may be older than it.
+   *
+   * @param {object} row The tab's row of a `tabs_state` snapshot.
+   * @returns {boolean} Whether a pick of the tab changed.
+   */
+  function adoptRegistryPicks(row) {
+    const id = row.tabId;
+    const before = JSON.stringify([
+      tabWorkDirPicks.get(id),
+      tabModelPicks.get(id),
+    ]);
+    if (!pendingPicks.has('workDir ' + id)) {
+      tabWorkDirPicks.delete(id);
+      if (row.pickedWorkDir) tabWorkDirPicks.set(id, row.pickedWorkDir);
+    }
+    if (!pendingPicks.has('model ' + id)) {
+      tabModelPicks.delete(id);
+      if (row.pickedModel)
+        tabModelPicks.set(id, {
+          model: row.pickedModel,
+          machine: row.pickedModelMachine || '',
+        });
+    }
+    return (
+      before !==
+      JSON.stringify([tabWorkDirPicks.get(id), tabModelPicks.get(id)])
+    );
+  }
+  // chatdefaults-coverage:end
+
   function clipTabTitle(title) {
     const t = (title || '').trim();
     if (!t) return 'new chat';
@@ -8090,10 +8208,11 @@
   // and follow the registry's titles, order and chat bindings.
   //
   // Client-local state survives untouched: the active-tab selection,
-  // and each tab's own composer draft, model pick and task text
-  // (mirroring covers the tab SET and transcript CONTENTS, not what
-  // the user is typing). Two kinds of tabs stay client-local by
-  // design and are never removed here: sub-agent tabs (derived state,
+  // and each tab's own composer draft and task text (mirroring covers
+  // the tab SET, the folder and the model picked for each tab and the
+  // transcript CONTENTS, not what the user is typing). Two kinds of
+  // tabs stay client-local by design and are never removed here, nor
+  // given picks from the registry: sub-agent tabs (derived state,
   // rebuilt on every client from `openSubagentTab` broadcasts and
   // replays; they re-anchor after their parent) and content tabs
   // (file views are per-user surfaces on every client, so they are
@@ -8103,6 +8222,13 @@
     // (older) sends no list, and the shields then expire by count and
     // age instead (see pendingOpenTabs / pendingCloseTabs).
     const acked = Array.isArray(acks) ? new Set(acks) : null;
+    // chatdefaults-coverage:start
+    settlePicks(acked);
+    // Whether a pick of the chat on screen changed with this snapshot
+    // (made, moved or taken back on another surface, or refused by the
+    // daemon): what shows the chat's folder and model is repainted.
+    let picksMoved = false;
+    // chatdefaults-coverage:end
     const byId = new Map(tabs.map(t => [t.id, t]));
     const inSnapshot = new Set();
     const next = [];
@@ -8154,8 +8280,11 @@
       // snapshot means another client closed it.
       tab.inRegistry = true;
       tab.registryChatId = e.chatId ? String(e.chatId) : '';
+      // chatdefaults-coverage:start
+      if (adoptRegistryPicks(e) && e.tabId === activeTabId) picksMoved = true;
+      // chatdefaults-coverage:end
       if (e.chatId && String(tab.backendChatId || '') !== String(e.chatId)) {
-        tab.backendChatId = String(e.chatId);
+        setTabChat(tab, String(e.chatId));
       }
       if (e.workDir && !tab.workDir) tab.workDir = e.workDir;
       // Mirror the registry's canonical work dir verbatim (empty
@@ -8313,6 +8442,9 @@
     tabProjectPicks.forEach((pick, id) => {
       if (!getTab(id)) tabProjectPicks.delete(id);
     });
+    // chatdefaults-coverage:start
+    if (picksMoved) showChatDefaults();
+    // chatdefaults-coverage:end
     reportSurvivingChatTab();
     // A chat on its way into a tab since before the last reconnect,
     // and the registry still binds the tab to none: the request may
@@ -8372,16 +8504,16 @@
   // drawer-coverage:end
 
   {
-    const _initialModelEl = document.getElementById('model-name');
-    if (_initialModelEl && _initialModelEl.textContent) {
-      // The template pill wraps {{MODEL_NAME}} in U+200E marks (the
-      // pill's leading-truncation rendering); the model NAME is the
-      // text between them.
-      selectedModel = _initialModelEl.textContent.replace(/\u200e/g, '');
-    }
-    // This daemon's default when the page was served: the first
-    // `models` reply moves the tabs still showing it to the new one.
-    machineModels.set('', {models: [], selected: selectedModel, pickedAt: 0});
+    // The template pill wraps {{MODEL_NAME}} in U+200E marks (the
+    // pill's leading-truncation rendering); the model NAME is the
+    // text between them.
+    const served = document
+      .getElementById('model-name')
+      .textContent.replace(/\u200e/g, '');
+    // This daemon's default model when the page was served: what the
+    // chats without a model of their own show until the first `models`
+    // reply names the default.
+    machineModels.set('', {models: [], selected: served});
   }
 
   // Tabs come from the server's shared registry (`tabs_state`), never
@@ -9607,7 +9739,7 @@
   }
 
   // skillspanel-coverage:start
-  // ---- Right sidebar: the Skills Extensions Plugins subpanel ----
+  // ---- Right sidebar: the Skills · Extensions · Plugins subpanel ----
   //
   // A GLOBAL subpanel like Schedule or Connectors, asked for, held
   // and re-targeted with them (requestSidebarPanels, holdSidebarPanels).
@@ -13095,16 +13227,15 @@
   }
 
   /**
-   * The workspace the side views browse: the global working directory
-   * (workDirForTab) -- or, for a chat bound to a remote machine, that
-   * machine's working directory (machineDirs; '' until its reply
-   * came).  Before the daemon has reported one, a content tab browses
-   * the folder frozen when it was opened.
+   * The workspace the side views browse: the folder of the chat they
+   * browse for (workDirForTab) -- or, for a chat bound to a remote
+   * machine, that machine's working directory (machineDirs; '' until
+   * its reply came).  A content tab whose chat closed browses the
+   * folder frozen when it was opened, else the default folder.
    */
   function sidebarWorkDir() {
     const machine = sidebarMachine();
     if (machine) return machineDirs(machine).workDir;
-    if (configWorkDir && !isRootDir(configWorkDir)) return configWorkDir;
     const tab = sidebarOwnerTab();
     if (tab && tab.isContentTab) {
       // The owner closed: use the browse folder frozen at open time.
@@ -13118,8 +13249,8 @@
 
   /**
    * The folder a chat tab's next task runs in, which the side views
-   * browse for it: this daemon's global working directory, or for a
-   * tab bound to a remote machine that machine's.
+   * browse for it: the chat's folder on this machine (workDirForTab),
+   * or for a tab bound to a remote machine that machine's.
    *
    * @param {string} tabId The chat tab.
    * @returns {string} The folder ('' while a machine's is unknown).
@@ -13135,10 +13266,10 @@
    * workspace is on screen (ownerChatTabId).  Once that chat closed,
    * the file, terminal or Projects tab on screen stands in for it with
    * the machine it froze when it opened (ownerBrowseMachine) and, on
-   * this machine until the daemon has reported its folder, with the
-   * folder it froze then (ownerBrowseWorkDir, which the side views
-   * browse for it: sidebarWorkDir); a browser page froze none and
-   * stands, like a new chat, for the global pick (tabMachine).
+   * this machine, with the folder it froze then (ownerBrowseWorkDir,
+   * which the side views browse for it: sidebarWorkDir), else the
+   * default folder; a browser page froze none and stands, like a new
+   * chat, for the global pick (tabMachine).
    *
    * @returns {{machine: string, workDir: string}} The registered
    *     machine's name ('' for this machine) and the folder browsed
@@ -13154,7 +13285,7 @@
       machine: machine,
       workDir: machine
         ? machineDirs(machine).workDir
-        : workDirForTab(ownerId) || frozen,
+        : frozen || workDirForTab(ownerId),
     };
   }
 
@@ -13648,45 +13779,23 @@
       0,
     );
     row.classList.add('is-root');
-    row.classList.toggle('is-workdir', isWorkDir);
     row.title = dir + (isWorkDir ? ' (working directory)' : '');
-    row.appendChild(explorerRootActions(dir, isWorkDir));
+    // The chat's folder is the tree's first folder for good; a folder
+    // the user added can be taken out again.
+    if (!isWorkDir) row.appendChild(explorerRootActions(dir));
     if (expand) toggleExplorerDir(row, true);
     return row;
   }
 
-  const ICON_CHECK = ['M3 8.5l3.2 3.2L13 4.5'];
   const ICON_CLOSE = ['M4 4l8 8M12 4l-8 8'];
 
   /**
-   * The buttons at the right of a top-level folder row: the working
-   * directory carries a check mark; any other folder can be made the
-   * working directory or removed from the Explorer.
+   * The button at the right of an added top-level folder's row: it
+   * removes the folder from the Explorer.
    */
-  function explorerRootActions(dir, isWorkDir) {
+  function explorerRootActions(dir) {
     const actions = document.createElement('span');
     actions.className = 'explorer-root-actions';
-    if (isWorkDir) {
-      const mark = document.createElement('span');
-      mark.className = 'explorer-root-mark';
-      mark.title = 'Current working directory';
-      mark.setAttribute('aria-label', 'Current working directory');
-      mark.appendChild(svgIcon(ICON_CHECK));
-      actions.appendChild(mark);
-      return actions;
-    }
-    const setBtn = document.createElement('button');
-    setBtn.type = 'button';
-    setBtn.className = 'explorer-root-btn explorer-root-set';
-    setBtn.title = 'Set as Working Directory';
-    setBtn.setAttribute('aria-label', 'Set ' + dir + ' as working directory');
-    setBtn.tabIndex = -1;
-    setBtn.appendChild(svgIcon(ICON_CHECK));
-    setBtn.addEventListener('click', e => {
-      e.stopPropagation();
-      setExplorerWorkDir(dir, explorerMachine);
-    });
-    actions.appendChild(setBtn);
     const removeBtn = document.createElement('button');
     removeBtn.type = 'button';
     removeBtn.className = 'explorer-root-btn explorer-root-remove';
@@ -13805,56 +13914,6 @@
     cancelInputFocusRetry();
     if (explorerAwaited) explorerAwaited.takesFocus = true;
     else stop.focus({preventScroll: true});
-  }
-
-  // The sequence (workDirCheckSeq) of the daemon check the Explorer's
-  // check mark / "Set as Working Directory" last asked for; the
-  // chat header drop-down's own checks never carry this number.
-  // Its reply rebuilds the tree and hands the keyboard back to it
-  // (handleWorkDirListing).
-  let explorerWorkDirCheckSeq = 0;
-  // The local folder that was the working directory when that check
-  // went out ('' for a machine's Explorer): kept as an added folder
-  // once the daemon accepts the pick (keepPreviousExplorerRoot).
-  let explorerWorkDirCheckPrev = '';
-
-  /**
-   * "Set as Working Directory" (the check mark) on a top-level folder
-   * goes through openWorkDir: the daemon lists the folder first, and
-   * only a real folder, in its canonical spelling, becomes the
-   * workspace (applyPickedWorkDir); a refusal is reported as a
-   * notification.
-   * The folder that was the working directory stays in the Explorer as
-   * an added folder, so switching never makes a tree disappear.
-   * *machine* is the one the folder is on ('' for this one), taken
-   * when the menu or row offering the pick was built.
-   */
-  function setExplorerWorkDir(dir, machine) {
-    if (!dir || isRootDir(dir)) return;
-    const seqBefore = workDirCheckSeq;
-    openWorkDir(dir, machine);
-    if (workDirCheckSeq === seqBefore) return;
-    explorerWorkDirCheckSeq = workDirCheckSeq;
-    // Only this machine's tree has added folders; a menu left open while
-    // the tree turned to a machine's has no local folder to keep.
-    explorerWorkDirCheckPrev = machine || explorerMachine ? '' : explorerRoot;
-  }
-
-  /**
-   * The daemon accepted the Explorer's pick of *dir*: the folder that
-   * was the working directory (*previous*) stays listed as an added
-   * folder, remembered with the others.
-   */
-  function keepPreviousExplorerRoot(previous, dir) {
-    if (
-      !previous ||
-      isRootDir(previous) ||
-      samePath(previous, dir) ||
-      explorerExtraRoots.some(p => samePath(p, previous))
-    )
-      return;
-    explorerExtraRoots.push(previous);
-    saveExplorerExtraRoots();
   }
 
   /** The top-level folder an Explorer row belongs to. */
@@ -16684,19 +16743,12 @@
     items.push({separator: true});
     if (isRoot) {
       // The top-level folder items VS Code's root menu ends with (Add
-      // Folder to Workspace... / Remove Folder from Workspace), plus
-      // the working-directory switch this Explorer adds.
+      // Folder to Workspace... / Remove Folder from Workspace).
       items.push({
         id: 'add-folder',
         label: 'Add Folder to Explorer...',
         enabled: !explorerMachine,
         run: () => openFolderPicker('add'),
-      });
-      items.push({
-        id: 'set-work-dir',
-        label: 'Set as Working Directory',
-        enabled: !isWorkDir,
-        run: () => setExplorerWorkDir(path, machine),
       });
       items.push({
         id: 'remove-folder',
@@ -17392,7 +17444,8 @@
       closeFolderPicker();
       pickDefaultWorkDir(target, dir);
     } else {
-      applyPickedWorkDir(dir, folderPickerMachine);
+      // "Open Folder": the folder of the chat on screen.
+      applyPickedWorkDir(dir, folderPickerMachine, activeTabId);
     }
     return true;
   }
@@ -17612,54 +17665,80 @@
     if (ev.truncated) explorerNote(list, 0, '(more entries not shown)');
   }
 
+  // chatdefaults-coverage:start
   /**
-   * Make *dir* the global working directory (remote webapp: the chat
-   * header's drop-down, the folder picker and the Explorer's check
-   * mark).  The daemon adopts, persists and broadcasts it (setWorkDir);
-   * this client re-scopes right away rather than waiting for its own
-   * broadcast, and asks for the daemon's answer (`reply`: the
-   * configData of the directory it ended on), which takes a refused
-   * pick back -- the listing proved the folder exists, not that
-   * config.json could record it.  A listDir check still in flight for
-   * an earlier pick on the same machine is superseded: its late reply
-   * must not undo this one (another machine's check is left alone: its
-   * reply cannot).  A folder of a remote *machine* (the drop-down of a
-   * tab bound to it) is adopted by that machine's daemon instead, and
-   * the chat header follows the daemon's machineWorkDirs answer
-   * (handleMachineWorkDirs).
+   * The user picked folder *dir* for the chat of tab *tabId* (the chat
+   * header's drop-down, the folder picker), and the daemon listed it.
+   * For a chat of this machine it is that chat's folder from now on
+   * (tabWorkDirPicks) -- unless it is the folder the chat's defaults
+   * give, which the chat then follows again.  The daemon is told the
+   * tab's folder (pickWorkDir): it keeps the pick with the tab for
+   * every surface, records the folder among those the drop-downs offer
+   * and answers with a `tabs_state` (armPick); the other chats and the
+   * default of Settings stay as they are.  A
+   * folder of a registered *machine* (the drop-down of a chat whose
+   * tasks go there) is adopted by that machine's daemon as its working
+   * directory, and the chat header follows the daemon's
+   * machineWorkDirs answer (handleMachineWorkDirs).  A listDir check
+   * still in flight for an earlier pick of the same chat, or machine,
+   * is superseded: its late reply must not undo this one.
    *
    * @param {string} dir The folder, in the daemon's canonical spelling.
    * @param {string} machine The registered machine the folder is on,
    *     '' for this one.
+   * @param {string} tabId The chat tab the folder was picked for.
    */
-  function applyPickedWorkDir(dir, machine) {
-    endWorkDirCheck(machine);
+  function applyPickedWorkDir(dir, machine, tabId) {
+    endWorkDirCheck(workDirCheckKey(machine, tabId));
     closeFolderPicker();
     if (machine) {
       api.setWorkDir({workDir: dir, machine: machine});
       return;
     }
-    api.setWorkDir({workDir: dir, reply: true});
-    adoptWorkDir(dir);
+    const isDefault = samePath(dir, defaultWorkDirForTab(tabId));
+    tabWorkDirPicks.delete(tabId);
+    if (!isDefault) tabWorkDirPicks.set(tabId, dir);
+    api.pickWorkDir({
+      tabId: tabId,
+      workDir: dir,
+      isDefault: isDefault,
+      ack: armPick(tabId, 'workDir'),
+    });
+    showSelectedWorkDir(dir);
   }
 
   /**
-   * Re-scope this client to the global working directory *dir*: the
-   * Explorer, SCM view, history filter and the chat header's drop-down
-   * follow it, and every tab's next task runs in it (a running task
-   * keeps the folder it started in).  Used for this client's own pick
-   * (applyPickedWorkDir) and for the daemon's workDirChanged broadcast
-   * of a pick made on another surface, which leaves a folder picker
-   * this surface has open alone (it only repaints its recent list).
+   * The daemon's default folder is now *dir* (its workDirChanged
+   * broadcast of a Settings save, on this or another surface): the
+   * chats of this machine that follow the default run their next task
+   * in it, and the Settings sheet shows it.  A folder picker this
+   * surface has open is left alone (it only repaints its recent list).
+   *
+   * @param {string} dir The folder.
    */
   function adoptWorkDir(dir) {
     configWorkDir = dir;
+    showSelectedWorkDir(dir);
+    renderDefaultWorkDirSetting();
+  }
+  // chatdefaults-coverage:end
+
+  /**
+   * Folder *dir* was just selected on this machine, for a chat or as
+   * the default: the Explorer, SCM view, history filter, the chat
+   * header's drop-down and Task Info show the folder of the chat on
+   * screen, which may be another one now (a running task keeps the
+   * folder it started in).
+   *
+   * @param {string} dir The folder.
+   */
+  function showSelectedWorkDir(dir) {
     // The views compare the folder they show with the one to browse
     // (explorerTreeInSync, refreshSourceControl), so a changed folder
     // reloads them and one that did not change -- a chat on another
     // machine browses that machine's -- is refreshed in place.
     refreshSidebarDataViews(true);
-    // The daemon records every adopted directory at the front of
+    // The daemon records every selected directory at the front of
     // recent_work_dirs (record_recent_work_dir: one row per directory,
     // the list capped); mirror that here so the chat header's
     // drop-down, the CHATS WORKDIR filter and an open folder picker
@@ -17670,8 +17749,8 @@
     renderPickerRecentFolders();
     renderChatWorkDir();
     refreshHistoryWorkDirOptions(chatWorkDirList(''));
-    // The task-info panel's Workdir item falls back to the global
-    // directory while the visible task has no settings of its own.
+    // The task-info panel's Workdir item falls back to the chat's
+    // folder while the visible task has no settings of its own.
     updateMetaTaskDetails(metaShownSettings);
     // An ``@`` mention being typed lists the new directory's files: its
     // pending reply (the old directory's) is dropped by the files
@@ -17688,14 +17767,15 @@
   // MAX_RECENT_WORK_DIRS); the client's copy follows the same cap so
   // the two lists agree between replies.
   const MAX_RECENT_WORK_DIRS = 30;
-  // The listDir checks of a folder to adopt (openWorkDir): the number
-  // of the last one sent (its token is 'workdir:<seq>'), and the check
-  // in flight of each machine ('' for this one) as {seq, path, timer,
-  // heldSend}: the timer that gives it up (abandonWorkDirCheck), and
-  // the prompt that waits for its answer (sendMessage).  A newer check
-  // or an adopted folder supersedes the same machine's check only: per
-  // machine the latest folder gesture decides, and a gesture about one
-  // machine never changes the outcome for another.
+  // The listDir checks of a folder picked for a chat (openWorkDir): the
+  // number of the last one sent (its token is 'workdir:<seq>'), and
+  // the check in flight of each chat of this machine and of each
+  // registered machine (workDirCheckKey) as {seq, path, machine, tabId,
+  // timer, heldSend}: the timer that gives it up (abandonWorkDirCheck),
+  // and the prompt that waits for its answer (sendMessage).  A newer
+  // check or a folder taken supersedes the check under the same key
+  // only: per chat here, and per registered machine, the latest folder
+  // gesture decides, and it never changes the outcome for another.
   let workDirCheckSeq = 0;
   const workDirChecks = new Map();
   // How long a check waits for its answer.  One that has none by then
@@ -17705,8 +17785,8 @@
 
   /**
    * Report why a working directory was refused, as an error
-   * notification: the refusal of a pick (the chat header's drop-down,
-   * the Explorer's check mark) is never silent.
+   * notification: the refusal of a pick in the chat header's
+   * drop-down is never silent.
    *
    * @param {string} text The reason; '' reports nothing.
    */
@@ -17714,22 +17794,37 @@
     if (text) showNotification({message: text, severity: 'error'});
   }
 
+  // chatdefaults-coverage:start
   /**
-   * End the folder check in flight of *machine*, if it has one: the
-   * check's answer, should it still come, is dropped
-   * (handleWorkDirListing), and its timer gives nothing up.
+   * The key (workDirChecks) of the folder check of the chat in tab
+   * *tabId*, whose tasks go to *machine*: a registered machine has one
+   * working directory for all its chats, this machine a folder per
+   * chat.
    *
    * @param {string} machine The registered machine, '' for this one.
+   * @param {string} tabId The chat tab.
+   * @returns {string} The key.
    */
-  function endWorkDirCheck(machine) {
-    const check = workDirChecks.get(machine);
-    if (!check) return;
-    clearTimeout(check.timer);
-    workDirChecks.delete(machine);
+  function workDirCheckKey(machine, tabId) {
+    return machine ? 'machine:' + machine : 'tab:' + tabId;
   }
 
   /**
-   * The folder check in flight of *machine* got no answer in
+   * End the folder check in flight under *key*, if there is one: the
+   * check's answer, should it still come, is dropped
+   * (handleWorkDirListing), and its timer gives nothing up.
+   *
+   * @param {string} key The check's key (workDirCheckKey).
+   */
+  function endWorkDirCheck(key) {
+    const check = workDirChecks.get(key);
+    if (!check) return;
+    clearTimeout(check.timer);
+    workDirChecks.delete(key);
+  }
+
+  /**
+   * The folder check in flight under *key* got no answer in
    * WORK_DIR_CHECK_STALL_MS: give it up, and say so.  The working
    * directory stays as it is, and so does the prompt that waited for
    * the folder (sendMessage): it is the user's to send to the folder
@@ -17737,15 +17832,16 @@
    * dropped with the check, so that it cannot move the folder under a
    * task sent meanwhile.
    *
-   * @param {string} machine The registered machine, '' for this one.
+   * @param {string} key The check's key (workDirCheckKey).
    */
-  function abandonWorkDirCheck(machine) {
-    const dir = workDirChecks.get(machine).path;
-    workDirChecks.delete(machine);
+  function abandonWorkDirCheck(key) {
+    const dir = workDirChecks.get(key).path;
+    workDirChecks.delete(key);
     setWorkDirError(
       `No answer about the folder '${dir}': the working directory is unchanged.`,
     );
   }
+  // chatdefaults-coverage:end
 
   /**
    * Append an option to one of the chat header's drop-downs.
@@ -17969,9 +18065,9 @@
   }
 
   /**
-   * The directory the active chat's next task runs in: this daemon's
-   * global one, or, for a tab bound to a remote machine, that
-   * machine's ('' until its reply came).
+   * The directory the active chat's next task runs in: the chat's
+   * folder on this machine (workDirForTab), or, for a tab bound to a
+   * remote machine, that machine's ('' until its reply came).
    *
    * @param {string} machine The active tab's machine ('' for this one).
    * @returns {string} The directory.
@@ -17981,12 +18077,15 @@
   }
 
   /**
-   * The directories a WORKDIR menu offers, in order: the directory
-   * the active chat's next task runs in, then every other directory
-   * selected so far on its machine, most recent first.  For this
-   * machine (the chat header's drop-down of a local tab and the CHATS
-   * filter) the daemon sends the same list as the history reply's
-   * workDirs; this one is at hand between replies.
+   * The directories a WORKDIR menu offers: every directory selected so
+   * far on the machine, most recent first.  For this machine (the chat
+   * header's drop-down of a local tab and the CHATS filter) two
+   * folders nobody may have selected lead the list: the directory the
+   * active chat's next task runs in and the one its defaults give
+   * (its project's, else the default of Settings), so a chat that has
+   * a folder of its own can always be put back on its default.  The
+   * daemon sends the selected ones as the history reply's workDirs
+   * too; this list is at hand between replies.
    *
    * A remote machine's list is only what was selected there: its
    * daemon's current directory (its start-up folder, say) is not
@@ -17994,14 +18093,17 @@
    *
    * @param {string} machine The registered machine whose directories
    *     are listed, '' for this one.
-   * @returns {string[]} The directories, the current one first.
+   * @returns {string[]} The directories.
    */
   function chatWorkDirList(machine) {
-    const current = chatWorkDir(machine);
     const rows = machine ? machineDirs(machine).recent : recentWorkDirs;
     const dirs = rows.map(r => r.path);
-    if (!machine && current && !dirs.some(p => samePath(p, current)))
-      dirs.unshift(current);
+    if (machine) return dirs;
+    // chatdefaults-coverage:start
+    for (const dir of [defaultWorkDirForTab(activeTabId), chatWorkDir('')]) {
+      if (dir && !dirs.some(p => samePath(p, dir))) dirs.unshift(dir);
+    }
+    // chatdefaults-coverage:end
     return dirs;
   }
 
@@ -18099,11 +18201,12 @@
 
   /**
    * A pick in the chat header's drop-down: "Choose ..." opens the
-   * in-page folder picker; a listed directory becomes the working
-   * directory (openWorkDir) -- of the machine the active tab runs its
-   * tasks on.  The drop-down springs back to the current directory
-   * meanwhile: it follows the daemon's answer (adoptWorkDir,
-   * machineWorkDirs), not the wish.
+   * in-page folder picker; a listed directory becomes the folder of
+   * the chat on screen (openWorkDir) -- or, for a chat whose tasks run
+   * on a registered machine, that machine's working directory.  The
+   * drop-down springs back to the current directory meanwhile: it
+   * follows the daemon's answer (applyPickedWorkDir, machineWorkDirs),
+   * not the wish.
    */
   function onChatWorkDirChange() {
     const option = chatWorkDirSelect.options[chatWorkDirSelect.selectedIndex];
@@ -18116,7 +18219,7 @@
       return;
     }
     if (picked && !samePath(picked, chatWorkDir(machine))) {
-      openWorkDir(picked, machine);
+      openWorkDir(picked, machine, activeTabId);
     }
   }
 
@@ -18200,45 +18303,47 @@
     renderRecentRows(section.querySelector('.folder-picker-recent-list'), rows);
   }
 
+  // chatdefaults-coverage:start
   /**
-   * Make *dir* the global working directory every task runs in.
+   * Make *dir* the folder the chat of tab *tabId* runs its tasks in.
    *
    * The daemon lists *dir* first (listDir with a 'workdir:' token): a
-   * real folder is adopted through applyPickedWorkDir, anything else
-   * is reported as an error notification (setWorkDirError).  The
-   * daemon persists the directory and broadcasts workDirChanged to
-   * every other surface.  With *machine*, *dir* is a folder of that
-   * machine: the daemon has the machine list it (listDir with
-   * machine).  The check becomes that machine's check in flight
-   * (workDirChecks): an earlier one of the machine is superseded.
+   * real folder is taken through applyPickedWorkDir, anything else is
+   * reported as an error notification (setWorkDirError).  With
+   * *machine*, *dir* is a folder of that machine, to become its
+   * working directory: the daemon has the machine list it (listDir
+   * with machine).  The check becomes the chat's (or that machine's)
+   * check in flight (workDirChecks): an earlier one is superseded.
    * One that gets no answer is given up (abandonWorkDirCheck).
    *
    * @param {string} dir The chosen or previously selected path.
    * @param {string} machine The registered machine the path is on, ''
    *     for this one.
+   * @param {string} tabId The chat tab the folder is picked for.
    */
-  function openWorkDir(dir, machine) {
+  function openWorkDir(dir, machine, tabId) {
     // Not trimmed: a selected path is a directory's name as it is (a
     // trailing space included), not free-form input.
-    dir = String(dir || '');
-    if (!dir) return;
     if (isRootDir(dir)) {
       setWorkDirError(WORK_DIR_ROOT_REFUSED);
       return;
     }
-    endWorkDirCheck(machine);
+    const key = workDirCheckKey(machine, tabId);
+    endWorkDirCheck(key);
     workDirCheckSeq++;
-    workDirChecks.set(machine, {
+    workDirChecks.set(key, {
       seq: workDirCheckSeq,
       path: dir,
-      timer: setTimeout(abandonWorkDirCheck, WORK_DIR_CHECK_STALL_MS, machine),
+      machine: machine,
+      tabId: tabId,
+      timer: setTimeout(abandonWorkDirCheck, WORK_DIR_CHECK_STALL_MS, key),
     });
     api.listDir(
       onMachine(
         {
           path: dir,
           workDir: dir,
-          tabId: activeTabId,
+          tabId: tabId,
           token: 'workdir:' + workDirCheckSeq,
         },
         machine,
@@ -18248,26 +18353,26 @@
 
   /**
    * The daemon's answer to openWorkDir's listDir check.  It is taken
-   * only when it answers the check in flight of the machine it is
+   * only when it answers a check in flight, of the machine it is
    * stamped with (the daemon stamps every reply a machine sent or
    * could not send; none for this machine): the answer to a check
    * that was superseded or given up is dropped.  The check is over
    * with its answer, whatever it says; the prompt that waited for the
-   * folder (sendMessage) goes out behind the setWorkDir of a folder
-   * adopted, if the chat on screen still holds it, and stays in the
-   * box otherwise.
+   * folder (sendMessage) goes out once the folder is taken, if the
+   * chat on screen still holds it, and stays in the box otherwise.
    */
   function handleWorkDirListing(ev) {
     const machine = String(ev.machine || '');
-    const check = workDirChecks.get(machine);
-    if (!check || String(ev.token) !== 'workdir:' + check.seq) return;
-    endWorkDirCheck(machine);
-    const fromExplorer = check.seq === explorerWorkDirCheckSeq;
+    const check = Array.from(workDirChecks.values()).find(
+      c => c.machine === machine && String(ev.token) === 'workdir:' + c.seq,
+    );
+    if (!check) return;
+    endWorkDirCheck(workDirCheckKey(machine, check.tabId));
     if (ev.error) {
       setWorkDirError(String(ev.error));
       return;
     }
-    // The daemon listed the path, so it is a real folder; adopt its
+    // The daemon listed the path, so it is a real folder; take its
     // canonical spelling -- unless that spelling (say of "/tmp/..")
     // turns out to be a root the lexical check above could not see.
     const dir = ev.path || check.path;
@@ -18275,16 +18380,12 @@
       setWorkDirError(WORK_DIR_ROOT_REFUSED);
       return;
     }
-    if (fromExplorer) keepPreviousExplorerRoot(explorerWorkDirCheckPrev, dir);
-    applyPickedWorkDir(dir, machine);
-    // The Explorer asked: its rebuilt tree keeps the keyboard, which
-    // the rebuild stranded on the body (the clicked row is gone) --
-    // unless the user has moved it elsewhere while the daemon checked.
-    if (fromExplorer && explorerHasFocus()) focusExplorerStop();
+    applyPickedWorkDir(dir, machine, check.tabId);
     const held = check.heldSend;
     if (held && held.tabId === activeTabId && inp.value.trim() === held.prompt)
       sendMessage();
   }
+  // chatdefaults-coverage:end
 
   /** Wire the chat header's working directory drop-down. */
   function setupChatWorkDir() {
@@ -18310,46 +18411,52 @@
 
   /**
    * Fill a "default working directory" drop-down: an entry for no
-   * folder, the folders selected so far on this machine (the chat
-   * header's list), *value* itself when it is not among them, then
-   * "Choose ..." (the folder picker, whose pick is selected here).
-   * `select.dataset.value` keeps the folder selected: where the
-   * drop-down springs back to when "Choose ..." is picked.
+   * folder of its own when *noneLabel* names one (a project's "Same
+   * as KISS Sorcar"; the Settings sheet always has a folder), *value*
+   * itself when nobody selected it, the folders selected so far on
+   * this machine, then "Choose ..." (the folder picker, whose pick is
+   * selected here).  `select.dataset.value` keeps the folder selected:
+   * where the drop-down springs back to when "Choose ..." is picked.
    *
    * @param {HTMLSelectElement} select The drop-down.
    * @param {string} value The folder to select, '' for none.
-   * @param {string} noneLabel The text of the entry for no folder.
+   * @param {string} noneLabel The text of the entry for no folder; ''
+   *     for a drop-down without one.
    */
   function wireWorkDirSelect(select, value, noneLabel) {
-    const dirs = chatWorkDirList('');
+    const dirs = recentWorkDirs.map(r => r.path);
     if (value && !dirs.some(p => samePath(p, value))) dirs.unshift(value);
     select.textContent = '';
-    appendOption(select, '', noneLabel);
+    if (noneLabel) appendOption(select, '', noneLabel);
     dirs.forEach(dir => appendOption(select, dir, dir));
     appendOption(select, '', 'Choose ...').dataset.choose = '1';
     select.value = dirs.find(p => samePath(p, value)) || '';
     select.dataset.value = select.value;
+    select.dataset.none = noneLabel;
     if (!select.dataset.wired) {
       select.dataset.wired = '1';
-      select.addEventListener('change', onDefaultWorkDirChange);
+      select.addEventListener('input', onDefaultWorkDirPick);
+      select.addEventListener('change', onDefaultWorkDirPick);
     }
   }
 
   /**
-   * A pick in a "default working directory" drop-down.  "Choose ..."
-   * is not a value: the drop-down springs back, the form around it
-   * hears of no change, and the folder picker opens (its pick comes
+   * A pick in a "default working directory" drop-down, which a browser
+   * announces twice: `input`, then `change`.  "Choose ..." is not a
+   * value: the form around the drop-down hears of neither event, the
+   * drop-down springs back, and the folder picker opens (its pick comes
    * back through pickDefaultWorkDir).  Any other entry is the value.
    *
-   * @param {Event} e The drop-down's change event.
+   * @param {Event} e The drop-down's input or change event.
    */
-  function onDefaultWorkDirChange(e) {
+  function onDefaultWorkDirPick(e) {
     const select = e.currentTarget;
     if (!select.options[select.selectedIndex].dataset.choose) {
       select.dataset.value = select.value;
       return;
     }
     e.stopPropagation();
+    if (e.type === 'input') return;
     select.value = select.dataset.value;
     openFolderPicker('select', '', select);
   }
@@ -18363,21 +18470,21 @@
    * @param {string} dir The folder, in the daemon's spelling.
    */
   function pickDefaultWorkDir(select, dir) {
-    wireWorkDirSelect(select, dir, select.options[0].textContent);
+    wireWorkDirSelect(select, dir, select.dataset.none);
     select.dispatchEvent(new Event('change', {bubbles: true}));
   }
 
   /**
    * Repaint the Settings sheet's "Default working directory" from this
-   * daemon's setting and folder list -- unless the user has picked
-   * another folder there that the sheet has yet to save.
+   * daemon's folder (configWorkDir) and folder list -- unless the user
+   * has picked another folder there that the sheet has yet to save.
    */
   function renderDefaultWorkDirSetting() {
     if (settingsEditedFields.has('cfg-default-work-dir')) return;
     wireWorkDirSelect(
       document.getElementById('cfg-default-work-dir'),
-      defaultWorkDir,
-      'None',
+      configWorkDir,
+      '',
     );
   }
 
@@ -18455,44 +18562,6 @@
     return own === null ? configMaxBudget : own;
   }
 
-  /**
-   * Make the default working directory of a chat in project
-   * *projectId* the working directory, as a pick of that folder in the
-   * chat header would (openWorkDir: the daemon lists the folder first,
-   * and one that is gone is reported instead of adopted).  The default
-   * is the project's when it has one, else the Settings sheet's.
-   * Nothing happens without a default.  A default that is the working
-   * directory already is not asked for again, but this machine's
-   * check still in flight (the default of the chat opened before this
-   * one) is superseded, as by a pick (applyPickedWorkDir): its late
-   * reply must not take the working directory away from this chat's.
-   * A folder picked in the header afterwards overrides the default.
-   *
-   * @param {string} projectId The project the chat is in, '' for none.
-   */
-  function openDefaultWorkDir(projectId) {
-    const dir = projectSetting(projectId, 'default_work_dir') || defaultWorkDir;
-    if (!dir) return;
-    if (samePath(dir, configWorkDir)) endWorkDirCheck('');
-    else openWorkDir(dir, '');
-  }
-
-  /**
-   * Make the default working directory of *tab*'s chat the working
-   * directory (openDefaultWorkDir).  It is applied to a chat opened
-   * with "+", to a chat put in a project and to a new chat on screen
-   * when the Settings sheet saves another default
-   * (saveSettingsIfPopulated).  A chat opened from the Chats list gets
-   * its own (openHistoryTask); a reload and a switch of tabs apply
-   * none.  Not for a chat whose tasks run on a registered machine: the
-   * defaults are this machine's folders.
-   *
-   * @param {object} tab A chat tab.
-   */
-  function applyDefaultWorkDir(tab) {
-    if (!tabMachine(tab.id)) openDefaultWorkDir(tabProjectId(tab));
-  }
-
   // projects-coverage:end
 
   // victory-coverage:start
@@ -18552,7 +18621,8 @@
    * project): the daemon is told at once for a chat it has created
    * (setChatProject; its chatProject broadcast confirms it on every
    * surface), and with the chat's first task otherwise (sendMessage).
-   * The chat then starts in the project's default working directory.
+   * A chat that has no folder or model of its own follows the
+   * project's defaults from then on (showChatDefaults).
    *
    * @param {object} tab A chat tab.
    * @param {string} id The project's id, '' for none.
@@ -18566,11 +18636,23 @@
       else tabProjectPicks.delete(tab.id);
       persistTabState();
       renderChatProject();
-      // Task Info names the project's budget, and the Chats list marks
-      // the project of the chat on screen (reportVisibleTask).
-      updateMetaTaskDetails(metaShownSettings);
+      // The Chats list marks the project of the chat on screen
+      // (reportVisibleTask, from the Task Info repaint).
+      showChatDefaults();
     }
-    applyDefaultWorkDir(tab);
+  }
+
+  /**
+   * The defaults the chat on screen follows may have changed (its
+   * project, or that project's settings): repaint what shows them --
+   * the header's folder, the folder the side views browse and the
+   * model the picker shows (refreshSidebarDataViews), and Task Info
+   * (the folder and the budget of the next task).
+   */
+  function showChatDefaults() {
+    renderChatWorkDir();
+    refreshSidebarDataViews(false);
+    updateMetaTaskDetails(metaShownSettings);
   }
 
   /**
@@ -18614,14 +18696,15 @@
 
   /**
    * The projects, or the chats in them, changed: repaint the header's
-   * drop-down, Task Info (the budget of the chat's project), the
-   * Projects page and the Chats list (from the rows it holds; the
-   * pages of unfolded projects are asked again).
+   * drop-down, what follows the defaults of the chat's project
+   * (showChatDefaults), the Projects page and the Chats list (from
+   * the rows it holds; the pages of unfolded projects are asked
+   * again).
    */
   function projectsChanged() {
     projectsRevision++;
     renderChatProject();
-    updateMetaTaskDetails(metaShownSettings);
+    showChatDefaults();
     paintProjectsPage();
     requestHistoryProjectPages();
     refreshHistoryProjects();
@@ -18667,6 +18750,7 @@
         {
           api: api,
           wireWorkDirSelect: wireWorkDirSelect,
+          wireModelField: wireModelField,
           newFolder: newDefaultWorkDirFolder,
           dressSecretInput: dressSecretInput,
           close: closeProjectsTab,
@@ -18706,6 +18790,7 @@
       }),
       apiKeys: productApiKeys,
     });
+    reclaimModelDD();
   }
 
   /**
@@ -21121,8 +21206,8 @@
    * "File not found".
    *
    * For a tab of this daemon it is the folder the tab's task started
-   * in (its task_settings; the global working directory may have moved
-   * since), else the folder the tab browses.
+   * in (its task_settings; the chat's folder may have changed since),
+   * else the folder the tab browses.
    *
    * @param {string} machine The tab's bound machine, '' for this daemon.
    * @param {string|undefined} workDir The transcript's task's folder on
@@ -24764,7 +24849,7 @@
   // The reads the page issues on its own, with nothing the user did:
   // the projects at every (re)connect (sendReady), the composer's saved
   // draft (syncSavedInput), the tags of the task on show
-  // (requestMetaTags) and the lists of the Skills Extensions Plugins
+  // (requestMetaTags) and the lists of the Skills · Extensions · Plugins
   // subpanel, at every connect and poll (requestSkillsPanes).
   const OWN_READS = [
     'getProjects',
@@ -26618,6 +26703,24 @@
   // beginLaunch) and must not move them off their tab.
   let chatStayedOnScreen = false;
 
+  // chatdefaults-coverage:start
+  /**
+   * Tab *tab* shows the daemon's chat *chatId* from now on.  The
+   * folder and the model the user picked in the tab belong to the chat
+   * they were picked for: a tab that showed another chat until now
+   * loses them.  The chat follows the defaults of the project the
+   * daemon has it in, which need not be the one the tab followed.
+   *
+   * @param {object} tab A chat tab.
+   * @param {string} chatId The daemon's id of the chat.
+   */
+  function setTabChat(tab, chatId) {
+    const shown = String(tab.backendChatId || '');
+    tab.backendChatId = chatId;
+    if (shown !== String(chatId)) showChatDefaults();
+  }
+  // chatdefaults-coverage:end
+
   /**
    * Bind *tab* to the daemon's chat *chatId*, named by the event that
    * starts or replays a task in it; a tab with no folder of its own
@@ -26625,7 +26728,7 @@
    */
   function adoptBackendChat(tab, chatId) {
     if (!tab || !chatId) return;
-    tab.backendChatId = chatId;
+    setTabChat(tab, chatId);
     if (!tab.workDir && configWorkDir) tab.workDir = configWorkDir;
     persistTabState();
   }
@@ -26893,6 +26996,15 @@
             pendingOpenTabs.forEach((pending, id) => {
               if (!owed.has(pending.ack)) pendingOpenTabs.delete(id);
             });
+            // chatdefaults-coverage:start
+            // A folder or a model picked before the outage likewise:
+            // the daemon has it (its rows name it) or never got it (the
+            // chat is back on what the rows say).  A pick still owed
+            // stands until its answer.
+            pendingPicks.forEach((ack, key) => {
+              if (!owed.has(ack)) pendingPicks.delete(key);
+            });
+            // chatdefaults-coverage:end
             // A prompt likewise: one the transport still owes (they
             // are a tab's newest) goes out on this connection and is
             // answered as usual.  The others went out on the one that
@@ -27389,9 +27501,10 @@
         paintProjectsPage();
         break;
       case 'workDirChanged':
-        // The daemon's global working directory changed (a pick on this
-        // or any other surface, or a settings save): every client
-        // re-scopes so all surfaces show the same directory.
+        // The daemon's default folder changed (a Settings save on this
+        // or any other surface): on every surface the chats that follow
+        // the default move to it, and those with a folder of their own
+        // stay (adoptWorkDir).
         if (typeof ev.workDir === 'string' && ev.workDir !== configWorkDir) {
           adoptWorkDir(ev.workDir);
         }
@@ -27530,7 +27643,7 @@
       case 'taskTags':
         showTaskTags(ev);
         break;
-      // The Schedule, Connectors, Skills Extensions Plugins, Spend and
+      // The Schedule, Connectors, Skills · Extensions · Plugins, Spend and
       // Recommendations replies: only the one for the machine the
       // subpanels show is painted (panelReplyShown); a poll's answer
       // for the machine shown before, or this daemon's own push while
@@ -27828,7 +27941,7 @@
         // unreachable, say) is not on its way any more.
         if (isAddressed(ev)) removeRemoteChatLoader(findTabByEvt(ev));
         // An older daemon's "no such command" to a command of the
-        // Skills Extensions Plugins subpanel is its pane's answer.
+        // Skills · Extensions · Plugins subpanel is its pane's answer.
         noteSkillsRefusal(ev.text);
         // An older daemon's "no such read" to one of the page's own
         // reads is neither shown nor taken for the answer to an
@@ -27984,7 +28097,6 @@
         const swTabId = ev.tabId || activeTabId;
         const swTab = getTab(swTabId);
         if (swTab) {
-          if (ev.model) applyModelPick(swTabId, ev.model, 'restore');
           // The daemon answers every fresh tab's `newChat` with this
           // reset.  A tab opened for a history row already shows that
           // task's panel (openHistoryTaskInNewTab); blanking it would
@@ -28367,6 +28479,14 @@
         }
         break;
       }
+      // chatdefaults-coverage:start
+      case 'recentWorkDirs':
+        // A folder was picked for a chat, on this or another surface:
+        // the daemon's list of the folders the drop-downs offer.
+        setRecentWorkDirs(ev.dirs);
+        break;
+      // chatdefaults-coverage:end
+
       case 'tabs_state':
         // A snapshot without a well-formed tab list is junk, not an
         // empty registry: ignore it rather than close every tab.
@@ -30579,9 +30699,6 @@
       // A reconnect keeps the composer history on hand: the daemon
       // sends only what was typed since (see requestInputHistory).
       inputHistorySince: histNewest,
-      // The daemon answers with its model list: stamped like a
-      // getModels, so an answer older than a pick is told apart.
-      generation: ++modelsAsked,
       // The transcripts the daemon replays come in pieces, as those
       // the page asks for do (requestReplay).
       lazy: true,
@@ -30942,20 +31059,18 @@
     });
     modelBtn.addEventListener('click', e => {
       e.stopPropagation();
-      if (modelDropdown.classList.contains('open')) {
-        closeModelDD();
-        return;
-      }
       // Only one composer popup at a time (see the #more-btn handler).
       closeMoreMenu();
-      modelDropdown.classList.add('open');
-      // The open list is where a cc/ model's usage tooltip would be.
-      refreshModelTooltip();
-      modelSearch.value = '';
-      if (modelSearchClear) modelSearchClear.style.display = 'none';
-      renderModelList('');
-      modelSearch.focus();
+      toggleModelDD(null);
     });
+    // Open for a "Default model" button the drop-down sits inside a
+    // form that takes every edit in it for an edit of its fields (the
+    // Settings sheet, a project's panel): the search box is none.
+    // chatdefaults-coverage:start
+    for (const type of ['input', 'change']) {
+      modelDropdown.addEventListener(type, e => e.stopPropagation());
+    }
+    // chatdefaults-coverage:end
     // focusin, not focus: it reaches the button before the document's
     // listener opens the tooltip.
     modelBtn.addEventListener('mouseenter', prepareModelTooltip);
@@ -30984,17 +31099,43 @@
         e.preventDefault();
         const ti = modelDDIdx >= 0 ? modelDDIdx : 0;
         if (items[ti]) items[ti].click();
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeModelDD();
-        return;
       }
     });
+    // Escape closes the list wherever the keyboard is in it (the search
+    // box, its clear button), and the keyboard goes back to the
+    // "Default model" button the list was open for.
+    modelDropdown.addEventListener('keydown', e => {
+      // Keys inside an IME composition belong to the IME.
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      // chatdefaults-coverage:start
+      const field = modelDDField;
+      closeModelDD();
+      if (field) field.focus();
+      // chatdefaults-coverage:end
+    });
+    // A list open for a "Default model" button sits inside the form
+    // the button is in.  A press outside it closes it before the press
+    // does its own work (capture): a project's Save locks every
+    // control of its form, its Cancel may close the page, and neither
+    // may take the list's controls along.
+    // chatdefaults-coverage:start
+    document.addEventListener(
+      'click',
+      e => {
+        if (modelDDField && !modelDDField.parentNode.contains(e.target))
+          closeModelDD();
+      },
+      true,
+    );
+    // chatdefaults-coverage:end
     document.addEventListener('click', e => {
-      if (!document.getElementById('model-picker').contains(e.target))
-        closeModelDD();
+      // A press outside the picker closes its list: outside the
+      // composer's, or outside the "Default model" button the list is
+      // open for (the list's parent either way).
+      // chatdefaults-coverage:start
+      if (!modelDropdown.parentNode.contains(e.target)) closeModelDD();
+      // chatdefaults-coverage:end
       if (!autocomplete.contains(e.target) && e.target !== inp) {
         hideAC();
       }
@@ -32454,16 +32595,17 @@
       return;
     }
 
-    // The folder the chat's machine is to work in is still being checked
-    // by the daemon (openWorkDir: a pick in the header, the default of
-    // the chat or of its project): a task sent now would start in the
-    // folder being left.  The prompt stays in the box and goes out
-    // behind the setWorkDir of the daemon's answer
+    // The folder picked for the chat in the header is still being
+    // checked by the daemon (openWorkDir): a task sent now would start
+    // in the folder being left.  The prompt stays in the box and goes
+    // out once the daemon's answer made the folder the chat's
     // (handleWorkDirListing).  The wait ends: a check that gets no
     // answer is given up (abandonWorkDirCheck), and no answer to it
     // moves the folder after that.  A message for a running task is
     // that task's, whatever the folder.
-    const check = workDirChecks.get(tabMachine(activeTabId));
+    const check = workDirChecks.get(
+      workDirCheckKey(tabMachine(activeTabId), activeTabId),
+    );
     if (check && !isRunning) {
       check.heldSend = {tabId: activeTabId, prompt: prompt};
       return;
@@ -32582,7 +32724,9 @@
       // The daemon names the prompt by it in its answers
       // (answeredPrompts).
       promptId: unacked.id,
-      model: selectedModel,
+      // The model the picker shows for the chat: its own, else its
+      // project's default, else the default of its machine.
+      model: chatModel(activeTabId),
       tabId: activeTabId,
       // The machine the tab's tasks run on (the chat header's
       // drop-down); '' is this machine.  Sent: the daemon's binding
@@ -32622,8 +32766,15 @@
     // (showVoiceChat) and the daemon has bound it to no chat yet: the
     // stamp names the chat of the run.
     if (tab === voiceChatTab()) msg.voiceChat = true;
-    // No workDir: the daemon runs every task in its one global working
-    // directory (the chat header drop-down's pick on any surface).
+    // chatdefaults-coverage:start
+    // The folder the chat runs in on this machine (workDirForTab): its
+    // own pick, else its project's default, else the default of
+    // Settings.  Until the daemon has named one, and for a registered
+    // machine (whose tasks run in its own working directory), the
+    // command names none.
+    const workDir = msg.machine ? '' : workDirForTab(activeTabId);
+    if (workDir) msg.workDir = workDir;
+    // chatdefaults-coverage:end
     // The run's system prompt names the file open in the editor.
     Object.assign(msg, editorContext(false, msg.machine));
     api.send(msg);
@@ -33168,11 +33319,15 @@
     });
   }
 
-  function renderModelItem(m) {
-    const d = mkEl(
-      'div',
-      'model-item' + (m.name === selectedModel ? ' active' : ''),
-    );
+  /**
+   * A row of the picker's list.
+   *
+   * @param {Object} m The model.
+   * @param {string} current The model the list marks as the one in use.
+   * @returns {HTMLElement} The row; a press on it picks the model.
+   */
+  function renderModelItem(m, current) {
+    const d = mkEl('div', 'model-item' + (m.name === current ? ' active' : ''));
     // Entries that are not priced models (the ``autorouter`` / ``bestrouter`` SEAs)
     // carry a ``cost_label`` string instead of per-1M prices.
     const price =
@@ -33191,35 +33346,92 @@
       price +
       '</span>';
     d.addEventListener('click', () => {
-      selectModel(m.name);
+      pickModel(m.name);
     });
     return d;
   }
 
+  // How many models the picker's "Recently Used" group holds.
+  const RECENT_MODELS = 3;
+
+  /**
+   * The daemon counts and dates the pick of *name* just sent to it (its
+   * `model_usage`): the list the picker holds follows at once, so the
+   * model leads "Recently Used" when the picker opens next, before any
+   * new `models` reply.  The pick is the newest of the list whatever
+   * the clocks of the page and of the daemon say.  A list without pick
+   * dates (an older daemon's) gets none: the pick is counted only.
+   *
+   * @param {string} name The model picked in the composer's picker: a
+   *     row of the list it holds (allModels).
+   */
+  function countModelPick(name) {
+    const picked = allModels.find(m => m.name === name);
+    picked.uses = (picked.uses || 0) + 1;
+    if (!allModels.some(m => m.last !== undefined)) return;
+    const newest = allModels.reduce((t, m) => Math.max(t, m.last || 0), 0);
+    picked.last = Math.max(Date.now() / 1000, newest + 1);
+  }
+
+  /**
+   * Append a group of the model picker: its header, then its rows.  An
+   * empty group shows nothing.
+   *
+   * @param {string} title The header's text.
+   * @param {Array<Object>} models The group's models, in order.
+   * @param {string} current The model the list marks as the one in use.
+   */
+  function renderModelGroup(title, models, current) {
+    if (!models.length) return;
+    const hdr = mkEl('div', 'model-group-hdr');
+    hdr.textContent = title;
+    modelList.appendChild(hdr);
+    models.forEach(m => {
+      modelList.appendChild(renderModelItem(m, current));
+    });
+  }
+
+  /**
+   * Fill the model picker's list with the models whose name contains
+   * *q*: the models picked last (`last`, the date of a model's latest
+   * pick), newest first; the other models ever picked, the most picked
+   * (`uses`) first; then the rest under their vendors.  A model is in
+   * one group, whatever the search: *q* only hides rows.  The list is
+   * the one of the machine the picker shows and marks the model of the
+   * chat on screen; open for a "Default model" button (modelDDField)
+   * it is this daemon's, marks the button's model and, for a button
+   * that may hold none, starts with the entry for none.
+   *
+   * @param {string} q The search box's text.
+   */
   function renderModelList(q) {
     modelList.innerHTML = '';
     modelDDIdx = -1;
     const ql = q.toLowerCase();
-    const used = [],
-      rest = [];
-    allModels.forEach(m => {
-      if (ql && m.name.toLowerCase().indexOf(ql) < 0) return;
-      if (m.uses > 0) used.push(m);
-      else rest.push(m);
-    });
-    used.sort((a, b) => {
-      return b.uses - a.uses;
-    });
-    if (used.length) {
-      const hdr = mkEl('div', 'model-group-hdr');
-      hdr.textContent = 'Recently Used';
-      modelList.appendChild(hdr);
-      used.forEach(m => {
-        modelList.appendChild(renderModelItem(m));
-      });
+    const matches = m => !ql || m.name.toLowerCase().indexOf(ql) >= 0;
+    // chatdefaults-coverage:start
+    const field = modelDDField;
+    const models = field ? machineModels.get('').models : allModels;
+    const current = field ? field.dataset.value : chatModel(activeTabId);
+    // chatdefaults-coverage:end
+    // projects-coverage:start
+    if (field && field.dataset.none && matches({name: field.dataset.none})) {
+      modelList.appendChild(renderNoModelItem(field.dataset.none, current));
     }
+    // projects-coverage:end
+    const recent = models
+      .filter(m => m.last > 0)
+      .sort((a, b) => b.last - a.last)
+      .slice(0, RECENT_MODELS);
+    const frequent = models
+      .filter(m => m.uses > 0 && recent.indexOf(m) < 0)
+      .sort((a, b) => b.uses - a.uses);
+    const picked = new Set(recent.concat(frequent));
+    renderModelGroup('Recently Used', recent.filter(matches), current);
+    renderModelGroup('Frequently Used', frequent.filter(matches), current);
     let lastVendor = '';
-    rest.forEach(m => {
+    models.forEach(m => {
+      if (picked.has(m) || !matches(m)) return;
       const v = m.vendor;
       if (v !== lastVendor) {
         const hdr = mkEl('div', 'model-group-hdr');
@@ -33227,20 +33439,125 @@
         modelList.appendChild(hdr);
         lastVendor = v;
       }
-      modelList.appendChild(renderModelItem(m));
+      modelList.appendChild(renderModelItem(m, current));
     });
     // Content changes only ever happen through this render, so this is
     // the one spot that must re-fit the open dropdown to the viewport.
     if (modelDropdown.classList.contains('open')) positionModelDD();
   }
 
+  // projects-coverage:start
+  /**
+   * The first row of the list of a "Default model" button that may
+   * hold no model of its own (a project's): picking it stores none.
+   *
+   * @param {string} label The row's text ("Same as ...").
+   * @param {string} current The button's model, '' for none.
+   * @returns {HTMLElement} The row.
+   */
+  function renderNoModelItem(label, current) {
+    const d = mkEl('div', 'model-item' + (current === '' ? ' active' : ''));
+    d.textContent = label;
+    d.addEventListener('click', () => {
+      pickModel('');
+    });
+    return d;
+  }
+  // projects-coverage:end
+
+  // chatdefaults-coverage:start
+  /**
+   * A row of the open list was pressed: *name* is the model of the
+   * chat on screen from now on (selectModel) or, in the list of a
+   * "Default model" button, the button's, which shows it and reports
+   * the edit to the form it is in (a `change` event).
+   *
+   * @param {string} name The model; '' for the entry for none.
+   */
+  function pickModel(name) {
+    const field = modelDDField;
+    if (!field) {
+      selectModel(name);
+      return;
+    }
+    closeModelDD();
+    wireModelField(field, name, field.dataset.none);
+    field.dispatchEvent(new Event('change', {bubbles: true}));
+    field.focus();
+  }
+
+  /**
+   * Show model *value* in a "Default model" button and have a press on
+   * the button open the picker's drop-down under it (toggleModelDD).
+   * `field.dataset.value` keeps the model: '' for none of its own,
+   * which the button words as *noneLabel*.
+   *
+   * @param {HTMLButtonElement} field The button, alone in its wrapper
+   *     (.model-field), which the drop-down moves into.
+   * @param {string} value The model to show, '' for none.
+   * @param {string} noneLabel The words for no model; '' for a button
+   *     that always holds one.
+   */
+  function wireModelField(field, value, noneLabel) {
+    field.dataset.value = value;
+    field.dataset.none = noneLabel;
+    field.textContent = value || noneLabel;
+    if (field.dataset.wired) return;
+    field.dataset.wired = '1';
+    field.addEventListener('click', onModelFieldClick);
+  }
+
+  /** A press on a "Default model" button opens or closes its list. */
+  function onModelFieldClick(e) {
+    toggleModelDD(e.currentTarget);
+  }
+
+  /**
+   * A press on the composer's pill (*field* null) or on a "Default
+   * model" button: close the drop-down when it is open there, else
+   * open it there with an empty search box, the keyboard in the box.
+   *
+   * @param {?HTMLButtonElement} field The button pressed, null for
+   *     the pill.
+   */
+  function toggleModelDD(field) {
+    const openHere =
+      modelDropdown.classList.contains('open') && modelDDField === field;
+    closeModelDD();
+    if (openHere) return;
+    modelDDField = field;
+    if (field) field.parentNode.appendChild(modelDropdown);
+    modelDropdown.classList.add('open');
+    // The open list is where a cc/ model's usage tooltip would be.
+    refreshModelTooltip();
+    renderModelList('');
+    modelSearch.focus();
+  }
+
+  /**
+   * Repaint the Settings sheet's "Default model" from this daemon's
+   * default model (its last `models` reply) -- unless the user has
+   * picked another model there that the sheet has yet to save.
+   */
+  function renderDefaultModelSetting() {
+    if (settingsEditedFields.has('cfg-default-model')) return;
+    wireModelField(
+      document.getElementById('cfg-default-model'),
+      machineModels.get('').selected,
+      '',
+    );
+  }
+  // chatdefaults-coverage:end
+
   // Keep the open dropdown fully inside the viewport. It anchors to
   // the pill's right edge (CSS `right: 0`), which pokes past the LEFT
   // viewport edge when the pill sits mid-row on a narrow phone or in a
   // narrow sidebar; shift it right just enough to fit, but never past
-  // the right margin.
+  // the right margin.  Under a "Default model" button it hangs from
+  // the button's left edge (main.css) and needs no shift.
   function positionModelDD() {
     modelDropdown.style.right = '';
+    if (modelDDField) return;
     const margin = 12;
     const rect = modelDropdown.getBoundingClientRect();
     let shift = rect.left < margin ? margin - rect.left : 0;
@@ -33259,18 +33576,18 @@
    * Note a `models` reply: this daemon's list, or a registered
    * machine's (`forwarded`, stamped `machine`; the daemon forwards the
    * picker's getModels there).  Its `selected` is that machine's
-   * default model, so it only moves the tabs on that machine still
-   * showing its previous default (or none): a tab the user gave its
-   * own model keeps it, and an agent's override stays on show
-   * (refreshModelLabel).  A reply to a getModels or settings save
-   * sent before the user's latest pick on that machine (its echoed
-   * `generation` not past `pickedAt`) still names the old default:
-   * only its list counts.  The picker repaints when it shows that
-   * machine.  A machine that did not answer is reported instead.
+   * default model (a reply that names none leaves the default as it
+   * was): the chats of that machine that have no model of their own
+   * run on it from now on (chatModel), a chat the user picked a model
+   * for keeps that one, and an agent's override stays on show
+   * (refreshModelLabel).  This daemon's default is also what the
+   * Settings sheet's "Default model" shows.  The picker repaints when
+   * it shows that machine, and so does a list that is open for a
+   * "Default model" button when the reply is this daemon's.  A machine
+   * that did not answer is reported instead.
    *
    * @param {{models?: Array<Object>, selected?: string, error?: string,
-   *     forwarded?: boolean, machine?: string, generation?: number}} ev
-   *     The reply.
+   *     forwarded?: boolean, machine?: string}} ev The reply.
    */
   function noteMachineModels(ev) {
     const machine = ev.forwarded ? String(ev.machine || '') : '';
@@ -33284,120 +33601,88 @@
     }
     const models = ev.models || [];
     const previous = machineModels.get(machine);
-    const before = previous ? previous.selected : '';
-    const pickedAt = previous ? previous.pickedAt : 0;
-    const stale = ev.generation > 0 && ev.generation <= pickedAt;
-    const selected = stale ? '' : String(ev.selected || '');
     machineModels.set(machine, {
       models: models,
-      selected: selected || before,
-      pickedAt: pickedAt,
+      selected:
+        String(ev.selected || '') || (previous ? previous.selected : ''),
     });
-    tabs.forEach(t => {
-      if (t.id === activeTabId || (t.modelMachine || '') !== machine) return;
-      if (followsDefault(t.selectedModel || '', before, selected))
-        t.selectedModel = selected;
-    });
-    if (machine !== modelsMachine) return;
-    if (followsDefault(selectedModel, before, selected)) {
-      selectedModel = selected;
-      const active = getTab(activeTabId);
-      if (active) active.selectedModel = selected;
+    if (!machine) renderDefaultModelSetting();
+    if (machine === modelsMachine) {
+      allModels = models;
+      refreshModelLabel();
     }
-    allModels = models;
-    refreshModelLabel();
     // An open picker keeps the user's filter (a closed one's is '').
-    renderModelList(modelSearch ? modelSearch.value : '');
-  }
-
-  /**
-   * Whether a tab showing *model* moves with its machine's default from
-   * *before* to *selected*: it shows no model, or still the old default.
-   *
-   * @param {string} model The tab's model.
-   * @param {string} before The machine's previous default.
-   * @param {string} selected The machine's new default ('' = none said).
-   * @returns {boolean}
-   */
-  function followsDefault(model, before, selected) {
-    return (
-      !!selected && (model === '' || model === 'No model' || model === before)
-    );
+    if (machine === (modelDDField ? '' : modelsMachine))
+      renderModelList(modelSearch ? modelSearch.value : '');
   }
 
   /** Ask the daemon for the model list of the machine the picker shows. */
   function requestPickerModels() {
-    modelsAsked += 1;
-    const ask = {generation: modelsAsked};
-    if (modelsMachine) ask.machine = modelsMachine;
-    api.getModels(ask);
+    api.getModels(onMachine({}, modelsMachine));
   }
 
   /**
    * Point the model picker at the machine the chat header's drop-down
-   * shows, the one the side panels show (sidebarMachine): a move to
+   * shows, the one the side panels show (sidebarMachine), and show the
+   * model of the chat on screen (chatModel), which the chat's machine,
+   * its project or the tab on screen may just have changed.  A move to
    * another machine shows that machine's list (the last one known,
-   * asked anew), and a tab whose model is another machine's takes this
-   * one's default -- none until the machine's list has come, so a
+   * asked anew); a chat without a model picked for that machine runs
+   * on the machine's default -- none until its list has come, so a
    * submit meanwhile leaves the model to that machine.  An agent's
    * override stays only on the machine its task runs on.  Called
-   * wherever the drop-down's machine can change
+   * wherever the drop-down's machine or the chat's defaults can change
    * (refreshSidebarDataViews).
    */
   function syncModelPickerMachine() {
     const machine = sidebarMachine();
     const moved = machine !== modelsMachine;
-    const known = machineModels.get(machine);
     if (moved) {
+      const known = machineModels.get(machine);
       modelsMachine = machine;
       allModels = known ? known.models : [];
       if (daemonConnected) requestPickerModels();
     }
     const tab = getTab(activeTabId);
-    if (tab && (tab.modelMachine || '') !== machine) {
-      tab.modelMachine = machine;
-      selectedModel = tab.selectedModel = known ? known.selected : '';
-      // The hand pick was a model of the machine left.
-      tab.modelPicked = false;
-      if (tabBoundMachine(tab.id) !== machine) agentModel = tab.agentModel = '';
-    } else if (!moved) {
-      return;
-    }
+    if (tab && tab.agentModel && tabBoundMachine(tab.id) !== machine)
+      agentModel = tab.agentModel = '';
     refreshModelLabel();
-    if (modelDropdown.classList.contains('open'))
+    // Only a list of another machine is rebuilt: a rebuild takes an
+    // open list back to its top.
+    if (moved && modelDropdown.classList.contains('open'))
       renderModelList(modelSearch.value);
   }
 
   /**
-   * The user picked *name* in the picker: the tab's model from now on
-   * and the new default of the machine the picker shows -- the
-   * daemon forwards the pick to a registered machine, whose daemon
-   * records it; this daemon's default is left alone.
+   * The user picked *name* in the composer's picker: the model of the
+   * chat on screen from now on, a model of the machine the picker
+   * shows (tabModelPicks) -- unless it is the model the chat's defaults
+   * give, which the chat then follows again.  No default changes: the
+   * daemon is told the tab's model, which it counts as a pick and
+   * forwards to a registered machine.
    *
    * @param {string} name The model.
    */
   function selectModel(name) {
-    selectedModel = name;
+    const tab = getTab(activeTabId);
     agentModel = '';
-    // Record it on the tab straight away rather than waiting for the
-    // next saveCurrentTab: a `models` refresh arriving in between reads
-    // the tab's value to decide whether the tab has its own pick.
-    const picked = getTab(activeTabId);
-    if (picked) {
-      picked.selectedModel = name;
-      picked.modelPicked = true;
-      picked.agentModel = '';
+    if (tab) tab.agentModel = '';
+    tabModelPicks.delete(activeTabId);
+    const isDefault = name === chatModel(activeTabId);
+    if (!isDefault) {
+      tabModelPicks.set(activeTabId, {model: name, machine: modelsMachine});
     }
-    machineModels.set(modelsMachine, {
-      models: allModels,
-      selected: name,
-      pickedAt: modelsAsked,
-    });
     refreshModelLabel();
     closeModelDD();
-    const pick = {model: name, tabId: activeTabId};
+    const pick = {
+      model: name,
+      tabId: activeTabId,
+      isDefault: isDefault,
+      ack: armPick(activeTabId, 'model'),
+    };
     if (modelsMachine) pick.machine = modelsMachine;
     api.selectModel(pick);
+    countModelPick(name);
   }
   // machinescope-coverage:end
 
@@ -33424,8 +33709,28 @@
     });
   }
 
+  // projects-coverage:start
+  /**
+   * The "Default model" button the model list is open for may have
+   * left the page with the Projects page it was on (the page's tab
+   * closed, its project was deleted on another surface): the list then
+   * closes and goes back to the composer instead of going with it.
+   */
+  function reclaimModelDD() {
+    if (modelDDField && !modelDDField.isConnected) closeModelDD();
+  }
+  // projects-coverage:end
+
   function closeModelDD() {
     modelDropdown.classList.remove('open');
+    // chatdefaults-coverage:start
+    if (modelDDField) {
+      // Back from under the "Default model" button it was open for to
+      // where the composer's pill opens it.
+      modelBtn.parentNode.appendChild(modelDropdown);
+      modelDDField = null;
+    }
+    // chatdefaults-coverage:end
     refreshModelTooltip();
     modelDropdown.style.right = '';
     modelSearch.value = '';
@@ -34818,10 +35123,6 @@
     }
     retireIdleChat(left, false);
     if (!existingChatTab && !resumable) inp.focus();
-    // The chat comes on screen in its default working directory: its
-    // project's, else the Settings sheet's.  A chat of another machine
-    // has none here (the defaults are this machine's folders).
-    if (!machine) openDefaultWorkDir(chatProjects.get(s.id) || '');
   }
 
   /**
@@ -37428,29 +37729,20 @@
    * surface saved while this sheet was open.  A sheet nobody touched
    * stays silent.
    *
-   * A "Default working directory" chosen in the sheet is where the
-   * chat on screen starts when no task has touched it yet; a chat
-   * that has run a task keeps the folder it is in.
+   * A "Default working directory" or "Default model" chosen in the
+   * sheet takes effect with the daemon's answer (workDirChanged, its
+   * model list): the chats that have no folder or model of their own
+   * follow it.
    */
   function saveSettingsIfPopulated() {
     if (settingsEditedFields.size === 0) return;
-    const form = collectConfigForm();
-    const save = settingsCommand(form);
     // This daemon answers a save with its model list too (new keys or
-    // endpoints change it) and echoes the save's `generation` the way
-    // a getModels reply does, so a pick made before that reply comes
-    // is not undone by the default the save read (noteMachineModels).
-    // A registered machine's list is asked anew: the forwarded save
+    // endpoints change it, and so does a new default model).  A
+    // registered machine's list is asked anew: the forwarded save
     // brings back only its configData.
-    if (!settingsMachine) save.generation = ++modelsAsked;
-    api.saveConfig(save);
+    api.saveConfig(settingsCommand(collectConfigForm()));
     if (settingsMachine && settingsMachine === modelsMachine)
       requestPickerModels();
-    if (typeof form.config.default_work_dir === 'string') {
-      defaultWorkDir = form.config.default_work_dir;
-      const chat = rootChatTab(getTab(activeTabId));
-      if (isFreshChat(chat)) applyDefaultWorkDir(chat);
-    }
   }
 
   // The registered machine whose settings the open settings sheet
@@ -39378,19 +39670,21 @@
    * @param {object} cfg The `config` of this daemon's configData reply.
    */
   function applyLocalConfig(cfg) {
-    // The working directory is not a settings field: it is the daemon's
-    // one global value (every task on every surface runs in it), chosen
-    // in the chat header's drop-down or the remote Explorer.  The
-    // config reply decides what the Explorer browses.  Only the
-    // Explorer / Source Control views are re-scoped: the tab bar and
-    // the CHATS list show the same registry tabs and history on every
-    // client, whatever folder each task runs in.
+    // The daemon's working directory is the default folder of this
+    // machine's chats, shown in the Settings sheet ("Default working
+    // directory"); a chat's own pick and its project's default come
+    // before it (workDirForTab).  The config reply decides what the
+    // chats that follow it browse.  Only the Explorer / Source Control
+    // views are re-scoped: the tab bar and the CHATS list show the
+    // same registry tabs and history on every client, whatever folder
+    // each task runs in.
     const prevConfigWorkDir = configWorkDir;
     configWorkDir = cfg.work_dir || '';
-    // The folder a new chat starts in (applyDefaultWorkDir), shown in
-    // the Settings sheet for this machine.
-    defaultWorkDir = cfg.default_work_dir || '';
     renderDefaultWorkDirSetting();
+    // Likewise "Default model", which shows the default the daemon's
+    // model list named: a model picked there and not saved by the
+    // daemon gives way to the stored one.
+    renderDefaultModelSetting();
     if (prevConfigWorkDir !== configWorkDir) {
       refreshSidebarDataViews(false);
       renderChatWorkDir();
@@ -39552,7 +39846,10 @@
     const want = id => settingsEditedFields.has(id);
     const cfg = {};
     if (want('cfg-default-work-dir')) {
-      cfg.default_work_dir = el('cfg-default-work-dir').value;
+      cfg.work_dir = el('cfg-default-work-dir').value;
+    }
+    if (want('cfg-default-model')) {
+      cfg.default_model = el('cfg-default-model').dataset.value;
     }
     if (want('cfg-max-budget')) {
       // An unparseable box -- cleared by the user, or never filled
@@ -39738,6 +40035,8 @@
     code: '<svg viewBox="0 0 24 24"><path d="M8 4H6a2 2 0 00-2 2v4a2 2 0 01-2 2 2 2 0 012 2v4a2 2 0 002 2h2M16 4h2a2 2 0 012 2v4a2 2 0 002 2 2 2 0 00-2 2v4a2 2 0 01-2 2h-2"/></svg>',
     clock:
       '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
+    // A capital T: a word.
+    word: '<svg viewBox="0 0 24 24"><path d="M5 7V4h14v3M12 4v16M9 20h6"/></svg>',
   };
   function _acIcon(type) {
     if (type === 'recent') return _acSvg.clock;
@@ -39745,6 +40044,7 @@
     if (type === 'task' || type === 'command') return _acSvg.bolt;
     if (type === 'trick') return _acSvg.spark;
     if (type === 'identifier') return _acSvg.code;
+    if (type === 'word') return _acSvg.word;
     return _acSvg.file;
   }
   function hlMatch(text, query) {
@@ -39967,14 +40267,16 @@
       hideAC();
       return;
     }
+    // `word`: the words and symbols of the tasks the user ran so far.
     renderAcDropdown(
       data,
-      ['task', 'frequent', 'trick', 'identifier'],
+      ['task', 'frequent', 'trick', 'identifier', 'word'],
       {
         task: 'History',
         frequent: 'Frequent',
         trick: 'Suggestions',
         identifier: 'From editor',
+        word: 'From your tasks',
       },
       item => hlMatch(item.text, inp.value),
       acceptCompletion,

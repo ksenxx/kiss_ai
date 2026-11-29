@@ -32,6 +32,7 @@ import linecache
 import os
 import queue
 import re
+import shutil
 import socket
 import sys
 import tempfile
@@ -1085,8 +1086,15 @@ def test_start_if_enabled_follows_the_setting() -> None:
     saved = load_config().get("chrome_bridge", False)
     try:
         save_config({"chrome_bridge": False})
+        # A home with the setting stored as off and no extension folder yet
+        # (an installation from before the bridge was on by default): the
+        # folder Settings names for "Load unpacked" is written all the same.
+        shutil.rmtree(extension_dir(), ignore_errors=True)
         start_if_enabled()
         assert ChromeBridge._instance is None
+        manifest = json.loads((extension_dir() / "manifest.json").read_text(encoding="utf-8"))
+        assert (extension_dir() / manifest["background"]["service_worker"]).is_file()
+        assert not (extension_dir() / CONFIG_FILE_NAME).exists()
         save_config({"chrome_bridge": True})
         start_if_enabled()
         started = ChromeBridge._instance

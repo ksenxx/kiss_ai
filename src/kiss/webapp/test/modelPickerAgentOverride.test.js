@@ -3,14 +3,15 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// The model picker belongs to the user. Each tab shows the model that tab's
-// user last picked, and a task launched there runs with that model.
+// The model picker belongs to the user. Each tab shows the model of its chat
+// (the one the user picked for it, else the default: chatModelRule.test.js),
+// and a task launched there runs with that model.
 //
 // The one exception is a live agent: while a task is running, an agent may
 // call `set_model` on itself, and the tabs watching that task show what it is
 // actually running -- but only for as long as it runs, and without ever
-// overwriting the user's own choice underneath. When the task ends the user's
-// pick comes straight back.
+// overwriting the chat's own model underneath. When the task ends that model
+// comes straight back, whatever model the daemon's hand-back names.
 //
 // This file drives those rules through the real page: media/chat.html plus
 // media/main.js in jsdom, fed the same `models`, `modelPick` and `status`
@@ -53,7 +54,7 @@ function label(win) {
     .textContent.replace(/\u200e/g, '');
 }
 
-/** Deliver the daemon's model list with the user's pick as `selected`. */
+/** Deliver the daemon's model list with `selected` as its default model. */
 function sendModels(win, selected) {
   send(win, {type: 'models', models: MODEL_LIST, selected: selected});
 }
@@ -91,7 +92,7 @@ const {test, report} = require('./ui_antipattern_harness').makeRunner();
 // The user's pick
 // ---------------------------------------------------------------------------
 
-test('the picker shows the model the daemon reports the user last picked', () => {
+test('the picker shows the default model the daemon reports', () => {
   const {win} = makePage();
 
   sendModels(win, OTHER_MODEL);
@@ -100,20 +101,20 @@ test('the picker shows the model the daemon reports the user last picked', () =>
   win.close();
 });
 
-test('a refresh re-sending the pick keeps each tab on its model', () => {
+test('a refresh re-sending the default keeps each tab on its model', () => {
   const {win, posted} = makePage();
   sendModels(win, USER_MODEL);
   const {first, second} = twoTabs(win);
 
-  // The user gives the tab on screen its own model, which the daemon
-  // records as its new default; a reconnect re-sends that default.
+  // The user gives the tab on screen its own model, which changes no
+  // default; a reconnect re-sends the daemon's list and its default.
   pickFromDropdown(win, OTHER_MODEL);
-  sendModels(win, OTHER_MODEL);
+  sendModels(win, USER_MODEL);
 
   assert.strictEqual(
     label(win),
     OTHER_MODEL,
-    'the re-sent default is the model this tab was given',
+    'the re-sent default does not replace the model this tab was given',
   );
   const msg = submit(win, posted, 'go');
   assert.strictEqual(
@@ -335,9 +336,11 @@ test('a task ending in a background tab leaves the override on screen', () => {
   win.close();
 });
 
-// The model a restore names is the tab's pick as the daemon holds it:
-// it replaces this window's copy unless the user picked by hand here.
-test('a restore names the model the picker goes back to', () => {
+// A restore ends the override; the model it names is not taken for a
+// pick.  The picker goes back to the chat's own model as this window
+// knows it, and a chat nobody picked a model for keeps following the
+// default.
+test("a restore hands back the chat's own model, whatever model it names", () => {
   const {win, posted} = makePage();
   sendModels(win, USER_MODEL);
   const tabId = win._testApi.getActiveTabId();
@@ -350,13 +353,15 @@ test('a restore names the model the picker goes back to', () => {
 
   send(win, {
     type: 'modelPick',
-    model: OTHER_MODEL,
+    model: AGENT_MODEL,
     source: 'restore',
     tabId: tabId,
   });
 
-  assert.strictEqual(label(win), OTHER_MODEL);
-  assert.strictEqual(submit(win, posted, 'next task').model, OTHER_MODEL);
+  assert.strictEqual(label(win), USER_MODEL);
+  assert.strictEqual(submit(win, posted, 'next task').model, USER_MODEL);
+  sendModels(win, OTHER_MODEL);
+  assert.strictEqual(label(win), OTHER_MODEL, 'the default is still followed');
   win.close();
 });
 
@@ -468,7 +473,7 @@ test('an open dropdown keeps its filter and its tick when the agent switches', (
   assert.deepStrictEqual(
     shown,
     [USER_MODEL, AGENT_MODEL],
-    `the typed filter must survive the repaint; got ${JSON.stringify(shown)}`,
+    `the typed filter must survive the switch; got ${JSON.stringify(shown)}`,
   );
   // The tick marks the user's own pick (what a click sets and the next
   // submit runs with); only the pill shows the agent's override.
@@ -477,20 +482,29 @@ test('an open dropdown keeps its filter and its tick when the agent switches', (
     [true, false],
     'the tick must stay on the model the user picked',
   );
-  // A hand-back naming the other listed model moves the tick there: the
-  // open list is repainted, not left as it was drawn.
+  // The hand-back names the other listed model: the pill shows the
+  // chat's own model again and the list stays as the user left it, the
+  // tick included.
   send(win, {
     type: 'modelPick',
     model: AGENT_MODEL,
     source: 'restore',
     tabId: tabId,
   });
+  assert.strictEqual(label(win), USER_MODEL);
+  const after = Array.from(
+    win.document.querySelectorAll('#model-list .model-item'),
+  );
   assert.deepStrictEqual(
-    Array.from(win.document.querySelectorAll('#model-list .model-item'), el =>
+    after.map(el => [
+      el.firstChild.textContent.replace(/\u200e/g, ''),
       el.classList.contains('active'),
-    ),
-    [false, true],
-    'the tick must follow the model the restore names',
+    ]),
+    [
+      [USER_MODEL, true],
+      [AGENT_MODEL, false],
+    ],
+    'the model a restore names is not the chat’s model',
   );
   win.close();
 });

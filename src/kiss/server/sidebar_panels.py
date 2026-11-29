@@ -953,10 +953,11 @@ def machine_models_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any] | Non
 
     The chat input's model picker is the picker of the machine the chat
     header's drop-down has picked: ``getModels`` brings that machine's
-    own model list and default model, and ``selectModel`` makes the
-    model the machine's default (and the tab's there), leaving this
-    daemon's default alone.  The command is sent minus ``machine`` and
-    this daemon's ``connId``.
+    own model list and default model, and ``selectModel`` has that
+    machine's daemon count the pick (the pick itself is the tab's, kept
+    in this daemon's tab registry: ``_cmd_select_model``); no daemon's
+    default changes.  The command is sent minus ``machine`` and this
+    daemon's ``connId``.
 
     Returns:
         The machine's ``models`` reply for ``getModels``, ``None`` for

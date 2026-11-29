@@ -13,6 +13,7 @@ import functools
 import inspect
 import json
 import logging
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -130,6 +131,31 @@ MAX_CONSECUTIVE_ERRORS = 3
 # is a transport hiccup, not a model failure: it has its own, larger limit so
 # three stalls in a row on a long task do not end it (MAX_CONSECUTIVE_ERRORS).
 MAX_CONSECUTIVE_STALLS = 12
+# A request that could not connect (DNS, TCP or TLS failed) did not reach the
+# provider, so sending it again costs nothing, and the fault is the network's,
+# not the model's.  That is certain only of a request sent once: the SDKs send
+# a failed request a second time without saying so, and the error is the second
+# attempt's (``Model.send_once``).  So the first failure to connect counts like
+# any other error and has the model send once from then on; each further one is
+# followed by a wait that doubles from one second up to
+# CONNECT_RETRY_MAX_SECONDS.  MAX_CONNECT_FAILURES failures in a row, about five
+# minutes, end a model's retries once a model has answered in the run, so the
+# run outlasts a network that drops for a while; MAX_CONSECUTIVE_ERRORS, a few
+# seconds, before that, when the endpoint may simply be wrong.  The run then
+# goes on with the model's fallback, if it has one.  A request whose response
+# was lost may be billed for every copy, so that switch is no fresh start: the
+# errors counted so far stay counted, and the fallback too sends each request
+# once until it has answered.  The errors a run is allowed between two
+# successful steps then stand for no more such copies than without the switch.
+MAX_CONNECT_FAILURES = 12
+CONNECT_RETRY_MAX_SECONDS = 60.0
+# Added to the final error when the connection failed on the host's certificate.
+_CERTIFICATE_HINT = (
+    ". The host that answered presented a certificate that failed verification. That can"
+    " happen when a router or a captive portal answers in the provider's place, for"
+    " instance through a DNS entry cached while the network was down; flushing the DNS"
+    " cache or restarting the machine removes such an entry."
+)
 MAX_CONSECUTIVE_NO_TOOL_CALLS = 2
 # Sent once after a safety refusal when no fallback model exists: the
 # model re-reads the task with its context stated before the run dies on it.
@@ -515,6 +541,48 @@ def _is_retryable_error(e: Exception) -> bool:
     if any(phrase in error_msg for phrase in _NON_RETRYABLE_PHRASES):
         return False
     return True
+
+
+def _could_not_connect(e: Exception) -> bool:
+    """Return whether *e* says its request could not connect to the provider.
+
+    That is httpx's ``ConnectError``, which the Anthropic and OpenAI SDKs
+    wrap in their ``APIConnectionError`` and Gemini's raises as it is.  A
+    connection lost after the request was sent is not one: the provider
+    may have answered, and may bill, every copy of that request.  The
+    error is that of the request's last attempt (``Model.send_once``).
+
+    Args:
+        e: The error the model call raised.
+    """
+    return "ConnectError" in (type(e).__name__, type(e.__cause__).__name__)
+
+
+def _root_cause(e: Exception) -> BaseException:
+    """Return the error a connection error started from.
+
+    The SDKs report whatever kept a connection from being made (a refused
+    connection, a certificate that failed verification) as "Connection
+    error."; the socket's or the TLS layer's own error, the first
+    ``OSError`` of the chain it was raised from, says which.  A link is an
+    error's ``__cause__`` or, without one, the error it was raised while
+    handling: httpcore's connection pool re-raises its error ``from
+    None``, which takes the socket's error out of the traceback and leaves
+    it there.  The walk ends at that ``OSError`` because the chain does
+    not: an adapter re-sends a text it could not encode from the handler
+    of the ``UnicodeEncodeError``, which the socket's error then links to.
+
+    Args:
+        e: The connection error the model call raised.
+
+    Returns:
+        The first ``OSError`` of the chain; its last error when it has none.
+    """
+    root: BaseException = e
+    for _ in range(8):  # the SDKs nest three deep; the bound ends a chain that loops
+        if not isinstance(root, OSError):
+            root = root.__cause__ or root.__context__ or root
+    return root
 
 
 def _is_context_overflow_error(e: Exception) -> bool:
@@ -1330,9 +1398,33 @@ class KISSAgent(Base):
             return True
         return False
 
+    def _wait_to_reconnect(self, cause: str, waits: int, failures: int, limit: int) -> None:
+        """Wait before re-sending a request that could not connect, and say so.
+
+        The wait doubles each time, from one second up to
+        :data:`CONNECT_RETRY_MAX_SECONDS`, and ends at once when the task
+        is stopped: the next model call then raises the stop.
+
+        Args:
+            cause: What kept the request from connecting, for the notice.
+            waits: Which wait in a row this is, from 1.
+            failures: How many requests in a row have failed, this one included.
+            limit: The number of failures in a row that ends the retries.
+        """
+        seconds = min(2.0 ** (waits - 1), CONNECT_RETRY_MAX_SECONDS)
+        if self.printer:
+            self.printer.print(
+                f"No connection to {self.model_name} ({cause}); retrying in {seconds:.0f} s "
+                f"(attempt {failures} of {limit})",
+                type="system_prompt",
+            )
+        (stop_signal.get_thread_stop_event() or threading.Event()).wait(seconds)
+
     def _run_agentic_loop(self) -> str:
         consecutive_errors = 0
         consecutive_stalls = 0
+        connect_failures = 0
+        answered = False  # whether a model has answered in this run
         # The step bound lives here and nowhere else: driving the loop
         # off ``step_count`` (rather than a fixed ``range``) keeps it
         # correct even if steps are ever counted from outside the loop,
@@ -1342,7 +1434,9 @@ class KISSAgent(Base):
             self._check_limits()
             try:
                 result = self._execute_step()
-                consecutive_errors = consecutive_stalls = 0
+                consecutive_errors = consecutive_stalls = connect_failures = 0
+                answered = True
+                self.model.send_once = False
                 self._low_effort_retried = False
                 if result is not None:
                     self._bill_helper_usage()  # the result event carries the final totals
@@ -1405,7 +1499,36 @@ class KISSAgent(Base):
                             f"Agent {self.name} failed with {consecutive_stalls} "
                             f"consecutive stalled streams. Last error: {e}"
                         ) from e
+                elif self.model.send_once and _could_not_connect(e):
+                    # Sent once and not connected: nothing reached the provider.
+                    connect_failures += 1
+                    failures = consecutive_errors + connect_failures
+                    root = _root_cause(e)
+                    cause = f"{type(root).__name__}: {root}"
+                    limit = MAX_CONNECT_FAILURES if answered else MAX_CONSECUTIVE_ERRORS
+                    if failures < limit:
+                        self._wait_to_reconnect(cause, connect_failures, failures, limit)
+                    elif self._try_switch_to_fallback(reason="repeated failures to connect"):
+                        # A host that cannot be reached is the provider's problem: its
+                        # fallback is the declared one, else the same model on OpenRouter.
+                        # The errors counted so far stay counted, and the fallback sends
+                        # once until it has answered (see MAX_CONNECT_FAILURES).
+                        connect_failures = 0
+                        self.model.send_once = True
+                        self._reset_progress_trackers()
+                        continue
+                    else:
+                        untrusted = isinstance(root, ssl.SSLCertVerificationError)
+                        hint = _CERTIFICATE_HINT if untrusted else ""
+                        raise KISSError(
+                            f"Agent {self.name} failed with {failures} "
+                            f"consecutive errors. Last error: {cause}{hint}"
+                        ) from e
                 else:
+                    # A failure to connect may follow a first attempt that reached the
+                    # provider (Model.send_once), so it counts here like any other
+                    # error; until a step succeeds, each request is then sent once.
+                    self.model.send_once = self.model.send_once or _could_not_connect(e)
                     consecutive_errors += 1
                     if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                         raise KISSError(

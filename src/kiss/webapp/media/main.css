@@ -2021,6 +2021,33 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
 #model-search::placeholder { color: var(--faint); }
 #model-list { overflow-y: auto; overflow-x: hidden; flex: 1; }
 
+/* A "Default model" button (the Settings sheet, a project's panel):
+   it looks like the selects of the form it is in and opens the model
+   list under itself (wireModelField in main.js moves #model-dropdown
+   into this wrapper), from its left edge downwards. */
+.model-field { position: relative; }
+
+.model-field-btn {
+  display: block; width: 100%; margin-top: var(--space-1);
+  padding: var(--space-1-5) var(--space-2-5); min-height: calc(1lh + 2 * var(--space-1-5) + 2px);
+  font-size: var(--fs-base); text-align: left;
+  background: var(--surface2); border: 1px solid var(--border-input);
+  border-radius: var(--radius-lg); color: var(--fg); cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.model-field-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
+
+/* Never wider than the button: a phone's sheet is narrower than the
+   list's own caps, and a list sticking out would scroll it sideways. */
+.model-field > #model-dropdown {
+  top: 100%; bottom: auto; left: 0; right: auto;
+  min-width: min(280px, 100%); max-width: min(380px, 100%);
+  margin: var(--space-1) 0 0;
+}
+
+/* The form's rule for its own text boxes gives them a top margin. */
+.model-field #model-search { margin-top: 0; }
+
 .model-item {
   padding: var(--space-1-5) var(--space-2); font-size: var(--fs-base); color: var(--icon);
   cursor: pointer; display: flex; justify-content: space-between; align-items: center;
@@ -2914,7 +2941,7 @@ button.app-row-main .app-state {
   font-weight: 500;
 }
 
-/* Skills Extensions Plugins section (every surface).  Its title is
+/* Skills · Extensions · Plugins section (every surface).  Its title is
    the longest of the panel: a panel too narrow for it on one line
    gives it a second one instead of cutting its end off, which a
    folded section, its header alone, would not show anywhere else. */
@@ -3598,8 +3625,10 @@ a.sidebar-panel-name:focus-visible {
 /* A remote machine's settings sheet (renderSettingsMachine in main.js):
    this daemon's URLs and its Update / Reset Server / Update Models
    buttons act here, not on that machine, so they are not offered; nor
-   is the default working directory, a folder of this machine. */
+   are the default working directory and the default model, a folder
+   and a model of this machine. */
 #settings-panel.for-machine #cfg-default-work-dir-row,
+#settings-panel.for-machine #cfg-default-model-row,
 #settings-panel.for-machine #remote-url,
 #settings-panel.for-machine #cfg-update-btn,
 #settings-panel.for-machine #cfg-server-reset-btn,
@@ -4100,9 +4129,8 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 }
 
 /* Top-level folder rows are in the medium weight, the one emphasis of
-   both side panels.  The working directory carries a
-   check mark; an added folder shows "Set as Working Directory" and
-   "Remove Folder from Explorer" buttons on hover / focus. */
+   both side panels.  An added folder shows a "Remove Folder from
+   Explorer" button on hover / focus. */
 .explorer-row.is-root > .explorer-name { font-weight: 500; }
 
 .explorer-root-actions {
@@ -4111,12 +4139,6 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
   gap: var(--space-0-5);
   margin-left: auto;
   flex: 0 0 auto;
-}
-
-.explorer-root-mark {
-  display: inline-flex;
-  align-items: center;
-  color: var(--icon);
 }
 
 .explorer-root-btn {

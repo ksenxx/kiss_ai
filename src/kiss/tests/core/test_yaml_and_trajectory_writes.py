@@ -296,6 +296,99 @@ def test_a_stop_at_any_check_point_of_a_write_leaves_no_staging_file(
     assert IS_WINDOWS or _open_files() <= files
 
 
+_AUDITED_STOPS_SCRIPT = """
+import json
+import sys
+from pathlib import Path
+
+from kiss.core.utils import atomic_write_text, seed_file_atomically
+
+folder = Path(sys.argv[1], "folder")
+sealed = Path(sys.argv[1], "sealed")  # read-only once the removal of a staging file in it begins
+stops = []  # the audit events a Stop is raised at, in order
+
+
+def stop_at(event, args):
+    if stops and event == stops[0]:
+        del stops[0]
+        if event == "os.remove" and Path(args[0]).parent == sealed:
+            sealed.chmod(0o500)
+        raise KeyboardInterrupt
+
+
+def stopped(events, call, name):
+    stops[:] = events
+    try:
+        call(folder / name, "new")
+    except KeyboardInterrupt:
+        return sorted(p.name for p in folder.iterdir())
+    return "no Stop came out"
+
+
+def refused(events, call):
+    stops[:] = events
+    try:
+        call(sealed / "doc.txt", "new")
+    except BaseException as error:
+        return type(error).__name__
+    finally:
+        sealed.chmod(0o700)
+    return "no Stop came out"
+
+
+folder.mkdir()
+sealed.mkdir()
+atomic_write_text(folder / "doc.txt", "old")
+sys.addaudithook(stop_at)
+print(json.dumps({
+    "write, publish and removal": stopped(["os.rename", "os.remove"], atomic_write_text, "doc.txt"),
+    "write, creation and removal": stopped(["open", "os.remove"], atomic_write_text, "doc.txt"),
+    "seed, removal": stopped(["os.remove"], seed_file_atomically, "seed"),
+    "seed, creation and removal": stopped(["open", "os.remove"], seed_file_atomically, "unborn"),
+    "doc.txt": (folder / "doc.txt").read_text(),
+    "write, removal refused": refused(["os.rename", "os.remove"], atomic_write_text),
+    "seed, removal refused": refused(["os.remove"], seed_file_atomically),
+}))
+"""
+
+
+def test_a_stop_raised_by_an_audit_hook_inside_the_removal_leaves_no_staging_file(
+    tmp_path: Path,
+) -> None:
+    """A Stop raised as the removal of the staging file begins does not skip the removal.
+
+    ``os.unlink`` raises the audit event ``os.remove`` before it removes
+    anything, and the entry of a Python audit hook is a check point: a
+    Stop pending there came out of the call with the staging file still
+    in place.  ``filelock`` registers such a hook when it is imported,
+    which ``harbor`` does: in a process that had run a harbor test the
+    hammer above left staging files on a loaded machine (50 of 400 runs
+    at five processes per core, none of 400 without the hook).  The
+    monitoring events of the test above are off inside an audit hook, so
+    the hook of a fresh interpreter raises the Stops here: one as the
+    publish or the creation begins and one as the removal does, and for
+    a seed one as the removal of its published staging name does.
+
+    The removal made again may fail: the staging file was never created
+    (the Stops at the creation), or the folder refuses it by then (made
+    read-only by the hook; refused on POSIX only, and not to root).  It
+    is the Stop that comes out, not that failure.
+    """
+    completed = subprocess.run(
+        [sys.executable, "-c", _AUDITED_STOPS_SCRIPT, str(tmp_path)],
+        capture_output=True, text=True, check=True, timeout=180,
+    )
+    assert json.loads(completed.stdout) == {
+        "write, publish and removal": ["doc.txt"],
+        "write, creation and removal": ["doc.txt"],
+        "seed, removal": ["doc.txt", "seed"],
+        "seed, creation and removal": ["doc.txt", "seed"],
+        "doc.txt": "old",
+        "write, removal refused": "KeyboardInterrupt",
+        "seed, removal refused": "KeyboardInterrupt",
+    }
+
+
 @posix_only("a 255-character name under a temp dir exceeds Windows' MAX_PATH")
 @pytest.mark.parametrize("name", ["n" * 251 + ".txt", "é" * 125 + ".txt"])
 def test_a_file_name_of_the_full_length_is_written_and_seeded(tmp_path: Path, name: str) -> None:

@@ -53,7 +53,9 @@ const {test, report} = makeRunner({windows});
 // daemon would run the action again (a prompt, an answer, a keystroke,
 // a browser Back, Forward or New-tab click, a daemon restart or update,
 // a worktree, commit, cron or machine action, a sign-in step, a paid
-// transcription or task update, a file or model usage count), or would
+// transcription or task update, a file or model usage count), would
+// take back the folder or the model another surface picked for the
+// chat since, or would
 // refuse the second delivery of the very change the first one made (a
 // promptlet edit or delete, a custom model added, a skill, an
 // extension or a plugin checked and installed, or deleted: the second
@@ -73,6 +75,7 @@ const ONCE_FRAMES = [
   {type: 'deleteTrick', text: 'a promptlet'},
   {type: 'saveMyModel', name: 'my-model'},
   {type: 'selectModel', tabId: 'chat-1', model: 'my-model'},
+  {type: 'pickWorkDir', tabId: 'chat-1', workDir: '/work/other'},
   {type: 'recordFileUsage', path: 'a.txt'},
   {type: 'getTaskUpdate', tabId: 'chat-1', refresh: true},
   {type: 'installSkill', id: 'acme/skills/pdf'},

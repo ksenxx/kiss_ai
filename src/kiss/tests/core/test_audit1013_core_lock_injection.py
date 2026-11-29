@@ -106,9 +106,9 @@ def _redact_tool_output() -> None:
     assert secret_redaction.redact_secrets("tool output") == "tool output"
 
 
-def _save_last_model() -> None:
-    """``save_config`` (the model picker's write) under ``_config_lock`` and its flock."""
-    save_config({"last_model": "audit1013"})
+def _save_default_model() -> None:
+    """``save_config`` (a Settings save's write) under ``_config_lock`` and its flock."""
+    save_config({"default_model": "audit1013"})
 
 
 class _StreamWatchdog:
@@ -156,7 +156,7 @@ def run_hammer(name: str) -> None:
     elif name == "handoff":
         _hammer(_BrowserHandoffClaim(), {"browser_handoff._lock": browser_handoff._lock})
     elif name == "config":
-        _hammer(_save_last_model, {"_config_lock": _config_lock})
+        _hammer(_save_default_model, {"_config_lock": _config_lock})
     elif name == "secrets":
         lock = secret_redaction._reading
         _hammer(_redact_tool_output, {"secret_redaction._reading": lock}, contend=lock)

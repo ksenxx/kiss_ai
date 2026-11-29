@@ -17,6 +17,7 @@ import functools
 import getpass
 import logging
 import math
+import os
 import queue
 import sqlite3
 import threading
@@ -41,7 +42,6 @@ from kiss.agents.sorcar.persistence import (
     _record_file_usage,
     _record_model_usage,
     _record_steer_input,
-    _save_last_model,
     _save_project,
     _set_chat_favorite,
     _set_chat_pinned,
@@ -505,11 +505,6 @@ class _CommandsMixin:
     # Ordering: taken BEFORE ``_state_lock`` and ``_save_config_lock``,
     # never while holding either.
     _work_dir_lock = threading.Lock()
-    # Held by a model pick while it saves itself (``_cmd_select_model``):
-    # picks write ``last_model`` one at a time, each once it has seen
-    # that no newer pick replaced it.  Taken with no other lock held;
-    # takes ``_state_lock`` (briefly) and the config lock inside.
-    _last_model_lock = threading.Lock()
 
     # Admission barrier for the self-update: ``True`` from the moment
     # the web server decides to spawn ``install.sh`` (the idle poller's
@@ -538,13 +533,6 @@ class _CommandsMixin:
     # (``AgentServer._get_input_history``).
     _input_history_cut: float = 0.0
 
-    # The default model without the picks not saved yet: the default
-    # when no pick was in flight (the one the file gave or took), then
-    # each pick saved since.  What a pick that could not be saved goes
-    # back to (``_cmd_select_model``; the default it replaced may be a
-    # crossing pick that is not saved either).  Guarded by ``_state_lock``.
-    _saved_model: str = ""
-
     # ``last_machine`` as ``config.json`` last gave it to, or took it
     # from, ``_cmd_set_machine``; ``None`` until then.  Stands in for
     # the file while it cannot be read.  Read and written only under
@@ -565,8 +553,6 @@ class _CommandsMixin:
         _history_delete_done: threading.Condition
         _shutdown_stopping: bool
         _default_model: str
-        _model_pick: tuple[int, str]
-        _model_picks_pending: int
         _complete_seq: int
         _complete_seq_latest: dict[str, int]
         _complete_queue: (
@@ -578,7 +564,6 @@ class _CommandsMixin:
         _last_active_content: dict[str, str]
         _file_index: FileIndexRegistry
         _tab_chat_views: dict[str, str]
-        _tab_models: dict[str, str]
         _autocommit_tabs: set[str]
         _pr_tabs: set[str]
         tab_registry: TabRegistry
@@ -591,8 +576,8 @@ class _CommandsMixin:
         def _printer_cleanup_tab(
             self, tab_id: str, keep_task_id: str = "", headless: bool = False,
         ) -> None: ...
-        def _tab_model_locked(self, tab_id: str) -> str: ...
         def _broadcast_tabs_state(self, ack: str = "") -> None: ...
+        def _apply_project_defaults(self, cmd: dict[str, Any], chat_id: str) -> None: ...
         def _publish_tabs_state(self, ack: str = "") -> None: ...
 
         def _run_task(self, cmd: dict[str, Any]) -> None: ...
@@ -606,6 +591,7 @@ class _CommandsMixin:
             self, viewer_tab_id: str,
         ) -> list[AgentState]: ...
         def _get_models(self, conn_id: str = "", generation: int = 0) -> None: ...
+        def _offered_models(self) -> list[dict[str, Any]]: ...
         def _get_running_task_ids(self) -> set[str]: ...
         def _get_history(
             self,
@@ -656,6 +642,7 @@ class _CommandsMixin:
             scope_work_dir: str | None = None,
             task_id: str | None = None,
             create: bool = False,
+            by_run: bool = False,
         ) -> int: ...
         def _ensure_complete_worker(self) -> None: ...
         def _get_input_history(self, conn_id: str = "", since: float = 0.0) -> None: ...
@@ -693,9 +680,11 @@ class _CommandsMixin:
     def _apply_new_work_dir(self, new_dir: str) -> bool:
         """Adopt *new_dir* as the one global working directory.
 
-        The working directory is a single daemon-wide value that every
-        task from every client (the remote webapp, the Python API's
-        ``sorcar.run`` without ``work_dir=``) runs in.
+        The working directory is a single daemon-wide value: the
+        default every task runs in whose command names no folder (the
+        Python API's ``sorcar.run`` without ``work_dir=``) and whose
+        chat and project have none of their own (``pickWorkDir``
+        changes a chat's folder, never this one).
         Shared by :meth:`_cmd_set_work_dir` and :meth:`_cmd_save_config`;
         when the directory actually changes it starts indexing the new
         directory for the ``@``-mention picker, persists it as
@@ -716,7 +705,11 @@ class _CommandsMixin:
         directory ``config.json`` could not record (unreadable, or its
         lock held too long by another process): it is persisted before
         it is adopted, so the live value, the disk and every client
-        stay on the same directory.
+        stay on the same directory.  And refuses a relative path, which
+        would name another folder wherever the daemon is started next;
+        the directory in use is adopted by no one and passes as it is
+        (a daemon started with a relative ``--workdir``, named again by
+        a save of the Settings sheet).
 
         Args:
             new_dir: The non-empty directory to adopt.
@@ -725,7 +718,10 @@ class _CommandsMixin:
             ``True`` when *new_dir* is now the working directory (adopted
             or already current), ``False`` when it was refused.
         """
-        if not isinstance(new_dir, str) or not new_dir or is_root_dir(new_dir):
+        if (
+            not isinstance(new_dir, str) or not new_dir or is_root_dir(new_dir)
+            or not (os.path.isabs(new_dir) or new_dir == self.work_dir)
+        ):
             logger.warning(
                 "Refusing %r as the daemon work dir; keeping %r",
                 new_dir, self.work_dir,
@@ -733,10 +729,10 @@ class _CommandsMixin:
             return False
         from kiss.core.user_config import record_recent_work_dir
 
-        # One adoption at a time: two interleaved adoptions (a pick
-        # racing a settings save) must end with the live value, the
-        # disk and every client on the same directory — the last one
-        # in.
+        # One adoption at a time: two interleaved adoptions (a
+        # ``setWorkDir`` racing a settings save) must end with the live
+        # value, the disk and every client on the same directory — the
+        # last one in.
         with _CommandsMixin._work_dir_lock:
             # Every surface's chat-header work-dir drop-down lists the
             # directories selected so far (most recent first); this is the
@@ -1135,6 +1131,10 @@ class _CommandsMixin:
         assert state is not None
         publish_generation: int | None = None
         try:
+            # The run's folder and model, where its command names none:
+            # its project's default, else the daemon's.  Before the
+            # registry row and the ``clear`` below, which name the folder.
+            self._apply_project_defaults(cmd, chat_id)
             # A sub-agent dispatch (wire field ``parentTaskId``, set by
             # ``run_agent``'s daemon client on behalf of a calling
             # task) gets NO top-level registry tab: like a
@@ -1166,6 +1166,7 @@ class _CommandsMixin:
                     scope_work_dir=str(cmd.get("tabScopeWorkDir", "") or ""),
                     task_id="",
                     create=True,
+                    by_run=True,
                 )
                 if not publish_generation:
                     with self._state_lock:
@@ -1408,84 +1409,72 @@ class _CommandsMixin:
     def _cmd_get_models(self, cmd: dict[str, Any]) -> None:
         """Send available models list to the requesting connection only.
 
-        The reply echoes the command's ``generation``: the model picker
-        tells by it a reply asked before the user's latest pick.
+        The reply echoes the command's ``generation``: the link of a
+        registered machine stamps its command with one and takes the
+        reply that echoes it for its answer.
         """
         self._get_models(cmd.get("connId", ""), request_generation(cmd))
 
     def _cmd_select_model(self, cmd: dict[str, Any]) -> None:
-        """Update the selected model for a tab.
+        """Make ``model`` the model of the tab's next tasks (the composer's model picker).
 
-        An empty ``tabId`` (malformed payload) updates only the
-        daemon-wide default model (when a model was actually
-        supplied).  Picking a model-routing SEA (``autorouter``) also
-        fires its ``on_picked_as_model(work_dir)`` hook with the tab's
-        work directory, without waiting for it.
+        The pick is the tab's alone, kept on its entry of the tab
+        registry (``pickedModel``): it changes no default (not the
+        daemon's ``_default_model``, nothing in ``config.json``), every
+        page shows it, and a task of the tab whose command names no
+        model runs on it; a tab without one runs on its project's
+        default model, else on the daemon's
+        (``_apply_project_defaults``).  ``isDefault: true`` says that
+        ``model`` is what those defaults give the chat: the tab then
+        has no pick.  The answer is a ``tabs_state``
+        (:meth:`_answer_pick`).
 
-        A pick ``config.json`` could not record (unreadable, or its
-        lock held too long by another process) is answered to the
-        sender with an ``error``.  The tab keeps the model its picker
-        shows; the daemon's default goes back to the model the file
-        holds (the last pick it did record), unless a newer pick
-        replaced it meanwhile, so new chats do not start on a model a
-        restart would forget.
+        ``machine`` names the registered machine the model was picked
+        for: the pick is kept here with that name
+        (``pickedModelMachine``) for every page to show, and the rest
+        is done by that machine's daemon, which is sent the command
+        (``ServerApi._dispatch_now``).  Otherwise the pick is counted
+        and dated for the picker's lists of the models used last and
+        most (``model_usage``), and picking a model-routing SEA
+        (``autorouter``) also fires its ``on_picked_as_model(work_dir)``
+        hook with the tab's work directory, without waiting for it.
+
+        A command that names no tab or no model (a malformed payload)
+        is ignored.
         """
-        tab_id = cmd.get("tabId", "")
+        tab_id = str_field(cmd, "tabId")
         model = str_field(cmd, "model")
-        with self._state_lock:
-            if tab_id:
-                if not model:
-                    model = self._tab_model_locked(tab_id)
-                self._tab_models[tab_id] = model
-            if not model:
-                return
-            if not self._model_picks_pending:
-                self._saved_model = self._default_model
-            self._default_model = model
-            generation = self._model_pick[0] + 1
-            self._model_pick = (generation, model)
-            self._model_picks_pending += 1
-        # Saved after the lock is released: the write waits for the
+        if not tab_id or not model:
+            return
+        machine = str_field(cmd, "machine")
+        picked = "" if cmd.get("isDefault") is True else model
+        self._answer_pick(cmd, self.tab_registry.pick(tab_id, model=picked, machine=machine))
+        if machine:
+            return
+        # Counted outside ``_state_lock``: the write waits for the
         # history database's writer turn (behind a long ``getHistory``,
-        # say), and ``_state_lock`` is on the path of every other tab's
-        # commands.  The pending count and the pick generation keep a
-        # concurrent ``_refresh_default_model`` from reverting the pick
-        # with the still-stale file.  Every pick is counted (its tab
-        # runs on it); overlapping picks then save themselves one at a
-        # time, each with one write and only while it is still the
-        # newest (a pick replaced before its turn leaves the saving to
-        # the newer one): the file cannot end up older than memory, and
-        # ``_saved_model`` is the newest pick it took.
+        # say), and that lock is on the path of every other tab's
+        # commands.
         try:
-            try:
-                _record_model_usage(model, save_last=False)
-            except (OSError, sqlite3.Error):
-                logger.warning("Could not count the pick of model %r", model, exc_info=True)
-            with _CommandsMixin._last_model_lock:
-                with self._state_lock:
-                    newest = self._model_pick[0] == generation
-                if newest:
-                    _save_last_model(model)
-                    with self._state_lock:
-                        self._saved_model = model
-        except OSError as e:  # a ``TimeoutError`` on the config lock too
-            logger.warning("Could not save the pick of model %r", model, exc_info=True)
-            # Only this pick's default goes back: a newer pick set its
-            # own and saves itself.
-            with self._state_lock:
-                if self._model_pick[0] == generation:
-                    self._default_model = self._saved_model
-            self._send_error_to_sender(
-                f"Could not save the model pick: {e}", cmd, "selectModel",
-            )
-        finally:
-            with self._state_lock:
-                self._model_picks_pending -= 1
+            _record_model_usage(model)
+        except (OSError, sqlite3.Error):
+            logger.warning("Could not count the pick of model %r", model, exc_info=True)
         # A real model name runs no hook.  Only the registry and the bytes of
         # a registered script are read here: whether a command is a picker
         # SEA is settled on the hook's thread, so a changed SEA's re-import
         # never stalls the command loop.
         run_picked_hook(model, self._tab_work_dir(tab_id), wait=False)
+
+    def _answer_pick(self, cmd: dict[str, Any], changed: bool) -> None:
+        """Send the ``tabs_state`` that answers the pick command *cmd*.
+
+        Every page gets it when the pick *changed* the tab's entry, and
+        when the page that picked waits for it: the snapshot echoes the
+        command's ``ack``, until which that page shows its own pick.
+        """
+        ack = _opt_str(cmd.get("ack")) or ""
+        if changed or ack:
+            self._publish_tabs_state(ack)
 
     def _tab_work_dir(self, tab_id: str) -> str:
         """Return the tab's pinned work directory, else the daemon's."""
@@ -1691,8 +1680,13 @@ class _CommandsMixin:
                     return
                 settings: dict[str, Any] | None = None
                 if "settings" in raw:
+                    # The product's default folder is the one in use (what
+                    # ``configData`` shows): a daemon started with a folder
+                    # of its own does not store it.
                     settings = projects.settings_overrides(
-                        raw["settings"], load_config(), get_current_api_keys(),
+                        raw["settings"],
+                        load_config() | {"work_dir": self.work_dir},
+                        get_current_api_keys(),
                     )
                     # Its API keys are replaced in tool output from now on.  Before the
                     # row is written: a running task that reads a key from the
@@ -3486,9 +3480,11 @@ class _CommandsMixin:
         The reported ``work_dir`` is the daemon's live global working
         directory — the one every task from every surface runs in
         (``task_runner`` falls back to it whenever a ``run`` carries no
-        explicit ``workDir``).  It equals the persisted ``config.json``
-        value once anything has been adopted, and the daemon's startup
-        fallback (``--workdir``, ``$KISS_WORKDIR``, cwd) before that.
+        explicit ``workDir`` and its chat's project sets none).  It
+        equals the persisted ``config.json`` value, except on a daemon
+        started with a folder of its own (``--workdir``,
+        ``$KISS_WORKDIR``; see ``user_config.startup_work_dir``) until
+        a folder is adopted.
         """
         self._send_config_data(cmd.get("connId", ""))
 
@@ -3608,6 +3604,22 @@ class _CommandsMixin:
         with an ``error`` and the settings as they stand.  The Chrome
         bridge a newly ticked box asks for is started after the
         replies, so its failure never costs the save its answer.
+
+        A ``work_dir`` in the payload is the new default working
+        directory (the sheet's "Default working directory"): it must
+        be an existing directory, named by its absolute path, and no
+        file-system root, and is adopted by :meth:`_apply_new_work_dir`
+        once the other fields are saved.  A refused one is reported to
+        the sender as a refused ``setWorkDir`` is
+        (:meth:`_refuse_work_dir`) and costs
+        the other fields nothing.  A ``default_model`` is stored with
+        the other fields (``""``: none of its own) and is the daemon's
+        default model from then on: the ``models`` reply sent below
+        re-reads it and names it as ``selected``.  One the daemon does
+        not offer as the save arrives (:meth:`_offered_models`) is not
+        stored (new chats would start on a model no task can run on):
+        the sender is told with a ``notice`` and the other fields are
+        saved all the same.
         """
         from kiss.core.user_config import (
             apply_config_to_env,
@@ -3626,6 +3638,17 @@ class _CommandsMixin:
         # refuses (a filesystem root) on disk, where it would shadow the
         # previously persisted directory on the next daemon start.
         new_work_dir = cfg.pop("work_dir", "")
+        # The retired setting of a page loaded before the update: stored,
+        # it would replace ``work_dir`` at the next start
+        # (``user_config.startup_work_dir``).
+        cfg.pop("default_work_dir", None)
+        # Asked before ``_save_config_lock``: the list may wait for a SEA
+        # that is slow to say whether it is a model.
+        refused_model = ""
+        if cfg.get("default_model") and cfg["default_model"] not in [
+            entry["name"] for entry in self._offered_models()
+        ]:
+            refused_model = cfg.pop("default_model")
         conn_id = cmd.get("connId", "")
         failure = ""
         with _CommandsMixin._save_config_lock:
@@ -3663,11 +3686,24 @@ class _CommandsMixin:
 
         # Outside ``_save_config_lock``: ``_apply_new_work_dir`` takes
         # that (non-reentrant) lock itself to persist the directory.
-        if new_work_dir:
-            self._apply_new_work_dir(new_work_dir)
-        # Echoes the save's ``generation`` like ``getModels``: the picker
-        # keeps a pick made after the save over the list's old default.
+        # The directory in use is not checked again (the sheet sends it
+        # back with every save); another one must exist.
+        if new_work_dir and not (
+            (new_work_dir == self.work_dir or os.path.isdir(new_work_dir))
+            and self._apply_new_work_dir(new_work_dir)
+        ):
+            self._refuse_work_dir(conn_id)
+        # Echoes the save's ``generation`` like ``getModels``.
         self._get_models(conn_id, request_generation(cmd))
+        if refused_model:
+            self._broadcast_to_conn(
+                {
+                    "type": "notice",
+                    "text": f'No model is available under the name "{refused_model}";'
+                    f" keeping {self._default_model} as the default model.",
+                },
+                conn_id,
+            )
 
         self._send_config_data(conn_id, prev_password)
         # A newly ticked "Chrome bridge" box takes effect now, not at the
@@ -4004,9 +4040,12 @@ class _CommandsMixin:
     def _cmd_set_work_dir(self, cmd: dict[str, Any]) -> None:
         """Make ``workDir`` the global working directory of every task.
 
-        Sent when the user picks a folder in any surface's chat-header
-        work-dir drop-down or ticks a top-level folder in the
-        remote webapp's Explorer.
+        Sent by another daemon for a folder picked in the header of a
+        chat whose tasks run on this machine (its ``setWorkDir`` with
+        ``machine``, proxied with ``reply: true``) and by API clients.
+        A page of this daemon changes the default through
+        ``saveConfig`` (``work_dir``) and the folder of one chat
+        through ``pickWorkDir``.
 
         Clears the calling connection's ``_last_active_file`` snapshot
         (it refers to a file from the previous workspace), invalidates
@@ -4047,16 +4086,78 @@ class _CommandsMixin:
             # first (see its ordering note).
             adopted = self._apply_new_work_dir(new_dir)
         if not adopted:
-            self._broadcast_to_conn(
-                {
-                    "type": "notice",
-                    "text": "That folder cannot be used as the working directory;"
-                    f" keeping {self.work_dir}.",
-                },
-                conn_id,
-            )
+            self._refuse_work_dir(conn_id)
         if cmd.get("reply"):
             self._cmd_get_config(cmd)
+
+    def _refuse_work_dir(self, conn_id: str) -> None:
+        """Tell connection *conn_id* that the folder it asked for is not the working directory.
+
+        The ``notice`` a refused ``setWorkDir`` and a refused
+        ``work_dir`` of a ``saveConfig`` answer with.
+        """
+        self._broadcast_to_conn(
+            {
+                "type": "notice",
+                "text": "That folder cannot be used as the working directory;"
+                f" keeping {self.work_dir}.",
+            },
+            conn_id,
+        )
+
+    def _cmd_pick_work_dir(self, cmd: dict[str, Any]) -> None:
+        """Make ``workDir`` the folder of the tab's next tasks (the chat header's folder drop-down).
+
+        The pick is the tab's alone, kept on its entry of the tab
+        registry (``pickedWorkDir``): it changes no default
+        (``setWorkDir`` does), every page shows it, and a task of the
+        tab whose command names no folder runs there
+        (``_apply_project_defaults``).  ``isDefault: true`` says that
+        ``workDir`` is what the defaults give the chat: the tab then
+        has no pick.  Either way the folder joins ``recent_work_dirs``,
+        and every page is sent the list (``recentWorkDirs``).
+
+        A folder that is no existing directory named by its absolute
+        path (a relative one would mean another folder to a daemon
+        started elsewhere), or is a file-system root (never a working
+        directory: one arrives blank, like a ``workDir`` that is no
+        string), is refused: the sender alone is told why
+        (``notification``) and the tab keeps what it had.
+        Accepted or refused, the answer is a ``tabs_state``
+        (:meth:`_answer_pick`).  A command that names no tab (a
+        malformed payload) is ignored.
+        """
+        from kiss.core.user_config import recent_work_dirs, record_recent_work_dir
+
+        tab_id = str_field(cmd, "tabId")
+        folder = str_field(cmd, "workDir")
+        if not tab_id:
+            return
+        refusal = ""
+        if not folder or is_root_dir(folder):
+            refusal = "A file-system root cannot be the folder of a chat"
+        elif not (os.path.isabs(folder) and os.path.isdir(folder)):
+            refusal = f"{folder} is not a folder of this machine"
+        if refusal:
+            self._broadcast_to_conn(
+                {
+                    "type": "notification",
+                    "severity": "error",
+                    "message": f"{refusal}: the chat keeps the folder it had.",
+                },
+                cmd.get("connId", ""),
+            )
+            self._answer_pick(cmd, False)
+            return
+        picked = "" if cmd.get("isDefault") is True else folder
+        self._answer_pick(cmd, self.tab_registry.pick(tab_id, work_dir=picked))
+        try:
+            with _CommandsMixin._save_config_lock:
+                record_recent_work_dir(folder)
+        except OSError:  # a ``TimeoutError`` on the config lock too
+            logger.warning("Could not record a picked folder", exc_info=True)
+            return
+        self.printer.broadcast({"type": "recentWorkDirs", "dirs": recent_work_dirs()})
 
     def _cmd_set_machine(self, cmd: dict[str, Any]) -> None:
         """Make ``machine`` the global machine new chats run on.
@@ -4149,6 +4250,7 @@ class _CommandsMixin:
         "createPrAction": _cmd_create_pr_action,
         "worktreeAction": _cmd_worktree_action,
         "setWorkDir": _cmd_set_work_dir,
+        "pickWorkDir": _cmd_pick_work_dir,
         "setMachine": _cmd_set_machine,
         "getConfig": _cmd_get_config,
         "saveConfig": _cmd_save_config,

@@ -57,6 +57,7 @@
     'deleteTrick',
     'editTrick',
     'setWorkDir',
+    'pickWorkDir',
     'setMachine',
     'getFiles',
     'recordFileUsage',

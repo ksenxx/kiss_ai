@@ -32,7 +32,7 @@
   <sub>64-bit Linux &middot; x86-64 and ARM64 &middot; <a href="#linux-installer">how to install it</a></sub>
 </p>
 
-[![Version](https://img.shields.io/badge/version-2026.11.21-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
+[![Version](https://img.shields.io/badge/version-2026.11.22-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13-blue?style=flat-square)](https://www.python.org/)
 [![Website](https://img.shields.io/badge/website-kisssorcar.github.io-1976d2?style=flat-square)](https://kisssorcar.github.io/)
@@ -138,8 +138,8 @@ curl -fsSL https://raw.githubusercontent.com/ksenxx/kiss_ai/main/scripts/install
 
 - **One-liner workflow**:
   1. Clones or updates `~/.kiss/kiss_ai`.
-  2. Runs `install.sh` from the directory where you invoked the command so the daemon serves that directory.
-  3. Serves your home directory instead if the command was run inside `~/.kiss` or a brand's home (such as when the daemon updates itself from its own clone).
+  2. Runs `install.sh` to build the app in `~/.kiss/kiss` and start the `kiss-web` daemon.
+  3. On a first installation, sets the default working directory to your home directory (shown selected in the chat header drop-down and changeable in **Settings**).
 
 From a local checkout, run the equivalent command:
 
@@ -190,7 +190,7 @@ bash ~/Downloads/KISS-Sorcar-Linux.run
 
 It runs the same `install.sh` for the user who runs it on 64-bit Linux (x86-64 and ARM64) and needs no root, no git, no Python and no curl: `wget` is enough, which is what an Ubuntu desktop ships. The machine must be online: the installer downloads Python, the libraries and Chromium, about 1 GB.
 
-- **What it does**: It unpacks a copy of the sources into `~/.kiss/kiss_pkg` and runs `install.sh`, which builds the app in `~/.kiss/kiss`, puts the `sorcar` command in `~/.local/bin` and starts the `kiss-web` daemon as a systemd user service, which also starts whenever the machine starts. The daemon's working folder is the directory you ran the command from, your home directory in a new terminal.
+- **What it does**: It unpacks a copy of the sources into `~/.kiss/kiss_pkg` and runs `install.sh`, which builds the app in `~/.kiss/kiss`, puts the `sorcar` command in `~/.local/bin` and starts the `kiss-web` daemon as a systemd user service, which also starts whenever the machine starts. On a first installation, the default working directory is your home directory (changeable in **Settings**).
 - **After the install**: KISS Sorcar opens in its own window; on a machine without a display (a server reached over ssh) the installer prints the address to open from another device and the remote-access password. Enter the API key of a model provider in **Settings** before your first task.
 - **Tested on**: Ubuntu 24.04 LTS, 26.04 LTS and 26.10, Debian 13, Fedora 44 and 45, openSUSE Tumbleweed and Arch Linux, on x86-64 and ARM64 (Arch Linux on x86-64 only).
 - **Chromium's libraries**: A desktop install has the system libraries the agent's browser needs. A minimal system (a server, a container) may lack them; the installer installs them when it runs as root or `sudo` asks no password, and otherwise prints the command that does: `sudo ~/.kiss/kiss/.venv/bin/python -m playwright install-deps chromium`.
@@ -342,9 +342,11 @@ KISS Sorcar provides three client interfaces:
 Open the web app in a browser and type or speak your task. The chat interface provides:
 
 - **`@` file and folder mentions**: Provides ranked completion from a persistent index of your working directory and home directory.
+- **Prompt autocomplete**: While typing, suggests completions from prompt history, promptlets, the active editor, and words and symbols used across your past tasks (**From your tasks**).
 - **Git worktree isolation**: Managed automatically by the agent inside a git checkout, with no setting to toggle.
 - **Checkpoints and rollbacks**: Top-level tasks in a git checkout provide **`checkpoint(name)`** and **`rollback(name)`**.
-- **Model picker**: Lists the available models and default model for the machine shown in the chat header's drop-down. When a `cc/` model is selected, hovering over or focusing the model pill shows the Claude plan's session, weekly, per-model, and usage-credit limits along with how long until each window resets.
+- **Model picker**: Lists the available models for the machine shown in the chat header's drop-down, headed by up to three **Recently Used** models and then **Frequently Used** models before the vendor groups. Picking a model in a chat overrides the project and global defaults for that chat's tasks. When a `cc/` model is selected, hovering over or focusing the model pill shows the Claude plan's session, weekly, per-model, and usage-credit limits along with how long until each window resets.
+- **Working directory and model defaults**: Global **Default working directory** and **Default model** pickers live in **Settings** (a first install sets the default working directory to your home directory and shows it selected at the top of the chat). **Projects** can set their own overrides, and the working directory and model picked in a chat override both for tasks run in that chat.
 - **Per-task budget caps**: Sets maximum spend limits for individual tasks.
 - **Chat history**: Organizes chats and tasks with tags, editable summaries, sorting, filtering, and live metrics.
 - **Wake-word voice chat**
@@ -678,7 +680,7 @@ Additional bundled SEA rules and registration:
   - The git-ignored `src/kiss/agents/claude_skills/` folder of the checkout, where Claude Code plugins can be dropped (`<plugin>/skills/<name>/SKILL.md`, loaded as `<plugin>:<name>`).
 - A `SKILL.md` file whose YAML frontmatter does not parse still loads without metadata, using its first paragraph as the description.
 - No skills ship with the repository itself.
-- The web app's **Skills Extensions Plugins** panel has three tabs. Each lists what is added, searches, adds a found item after a security check, and deletes an added one with the trash button of its row.
+- The web app's **Skills · Extensions · Plugins** panel has three tabs. Each lists what is added, searches, adds a found item after a security check, and deletes an added one with the trash button of its row.
 - The **Skills** tab adds a skill from the [skills.sh](https://skills.sh) registry to `~/.kiss/skills`:
   - Only a skill kept in a GitHub repository can be added, and one whose name the agent already has is refused.
   - A skill may hold at most 500 files, 5 MiB in one file, and 20 MiB in all, in folders at most 32 deep, and nothing but plain files (no links, no sparse files).

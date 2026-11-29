@@ -141,17 +141,15 @@ class TestMalformedFields(unittest.TestCase):
 
     def test_nonstring_model_does_not_corrupt_default(self) -> None:
         before = self.server._default_model
+        self.server._handle_command({"type": "openTab", "tabId": "t1"})
         self.server._handle_command(
             {"type": "selectModel", "tabId": "t1", "model": [1]},
         )
         assert self.server._default_model == before, (
             f"_default_model corrupted to {self.server._default_model!r}"
         )
-        tab_model = self.server._tab_models.get("t1")
-        if tab_model is not None:
-            assert isinstance(tab_model, str), (
-                f"selected model corrupted to {tab_model!r}"
-            )
+        tab_model = self.server.tab_registry.picks("t1")[1]
+        assert tab_model == "", f"selected model corrupted to {tab_model!r}"
 
     def test_nonstring_work_dir_does_not_corrupt_state(self) -> None:
         before = self.server.work_dir

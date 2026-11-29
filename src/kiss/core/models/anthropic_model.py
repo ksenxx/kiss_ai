@@ -1548,6 +1548,8 @@ class AnthropicModel(Model):
         headers_due = time.monotonic() + (
             self._stream_stall_timeout * (_MAX_RETRIES + 1) + _RETRY_BACKOFF_SECONDS
         )
+        # Sent once (Model.send_once): without the SDK's silent second attempt.
+        client = self.client.with_options(max_retries=0) if self.send_once else self.client
         stream = None
         final: Any = None
         try:
@@ -1558,12 +1560,12 @@ class AnthropicModel(Model):
                     "anthropic-header-abort-watchdog",
                 ):
                     try:
-                        stream = stack.enter_context(self.client.messages.stream(**kwargs))
+                        stream = stack.enter_context(client.messages.stream(**kwargs))
                     except UnicodeEncodeError:
                         # The body could not be encoded, so nothing was
                         # sent (see _well_formed).
                         stream = stack.enter_context(
-                            self.client.messages.stream(**_well_formed(kwargs))
+                            client.messages.stream(**_well_formed(kwargs))
                         )
                 events = stack.enter_context(
                     self._watched_events(stream, "anthropic-stream-abort-watchdog")

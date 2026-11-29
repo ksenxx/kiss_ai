@@ -9,7 +9,7 @@
 //
 // * a daemon (re)connect requests getCronJobs + getMachines +
 //   getAppsStatus + getSkills and a getPackages for the extensions
-//   and one for the plugins (the Skills Extensions Plugins subpanel,
+//   and one for the plugins (the Skills · Extensions · Plugins subpanel,
 //   whose own suite is skillsPanel.test.js) + getSpendReport +
 //   getRecommendations; the poll timer starts on the first reply,
 //   once, and skips hidden pages;

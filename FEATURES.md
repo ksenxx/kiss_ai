@@ -261,11 +261,11 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
   - A group strip lists its sub-agent tabs.
   - The desktop page splits into a chat pane and a content pane with a draggable divider.
 - **New subpanels**:
-  - Sidebar: Machines, Schedule, Recommendations and Skills Extensions Plugins (titled Skills on 11-20, renamed 11-27) subpanels; Apps was renamed Connectors (11-20).
+  - Sidebar: Machines, Schedule, Recommendations and Skills · Extensions · Plugins (titled Skills on 11-20, renamed 11-27) subpanels; Apps was renamed Connectors (11-20).
   - Settings: Bedrock, Claude Code and Codex subpanels.
-- **Skills Extensions Plugins subpanel** (11-20; **CHANGED** 11-27): Three tabs (**Skills**, **Extensions**, **Plugins**) for listing, searching, security-checking, adding and deleting skills (skills.sh), Gemini CLI extensions (geminicli.com) and Claude Code plugins (Anthropic's marketplaces on GitHub), plus direct GitHub repository lookups (sections 7 and 16).
+- **Skills · Extensions · Plugins subpanel** (11-20; **CHANGED** 11-27): Three tabs (**Skills**, **Extensions**, **Plugins**) for listing, searching, security-checking, adding and deleting skills (skills.sh), Gemini CLI extensions (geminicli.com) and Claude Code plugins (Anthropic's marketplaces on GitHub), plus direct GitHub repository lookups (sections 7 and 16).
 - **Projects** (11-21): Groups chats on this machine and gives their tasks settings and API keys of their own, edited on a Projects page and listed as foldable groups in the Chats panel (sections 11 and 16).
-- **Default working directory** (11-21): Settings option (`default_work_dir`) that sets the folder the page switches to when a chat is opened, overridden by a folder picked in the chat header (section 16).
+- **Default working directory and default model** (11-21; **CHANGED** 11-28): Global **Default working directory** (`work_dir`, initialized to the home directory on a first installation and shown selected in the chat header drop-down) and **Default model** (`default_model`) pickers in **Settings**, overridable per project in **Projects** and per chat in the chat header and model picker (sections 6, 8, 11 and 16). The retired `default_work_dir` key is folded into `work_dir` at startup.
 - **Task Progress** (renamed from **Task update**, 11-19): Is the `/ask` agent's answer (10-03), for tasks on other machines too, and runs only while the panel polls:
   - Once the task is 60 s old, then 10 minutes after the last run ended, or after half of the time that run estimated to be left, at least 60 s and at most 10 minutes (11-20).
   - Or at once on refresh.
@@ -291,6 +291,8 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 - A message sent mid-task can carry attachments, and images named by file path load in results, answers and previews.
 - The Thoughts panel was renamed `Thinking`.
 - Added a slash-command popup ranked by recent and frequent use.
+- Composer autocomplete includes words and symbols from all past tasks under **From your tasks** (`prompt_vocabulary.py`, 11-28).
+- The model picker lists up to three **Recently Used** models first, then **Frequently Used** models, then the vendor groups (11-28).
 - Share chat was renamed Save chat (10-19).
 - Added a victory sound when a task finishes. Details in section 16.
 - **Commits**: `eb7c469177` `260b1dc697` `3c515908c5` `48a867c34a` `4cabf55ebc` `9d0c3c1468`
@@ -347,7 +349,7 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 
 ### Browser and Chrome bridge
 
-- **Chrome bridge**: `chrome_bridge.py` and the unpacked MV3 extension in `chrome_extension/` (opt-in) let the agent drive the user's own Chrome over a loopback WebSocket with a mutual challenge-response; `/devtools` replaces the browser-devtools skill.
+- **Chrome bridge**: `chrome_bridge.py` and the unpacked MV3 extension in `~/.kiss/chrome_extension/` (written by `install.sh` and at every daemon start, 11-28) let the agent drive the user's own Chrome over a loopback WebSocket with a mutual challenge-response; `/devtools` replaces the browser-devtools skill.
 - **Web stealth**: Recognises AWS WAF, Stack Overflow and Reddit blocks, presses the PerimeterX hold bar, waits 45 s on Anubis and falls back to Crossref when Semantic Scholar shows a puzzle.
 - **Browser lifecycle and streaming**: Falls back to bundled Chromium when the default browser cannot start, relaunches after the Playwright driver dies, disables WebAuthn in unattended runs and streams frames with per-viewer flow control (`frame_flow.py`). Details in section 17.
 - **Commits**: `c0052aac5b` `5aa0c9fcef` `84cbbcf8af` `4aa120f8ff` `2d93669920` `a591b37674` `7f8afb0320` `fef15c3be8`
@@ -915,7 +917,7 @@ Findings by project:
     - Four for machines.
     - Three for the sign-in window.
     - Three for Claude Code and Codex status and login.
-    - Eight for the Skills Extensions Plugins subpanel (three for Skills on 11-20, plus `deleteSkill`, `getPackages`, `searchPackages`, `installPackage` and `deletePackage` on 11-27).
+    - Eight for the Skills · Extensions · Plugins subpanel (three for Skills on 11-20, plus `deleteSkill`, `getPackages`, `searchPackages`, `installPackage` and `deletePackage` on 11-27).
     - Five for projects (11-21).
     - Two for the browser tab.
     - `createPrAction` for the pull-request button, and `setPinned` and `setChatPinned` for pins (11-20).
@@ -1487,7 +1489,7 @@ Every tool call passes through two stages in order:
 - **Storage and permissions**:
   - Before 10-14, the settings lived with the VS Code extension.
   - The file is written atomically with mode 0600 under a lock.
-- **`DEFAULTS` (18 keys)**:
+- **`DEFAULTS` (19 keys)**:
   - **`max_budget`** (default: 100.0): Budget in USD of a task started from the app.
   - **`custom_endpoint`**, **`custom_api_key`**, **`custom_headers`** (default: empty): Custom model endpoint (section 8).
   - **`use_web_browser`** (default: true): Browser tools (section 17).
@@ -1499,13 +1501,14 @@ Every tool call passes through two stages in order:
   - **`use_memory`** (default: true): Persistent memory (section 13).
   - **`memory_dir`** (default: empty): Memory pages directory; empty means `~/.kiss/memories`.
   - **`compaction`** (default: true): Global compaction switch, applied to running tasks too; off overrides every run's own option **NEW**.
-  - **`chrome_bridge`** (default: false): Start the Chrome bridge server at daemon boot (section 17) **NEW**.
+  - **`chrome_bridge`** (default: true): Start the Chrome bridge server at daemon boot (section 17) **CHANGED** (11-27, was false).
   - **`claude_code_use_subscription`** (default: true): Settings-panel form of `KISS_CLAUDE_CODE_USE_SUBSCRIPTION`.
   - **`codex_use_subscription`** (default: true): Settings-panel form of `KISS_CODEX_USE_SUBSCRIPTION`.
-  - **`work_dir`** (default: empty): Work dir setting.
-  - **`default_work_dir`** (default: empty): The folder the page switches to when a chat is opened; a pick in the chat header overrides it (section 16) **NEW** (11-21).
-  - **`last_model`** (default: empty): The model last picked.
+  - **`work_dir`** (default: empty): Global **Default working directory** (**CHANGED** 11-28): the folder of any task whose command names none and whose chat's project sets none. At startup `startup_work_dir` resolves `--workdir`, stored `work_dir` (folding in the retired `default_work_dir` key first via `_fold_default_work_dir_locked`), `$KISS_WORKDIR`, then the user's home directory (skipping file-system roots), storing the home directory on a first installation.
+  - **`default_model`** (default: empty): Global **Default model** from Settings (**NEW** 11-28); when empty, `persistence._load_default_model` falls back to `last_model`, then `$KISS_MODEL`, then `get_default_model`. The daemon passes over a source that names a model it does not offer (one an update dropped from the catalog, a custom model since removed).
+  - **`last_model`** (default: empty): Legacy fallback read when `default_model` is empty; no longer written by the model picker (**CHANGED** 11-28).
   - **`last_machine`** (default: empty): The machine a new chat's tasks run on; empty means this machine (section 15) **NEW**.
+  - **`voice_chat_id`** (default: empty): Chat id of the dedicated conversation for tasks spoken after the voice wake word.
 - **Environment mirroring, pass-through keys, and retired keys**:
   - `compaction` and the two subscription switches take their defaults from the environment variables of the same meaning, and `max_budget`, `compaction` and the two switches are mirrored into `Config` by `apply_config_to_env`.
   - Keys outside `DEFAULTS` pass through: `tunnel_token`, `skill_permissions`, `mcp_permissions`, `mcp_upfront_tool_chars` (absent; **NEW** 11-12), `email` and `recent_work_dirs` (30 at most).
@@ -1689,7 +1692,7 @@ Every tool call passes through two stages in order:
   - **Checking model**: The default model of the first configured provider (`get_default_model`). When it declines to read the skill, the first of the `SECOND_OPINION_MODELS` of another family whose provider is configured reads it, and the skill then needs a review. `KISS_SKILL_JUDGE_MODEL` names the models instead.
   - **Limits**: A skill whose name the agent already has is refused, and at most four installs run at once.
   - **Deletion** **NEW** (11-27): Any user or project skill whose folder sits directly inside one of the six user or project skills directories (`~/.claude/skills`, `~/.agents/skills`, `~/.kiss/skills` and the work dir's three) can be deleted from the Skills tab (a symlink is unlinked rather than followed); bundled skills and parts of extensions or plugins are not directly deletable there.
-- **Extensions and Plugins** **NEW** (11-27): The Extensions and Plugins tabs of the **Skills Extensions Plugins** subpanel install Gemini CLI extensions (`gemini-extension.json`, into `~/.kiss/extensions/<name>/`) and Claude Code plugins (`.claude-plugin/plugin.json` optional, into `~/.kiss/plugins/<name>/`) after a security check (`packages.py`, `package_registry.py`, `package_check.py`, `package_install.py`):
+- **Extensions and Plugins** **NEW** (11-27): The Extensions and Plugins tabs of the **Skills · Extensions · Plugins** subpanel install Gemini CLI extensions (`gemini-extension.json`, into `~/.kiss/extensions/<name>/`) and Claude Code plugins (`.claude-plugin/plugin.json` optional, into `~/.kiss/plugins/<name>/`) after a security check (`packages.py`, `package_registry.py`, `package_check.py`, `package_install.py`):
   - **What the agent uses**: Skills, commands, sub-agents and (for extensions) context files become entries of the `skill` tool; MCP servers load alongside configured servers at the lowest precedence and with an isolated environment. Hooks, LSP servers, themes and similar client-specific features are not executed and are listed in the package row's notes. Folders managed by other clients (`~/.gemini/extensions`, `~/.claude/plugins`) are not read because they did not pass Sorcar's check. Reading a package at agent start is bounded (500 parts, 50 servers, 1 MiB per definition file, 10,000 folder entries, 8 folders deep, 100,000 parse steps) and never raises; a server whose definition cannot be written out within those steps (one for every 8 characters a variable stands for) is not started, nor is any after it of its package.
   - **Search**: Extensions come from `https://geminicli.com/extensions.json` (cached 1 hour; falls back to GitHub repository search for topic `gemini-cli-extension`), most starred first. Plugins come from `.claude-plugin/marketplace.json` in `anthropics/claude-plugins-official`, `anthropics/claude-plugins-community` and `anthropics/knowledge-work-plugins`. Queries naming a GitHub repository (`owner/repo` or URL) also query that repository directly. Up to 50 rows return within a shared 45 s download budget, accompanied by an explanatory sentence whenever the results may be incomplete (a marketplace did not answer, GitHub search stood in, or only the named repository was reached).
   - **Download and check**: Only the package's folder is unpacked from the repository archive on `codeload.github.com` into a staging directory (at most 10,000 files and 100 MiB; links, devices, sparse files and unsafe names are refused). The check runs the skill pattern rules, adds package-specific findings (`starts-program` and `remote-server` as `medium` with the environment variables handed over, so any package with an MCP server requires explicit **Add anyway** consent; `server-file-missing`; `large-catalog` above 20,000 characters; `not-used` as `info`), and calls the checking model with given files first. A critical or high rule finding blocks the install, with no override, when its file is one the agent is given (a manifest, a part, a file of a skill's folder, a file one of those names) or one a program of the package uses as far as literal names show: every file a stdio server's definition names (command, arguments, `cwd`, `env` values, by the root variable, by the install place or written out), the files beside such a program, and every file whose path stands in the text of a used file, followed to the end whatever the file is called. In any other file it is shown as `medium`, so the package still needs **Add anyway**. The search for names is bounded and fails closed: past its budget, or for a package unpacked inside its own install place, every file counts as used. A name a program puts together at run time is not followed, which is why a demoted finding still needs the user's consent and the checking model reads the files. Deletion removes the package folder (unlinking symlinks without following them) along with its skills and MCP servers.
@@ -1983,9 +1986,9 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
 - **Model picker**:
   - The daemon lists the function-calling models whose provider is configured:
     - Grouped by vendor (Anthropic with `cc/`, Bedrock, OpenAI with `codex/`, Gemini, OpenRouter) and sorted by descending price within a group.
-    - Each row displays its input and output price and its use count (table `model_usage`).
+    - Each entry of the `models` event carries its input and output price, how often the model was picked (`uses`) and when it was picked last (`last`, epoch seconds), from the `count` and `last_used` columns of table `model_usage` (**CHANGED** 11-28). A table from before 11-28 gains `last_used` at the first start; the picks made until then have no date, except the stored `last_model`, which is dated at that moment.
     - Routers head the list, followed by custom models.
-  - A pick sets the tab's model and the daemon default (`last_model` in `config.json`).
+  - A pick sets that tab's model (`pickedModel` and `pickedModelMachine` in `TabRegistry`), records usage in `model_usage` and runs a router's `on_picked_as_model`, without changing the global `default_model` in `config.json` or a project's `default_model` (**CHANGED** 11-28).
   - With a registered machine selected, the picker shows that machine's list **NEW** (10-30).
   - When a `cc/` model is selected, hovering over or focusing the model pill queries the `claude` CLI (`getClaudeCodeUsage` / `claudeCodeUsage`, via `claude_code_usage.claude_usage`) on the picker's machine and displays the Claude plan's session, weekly, per-model, and usage-credit bars with reset countdowns **NEW** (11-26).
 - **Picker routers**:
@@ -2903,8 +2906,8 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
   - A deploy that replaces the database puts the stars back, as it does the typed titles (`carry_over_tables`).
 - **Projects** **NEW** (11-21):
   - A project groups chats on this machine and gives their tasks settings of its own (`src/kiss/agents/sorcar/projects.py`; page and sidebar in section 16); `projects(id, name, description, settings, is_pinned, created_at, updated_at)` in `history.db` stores the projects and `chat_summaries.project_id` stores a chat's project (empty when in none).
-  - `settings` is JSON and holds only what differs from the app's settings, so a field left alone keeps following the Settings sheet; a project can override eight `config.json` keys (`default_work_dir`, `max_budget`, `use_web_browser`, `use_memory`, `compaction`, `chrome_bridge`, `claude_code_use_subscription`, `codex_use_subscription`; `projects.py` `CONFIG_KEYS`), the `victory_sound` preference and the API keys.
-  - Precedence for a run is an option the command itself carries, then the chat's project, then `config.json` (a chat on a registered remote machine is in no project); the project's keys and switches reach the run through a per-run `Config` overlay (`kiss.core.config.run_overlay`), so two tasks of two projects run at the same time, each with its own keys, masked in tool output like the app's own.
+  - `settings` is JSON and holds only what differs from the app's settings, so a field left alone keeps following the Settings sheet; a project can override nine `config.json` keys (`default_work_dir`, `default_model`, `max_budget`, `use_web_browser`, `use_memory`, `compaction`, `chrome_bridge`, `claude_code_use_subscription`, `codex_use_subscription`; `projects.py` `CONFIG_KEYS`, **CHANGED** 11-28), the `victory_sound` preference and the API keys.
+  - Precedence for a run is an option the command itself carries or a chat-level pick in the tab (`pickedWorkDir` / `pickedModel`), then the chat's project, then `config.json` (`work_dir` / `default_model`; a chat on a registered remote machine is in no project); the project's keys and switches reach the run through a per-run `Config` overlay (`kiss.core.config.run_overlay`), so two tasks of two projects run at the same time, each with its own keys, masked in tool output like the app's own.
   - Five commands manage projects (`getProjects`, `saveProject`, `deleteProject`, `setProjectPinned`, `setChatProject`), with events `projects`, `chatProject`, `projectSaved` and `projectError`; `submit` and `run` accept `projectId`, and `getHistory` accepts `project` and pages that project's chats 200 at a time.
   - Deleting a project keeps its chats and takes them out of it.
   - Keys stay on the machine: the `projects` list is sent to this daemon's own pages and never broadcast to linked daemons, `scripts/sync-task-db.sh` takes the `projects` table and the chats' `project_id` out of a whole-database snapshot before it travels (section 21), and a deploy that replaces the database carries both across (`carry_over_tables`), making the file private (mode 0600) before it writes keys.
@@ -3230,7 +3233,7 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
 ### Tabs, sidebar and files
 
 - **Tab registry and replay**:
-  - `TabRegistry` persists the top-level chat tabs atomically to `~/.kiss/tabs.json` (cap 512) and broadcasts a `tabs_state` snapshot after every change, which every client mirrors.
+  - `TabRegistry` persists the top-level chat tabs atomically to `~/.kiss/tabs.json` (cap 512) and broadcasts a `tabs_state` snapshot after every change, which every client mirrors. Each tab entry also carries its chat-level overrides (`pickedWorkDir`, `pickedModel`, `pickedModelMachine`), so every connected client sees the same chat picks and tasks in that tab inherit them over project and global defaults (**NEW** 11-28); switching a tab to another chat clears its picks.
   - A chat id is bound to at most one tab (the newest bind displaces the older).
   - Unregistered tabs:
     - Sub-agent tabs are not registered: they open on `openSubagentTab` and close on `subagentDone`.
@@ -3275,7 +3278,7 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
 - **Sidebar data**:
   - `getCronJobs` with `cronAction` **NEW**: Schedule (`create`, `update`, `run_now`, `pause`, `resume`, `remove`; section 20).
   - `getAppsStatus`: Connectors, titled Apps until 11-20 (every channel module probed in one subprocess, cached 30 s).
-  - `getSkills`, `searchSkills`, `installSkill`, `deleteSkill` and `getPackages`, `searchPackages`, `installPackage`, `deletePackage` **NEW** (11-20; **CHANGED** 11-27): Skills Extensions Plugins (section 7). The skill commands may name a `workDir`, the folder whose project skills are listed, counted as installed and eligible for deletion (the page sends the working directory its Explorer shows; without one the daemon uses its own):
+  - `getSkills`, `searchSkills`, `installSkill`, `deleteSkill` and `getPackages`, `searchPackages`, `installPackage`, `deletePackage` **NEW** (11-20; **CHANGED** 11-27): Skills · Extensions · Plugins (section 7). The skill commands may name a `workDir`, the folder whose project skills are listed, counted as installed and eligible for deletion (the page sends the working directory its Explorer shows; without one the daemon uses its own):
     - `getSkills` is answered with `skills`: the name, description, source, `deletable` flag and `location` of every skill the agent can use, sorted by name.
     - `searchSkills` (`query`, `generation`) is answered with `skillSearch`: the `query`, the registry's rows (`id`, `name`, `source`, `installs`, `url`, and `installed` for a name the agent already has) or an `error`, and the command's `generation`, by which the page shows the answer to its newest search only.
     - `installSkill` (`id`, optional `force`) is answered with `skillInstall`: the `id`, a `status` of `installed`, `review`, `blocked` or `error`, the skill's `name`, a `message` and the `findings` (`severity`, `rule`, `message`, `file`, `line`). A `skills` event follows an install.
@@ -3347,7 +3350,7 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
     - Inject promptlets (`addTrick`, `editTrick`, `deleteTrick`), in this order:
       1. `~/.kiss/MY_INJECTION.md`
       2. The bundled `INJECTIONS.md`
-    - Ghost-text completion (`complete`).
+    - Ghost-text completion (`complete`, via `autocomplete._complete_many`), which also returns `word` suggestions from `prompt_vocabulary.py`: an in-memory sorted index of the words and symbols of every top-level `task_history` prompt and of the messages typed into running tasks that `steer_inputs` keeps (the newest 1,000 distinct). A background thread brings the index up to date; a completion request only wakes it when SQLite's `PRAGMA data_version` moved and never reads the history itself, so the words of a prompt are offered a moment after it is stored (**NEW** 11-28).
     - The 22 tips of `TIPS.md` (`tipsOptOut` writes `~/.kiss/TIPS_DISABLED`).
     - An input history of 500 entries (section 5).
 - **Branding and brand services**:
@@ -3489,12 +3492,12 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
     - Picking another machine than the chat's opens a new chat on that machine, as **New chat** does **CHANGED** (11-20; before, the pick was where the chat's next prompt went). The chat left keeps its machine and its running task and stays in the Chats panel.
   - **Working-directory drop-down**:
     - Lists the picked machine's directories (`getMachineWorkDirs` returns its `workDir`, `recentWorkDirs` and `maxBudget`).
-    - A pick there sends `setWorkDir` with `machine`, which that machine's daemon adopts.
+    - On this machine, a pick sends `pickWorkDir` (stored on the tab in `TabRegistry`, overriding project and global defaults for that chat without changing Settings, and adding the folder to `recent_work_dirs` via `recentWorkDirs`); on a registered remote machine, it sends `setWorkDir` with `machine`, which that machine's daemon adopts (**CHANGED** 11-28).
 - **Bound tabs** (`remote_tabs.py`):
   - A `submit`, or the API's `run`, that names a machine binds its tab to it; `tabMachine {tabId, machine}` tells every surface the binding.
   - Stream forwarding (`RemoteTabs` keeps one authenticated stream per bound tab):
-    - Forwards `submit`, `run`, `stop`, `userAnswer`, `appendUserMessage`, `interruptTool` and `worktreeAction` unchanged under the same `tabId`, so the remote daemon runs, queues and stops the tab's tasks as for a page of its own.
-    - A forwarded `submit` drops the local `workDir`, so the task runs in the machine's working directory.
+    - Forwards `submit`, `run`, `stop`, `userAnswer`, `appendUserMessage`, `interruptTool` and `worktreeAction` under the same `tabId`, so the remote daemon runs, queues and stops the tab's tasks as for a page of its own; when a `submit` or `run` names no model, `RemoteTabs.route` attaches the tab's `pickedModel` for that machine (**NEW** 11-28).
+    - A forwarded `submit` drops the local `workDir`, so the task runs in the machine's working directory; resuming a different remote chat in the tab clears its picks.
     - Every frame the remote stamps with the tab id is handed to the local clients as it is; the task, its events and its history row live on the remote only.
   - The stream also:
     - Relays the task's sub-agent tabs (`new_tab`, `subagentDone`).
@@ -3640,10 +3643,12 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
     - The pick is one setting shared by every client (10-19) and decides where the next task, the Terminal and Browser tabs, Git Commit and Create pull request run.
     - A pick of another machine opens a new chat there **CHANGED** (11-20).
   - **Working directory drop-down**:
+    - Shows the chat's effective working directory: the folder picked for that chat, else its project's default working directory, else the global `work_dir` from Settings (initialized to the home directory on a first installation, so it is shown selected immediately; **CHANGED** 11-28).
     - Entries in order:
-      1. The directories selected as the working directory on that machine so far, most recent first (`recent_work_dirs` of `~/.kiss/config.json`, up to 30, plus this computer's current directory; the folders that earlier tasks ran in are not offered).
+      1. The directories selected as a working directory on that machine so far, most recent first (`recent_work_dirs` of `~/.kiss/config.json`, up to 30, plus this computer's current default; folders that earlier tasks ran in are not offered).
       2. `Choose ...`, which opens an in-page folder picker on the picked machine.
-    - `No working directory` shows until one is chosen.
+    - Picking a folder on this machine overrides project and global defaults for that chat (`pickWorkDir`) without changing Settings.
+    - `No working directory` is the selected entry while no directory is known, as for a registered machine whose folder nobody has selected yet.
 - **Transcript**:
   - **Task, Thinking and text**:
     - A task starts with a Task panel that scrolls with the thread **CHANGED** (10-07).
@@ -3689,7 +3694,7 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
     - Tab accepts the grey ghost completion, which is requested 300 ms after typing stops (two or more characters, cursor at the end).
     - On a touch screen, a right swipe accepts it and vertical swipes walk the history.
   - **Autocomplete lists**:
-    - **Typing**: Opens a list grouped History, Frequent, Suggestions (the promptlets) and From editor.
+    - **Typing**: Opens a list grouped History, Suggestions (the promptlets), From editor and **From your tasks** (`word` entries from `prompt_vocabulary.py`: the words and symbols of every top-level prompt and of the newest 1,000 distinct messages typed into running tasks. An entry is 3 to 80 characters long and does not begin with a decimal digit, matching is case-sensitive, the entries that extend the whole symbol being typed come before those that extend only its last word, and within each group the entry found in the most prompts comes first; **NEW** 11-28).
     - **File picker**: `@` opens the file picker (Frequent, Files, Home), answered by the chat's machine **NEW** (10-29).
     - **Slash commands**: `/` lists the slash commands of section 9 for a `/word` at the start of the text or after any whitespace, ranked **NEW** (10-18):
       1. Recent (the 3 run last, `_RECENT_COMMANDS`).
@@ -3737,11 +3742,12 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
       - Loads `/webclip.mobileconfig`, which Safari on a phone passes to the profile installer.
     - The Working directory entry is gone: it is the chat-header drop-down.
 - **Model picker**:
-  - A pill in the footer opens a searchable list ordered as:
-    1. Recently Used first, most used on top.
-    2. One group per vendor.
+  - A pill in the footer opens a searchable list ordered as (**CHANGED** 11-28):
+    1. **Recently Used**: up to three most recently picked models (`RECENT_MODELS = 3`, sorted by `last_used` descending).
+    2. **Frequently Used**: remaining models with `uses > 0`, most used first.
+    3. One group per vendor for the remaining models.
   - Each row shows its input and output price per million tokens; the five router entries are SEAs and show a cost label.
-  - The pick becomes the chat's model and the default of the machine in the chat header, whose list this is **NEW** (10-30).
+  - The pick overrides project and global defaults for that chat's tasks (stored on the tab in `TabRegistry`) on the machine in the chat header, whose list this is, without changing the global default model in Settings (**CHANGED** 11-28).
   - When the agent calls `set_model`, the pill shows the new model until the task ends.
   - When the pill shows a `cc/` model, hovering over or focusing it displays a fixed-width tooltip with the Claude plan's session, weekly, per-model, and usage-credit bars and reset countdowns, refreshed at most once per minute per machine **NEW** (11-26).
   - Models and routing are section 8.
@@ -3797,12 +3803,12 @@ The left sidebar, a drawer on a phone:
   - With Group by set to None the list has tasks only, so the Pinned section lists the pinned tasks.
 - **Projects** **NEW** (11-21):
   - A **Projects** row between the top refresh-button row and the search box opens a Projects page in a tab (`src/kiss/webapp/media/projects.js`): a **New project** button, then one settings panel per project (storage and overrides in section 11).
-  - A panel holds the project's name, description, default working directory with a **New folder** button, max budget, the seven check boxes of the Settings sheet and its API key groups, then **Cancel** and **Save**; a new panel is pre-filled with the app's current settings, and saving a new project or pressing its **Cancel** closes the Projects tab and takes the content window off screen (in the split desktop layout the content pane folds away with its other tabs still open in it; in the stacked phone layout the chat comes back), while saving or cancelling an existing project's panel leaves the page open.
+  - A panel holds the project's name, description, **Default working directory** (showing "Same as KISS Sorcar" when unset, with a **New folder** button), **Default model** picker (also "Same as KISS Sorcar" when unset; **NEW** 11-28), max budget, the seven check boxes of the Settings sheet and its API key groups, then **Cancel** and **Save**; a new panel is pre-filled with the app's current settings, and saving a new project or pressing its **Cancel** closes the Projects tab and takes the content window off screen (in the split desktop layout the content pane folds away with its other tabs still open in it; in the stacked phone layout the chat comes back), while saving or cancelling an existing project's panel leaves the page open.
   - A pin button ("Pin project" or "Unpin project") in a panel's top right corner pins the project in the sidebar and is drawn like the pin of a project page in Claude Code Desktop (a borderless icon button with a pushpin tilted 45 degrees, an outline while not pinned and solid while pinned, with a soft fill under the pointer), and a saved project's panel has a **Delete** button (asking "Delete this project? Its chats are kept.").
   - With Group by set to Project, a project is a foldable row with the same fold button as a chat row and a **...** button whose popover menu lists **Pin project** or **Unpin project** and **Project settings** **CHANGED** (11-23; the button used to open the settings); unfolding it lists its chats (200 at a time, with **Show more chats**), each of which unfolds to its tasks, while a chat with a running task stays in the Running section at the top.
   - Clicking a project's name starts a new chat in it.
   - The chat header has a Project drop-down listing "Default" first **CHANGED** (11-21; was "No project") and then every project to put the chat on screen into a project or take it out (chats of this machine only; a chat on a registered remote machine is in no project).
-  - On a page served by an older daemon process started before Projects existed and still running after an in-place upgrade of the page files, the page ignores an "Unknown command" answer to the five reads it issues on its own (`getProjects`, `getInputDraft`, `getTaskTags`, since 11-22 the Skills subpanel's `getSkills` and, since 11-27, its `getPackages`), showing every other error as before **NEW** (11-21). The Skills Extensions Plugins subpanel of such a page says, in each of its tabs, that the server runs an older version and is to be restarted.
+  - On a page served by an older daemon process started before Projects existed and still running after an in-place upgrade of the page files, the page ignores an "Unknown command" answer to the five reads it issues on its own (`getProjects`, `getInputDraft`, `getTaskTags`, since 11-22 the Skills subpanel's `getSkills` and, since 11-27, its `getPackages`), showing every other error as before **NEW** (11-21). The Skills · Extensions · Plugins subpanel of such a page says, in each of its tabs, that the server runs an older version and is to be restarted.
 - **Bottom strip** **NEW** (11-19):
   - Sits below the scrolling Chats list with the daemon's OS username on the left and buttons on the right: Dark/Light mode, High contrast, Auto mode, Decrease font size and Increase font size.
   - **CHANGED** (11-20): the buttons are 32 px with 18 px icons (24 px and 16 px before) and are the only place for these actions, which left the `...` menu; Terminal and Browser moved to the strip under the right sidebar.
@@ -3864,7 +3870,7 @@ The left sidebar, a drawer on a phone:
   - **Machines** **NEW** (10-11):
     - **Shows**: Registered machines: reachability dot, address, a `local` badge (section 15).
     - **Actions**: **+** form (name, address, password); copy, delete; refresh pings again.
-  - **Skills Extensions Plugins** **NEW** (11-20; **CHANGED** 11-27, titled **Skills** before):
+  - **Skills · Extensions · Plugins** **NEW** (11-20; **CHANGED** 11-27, titled **Skills** before):
     - **Tabs**: **Skills**, **Extensions** and **Plugins** sit in a single-row WAI-ARIA tab strip under the header (supporting Left, Right, Home and End keys). Each tab keeps its own search query, results, pending installs and scroll position while another tab is shown.
     - **Shows**:
       - **Skills**: The skills the agent can use in the working directory the Explorer shows (name, source badge, description) and, after a search, skills from skills.sh (name linking to its registry page, repository, install count).
@@ -3892,7 +3898,7 @@ The left sidebar, a drawer on a phone:
   - For a chat bound to another machine, both show that machine's files **NEW** (10-14).
   - **Explorer**:
     - Lazy file tree rooted at the working directory; Add Folder to Explorer... adds more top-level folders, kept in the browser.
-    - Its menu has New File, New Folder, Sort (Alphabetical, Created and Modified, ascending and descending, inherited by sub-folders and remembered for the 200 most recent folders) **NEW** (11-19), Cut, Copy, Paste, Rename, Delete, Copy Path, Copy Relative Path, Open to the Side, Find in Folder, Select for Compare and Compare with Selected, Compare Selected for a multi-selection **NEW** (09-30), Set as Working Directory and Remove Folder from Explorer.
+    - Its menu has New File, New Folder, Sort (Alphabetical, Created and Modified, ascending and descending, inherited by sub-folders and remembered for the 200 most recent folders) **NEW** (11-19), Cut, Copy, Paste, Rename, Delete, Copy Path, Copy Relative Path, Open to the Side, Find in Folder, Select for Compare and Compare with Selected, Compare Selected for a multi-selection **NEW** (09-30) and Remove Folder from Explorer (Set as Working Directory was removed on 11-28).
   - **Source Control**:
     - Shows:
       - The branch and a count of uncommitted files.
@@ -3943,12 +3949,19 @@ The left sidebar, a drawer on a phone:
   - **Remote password**:
     - **Default**: 20 random letters and digits, drawn by the first `install.sh` run and kept by later ones; empty without that run.
     - **Notes**: Plain text behind an eye toggle, editable, with a button that fills in a new random 20-character password, stored like any edit when the sheet closes **CHANGED** (10-15 to 10-19); while it is empty only this computer can connect (section 14).
-  - **Default working directory** **NEW** (11-21):
-    - **Default**: None (`default_work_dir` empty; section 6).
+  - **Default working directory** (**CHANGED** 11-28):
+    - **Default**: The user's home directory on a first installation (`work_dir` in `config.json`; section 6).
     - **Notes**:
-      - A drop-down like the chat header's working-directory drop-down ("None", the recent folders and "Choose ...").
-      - The page, not the daemon, applies it when a new chat is opened, when a chat is opened from the Chats list, when a chat is put into a project, and when the field is saved while the chat on screen has not run a task yet (a chat that has run a task keeps the folder it is in); a chat in a project with a default folder of its own gets that one instead, and a folder picked in the chat header afterwards overrides it until another chat is opened.
-      - Chats of this machine only (a chat bound to a registered remote machine gets none); a plain tab switch or a reload applies none, and a task started without the page (a scheduled job or a messaging channel) runs in the daemon's current working directory.
+      - Uses the working-directory drop-down (recent folders and `Choose ...`).
+      - Global default for all tasks whose command names no folder and whose chat's project sets no `default_work_dir` (enforced by the daemon, not just the page); overridden by a project's **Default working directory** and by a folder picked in the chat header (`pickWorkDir`).
+      - A file-system root or a relative path is refused with a notice, here and in the chat header; a project's relative folder is passed over at run time.
+      - On upgrade, any previously stored `default_work_dir` key is folded into `work_dir` and removed.
+  - **Default model** **NEW** (11-28):
+    - **Default**: Empty (`default_model` in `config.json`, falling back to legacy `last_model`, `$KISS_MODEL` and then `get_default_model`; section 6).
+    - **Notes**:
+      - Uses the model picker to set the global default model for all tasks when neither the chat nor its project sets one.
+      - A model the daemon does not offer is not stored: the sheet's other fields are saved and a notice names the refusal.
+      - Overridden by a project's **Default model** and by a model picked in the chat's model picker.
   - **Max budget per task ($)**: Default 100.
   - **Use web tools**: Default on.
   - **Use persistent memory**: Default on (section 13).
@@ -4079,7 +4092,7 @@ The left sidebar, a drawer on a phone:
     - A lost attachment is an error rather than a silent return to the tool's own Chromium.
   - `use_my_chrome`:
     - Reaches the everyday Chrome (default profile, Gmail, SSO, passkeys) through the Chrome bridge (`chrome_bridge.py`, 756 lines): a loopback WebSocket server on an ephemeral port that the "KISS Sorcar Bridge" extension (Manifest V3) dials, every 3 s while Chrome is awake and from a 30 s alarm.
-    - The extension's two files are installed into `~/.kiss/chrome_extension/`, the folder to pick once under chrome://extensions → Developer mode → Load unpacked, beside `bridge-config.json` (mode 600: the live port and a per-start token, re-read on every connect).
+    - The extension's files are installed into `~/.kiss/chrome_extension/` (both by `install.sh` on fresh installs and updates, and unconditionally at every daemon start by `chrome_bridge.start_if_enabled` even when `chrome_bridge` is unticked; **CHANGED** 11-28), the folder to pick once under chrome://extensions → Developer mode → Load unpacked, beside `bridge-config.json` (mode 600: the live port and a per-start token, re-read on every connect).
     - Ten actions: `list_tabs`, `open_tab`, `navigate`, `activate_tab`, `close_tab`, `snapshot` (the visible interactive elements, numbered), `click` and `type_text` by snapshot uid, `evaluate`, `screenshot`.
     - The handshake is a mutual SHA-256 challenge-response, so the token never crosses the wire and a peer that does not know it (a web page, a process that occupies the port) can neither drive the browser nor pose as the daemon; the mode of `bridge-config.json` keeps the token from other OS users, not from the user's own processes.
     - Execution and queueing:
@@ -4390,7 +4403,7 @@ The left sidebar, a drawer on a phone:
     5. `[5/5]`:
        - Refresh `~/.kiss/MODEL_INFO.json`.
        - Run the executables of `~/.kiss/post-install.d/` in name order with `KISS_HOME` and `KISS_APP_DIR` set (a failing hook is a warning) **NEW**.
-       - Set or keep the remote-access password, install into other brand homes and start the daemon.
+       - Set or keep the remote-access password, install the Chrome extension files into `~/.kiss/chrome_extension/` (`chrome_bridge.install_extension`, **NEW** 11-28), install into other brand homes and start the daemon.
   - **Process safety**:
     - Started from inside the daemon's own systemd service (its Terminal tab, the Update button, a task's shell), the script first moves itself into a transient scope with `systemd-run --user --scope`, so stopping `kiss-web.service` cannot kill the installer **NEW**.
     - A non-interactive run re-executes in a new session (`setsid`).
@@ -4398,7 +4411,7 @@ The left sidebar, a drawer on a phone:
     - One stray `SIGINT` or `SIGTERM` is ignored and a second within 3 s aborts.
     - When the terminal closes (`SIGHUP`), the run carries on with its output in the log; the password is then not printed, and Settings shows it.
   - **Daemon service**:
-    - `kiss-web` is registered as the user's service (the LaunchAgent `com.kiss.web-server` on macOS, the systemd user unit `kiss-web.service` with lingering on Linux, a detached process in a session of its own on a Linux without a systemd user manager (so it outlives the terminal the install ran in), a logon entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows, written by `src/kiss/server/windows_install.py`) and serves the directory the installer was run from (the home directory when that is inside `~/.kiss`).
+    - `kiss-web` is registered as the user's service (the LaunchAgent `com.kiss.web-server` on macOS, the systemd user unit `kiss-web.service` with lingering on Linux, a detached process in a session of its own on a Linux without a systemd user manager (so it outlives the terminal the install ran in), a logon entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows, written by `src/kiss/server/windows_install.py`) and starts in the directory the installer was run from (the home directory when that is inside `~/.kiss`), while tasks default to the stored `work_dir` in `config.json` (initialized to the home directory on a first installation; **CHANGED** 11-28).
     - The restart is skipped when the running daemon already serves this exact runtime (a fingerprint of the launcher, the work dir and the newest modification time among the library's `.py` and `.pyc` files, the bytecode being written afresh by every full install), which keeps its tunnel URL.
     - The restart never happens while the daemon reports tasks in flight.
   - **Deferred restart** **NEW** (10-30):

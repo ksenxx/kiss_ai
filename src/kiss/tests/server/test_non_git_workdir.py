@@ -136,10 +136,11 @@ class TestNonGitCommandsDoNotCrash(_NonGitHarness):
         from kiss.core.models.model_info import get_default_model
 
         m = get_default_model()
+        self.server._handle_command({"type": "openTab", "tabId": "t-sel"})
         self.server._handle_command(
             {"type": "selectModel", "tabId": "t-sel", "model": m},
         )
-        assert self.server._tab_models["t-sel"] == m
+        assert self.server.tab_registry.picks("t-sel")[1] == m
 
     def test_new_chat(self) -> None:
         self.server._handle_command({"type": "newChat", "tabId": "t-nc"})

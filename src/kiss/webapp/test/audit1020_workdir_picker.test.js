@@ -3,11 +3,12 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// A working-directory change broadcast by the daemon (`workDirChanged`,
-// a pick made on ANOTHER surface or a settings save) must not close the
-// folder picker this surface has open: a user browsing "Add Folder to
-// Explorer" or typing a path in "Open Folder" keeps the dialog, and the
-// "Recently opened" list of the add dialog shows the new directory.
+// A working-directory change broadcast by the daemon (`workDirChanged`:
+// the default folder was changed, on this or ANOTHER surface) must not
+// close the folder picker this surface has open: a user browsing
+// "Add Folder to Explorer" or typing a path in "Open Folder" keeps the
+// dialog, and the "Recently opened" list of the add dialog shows the new
+// directory.
 // This client's own pick still closes the dialog (sidebarMenuFixes.test.js).
 
 'use strict';
