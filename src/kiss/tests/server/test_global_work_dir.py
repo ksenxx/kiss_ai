@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -33,7 +34,12 @@ from unittest import IsolatedAsyncioTestCase
 import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
+from kiss.tests.local_ws import (
+    LocalReader,
+    LocalWriter,
+    _generate_self_signed_cert,
+    open_local_connection,
+)
 from kiss.tests.server.conftest import file_names, redirect_persistence, restore_persistence
 
 
@@ -290,3 +296,139 @@ class TestGlobalWorkDir(IsolatedAsyncioTestCase):
             if msg.get("type") == "workDirChanged":
                 last = msg["workDir"]
         self.assertEqual(last, live)
+
+
+class TestStartupWorkDir(IsolatedAsyncioTestCase):
+    """The folder a starting daemon adopts: its argument, else the stored one, else the home.
+
+    Each test has a home directory and a ``config.json`` of its own, and
+    no ``KISS_WORKDIR`` (the variable the test suite points every other
+    daemon's default folder at).
+    """
+
+    async def asyncSetUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp()
+        self.saved = redirect_persistence(self.tmpdir)
+        self.home = Path(self.tmpdir) / "home"
+        self.kept = Path(self.tmpdir) / "kept"
+        self.other = Path(self.tmpdir) / "other"
+        for folder in (self.home, self.kept, self.other):
+            folder.mkdir()
+        self.config = Path(self.tmpdir) / "config" / "config.json"
+        self.config.parent.mkdir()
+        self._config_paths = (vc.CONFIG_DIR, vc.CONFIG_PATH)
+        vc.CONFIG_DIR, vc.CONFIG_PATH = self.config.parent, self.config
+        self._environment = {
+            name: os.environ.get(name) for name in ("HOME", "USERPROFILE", "KISS_WORKDIR")
+        }
+        os.environ["HOME"] = os.environ["USERPROFILE"] = str(self.home)
+        os.environ.pop("KISS_WORKDIR", None)
+
+    async def asyncTearDown(self) -> None:
+        for name, value in self._environment.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        vc.CONFIG_DIR, vc.CONFIG_PATH = self._config_paths
+        th._close_thread_db()
+        restore_persistence(self.saved)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _daemon(self, work_dir: str | None = None) -> RemoteAccessServer:
+        """A daemon started with *work_dir* (``None``: with no folder)."""
+        certfile, keyfile = Path(self.tmpdir) / "cert.pem", Path(self.tmpdir) / "key.pem"
+        if not certfile.exists():
+            _generate_self_signed_cert(certfile, keyfile)
+        return RemoteAccessServer(
+            host="127.0.0.1",
+            port=0,
+            certfile=str(certfile),
+            keyfile=str(keyfile),
+            url_file=Path(self.tmpdir) / "remote-url.json",
+            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
+            work_dir=work_dir,
+        )
+
+    def _store(self, **settings: object) -> bytes:
+        """Write *settings* as ``config.json``; return the file's bytes."""
+        self.config.write_text(json.dumps(settings))
+        return self.config.read_bytes()
+
+    def _stored(self) -> dict[str, Any]:
+        stored = json.loads(self.config.read_text())
+        assert isinstance(stored, dict)
+        return stored
+
+    async def test_a_first_start_stores_the_home_directory_and_the_pages_show_it(self) -> None:
+        server = self._daemon()
+        self.assertEqual(server._agent_server.work_dir, str(self.home))
+        self.assertEqual(self._stored()["work_dir"], str(self.home))
+        await server.start_async()
+        try:
+            reader, writer = await open_local_connection(server, limit=16 * 1024 * 1024)
+            writer.write(json.dumps({"type": "getConfig"}).encode("utf-8") + b"\n")
+            await writer.drain()
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=10)
+                shown = json.loads(line.decode("utf-8"))
+                if shown.get("type") == "configData":
+                    break
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await server.stop_async()
+        # The folder drop-downs list the home directory and show it selected.
+        self.assertEqual(shown["config"]["work_dir"], str(self.home))
+        self.assertEqual(
+            [row["path"] for row in shown["config"]["recent_work_dirs"]], [str(self.home)],
+        )
+
+    async def test_a_stored_folder_is_kept_and_its_file_left_alone(self) -> None:
+        before = self._store(work_dir=str(self.kept), max_budget=7)
+        self.assertEqual(self._daemon()._agent_server.work_dir, str(self.kept))
+        self.assertEqual(self.config.read_bytes(), before)
+
+    async def test_the_retired_default_work_dir_is_folded_in_and_removed(self) -> None:
+        # The Settings sheet's former "Default working directory" was a key
+        # of its own, applied by the page: it is the working directory now.
+        self._store(work_dir=str(self.kept), default_work_dir=str(self.other), max_budget=7)
+        self.assertEqual(self._daemon()._agent_server.work_dir, str(self.other))
+        self.assertEqual(self._stored(), {"work_dir": str(self.other), "max_budget": 7})
+        # One that names no folder, a folder that is gone or a root is dropped.
+        for retired in ("", str(self.home / "gone"), os.path.abspath(os.sep), 7):
+            self._store(work_dir=str(self.kept), default_work_dir=retired)
+            self.assertEqual(self._daemon()._agent_server.work_dir, str(self.kept))
+            self.assertEqual(self._stored(), {"work_dir": str(self.kept)})
+
+    async def test_the_folder_a_daemon_is_started_with_wins_and_is_not_stored(self) -> None:
+        before = self._store(work_dir=str(self.kept))
+        self.assertEqual(self._daemon(str(self.other))._agent_server.work_dir, str(self.other))
+        self.assertEqual(self.config.read_bytes(), before)
+        # KISS_WORKDIR (the folder of the task whose command starts a
+        # daemon) stands in where nothing is stored, and is not stored.
+        self.config.unlink()
+        os.environ["KISS_WORKDIR"] = str(self.other)
+        self.assertEqual(self._daemon()._agent_server.work_dir, str(self.other))
+        self.assertFalse(self.config.exists())
+
+    async def test_a_root_is_never_adopted(self) -> None:
+        root = os.path.abspath(os.sep)
+        self._store(work_dir=root)
+        os.environ["KISS_WORKDIR"] = root
+        self.assertEqual(self._daemon(root)._agent_server.work_dir, str(self.home))
+        self.assertEqual(self._stored()["work_dir"], str(self.home))
+        # A home directory that is a root is not adopted either, nor
+        # stored: the caller falls back on a folder of its own.
+        self.config.unlink()
+        os.environ["HOME"] = os.environ["USERPROFILE"] = root
+        self.assertEqual(vc.startup_work_dir(), "")
+        self.assertFalse(self.config.exists())
+
+    async def test_a_daemon_starts_on_a_config_file_it_cannot_read(self) -> None:
+        self.config.mkdir()  # a directory where the file belongs: every read and write fails
+        with self.assertLogs("kiss.core.user_config", level="WARNING") as logs:
+            self.assertEqual(self._daemon()._agent_server.work_dir, str(self.home))
+        self.assertEqual(len(logs.records), 2, logs.output)
+        self.assertIn("default_work_dir", logs.output[0])
+        self.assertIn(str(self.home), logs.output[1])

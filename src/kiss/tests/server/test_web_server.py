@@ -228,12 +228,13 @@ async def _recv_reply(ws: Any, timeout: float = 5) -> dict[str, Any]:
     """Return the next frame that is a reply to the client's own command.
 
     The server's startup PyPI check broadcasts ``update_available`` to
-    every client whenever it completes, so it can land between a command
-    and its reply on a fast host; such unsolicited broadcasts are skipped.
+    every client whenever it completes, and the first scan of the SEA
+    folders ``seaCommands``, so either can land between a command and
+    its reply on a fast host; such unsolicited broadcasts are skipped.
     """
     while True:
         msg: dict[str, Any] = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
-        if msg.get("type") != "update_available":
+        if msg.get("type") not in ("update_available", "seaCommands"):
             return msg
 
 
@@ -481,24 +482,37 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
             self.assertEqual(resp["type"], "models")
 
     async def test_ws_select_model(self) -> None:
-        """selectModel command updates the selected model."""
+        """selectModel sets its tab's model and leaves the default model alone."""
         async with connect(f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl()) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
             await asyncio.wait_for(ws.recv(), timeout=5)
 
+            await ws.send(json.dumps({"type": "getModels"}))
+            before = await _recv_reply(ws)
+            self.assertEqual(before["type"], "models")
+            await ws.send(json.dumps({"type": "openTab", "tabId": "t1"}))
             await ws.send(
                 json.dumps(
                     {
                         "type": "selectModel",
-                        "model": "gemini-2.5-pro",
+                        "model": "picked-in-t1",
                         "tabId": "t1",
                     }
                 )
             )
             await ws.send(json.dumps({"type": "getModels"}))
+            # The tab's opening and its pick are told to every page first.
+            shown: dict[str, Any] = {}
             resp = await _recv_reply(ws)
+            while resp["type"] == "tabs_state":
+                shown = next(row for row in resp["tabs"] if row["tabId"] == "t1")
+                resp = await _recv_reply(ws)
             self.assertEqual(resp["type"], "models")
-            self.assertEqual(resp["selected"], "gemini-2.5-pro")
+            self.assertEqual(resp["selected"], before["selected"])
+            self.assertEqual(shown.get("pickedModel"), "picked-in-t1")
+            self.assertEqual(
+                self.server._agent_server.tab_registry.picks("t1"), ("", "picked-in-t1"),
+            )
 
     async def test_ws_ready_command(self) -> None:
         """The 'ready' command returns models, inputHistory, configData, focusInput.

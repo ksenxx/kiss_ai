@@ -10,8 +10,8 @@
 // * the editor's "Open in Browser" button follows a rename to or from
 //   .html;
 // * Rename... of a folder renames it in its parent, not into itself;
-// * Cut and Set as Working Directory act on the machine the menu was
-//   opened on, even when the tree turned to another machine meanwhile;
+// * Cut acts on the machine the menu was opened on, even when the tree
+//   turned to another machine meanwhile;
 // * a paste answered after the tree turned to another machine opens no
 //   folder there;
 // * the folder dialog refuses a typed path the daemon spells as a
@@ -714,19 +714,6 @@ async function main() {
     reply(paste());
     assert.strictEqual(sub.getAttribute('aria-expanded'), 'true');
     assert.strictEqual(boxSubListings(), 1);
-    win.close();
-  });
-
-  await test("Set as Working Directory keeps the menu's machine", () => {
-    const {win, posted} = machinePage();
-    rightClick(win, explorerRow(win, '/extra'));
-    bindToBox(win);
-    click(win, menuItem(win, 'Set as Working Directory'));
-    const check = ofType(posted, 'listDir')
-      .filter(m => String(m.token).startsWith('workdir:'))
-      .pop();
-    assert.strictEqual(check.path, '/extra');
-    assert.strictEqual(check.machine, undefined, 'checked on this machine');
     win.close();
   });
 

@@ -5,11 +5,12 @@
 """The daemon side of the chat header drop-down's selected-so-far list.
 
 Every directory adopted as the global working directory -- a
-chat-header drop-down pick or Explorer check mark in any client
-(``setWorkDir``), a client's connect-time seed, a ``saveConfig``
-carrying ``work_dir`` -- passes through ``_apply_new_work_dir``, which
-records it in ``config.json`` (``recent_work_dirs``: ``{path, ts}``
-rows).  ``getConfig`` returns the rows most recently opened first,
+``setWorkDir``, a ``saveConfig`` carrying ``work_dir`` (the Settings
+sheet's "Default working directory") -- passes through
+``_apply_new_work_dir``, which records it in ``config.json``
+(``recent_work_dirs``: ``{path, ts}`` rows).  A folder picked for one
+chat in its header changes no default and is recorded by
+``pickWorkDir``.  ``getConfig`` returns the rows most recently opened first,
 skipping directories that no longer exist.  Tested against a real
 ``RemoteAccessServer`` over its local channel plus the config helpers on a
 real temporary ``config.json``.
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -282,6 +284,16 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
         )
         return [e["path"] for e in rows]
 
+    async def _events_until_config(
+        self, reader: LocalReader, writer: LocalWriter, cmd: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Send *cmd*; return every event read up to the next ``configData``, it included."""
+        await self._send(writer, cmd)
+        events: list[dict[str, Any]] = []
+        while not events or events[-1].get("type") != "configData":
+            events.append(await self._drain_until(reader, lambda m: True))
+        return events
+
     async def _wait_recorded(self, path: str) -> None:
         # setWorkDir has no reply; the record lands right after the
         # command is handled on the daemon's thread.
@@ -334,6 +346,133 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
             await self._recent_paths(reader_c, writer_c),
             [str(self.dir_a), str(self.dir_b)],
         )
+        # The sheet's folder is adopted as a pick is: stored, and every
+        # window told.
+        self.assertEqual(self.server._agent_server.work_dir, str(self.dir_a))
+        self.assertEqual(vc.load_config()["work_dir"], str(self.dir_a))
+        await self._drain_until(
+            reader_a,
+            lambda m: (
+                m.get("type") == "workDirChanged" and m.get("workDir") == str(self.dir_a)
+            ),
+        )
+
+    async def test_a_settings_save_with_a_refused_folder_saves_the_rest(self) -> None:
+        """A ``saveConfig`` whose ``work_dir`` is no existing directory, a
+        relative path or a file-system root keeps the folder in use and
+        says so to its sender (the ``notice`` of a refused
+        ``setWorkDir``); the sheet's other fields are saved all the same."""
+        reader, writer = await self._connect()
+        reader_other, writer_other = await self._connect()
+        before = self.server._agent_server.work_dir
+        a_file = Path(self.tmpdir) / "a_file"
+        a_file.write_text("")
+        refused = [
+            str(Path(self.tmpdir) / "missing"), str(a_file), str(Path(self.tmpdir).anchor),
+            os.path.relpath(self.dir_a),  # there, but named from where the daemon was started
+        ]
+        # The model of a custom endpoint: one the daemon offers without a credential.
+        vc.save_config({"custom_endpoint": "http://127.0.0.1:9/v1"})
+        for budget, folder in enumerate(refused, start=7):
+            # ``default_work_dir``: the retired setting a page loaded before
+            # the update still sends; it is not stored.
+            events = await self._events_until_config(reader, writer, {
+                "type": "saveConfig",
+                "config": {
+                    "work_dir": folder, "default_work_dir": str(self.dir_a),
+                    "max_budget": budget, "default_model": "custom/v1",
+                },
+            })
+            (notice,) = [e for e in events if e["type"] == "notice"]
+            self.assertIn("cannot be used as the working directory", notice["text"])
+            self.assertIn(before, notice["text"])
+            config = events[-1]["config"]
+            self.assertEqual(
+                (config["work_dir"], config["max_budget"], config["default_model"]),
+                (before, budget, "custom/v1"),
+            )
+            self.assertEqual(self.server._agent_server.work_dir, before)
+            stored = json.loads(vc.CONFIG_PATH.read_text())
+            self.assertNotIn("work_dir", stored)
+            self.assertNotIn("default_work_dir", stored)
+            self.assertEqual(stored["max_budget"], budget)
+        # The folder in use comes back with every save of the sheet and is
+        # not a refusal.
+        events = await self._events_until_config(
+            reader, writer, {"type": "saveConfig", "config": {"work_dir": before}},
+        )
+        self.assertEqual([e for e in events if e["type"] == "notice"], [])
+        # The other window heard of no folder: nothing was adopted.
+        seen = await self._events_until_config(reader_other, writer_other, {"type": "getConfig"})
+        self.assertEqual(
+            [e["type"] for e in seen if e["type"] in ("workDirChanged", "notice")], [],
+        )
+        self.assertEqual(await self._recent_paths(reader, writer), [before])
+
+    async def test_a_folder_picked_for_one_chat_is_recorded_and_changes_no_default(self) -> None:
+        """``pickWorkDir`` puts an existing directory in the list the
+        folder drop-downs show and sends every window the list: no
+        default folder moves and nothing is stored but the list.
+        Anything that is no existing directory is not recorded, and a
+        pick for a tab the registry does not list announces no tab."""
+        reader, writer = await self._connect()
+        reader_other, writer_other = await self._connect()
+        before = self.server._agent_server.work_dir
+        a_file = Path(self.tmpdir) / "a_file"
+        a_file.write_text("")
+        root = str(Path(self.tmpdir).anchor)
+        pick = {"type": "pickWorkDir", "tabId": "t"}
+        for unusable in (str(Path(self.tmpdir) / "missing"), str(a_file), "", 7, None, root):
+            await self._send(writer, pick | {"workDir": unusable})
+        await self._send(writer, pick)
+        # A root the dispatcher did not blank (a caller inside the daemon).
+        self.server._agent_server._handle_command(pick | {"workDir": root})
+        await self._send(writer, pick | {"workDir": str(self.dir_a)})
+        await self._wait_recorded(str(self.dir_a))
+        await asyncio.sleep(0.02)
+        await self._send(writer, pick | {"workDir": str(self.dir_b)})
+        await self._wait_recorded(str(self.dir_b))
+
+        for rd, wr in ((reader, writer), (reader_other, writer_other)):
+            events = await self._events_until_config(rd, wr, {"type": "getConfig"})
+            self.assertEqual(
+                [e["type"] for e in events[:-1] if e["type"] in (
+                    "workDirChanged", "notice", "configData", "tabs_state",
+                )],
+                [],
+            )
+            # Each recorded pick sent the list to both windows.
+            lists = [e["dirs"] for e in events if e["type"] == "recentWorkDirs"]
+            self.assertEqual(
+                [[row["path"] for row in rows] for rows in lists],
+                [[str(self.dir_a)], [str(self.dir_b), str(self.dir_a)]],
+            )
+            # A refusal is told to the window that picked (a field left out
+            # or null is turned down before, as any command's); the command
+            # from inside the daemon names no window and reaches both.
+            refusals = [
+                e for e in events
+                if e["type"] == "notification" and "keeps the folder it had" in e["message"]
+            ]
+            self.assertEqual(len(refusals), 6 if rd is reader else 1)
+            config = events[-1]["config"]
+            self.assertEqual(config["work_dir"], before)
+            self.assertEqual(
+                [row["path"] for row in config["recent_work_dirs"]],
+                [str(self.dir_b), str(self.dir_a)],
+            )
+        self.assertEqual(self.server._agent_server.work_dir, before)
+        # ``voice_chat_id`` is what the first ``configData`` of a daemon draws.
+        self.assertEqual(
+            set(json.loads(vc.CONFIG_PATH.read_text())), {"recent_work_dirs", "voice_chat_id"},
+        )
+        # A list that cannot be written (a directory where the file
+        # belongs) is logged, and the command still ends quietly.
+        vc.CONFIG_PATH.unlink()
+        vc.CONFIG_PATH.mkdir()
+        with self.assertLogs("kiss.server.commands", level="WARNING") as logs:
+            self.server._agent_server._handle_command(pick | {"workDir": str(self.dir_a)})
+        self.assertIn("Could not record a picked folder", logs.output[0])
 
     async def test_deleted_directory_is_not_reported(self) -> None:
         reader, writer = await self._connect()

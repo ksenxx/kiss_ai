@@ -225,7 +225,7 @@ async function main() {
     input.value = '/definitely/missing';
     click(win, picker.querySelector('.folder-picker-select'));
     assert.strictEqual(
-      ofType(posted, 'setWorkDir').length,
+      ofType(posted, 'pickWorkDir').length,
       0,
       'not adopted yet',
     );
@@ -245,7 +245,7 @@ async function main() {
       'BUG: the picker closed on a folder that does not exist',
     );
     assert.strictEqual(
-      ofType(posted, 'setWorkDir').length,
+      ofType(posted, 'pickWorkDir').length,
       0,
       'BUG: a missing path was adopted',
     );
@@ -268,11 +268,13 @@ async function main() {
       entries: [],
     });
     assert.ok(picker.hidden, 'the picker closes once the folder is listed');
-    // The daemon is handed the global working directory (it persists
-    // and broadcasts it); nothing goes through saveConfig.
-    const adopted = ofType(posted, 'setWorkDir');
+    // The folder is the chat's own: the daemon is told to keep it
+    // with the chat's tab (pickWorkDir), and its default is not
+    // touched (neither setWorkDir nor saveConfig).
+    const adopted = ofType(posted, 'pickWorkDir');
     assert.strictEqual(adopted.length, 1);
     assert.strictEqual(adopted[0].workDir, '/data/proj');
+    assert.strictEqual(ofType(posted, 'setWorkDir').length, 0);
     assert.strictEqual(ofType(posted, 'saveConfig').length, 0);
     // The Explorer re-roots at the picked folder.
     list = ofType(posted, 'listDir').filter(
@@ -295,18 +297,20 @@ async function main() {
     click(win, picker.querySelector('.folder-picker-select'));
     assert.ok(picker.hidden);
     assert.strictEqual(
-      ofType(posted, 'setWorkDir')[1].workDir,
+      ofType(posted, 'pickWorkDir')[1].workDir,
       '/data/proj/child',
     );
+    assert.strictEqual(ofType(posted, 'setWorkDir').length, 0);
     assert.strictEqual(ofType(posted, 'saveConfig').length, 0);
   });
 
-  await test("Folder picker: the global working directory is browsed, not the chat's task folder, and a pick re-roots", () => {
+  await test("Folder picker: the chat's folder is browsed, not its last task's folder, and a pick re-roots", () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    // The active chat replays a task that ran in a sub-folder.  There
-    // is one global working directory now: the tab's task folder does
-    // not change what the Explorer browses.
+    // The active chat replays a task that ran in a sub-folder.  The
+    // chat's next task runs in the default folder (nobody picked
+    // another for it): the folder of its last task does not change
+    // what the Explorer browses.
     send(win, {
       type: 'task_events',
       task: 'earlier task',
@@ -319,7 +323,7 @@ async function main() {
     assert.strictEqual(
       list[list.length - 1].path,
       WD,
-      'the global working directory is browsed, not the tab folder',
+      'the folder of the next task is browsed, not that of the last one',
     );
     send(win, {
       type: 'dirListing',
@@ -332,7 +336,7 @@ async function main() {
     const picker = byId(win, 'folder-picker');
     list = ofType(posted, 'listDir');
     const req = list[list.length - 1];
-    assert.strictEqual(req.path, WD, 'the picker opens at the global folder');
+    assert.strictEqual(req.path, WD, "the picker opens at the chat's folder");
     send(win, {
       type: 'dirListing',
       token: req.token,
@@ -340,11 +344,11 @@ async function main() {
       root: WD,
       entries: [{name: 'sub', path: WD + '/sub', isDir: true}],
     });
-    // Pick the listed sub-folder: it becomes the global working directory.
+    // Pick the listed sub-folder: it becomes the chat's folder.
     click(win, picker.querySelector('.folder-picker-item'));
     click(win, picker.querySelector('.folder-picker-select'));
     assert.ok(picker.hidden);
-    const adopted = ofType(posted, 'setWorkDir');
+    const adopted = ofType(posted, 'pickWorkDir');
     assert.strictEqual(adopted.length, 1);
     assert.strictEqual(adopted[0].workDir, WD + '/sub');
     assert.strictEqual(ofType(posted, 'saveConfig').length, 0);
@@ -361,11 +365,15 @@ async function main() {
     showSection(win, 'meta-scm');
     const st = ofType(posted, 'gitStatus');
     assert.strictEqual(st[st.length - 1].workDir, WD + '/sub');
-    // Another surface's pick arrives as the daemon's broadcast: this
-    // client re-scopes to it the same way.
+    // The default folder changes on another surface (the daemon's
+    // broadcast): this chat has a folder of its own and stays in it,
+    // while a new chat, which follows the default, is browsed there.
     send(win, {type: 'workDirChanged', workDir: '/elsewhere'});
     const st2 = ofType(posted, 'gitStatus');
-    assert.strictEqual(st2[st2.length - 1].workDir, '/elsewhere');
+    assert.strictEqual(st2[st2.length - 1].workDir, WD + '/sub');
+    win._testApi.createNewTab();
+    const st3 = ofType(posted, 'gitStatus');
+    assert.strictEqual(st3[st3.length - 1].workDir, '/elsewhere');
     showSection(win, 'meta-explorer');
     list = ofType(posted, 'listDir').filter(
       m => !String(m.token).startsWith('picker:'),
@@ -373,7 +381,7 @@ async function main() {
     assert.strictEqual(list[list.length - 1].path, '/elsewhere');
     assert.strictEqual(
       ofType(posted, 'setWorkDir').length,
-      1,
+      0,
       'a broadcast is adopted, never echoed back as setWorkDir',
     );
   });
@@ -611,12 +619,13 @@ async function main() {
     });
     showSection(win, 'meta-explorer');
     let list = ofType(posted, 'listDir');
-    // The global working directory is browsed past the content tab and
-    // its owner chat alike (the owner's task folder is not a scope).
+    // The chat's folder (the default: nobody picked one) is browsed
+    // past the content tab and its owner chat alike (the folder of
+    // the owner's last task is not a scope).
     assert.strictEqual(list[list.length - 1].path, WD);
     // The chat header's working directory drop-down: pick another
-    // directory; the daemon's listing confirms the folder and the
-    // client hands it to the daemon as the global working directory.
+    // directory; the daemon's listing confirms the folder, which
+    // becomes the chat's own.
     send(win, {
       type: 'configData',
       config: {work_dir: WD, recent_work_dirs: [{path: '/parent', ts: 1}]},
@@ -635,9 +644,10 @@ async function main() {
       root: '/parent',
       entries: [],
     });
-    const adopted = ofType(posted, 'setWorkDir');
+    const adopted = ofType(posted, 'pickWorkDir');
     assert.strictEqual(adopted.length, 1);
     assert.strictEqual(adopted[0].workDir, '/parent');
+    assert.strictEqual(ofType(posted, 'setWorkDir').length, 0);
     assert.strictEqual(ofType(posted, 'saveConfig').length, 0);
     assert.strictEqual(wd.value, '/parent', 'the drop-down shows the folder');
     list = ofType(posted, 'listDir').filter(

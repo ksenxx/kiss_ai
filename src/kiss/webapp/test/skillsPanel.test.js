@@ -3,7 +3,7 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// End-to-end tests for the right sidebar's Skills Extensions Plugins
+// End-to-end tests for the right sidebar's Skills · Extensions · Plugins
 // subpanel (the skillspanel block of media/main.js, #meta-skills in
 // media/chat.html).  Its three tabs work alike; the Skills tab:
 //
@@ -474,7 +474,7 @@ async function makeShimPage() {
 }
 
 async function main() {
-  await test('Skills Extensions Plugins sits right before Connectors: a header, a refresh button, the tab strip, the search field and its button', () => {
+  await test('Skills · Extensions · Plugins sits right before Connectors: a header, a refresh button, the tab strip, the search field and its button', () => {
     const {win} = makePage();
     const section = el(win, 'meta-skills');
     const ids = Array.from(
@@ -485,11 +485,11 @@ async function main() {
     assert.strictEqual(ids[ids.indexOf('meta-skills') - 1], 'meta-machines');
     assert.strictEqual(
       section.querySelector('.meta-section-toggle').textContent,
-      'Skills Extensions Plugins',
+      'Skills · Extensions · Plugins',
     );
     assert.strictEqual(
       section.getAttribute('aria-label'),
-      'Skills Extensions Plugins',
+      'Skills · Extensions · Plugins',
     );
     assert.strictEqual(
       el(win, 'meta-skills-refresh').getAttribute('aria-label'),
@@ -536,7 +536,7 @@ async function main() {
     // Its separator names it, as every section's does.
     assert.strictEqual(
       section.nextElementSibling.getAttribute('aria-label'),
-      'Resize the Skills Extensions Plugins section',
+      'Resize the Skills · Extensions · Plugins section',
     );
     assert.ok(el(win, 'meta-skills-found').hidden, 'no search yet');
     assert.strictEqual(

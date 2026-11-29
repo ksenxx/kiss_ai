@@ -1627,7 +1627,7 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
         # Spend and, last, the pinned Recommendations are on screen
         # under their headers.
         assert geo["headers"] == [
-            "Task Info", "Schedule", "Machines", "Skills Extensions Plugins", "Connectors",
+            "Task Info", "Schedule", "Machines", "Skills · Extensions · Plugins", "Connectors",
             "Spend", "Recommendations",
         ], geo
         # The six bodies that share are equally tall and Apps scrolls;

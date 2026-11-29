@@ -12,8 +12,9 @@ machine the chat header's drop-down has picked:
 * ``getModels`` stamped ``machine`` is answered by the machine's daemon
   -- its model list (its custom models too) and its default model --
   with the reply stamped ``machine`` and ``forwarded``;
-* ``selectModel`` stamped ``machine`` makes the model the machine's
-  default and leaves this daemon's default alone;
+* ``selectModel`` stamped ``machine`` is the machine's to record (its
+  picker counts the pick) and changes no default model, neither the
+  machine's nor this daemon's;
 * a ``models`` reply echoes its ``getModels``' ``generation`` (the
   page's own, never the machine link's), so the page tells a reply
   asked before its latest pick;
@@ -29,7 +30,7 @@ from kiss.tests.server.test_remote_machine_settings import RemoteMachineCase
 class TestRemoteMachineModels(RemoteMachineCase):
     """The model picker's commands stamped ``machine`` are the machine's."""
 
-    async def test_a_pick_changes_the_machines_default_only(self) -> None:
+    async def test_a_pick_is_the_machines_to_count_and_changes_no_default(self) -> None:
         # A model only box lists: one of its custom models.
         await self._ask_box(
             {"type": "saveMyModel", "name": "box-model", "endpoint": "http://box:1/v1"},
@@ -43,15 +44,17 @@ class TestRemoteMachineModels(RemoteMachineCase):
         mine = await self._next("models", forwarded=False)
         self.assertNotIn("box-model", [m["name"] for m in mine["models"]])
 
-        # The pick has no reply of its own; box's next list shows it.
+        # The pick has no reply of its own; box's next list counts it.
         await self._send(
             {"type": "selectModel", "model": "box-model", "tabId": "t1", "machine": "box"},
         )
         again = await self._ask_box({"type": "getModels"}, "models")
-        self.assertEqual(again["selected"], "box-model")
+        self.assertEqual({m["name"]: m["uses"] for m in again["models"]}["box-model"], 1)
+        self.assertEqual(again["selected"], listed["selected"])
         await self._send({"type": "getModels"})
         after = await self._next("models", forwarded=False)
         self.assertEqual(after["selected"], mine["selected"])
+        self.assertEqual(after["models"], mine["models"])
 
     async def test_a_reply_echoes_the_pages_generation(self) -> None:
         box = await self._ask_box({"type": "getModels", "generation": 9}, "models")

@@ -224,6 +224,11 @@ def start_if_enabled(enabled: bool | None = None) -> None:
     An already running bridge is kept (switching the setting off takes
     effect at the next daemon start).
 
+    The extension files are installed whatever the setting says:
+    Settings names their folder for Chrome's "Load unpacked", and an
+    installation that stored the setting as off (the default until
+    2026-11-28) would otherwise never get it.
+
     Args:
         enabled: The setting's value for the caller (the task of a
             project that switches the bridge on); ``None`` reads the
@@ -231,6 +236,10 @@ def start_if_enabled(enabled: bool | None = None) -> None:
     """
     if ChromeBridge._instance is not None:
         return
+    try:
+        install_extension()
+    except OSError as e:  # an unwritable KISS_HOME
+        logger.warning("Chrome extension not installed in %s: %s", extension_dir(), e)
     if not (load_config().get("chrome_bridge") if enabled is None else enabled):
         return
     try:

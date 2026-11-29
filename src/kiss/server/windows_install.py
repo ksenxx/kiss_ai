@@ -54,7 +54,7 @@ RUN_VALUE = "kiss-web"
 ENVIRONMENT_KEY = "Environment"
 """The per-user registry key that holds the user's environment variables."""
 SERVICE_FILE = "kiss-web-service.json"
-"""In the state directory: the work directory the daemon serves."""
+"""In the state directory: the directory the daemon is started in."""
 RUN_COMMAND_LIMIT = 260
 """Windows ignores a ``Run`` value whose command line is longer."""
 STOP_TIMEOUT_SECS = 20.0
@@ -97,10 +97,12 @@ def run_command(home: Path | None) -> str:  # pragma: no cover — Windows only
 def register(
     workdir: Path, home: Path | None, run_key: str = RUN_KEY
 ) -> str:  # pragma: no cover — Windows only
-    """Register kiss-web to start at every logon, serving *workdir*; return the command line.
+    """Register kiss-web to start at every logon, in *workdir*; return the command line.
 
     Args:
-        workdir: The directory the daemon serves.
+        workdir: The directory the daemon is started in (its process's
+            current directory; its tasks run in the ``work_dir`` of
+            its settings).
         home: The state directory the installer was given, or ``None``
             for the app's default.
         run_key: The registry key under ``HKEY_CURRENT_USER`` to write
@@ -137,7 +139,7 @@ def unregister(run_key: str = RUN_KEY) -> bool:  # pragma: no cover — Windows 
 
 
 def service_workdir(state: Path) -> Path:  # pragma: no cover — Windows only
-    """Return the work directory :func:`register` recorded in *state*, else the home directory."""
+    """Return the directory :func:`register` recorded in *state*, else the home directory."""
     try:
         workdir = json.loads((state / SERVICE_FILE).read_text(encoding="utf-8"))["workdir"]
     except (OSError, ValueError, KeyError, TypeError):

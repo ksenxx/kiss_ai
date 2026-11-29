@@ -1008,24 +1008,27 @@ class OpenAICompatibleBase(Model):
         Every request builder calls this first (the delegated tool-calling
         transport before every agent step), so the client is rebuilt only
         when ``base_url``, ``api_key`` or ``extra_headers`` changed between
-        turns; see :meth:`Model._reuse_client`.
+        turns, or :attr:`Model.send_once` did; see :meth:`Model._reuse_client`.
         """
         extra_headers = self.model_config.get("extra_headers") or {}
-        inputs = (self.base_url, self.api_key, tuple(sorted(extra_headers.items())))
-        self._reuse_client(inputs, self._build_client)
+        headers = tuple(sorted(extra_headers.items()))
+        self._reuse_client(
+            (self.base_url, self.api_key, headers, self.send_once), self._build_client
+        )
 
     def _build_client(self) -> OpenAI:
         """Return a new ``OpenAI`` client for the current endpoint, key and headers.
 
         Its pool can be aborted (:func:`make_pool_abortable`), so a Stop
         also reaches a request whose connection is still being set up
-        (:meth:`_abort_pending_request`).
+        (:meth:`_abort_pending_request`).  A client for requests sent once
+        (:attr:`Model.send_once`) goes without the SDK's silent second attempt.
         """
         client = OpenAI(
             base_url=self.base_url,
             api_key=self.api_key,
             timeout=_CLIENT_TIMEOUT,
-            max_retries=_MAX_RETRIES,
+            max_retries=0 if self.send_once else _MAX_RETRIES,
             default_headers=self.model_config.get("extra_headers") or {},
         )
         make_pool_abortable(client._client)
@@ -2749,6 +2752,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         delegate.api_key = self.api_key
         delegate.model_config = delegate_config
         delegate._stream_stall_timeout = self._stream_stall_timeout
+        delegate.send_once = self.send_once
         self._ensure_client()
         delegate.client = self.client
         delegate._client_inputs = self._client_inputs

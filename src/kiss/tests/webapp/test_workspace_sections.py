@@ -905,14 +905,17 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
     Explorer; Source Control says so instead of failing silently."""
     context, page, _ = _open_page(browser, harness)
     try:
-        # Re-point the workspace through the "Working directory" panel,
-        # the way a user does: opening a folder saves it and re-scopes.
+        # Give the chat another folder the way a user does, in the chat
+        # header's drop-down: both views browse the chat's folder.
         _set_work_dir(page, str(harness.plain_dir))
         _show_section(page, "meta-explorer")
         page.wait_for_selector(
             _explorer_row_sel("/plain/only.txt"), timeout=15000,
         )
         assert page.locator(".explorer-row[aria-level='1']").inner_text().strip() == "plain"
+        # The folder is this chat's own: the shared server, whose working
+        # directory is the default of every chat, stays on the repository.
+        assert harness.server._agent_server.work_dir == str(harness.work_dir)
         _show_section(page, "meta-scm")
         page.wait_for_function(
             "document.querySelector('#scm-changes .sidebar-empty') && "
@@ -930,7 +933,7 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
             ".startsWith('Not a git repository')",
             timeout=15000,
         )
-        # Back to the repository: both views follow the workspace.
+        # Back to the repository: both views follow the chat's folder.
         _set_work_dir(page, str(harness.work_dir))
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
         assert page.locator("#scm-branch").inner_text() == "main"
@@ -942,11 +945,6 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
             timeout=15000,
         )
     finally:
-        # Leave the shared server on the repository for the other tests.
-        try:
-            _set_work_dir(page, str(harness.work_dir))
-        except Exception:
-            pass
         context.close()
 
 
@@ -965,7 +963,7 @@ def _open_add_folder_picker(page) -> None:
     """Open the folder picker that adds a top-level folder to the
     Explorer: "Add Folder to Explorer..." in the context menu of the
     working directory's row."""
-    page.locator("#explorer-tree > .explorer-row.is-workdir").click(button="right")
+    page.locator("#explorer-tree > .explorer-row.is-root").first.click(button="right")
     page.locator(
         "#sidebar-context-menu .tree-ctx-item", has_text="Add Folder to Explorer...",
     ).click()
@@ -973,9 +971,10 @@ def _open_add_folder_picker(page) -> None:
 
 
 def _set_work_dir(page, work_dir: str) -> None:
-    """Change the workspace through the chat header's working directory
-    drop-down ("Choose ..." opens the folder picker, whose path box takes
-    the directory) and wait for the docked task-info panel to show it."""
+    """Give the chat on screen the folder *work_dir* through the chat
+    header's working directory drop-down ("Choose ..." opens the folder
+    picker, whose path box takes the directory) and wait for the docked
+    task-info panel to show it."""
     _open_workdir_picker(page)
     page.fill("#folder-picker .folder-picker-input", work_dir)
     # The top-right notification container may cover the picker's

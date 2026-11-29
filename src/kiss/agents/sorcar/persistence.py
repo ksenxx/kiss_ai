@@ -87,7 +87,7 @@ from kiss.core.locked import LockTimeoutError, _race_delay, locked, locked_call
 from kiss.core.memoryfield.evaluate import (
     is_failed_result as _is_failed_result,  # noqa: F401  (server.py imports it)
 )
-from kiss.core.models.model_info import _strip_provider_prefix
+from kiss.core.models.model_info import _strip_provider_prefix, get_default_model
 from kiss.core.printer import event_cost
 from kiss.core.tool_interrupt import call_without_injection
 
@@ -1791,11 +1791,14 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             count INTEGER DEFAULT 0,
             -- ``is_last`` is retained in the schema for backward
             -- compatibility with existing databases, but is no longer
-            -- read or written: the last-selected model is now a user
-            -- preference stored in ``config.json`` (see _load_last_model
-            -- / _save_last_model).  Keeping the column here ensures the
-            -- table schema does not change for new or existing databases.
-            is_last INTEGER DEFAULT 0
+            -- read or written (the default model is a setting stored in
+            -- ``config.json``, see _load_default_model).  Keeping the
+            -- column here ensures the table schema does not change for
+            -- new or existing databases.
+            is_last INTEGER DEFAULT 0,
+            -- When the model was picked last (epoch seconds), 0 for a
+            -- model picked only before the column existed.
+            last_used REAL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS file_usage (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1931,6 +1934,9 @@ def _init_tables(conn: sqlite3.Connection) -> None:
 _ADDED_CHARGE_COLUMNS: tuple[tuple[str, str], ...] = (("settled", "INTEGER NOT NULL DEFAULT 0"),)
 """Columns of ``remote_charges`` added after its first release (as ``ADDED_TASK_COLUMNS``)."""
 
+_ADDED_USAGE_COLUMNS: tuple[tuple[str, str], ...] = (("last_used", "REAL DEFAULT 0"),)
+"""Columns of ``model_usage`` added after its first release (as ``ADDED_TASK_COLUMNS``)."""
+
 
 def _add_missing_columns(conn: sqlite3.Connection) -> None:
     """Add columns introduced after a database was first created.
@@ -1941,8 +1947,8 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
     backfills live in :mod:`kiss.agents.sorcar.history_columns`, shared
     with ``kiss.scripts.sync_db`` so that a database synced across two
     releases comes out the same as one migrated here; the columns of
-    ``remote_charges``, which is not synced, are
-    :data:`_ADDED_CHARGE_COLUMNS`.
+    ``remote_charges`` and ``model_usage``, which are not synced, are
+    :data:`_ADDED_CHARGE_COLUMNS` and :data:`_ADDED_USAGE_COLUMNS`.
 
     The columns and their backfill run as ONE transaction: the
     connection is autocommit, and a column that landed without its
@@ -1962,13 +1968,14 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
     transaction, so a peer that migrated in between adds nothing twice.
 
     Args:
-        conn: Connection whose ``task_history``, ``chat_summaries`` and
-            ``remote_charges`` tables to extend.
+        conn: Connection whose ``task_history``, ``chat_summaries``,
+            ``remote_charges`` and ``model_usage`` tables to extend.
     """
     if not (
         missing_columns(conn, TASK_TABLE, ADDED_TASK_COLUMNS)
         or missing_columns(conn, CHAT_TABLE, ADDED_SUMMARY_COLUMNS)
         or missing_columns(conn, "remote_charges", _ADDED_CHARGE_COLUMNS)
+        or missing_columns(conn, "model_usage", _ADDED_USAGE_COLUMNS)
     ):
         return
     txn = nullcontext() if conn.in_transaction else _immediate_txn(conn)
@@ -1978,6 +1985,13 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
         # A charge of a remote_charges table from before ``settled`` is one
         # its row has not settled (settling dropped them then): the default.
         add_missing_columns(conn, "remote_charges", _ADDED_CHARGE_COLUMNS)
+        if add_missing_columns(conn, "model_usage", _ADDED_USAGE_COLUMNS):
+            # The picks made so far carry no date.  The one whose place in
+            # time is known is the last: it is dated now.
+            conn.execute(
+                "UPDATE model_usage SET last_used = ? WHERE model = ?",
+                (time.time(), _load_last_model()),
+            )
 
 
 _MACHINES_BACKFILLED = "task-machines-backfilled"
@@ -8778,62 +8792,80 @@ def _load_model_usage() -> dict[str, int]:
         return {r["model"]: r["count"] for r in rows}
 
 
-def _load_last_model() -> str:
-    """Return the name of the most recently selected model, or ``""``.
+def _load_model_last_used() -> dict[str, float]:
+    """Return when each model was picked last as ``{model_name: epoch seconds}``.
 
-    The last-selected model is a persistent **user preference** stored
-    in the brand home's ``config.json`` (see ``kiss.core.user_config``,
-    under the ``last_model`` key) — *not*
-    in the SQLite ``model_usage`` table, which now tracks only per-model
-    usage counts.
+    A model picked only before picks were dated is absent.
+    """
+    db = _get_db()
+    with _rw_lock.read_lock():
+        rows = db.execute(
+            "SELECT model, last_used FROM model_usage WHERE last_used > 0"
+        ).fetchall()
+        return {r["model"]: r["last_used"] for r in rows}
+
+
+def _load_last_model() -> str:
+    """Return the model picked last under the releases that stored one, or ``""``.
+
+    ``last_model`` of the brand home's ``config.json`` (see
+    ``kiss.core.user_config``).  Until 2026-11 every pick in a model
+    picker was written there and became the default of new chats; a
+    pick is its chat's alone now and the key is no longer written.
     """
     from kiss.core.user_config import load_config
 
     return str(load_config().get("last_model", "") or "")
 
 
-def _save_last_model(model: str) -> None:
-    """Persist the selected model name as a user preference.
+def _load_default_model(strict: bool = False, offered: Sequence[str] | None = None) -> str:
+    """Return the model of a task that names none and whose chat and project name none.
 
-    Writes the ``last_model`` key to the brand home's ``config.json`` (atomic).
-    Does **not** touch the SQLite usage counters.
-
-    Passes *only* the changed key to :func:`save_config` — whose
-    locked read-merge-write overlays every DEFAULTS key present in its
-    argument onto a fresh re-read of the file — so a stale full-config
-    snapshot taken here can never clobber a concurrent update to an
-    unrelated key (e.g. a settings toggle saved from another thread).
+    In order: ``default_model`` of ``config.json`` (the Settings
+    sheet's "Default model"), the model picked last under the releases
+    that stored one (:func:`_load_last_model`), ``$KISS_MODEL``, the
+    best model for the configured API keys.  One chain for the daemon
+    and the ``sorcar`` command.
 
     Args:
-        model: The model name to save as the last-selected model.
+        strict: Raise for a ``config.json`` that is there but cannot be
+            read, instead of taking it for one that names no model.
+        offered: The names of the models the caller offers.  A source
+            that names another (a model an update dropped from the
+            catalog, a custom model since removed) is passed over for
+            the next one; the last source is returned as it is.
+            ``None``: every name is taken.
+
+    Raises:
+        OSError: With *strict*, the file cannot be read.
     """
-    from kiss.core.user_config import save_config
+    from kiss.core.user_config import CONFIG_PATH, _read_stored_config, sanitize_config
 
-    save_config({"last_model": model})
+    stored = sanitize_config(_read_stored_config(CONFIG_PATH, strict=strict))
+    for model in (
+        stored.get("default_model"), stored.get("last_model"), os.environ.get("KISS_MODEL"),
+    ):
+        if model and (offered is None or model in offered):
+            return str(model)
+    return get_default_model()
 
 
-def _record_model_usage(model: str, *, save_last: bool = True) -> None:
-    """Increment a model's usage counter and, unless told not to, mark it as last-used.
+def _record_model_usage(model: str) -> None:
+    """Count and date a pick of *model* (the ``model_usage`` table).
 
-    The usage ``count`` lives in the SQLite ``model_usage`` table; the
-    "last selected" pointer is persisted separately to
-    ``config.json`` via :func:`_save_last_model`.
+    The model picker lists the models picked last first, then the
+    others ever picked by how often.  A pick changes no default.
 
     Args:
         model: The picked model.
-        save_last: ``False`` counts only: the caller writes the pointer
-            itself (overlapping picks write it one at a time, the
-            newest last: ``_cmd_select_model``).
     """
     db = _get_db()
     with _rw_lock.write_lock():
         db.execute(
-            "INSERT INTO model_usage (model, count) VALUES (?, 1) "
-            "ON CONFLICT(model) DO UPDATE SET count = count + 1",
-            (model,),
+            "INSERT INTO model_usage (model, count, last_used) VALUES (?, 1, ?) "
+            "ON CONFLICT(model) DO UPDATE SET count = count + 1, last_used = excluded.last_used",
+            (model, time.time()),
         )
-    if save_last:
-        _save_last_model(model)
 
 
 def _load_file_usage() -> dict[str, int]:

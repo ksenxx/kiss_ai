@@ -22,6 +22,11 @@ Only top-level chat tabs live here.  Sub-agent tabs are derived state
 session replays) and content tabs (files, directories, terminals)
 are client-local, so neither is registered.
 
+A tab's entry also holds what the user picked for its chat (see
+:data:`_PICK_KEYS`): the picks reach every client with the entry, are
+saved with it and go when the tab is closed or comes to show another
+chat.
+
 The registry persists to ``KISS_HOME/tabs.json`` with atomic writes
 (unique sibling temp file + ``os.replace``, via
 :func:`kiss.core.utils.atomic_write_text`) so tabs survive daemon
@@ -92,6 +97,14 @@ confirmation its connection lost on its next connection, so the
 memory must span the opens every page makes between the two."""
 
 
+_PICK_KEYS = ("pickedWorkDir", "pickedModel", "pickedModelMachine")
+"""The keys an entry has only while its chat has that pick: the folder
+of this machine picked in the chat's header, the model picked in its
+composer, and the registered machine that model was picked for (none:
+this machine).  An entry without picks is the six keys of
+:func:`_entry`."""
+
+
 def _clean_str(value: Any, max_len: int = 0) -> str:
     """Return *value* as a stripped string (``""`` for non-strings)."""
     if not isinstance(value, str):
@@ -134,8 +147,19 @@ def _clean_work_dir(value: Any) -> str:
     return "" if is_root_dir(out) else out
 
 
+def _stored_picks(entry: dict[str, Any]) -> dict[str, str]:
+    """Return the cleaned picks of the stored *entry*: the :data:`_PICK_KEYS` that are set."""
+    model = _clean_str(entry.get("pickedModel"))
+    picks = {
+        "pickedWorkDir": _clean_work_dir(entry.get("pickedWorkDir")),
+        "pickedModel": model,
+        "pickedModelMachine": _clean_str(entry.get("pickedModelMachine")) if model else "",
+    }
+    return {key: value for key, value in picks.items() if value}
+
+
 def _sanitize_entries(
-    entries: list[Any], *, keep_task_id: bool,
+    entries: list[Any], *, persisted: bool,
 ) -> list[dict[str, str]]:
     """Return the registry entries worth adopting from raw *entries*.
 
@@ -149,9 +173,10 @@ def _sanitize_entries(
 
     Args:
         entries: Raw entry dicts (anything else is skipped).
-        keep_task_id: Adopt each entry's ``taskId`` pin.  True for the
-            persisted registry; False for legacy client tabs, which
-            never carried one.
+        persisted: The entries are the persisted registry's: each
+            entry's ``taskId`` pin and picks are adopted.  False for
+            the tabs a client names, whose pin and picks are not its
+            to give.
 
     Returns:
         The sanitised entries, in input order.
@@ -172,14 +197,17 @@ def _sanitize_entries(
                 continue
             seen_chats.add(chat_id)
         seen.add(tab_id)
-        out.append(_entry(
+        row = _entry(
             tab_id,
             chat_id,
             _clean_str(entry.get("title"), _MAX_TITLE_CHARS),
             _clean_work_dir(entry.get("workDir")),
             _clean_work_dir(entry.get("scopeWorkDir")),
-            _clean_str(entry.get("taskId")) if keep_task_id else "",
-        ))
+        )
+        if persisted:
+            row["taskId"] = _clean_str(entry.get("taskId"))
+            row.update(_stored_picks(entry))
+        out.append(row)
     return out
 
 
@@ -253,7 +281,7 @@ class TabRegistry:
         entries = raw.get("tabs") if isinstance(raw, dict) else None
         if not isinstance(entries, list):
             return
-        self._tabs = _sanitize_entries(entries, keep_task_id=True)
+        self._tabs = _sanitize_entries(entries, persisted=True)
         self._seedable = False
         acks = raw.get("acks")
         if isinstance(acks, list):
@@ -370,6 +398,84 @@ class TabRegistry:
         """Under ``_lock``: the body of :meth:`work_dir_of`."""
         entry = self._find_locked(tab_id)
         return entry["workDir"] if entry is not None else ""
+
+    def picks(self, tab_id: str, machine: str = "") -> tuple[str, str]:
+        """Return the folder and the model picked for the chat *tab_id* shows.
+
+        They are what a task of the tab runs with when its command
+        names none.  The folder is one of this machine; the model is the
+        one picked for *machine*, and a model picked for another machine
+        (``pickedModelMachine``) reads as none.
+
+        Args:
+            tab_id: The shared tab identifier.
+            machine: The registered machine the task runs on (``""``:
+                this machine).
+
+        Returns:
+            ``(folder, model)``, each ``""`` when the tab has no such
+            pick or is not listed.
+        """
+        return locked_call(self._lock, self._picks_locked, _clean_str(tab_id), machine)
+
+    def _picks_locked(self, tab_id: str, machine: str) -> tuple[str, str]:
+        """Under ``_lock``: the body of :meth:`picks`."""
+        entry = self._find_locked(tab_id) or {}
+        picked_for = entry.get("pickedModelMachine", "")
+        model = entry.get("pickedModel", "") if picked_for == machine else ""
+        return entry.get("pickedWorkDir", ""), model
+
+    def pick(
+        self,
+        tab_id: str,
+        *,
+        work_dir: str | None = None,
+        model: str | None = None,
+        machine: str = "",
+    ) -> bool:
+        """Set or clear what the user picked for the chat *tab_id* shows.
+
+        A tab that is not listed (a sub-agent's) gets no entry and keeps
+        no pick.  A pick is no publication of the tab: its generation
+        stays, so the undo of a run's own publication
+        (:meth:`close_tab_if_generation`) still applies after it.
+
+        Args:
+            tab_id: The shared tab identifier.
+            work_dir: The folder picked (``""`` or a file-system root
+                clears the pick, ``None`` keeps it).
+            model: The model picked (``""`` clears the pick, ``None``
+                keeps it).
+            machine: The registered machine *model* was picked for
+                (``""``: this machine).
+
+        Returns:
+            Whether the registry changed (and was persisted).
+        """
+        return locked_call(
+            self._lock, self._pick_locked, _clean_str(tab_id), work_dir, model, machine,
+        )
+
+    def _pick_locked(
+        self, tab_id: str, work_dir: str | None, model: str | None, machine: str,
+    ) -> bool:
+        """Under ``_lock``: the body of :meth:`pick`."""
+        entry = self._find_locked(tab_id)
+        if entry is None:
+            return False
+        wanted: dict[str, Any] = dict(entry)
+        if work_dir is not None:
+            wanted["pickedWorkDir"] = work_dir
+        if model is not None:
+            wanted |= {"pickedModel": model, "pickedModelMachine": machine}
+        picks = _stored_picks(wanted)
+        if picks == _stored_picks(entry):
+            return False
+        for key in _PICK_KEYS:
+            entry.pop(key, None)
+        entry.update(picks)
+        self._save_locked()
+        return True
 
     def _snapshot_locked(self) -> list[dict[str, str]]:
         """Under ``_lock``: the body of :meth:`snapshot`."""
@@ -866,6 +972,7 @@ class TabRegistry:
         scope_work_dir: str | None = None,
         task_id: str | None = None,
         create: bool = False,
+        by_run: bool = False,
     ) -> tuple[bool, list[tuple[str, int]], int]:
         """Update (or create) a tab's binding, title, work dir or task.
 
@@ -878,6 +985,11 @@ class TabRegistry:
         section that stamped it (a separate post-hoc ``generation()``
         lookup could observe a later publisher's stamp — gpt-5.6-sol
         review 3, introduced bug 1).
+
+        The tab's picks (:meth:`pick`) were made for the chat it
+        showed: a binding to another chat drops them.  Only the first
+        task of a new chat keeps them (*by_run* binding a tab that
+        showed no chat): they were picked for that task.
 
         Args:
             tab_id: The shared tab identifier.
@@ -896,6 +1008,8 @@ class TabRegistry:
                 ``None`` keeps the current value; ``""`` clears it (the
                 tab tracks the chat's latest task again).
             create: Register the tab first when it is unknown.
+            by_run: The binding is that of a task started in the tab
+                (``_cmd_run``), not of a chat opened in it.
 
         Returns:
             ``(changed, displaced, generation)``: whether the registry
@@ -909,7 +1023,7 @@ class TabRegistry:
             return False, [], 0
         return locked_call(
             self._lock, self._update_tab_locked,
-            tab_id, chat_id, title, work_dir, scope_work_dir, task_id, create,
+            tab_id, chat_id, title, work_dir, scope_work_dir, task_id, create, by_run,
         )
 
     def _update_tab_locked(
@@ -921,6 +1035,7 @@ class TabRegistry:
         scope_work_dir: str | None,
         task_id: str | None,
         create: bool,
+        by_run: bool = False,
     ) -> tuple[bool, list[tuple[str, int]], int]:
         """Under ``_lock``: the body of :meth:`update_tab`."""
         entry = self._find_locked(tab_id)
@@ -952,6 +1067,9 @@ class TabRegistry:
                     )
                     changed = True
             if entry["chatId"] != chat_id:
+                if entry["chatId"] or not by_run:
+                    for key in _PICK_KEYS:
+                        entry.pop(key, None)
                 entry["chatId"] = chat_id
                 changed = True
         if task_id is not None:
@@ -1001,7 +1119,7 @@ class TabRegistry:
         """Under ``_lock``: the body of :meth:`merge_if_empty`."""
         if self._tabs or not self._seedable:
             return False
-        adopted = _sanitize_entries(entries, keep_task_id=False)
+        adopted = _sanitize_entries(entries, persisted=False)
         if not adopted:
             return False
         self._tabs = adopted

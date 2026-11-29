@@ -642,9 +642,13 @@ class TestTwoTabRealLLMAskUserAnswerRouting(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _wait_for_askuser(
-        self, tab_id: str, timeout: float = 10.0,
+        self, tab_id: str, timeout: float = 60.0,
     ) -> dict[str, Any]:
-        """Block until an ``askUser`` event for *tab_id* is captured."""
+        """Block until an ``askUser`` event for *tab_id* is captured.
+
+        The *timeout* only bounds a hang: two agents take 10 s to their
+        first question on a machine running a hundred test processes.
+        """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self.printer._sent_lock:

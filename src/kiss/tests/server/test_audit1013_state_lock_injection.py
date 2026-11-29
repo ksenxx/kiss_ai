@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -34,6 +36,7 @@ from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.server.tab_registry import TabRegistry
 from kiss.server.task_runner import _stop_interrupt_wrapped, _TaskRunnerMixin
 from kiss.server.web_server import WebPrinter
 from kiss.tests.lock_injection import hammer
@@ -70,7 +73,12 @@ class _Runner(_TaskRunnerMixin):
     def __init__(self) -> None:
         self.printer = JsonPrinter()
         self._state_lock = agent_state.STATE_LOCK
-        self._tab_models = {"tab-run": "m0", "tab-viewer": "m0"}
+        # The tabs' model picks: the picker restore at a run's end reads
+        # them from the tab registry, under its lock.
+        self.tab_registry = TabRegistry(Path(tempfile.mkdtemp(prefix="audit1013-")) / "tabs.json")
+        for tab in ("tab-run", "tab-viewer"):
+            self.tab_registry.open_tab(tab)
+            self.tab_registry.pick(tab, model="m0")
         self._tab_chat_views: dict[str, str] = {}
         self._tab_opened_task_ids: dict[str, str] = {}
         self._default_model = "m0"
@@ -199,7 +207,10 @@ def run_hammer(name: str) -> None:
         return
     runner = _Runner()
     call = _Registry() if name == "registry" else _DRIVERS[name](runner)
-    hammer(call, {"printer._lock": runner.printer._lock})
+    hammer(call, {
+        "printer._lock": runner.printer._lock,
+        "tab_registry._lock": runner.tab_registry._lock,
+    })
 
 
 def _hammer_isolated(name: str) -> None:

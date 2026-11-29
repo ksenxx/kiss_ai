@@ -9,11 +9,12 @@
 // * the picker lists that machine's models and shows its default: the page
 //   asks for them with `getModels` stamped `machine`, the daemon forwards it
 //   there and the reply comes back `forwarded`, stamped `machine`;
-// * a pick goes to that machine only (`selectModel` stamped `machine`;
-//   unstamped for this machine), so another machine's default never moves;
+// * a pick is the chat's, for the machine it was made on (`selectModel`
+//   stamped `machine`; unstamped for this machine): it changes no machine's
+//   default and does not count once the chat's tasks go to another machine;
 // * a reply of another machine, or of a machine the picker left, repaints
-//   nothing; tabs on the replying machine still showing its old default
-//   follow the new one, a tab with its own pick keeps it;
+//   nothing; the chats of the replying machine that have no model of their
+//   own follow its new default, a chat with its own pick keeps it;
 // * an agent's model override belongs to the machine its task runs on;
 // * a reconnect asks the picked machine's list again (the daemon's `ready`
 //   fan-out brings this daemon's only);
@@ -30,7 +31,7 @@
 const assert = require('assert');
 const {
   makePage,
-  send,
+  send: sendRaw,
   stubRaf,
   pickMachine,
   click,
@@ -40,6 +41,15 @@ const {
 } = require('./simplify2_harness');
 const {MACHINES} = require('./settings_helpers');
 const {test, report} = require('./ui_antipattern_harness').makeRunner();
+
+/**
+ * Deliver *msg* as the wire does: the page gets its own copy, so what
+ * it counts in a model list it was sent (a pick) stays out of the
+ * fixtures the tests share.
+ */
+function send(win, msg) {
+  sendRaw(win, JSON.parse(JSON.stringify(msg)));
+}
 
 const LAPTOP_MODELS = [
   {name: 'laptop-a', inp: 1, out: 2, uses: 0, vendor: 'anthropic'},
@@ -137,7 +147,7 @@ function submit(win, posted, text) {
   return sent;
 }
 
-test("the picker lists the picked machine's models; a pick changes only that machine", () => {
+test("the picker lists the picked machine's models; a pick is the chat's, for that machine", () => {
   const {win, posted} = pickerPage();
   const tabId = win._testApi.getActiveTabId();
   assert.strictEqual(label(win), 'laptop-a');
@@ -171,27 +181,42 @@ test("the picker lists the picked machine's models; a pick changes only that mac
   );
 
   // Back on this machine: its own list and its default, asked anew.
+  // The model picked for gpu-box does not count here.
   from = posted.length;
   pickMachine(win, '');
   assert.deepStrictEqual(machinesOf(posted, from, 'getModels'), ['(none)']);
   assert.strictEqual(label(win), 'laptop-b');
   assert.deepStrictEqual(offered(win), ['laptop-a', 'laptop-b']);
+
+  // gpu-box again: the pick made there is what it shows at once, and
+  // gpu-box's default is the one it named (the pick did not move it).
+  // The list in hand counts the pick: gpu-b leads it, as picked once.
+  from = posted.length;
+  pickMachine(win, 'gpu-box');
+  assert.strictEqual(label(win), 'gpu-b');
+  assert.deepStrictEqual(offered(win), ['gpu-b', 'gpu-a', 'gpu-c']);
+  assert.deepStrictEqual(machinesOf(posted, from, 'getModels'), ['gpu-box']);
+  win._testApi.createNewTab();
+  assert.strictEqual(byId(win, 'chat-machine').value, 'gpu-box');
+  assert.strictEqual(label(win), 'gpu-a', "a new chat there runs on gpu-box's default");
+  win._testApi.switchToTab(tabId);
+
+  // A pick made for the chat on this machine replaces the one made
+  // for gpu-box: a chat has one model of its own.
+  pickMachine(win, '');
   from = posted.length;
   pick(win, 'laptop-a');
   assert.deepStrictEqual(machinesOf(posted, from, 'selectModel'), ['(none)']);
   assert.strictEqual(lastMsg(posted, 'selectModel').model, 'laptop-a');
-
-  // gpu-box again: the pick made there is what it shows at once.
-  from = posted.length;
+  assert.strictEqual(label(win), 'laptop-a');
   pickMachine(win, 'gpu-box');
-  assert.strictEqual(label(win), 'gpu-b');
-  assert.deepStrictEqual(offered(win), ['gpu-a', 'gpu-b', 'gpu-c']);
-  assert.deepStrictEqual(machinesOf(posted, from, 'getModels'), ['gpu-box']);
+  assert.strictEqual(label(win), 'gpu-a');
 
-  // A task submitted now runs on gpu-box with gpu-box's model.
+  // A task submitted now runs on gpu-box with a model of gpu-box.
+  pick(win, 'gpu-c');
   const sent = submit(win, posted, 'train it');
   assert.strictEqual(sent.machine, 'gpu-box');
-  assert.strictEqual(sent.model, 'gpu-b');
+  assert.strictEqual(sent.model, 'gpu-c');
   win.close();
 });
 
@@ -244,14 +269,15 @@ test('an open picker follows a pick made on another surface', () => {
   win.close();
 });
 
-test("a machine's new default moves only its tabs that still showed the old one", () => {
+test("a machine's new default moves its chats that have no model of their own", () => {
   // Both machines list a model of the same name.
   const both = {name: 'claude-opus-5', inp: 5, out: 25, uses: 0, vendor: 'anthropic'};
   const laptopList = LAPTOP_MODELS.concat([both]);
   const gpuList = GPU_MODELS.concat([both]);
   const {win, posted} = pickerPage();
   const api = win._testApi;
-  // A chat on this machine (it shows a task) whose model is that name.
+  // A chat on this machine (it shows a task) whose model, this
+  // machine's default, is that name.
   const onLaptop = api.getActiveTabId();
   send(win, {type: 'models', models: laptopList, selected: both.name});
   send(win, {
@@ -263,17 +289,18 @@ test("a machine's new default moves only its tabs that still showed the old one"
   });
   assert.strictEqual(label(win), both.name);
 
-  // New chats on gpu-box: one keeps gpu-a, one picks the shared name
-  // (now gpu-box's default), one more shows that default.
+  // New chats on gpu-box: one is left on gpu-box's default (gpu-a),
+  // one is given the shared name, which moves no default: one more
+  // chat shows gpu-a.
   api.createNewTab();
-  const ownModel = api.getActiveTabId();
+  const follower = api.getActiveTabId();
   pickMachine(win, 'gpu-box');
   gpuModels(win, 'gpu-a', gpuList);
   api.createNewTab();
-  const follower = api.getActiveTabId();
+  const ownModel = api.getActiveTabId();
   pick(win, both.name);
   api.createNewTab();
-  assert.strictEqual(label(win), both.name);
+  assert.strictEqual(label(win), 'gpu-a');
 
   // Another surface makes gpu-c gpu-box's default.
   gpuModels(win, 'gpu-c', gpuList);
@@ -281,10 +308,10 @@ test("a machine's new default moves only its tabs that still showed the old one"
   api.switchToTab(follower);
   assert.strictEqual(label(win), 'gpu-c', 'so did a hidden one');
   api.switchToTab(ownModel);
-  assert.strictEqual(label(win), 'gpu-a', 'a tab on another model kept it');
+  assert.strictEqual(label(win), both.name, 'a chat given a model kept it');
   const from = posted.length;
   api.switchToTab(onLaptop);
-  assert.strictEqual(label(win), both.name, "this machine's chat kept its model");
+  assert.strictEqual(label(win), both.name, "this machine's default did not move");
   assert.deepStrictEqual(offered(win), ['laptop-a', 'laptop-b', both.name]);
   assert.deepStrictEqual(machinesOf(posted, from, 'getModels'), ['(none)']);
 
@@ -329,18 +356,20 @@ test("an agent's model stays with the machine its task runs on", () => {
   win.close();
 });
 
-test('a hand pick belongs to its machine: the next machine restores as usual', () => {
+test("a hand pick belongs to its machine: on the next machine the chat runs on that machine's default", () => {
   const {win} = pickerPage();
   const tabId = win._testApi.getActiveTabId();
   pick(win, 'laptop-b');
   // The tab's task goes to gpu-box: the picker takes that machine's
-  // default, which nobody picked by hand, so its restore counts.
+  // default, and goes back to it when an agent's override ends there,
+  // whatever model the restore names.
   send(win, {type: 'tabMachine', tabId: tabId, machine: 'gpu-box'});
   gpuModels(win, 'gpu-a');
   assert.strictEqual(label(win), 'gpu-a');
   send(win, {type: 'modelPick', tabId: tabId, model: 'gpu-b', source: 'agent'});
+  assert.strictEqual(label(win), 'gpu-b');
   send(win, {type: 'modelPick', tabId: tabId, model: 'gpu-c', source: 'restore'});
-  assert.strictEqual(label(win), 'gpu-c');
+  assert.strictEqual(label(win), 'gpu-a');
   win.close();
 });
 
@@ -477,52 +506,55 @@ test("a task for a registered machine runs with that machine's web-tools setting
   win.close();
 });
 
-/** A `models` reply answering the getModels *asked* (echoing its generation). */
+/** A `models` reply answering the getModels *asked*. */
 function answer(win, asked, selected, models) {
-  const reply = {type: 'models', models, selected, generation: asked.generation};
+  const reply = {type: 'models', models, selected};
   if (asked.machine) Object.assign(reply, {forwarded: true, machine: asked.machine});
   send(win, reply);
 }
 
-test('a list asked before a pick does not undo it', () => {
+test('no model list undoes a pick, whenever it was asked for', () => {
   const {win, posted} = pickerPage();
   pickMachine(win, 'gpu-box');
-  const first = lastMsg(posted, 'getModels');
-  answer(win, first, 'gpu-a', GPU_MODELS);
+  answer(win, lastMsg(posted, 'getModels'), 'gpu-a', GPU_MODELS);
   assert.strictEqual(label(win), 'gpu-a');
 
   // Away and back: gpu-box is asked again, and the user picks before
-  // that reply -- gpu-box's default as it was then -- comes.
+  // that reply comes.
   pickMachine(win, '');
   pickMachine(win, 'gpu-box');
   const asked = lastMsg(posted, 'getModels');
   assert.strictEqual(asked.machine, 'gpu-box');
-  assert.ok(asked.generation > first.generation, 'every request is numbered');
   pick(win, 'gpu-b');
   answer(win, asked, 'gpu-a', GPU_MODELS.slice(0, 2));
   assert.strictEqual(label(win), 'gpu-b');
   assert.deepStrictEqual(offered(win), ['gpu-a', 'gpu-b'], 'its list still counts');
 
-  // A list asked after the pick is the machine's word again: another
-  // surface has made gpu-c the default since.
+  // A list asked after the pick names gpu-box's default, which another
+  // surface has changed since: the chat keeps its pick, a new chat on
+  // gpu-box runs on the new default.
   pickMachine(win, '');
   pickMachine(win, 'gpu-box');
   assert.strictEqual(label(win), 'gpu-b');
   answer(win, lastMsg(posted, 'getModels'), 'gpu-c', GPU_MODELS);
+  assert.strictEqual(label(win), 'gpu-b');
+  const picked = win._testApi.getActiveTabId();
+  win._testApi.createNewTab();
   assert.strictEqual(label(win), 'gpu-c');
+  win._testApi.switchToTab(picked);
 
-  // This machine too: a pick made while its list is on the way stands.
+  // This machine too: a pick made while its list is on the way stands,
+  // and so it does when a list nobody asked for comes (this daemon's
+  // own, after a settings save).
   pickMachine(win, '');
   const local = lastMsg(posted, 'getModels');
   assert.ok(!('machine' in local));
   pick(win, 'laptop-b');
   answer(win, local, 'laptop-a', LAPTOP_MODELS);
   assert.strictEqual(label(win), 'laptop-b');
-  // A list nobody asked for (this daemon's own, after a settings save)
-  // is current.
   send(win, {type: 'models', models: LAPTOP_MODELS, selected: 'laptop-a'});
-  assert.strictEqual(label(win), 'laptop-a');
-  assert.strictEqual(submit(win, posted, 'go').model, 'laptop-a');
+  assert.strictEqual(label(win), 'laptop-b');
+  assert.strictEqual(submit(win, posted, 'go').model, 'laptop-b');
   win.close();
 });
 
@@ -589,8 +621,9 @@ test("a hidden tab bound to a machine shows its agent's model when brought forwa
   assert.strictEqual(label(win), 'gpu-b');
   gpuModels(win, 'gpu-a');
   assert.strictEqual(label(win), 'gpu-b', 'the override stays on show');
+  // The override ends: the chat's own model there, gpu-box's default.
   send(win, {type: 'modelPick', tabId: hidden, model: 'gpu-c', source: 'restore'});
-  assert.strictEqual(label(win), 'gpu-c');
+  assert.strictEqual(label(win), 'gpu-a');
   win.close();
 });
 

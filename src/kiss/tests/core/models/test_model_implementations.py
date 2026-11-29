@@ -354,7 +354,8 @@ class TestCachePricing:
         )
         # Kimi's cache-read price is another multi-provider average
         # (0.07 → 0.15 in the same sync); pin the discount, not the number.
-        k = MODEL_INFO["openrouter/moonshotai/kimi-k2.5"]
+        # k2.6: OpenRouter lists none for k2.5 since the 2026-11-28 sync.
+        k = MODEL_INFO["openrouter/moonshotai/kimi-k2.6"]
         assert k.cache_read_price_per_1M is not None
         assert 0 < k.cache_read_price_per_1M < k.input_price_per_1M
         assert MODEL_INFO["openrouter/x-ai/grok-4.3"].cache_read_price_per_1M == pytest.approx(0.2)

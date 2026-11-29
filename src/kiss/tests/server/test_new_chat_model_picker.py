@@ -2,24 +2,21 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Integration test: new chat model picker shows last user-picked model.
+"""Integration test: the model picker of a new chat shows the default model.
 
-Bug: When a new chat tab is opened, the model picker shows the model from the
-currently active tab instead of the last model explicitly picked by the user
-(saved in the database).
-
-Root cause: ``createNewTab()`` in main.js never sent a ``newChat`` command to
-the backend, so the backend's ``_new_chat()`` (which reads the DB model and
-sends it back in a ``showWelcome`` event) was never invoked.
-
-Fix: ``createNewTab()`` now posts ``{type: 'newChat', tabId: tab.id}`` so the
-backend reads the last-picked model from the database and includes it in the
-``showWelcome`` event. The frontend ``showWelcome`` handler updates the model
-picker accordingly.
+A new chat starts with no model of its own.  ``newChat`` answers with
+``showWelcome``, whose ``model`` is the default model: the Settings
+sheet's "Default model" (``default_model`` in ``config.json``), else the
+model picked last under the releases that stored one (``last_model``),
+else ``$KISS_MODEL``, else the catalog's model, re-read for every new
+chat.  A source that names a model the daemon does not offer is passed
+over for the next one.  A model picked in another chat is that chat's
+alone and is not what a new chat shows.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import threading
@@ -28,12 +25,20 @@ from pathlib import Path
 
 import pytest
 
-from kiss.agents.sorcar.persistence import (
-    _load_last_model,
-    _record_model_usage,
-)
+from kiss.core import config as config_module
+from kiss.core.models import model_info
+from kiss.core.models.model_info import get_default_model
+from kiss.core.user_config import load_config, save_config
 from kiss.server.server import AgentServer
 from kiss.tests.persistence_helpers import close_db
+
+_OFFERED = (
+    "fresh-model", "model-B", "picked-before-the-update", "the-default", "the-environments-model",
+)
+"""The custom models of the tests' ``MY_MODELS.json``.
+
+The daemon offers them whatever credentials the environment has.
+"""
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +54,10 @@ def _isolate_db(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     cfg_path = os.path.join(tmpdir, "config.json")
     monkeypatch.setitem(vars(vc), "CONFIG_DIR", Path(tmpdir))
     monkeypatch.setitem(vars(vc), "CONFIG_PATH", Path(cfg_path))
+    my_models = Path(tmpdir) / "MY_MODELS.json"
+    endpoint = {"endpoint": "http://127.0.0.1:9/v1"}
+    my_models.write_text(json.dumps(dict.fromkeys(_OFFERED, endpoint)))
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", my_models)
     yield
     close_db()
 
@@ -69,93 +78,78 @@ def _make_server() -> tuple[AgentServer, list[dict]]:
     return server, events
 
 
+def _new_chat(server: AgentServer, events: list[dict], tab_id: str) -> str:
+    """Start a new chat in *tab_id*; return the model its ``showWelcome`` names."""
+    events.clear()
+    server._handle_command({"type": "newChat", "tabId": tab_id})
+    (welcome,) = [e for e in events if e.get("type") == "showWelcome"]
+    return str(welcome.get("model"))
+
+
 class TestNewChatModelPicker:
-    """New chat must show the last user-picked model from DB, not the current tab's model."""
+    """A new chat shows the default model, not the model picked in another chat."""
 
-    def test_show_welcome_includes_last_picked_model(self) -> None:
-        """When selectModel saves model-B to DB and a new chat is opened,
-        the showWelcome event must contain model="model-B"."""
+    def test_show_welcome_names_the_default_model_not_the_last_pick(self) -> None:
+        """Picks in one chat change neither the default nor what a new chat shows."""
+        save_config({"default_model": "the-default"})
         server, events = _make_server()
 
-        server._handle_command({
-            "type": "selectModel",
-            "model": "model-A",
-            "tabId": "tab-1",
-        })
-        server._handle_command({
-            "type": "selectModel",
-            "model": "model-B",
-            "tabId": "tab-1",
-        })
+        for tab in ("tab-1", "tab-2"):
+            server._handle_command({"type": "openTab", "tabId": tab})
+        for model in ("model-A", "model-B"):
+            server._handle_command({"type": "selectModel", "model": model, "tabId": "tab-1"})
 
-        assert _load_last_model() == "model-B"
+        assert server._tab_model("tab-1") == "model-B"
+        config = load_config()
+        assert (config["default_model"], config["last_model"]) == ("the-default", "")
+        assert _new_chat(server, events, "tab-2") == "the-default"
+        assert server.tab_registry.picks("tab-2") == ("", ""), "a new chat has no pick of its own"
+        assert server._tab_model("tab-2") == "the-default"
 
-        events.clear()
+    def test_a_new_chat_reads_the_default_stored_since_the_daemon_started(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The default is re-read for every new chat.
 
-        server._handle_command({
-            "type": "newChat",
-            "tabId": "tab-2",
-        })
-
-        welcome_events = [e for e in events if e.get("type") == "showWelcome"]
-        assert len(welcome_events) == 1
-        welcome = welcome_events[0]
-
-        assert welcome.get("model") == "model-B", (
-            f"showWelcome should include model='model-B' from DB, "
-            f"got model={welcome.get('model')!r}"
-        )
-
-    def test_new_tab_state_uses_db_model_not_stale_default(self) -> None:
-        """The backend tab state for the new chat must use the DB model,
-        not a stale _default_model from server init."""
-        server, _events = _make_server()
-
-        server._handle_command({
-            "type": "selectModel",
-            "model": "fresh-model",
-            "tabId": "tab-1",
-        })
-
-        server._default_model = "stale-model"
-
-        _record_model_usage("fresh-model")
-
-        server._handle_command({
-            "type": "newChat",
-            "tabId": "tab-new",
-        })
-
-        picked = server._tab_models.get("tab-new")
-        assert picked == "fresh-model", (
-            f"New tab should use DB model 'fresh-model', got {picked!r}"
-        )
-
-    def test_new_chat_model_differs_from_current_tab(self) -> None:
-        """When the current tab has model-A but DB says model-B,
-        the new chat must use model-B."""
+        Where the sheet stored none, the retired ``last_model`` stands
+        in, then ``$KISS_MODEL``, then the catalog's model.  A source
+        that names a model the daemon does not offer (one an update
+        dropped from the catalog, a custom model since removed) is
+        passed over for the next one: it was shown, and the chat's
+        tasks then ended at "No model available under the name".
+        """
+        # With a credential the catalog's model is one the daemon offers.
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "sk-ant-a-test-key")
+        monkeypatch.setenv("KISS_MODEL", "the-environments-model")
         server, events = _make_server()
+        assert server._default_model == "the-environments-model"
 
-        server._tab_models["tab-1"] = "model-A"
+        for stored, shown in (
+            ({"last_model": "picked-before-the-update"}, "picked-before-the-update"),
+            ({"default_model": "fresh-model"}, "fresh-model"),
+            ({"default_model": "dropped-by-the-update"}, "picked-before-the-update"),
+            ({"last_model": "dropped-as-well"}, "the-environments-model"),
+            ({"default_model": "", "last_model": "picked-before-the-update"},
+             "picked-before-the-update"),
+            ({"last_model": ""}, "the-environments-model"),
+        ):
+            save_config(stored)
+            assert _new_chat(server, events, "tab-new") == shown
+            assert server._tab_model("tab-new") == shown
+        monkeypatch.setenv("KISS_MODEL", "offered-by-no-daemon")
+        assert _new_chat(server, events, "tab-new") == get_default_model()
+        monkeypatch.delenv("KISS_MODEL")
+        assert _new_chat(server, events, "tab-new") == get_default_model()
+        assert get_default_model() in model_info.MODEL_INFO, "the catalog's own model"
 
-        server._handle_command({
-            "type": "selectModel",
-            "model": "model-B",
-            "tabId": "tab-1",
-        })
+    def test_new_chat_in_a_tab_drops_the_tabs_pick(self) -> None:
+        """The chat a tab starts anew follows the defaults; the other tabs keep their picks."""
+        save_config({"default_model": "model-B"})
+        server, events = _make_server()
+        for tab in ("tab-1", "tab-2"):
+            server._handle_command({"type": "openTab", "tabId": tab})
+            server._handle_command({"type": "selectModel", "model": "model-A", "tabId": tab})
 
-        server._tab_models["tab-1"] = "model-A"
-        server._default_model = "model-A"
-
-        events.clear()
-
-        server._handle_command({
-            "type": "newChat",
-            "tabId": "tab-new",
-        })
-
-        welcome_events = [e for e in events if e.get("type") == "showWelcome"]
-        assert len(welcome_events) == 1
-        assert welcome_events[0].get("model") == "model-B"
-
-        assert server._tab_models.get("tab-new") == "model-B"
+        assert _new_chat(server, events, "tab-1") == "model-B"
+        picks = {tab: server.tab_registry.picks(tab)[1] for tab in ("tab-1", "tab-2")}
+        assert picks == {"tab-1": "", "tab-2": "model-A"}

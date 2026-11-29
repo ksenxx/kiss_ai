@@ -11,12 +11,14 @@ A4  ``_get_db()`` read the global ``_db_generation`` twice — once for
     created under the *old* one, so the connection survived an
     invalidation it should not have.
 
-A10 ``_save_last_model`` did ``load_config() -> mutate -> save_config``
-    with the full config dict.  ``save_config`` overlays every DEFAULTS
-    key present in its argument onto a fresh re-read of the file, so
-    the stale full-dict snapshot clobbered concurrent updates to
-    *other* keys (e.g. ``work_dir``) made between the load and the
-    save.
+A10 The save of the model picked last (``_save_last_model``, gone with
+    the rule that a pick is the default) did ``load_config() -> mutate
+    -> save_config`` with the full config dict.  ``save_config``
+    overlays every DEFAULTS key present in its argument onto a fresh
+    re-read of the file, so the stale full-dict snapshot clobbered
+    concurrent updates to *other* keys (e.g. ``work_dir``) made between
+    the load and the save.  The save of the default model that took
+    its place passes the changed key alone.
 
 B1  The baseline commit SHA persisted to git config
     (``branch.<b>.kiss-baseline``) by ``save_baseline_commit`` must
@@ -146,8 +148,8 @@ class TestA4GetDbGenerationRace(_DBSandbox):
         )
 
 
-class TestA10SaveLastModelLostUpdate:
-    """A10: ``_save_last_model`` must not clobber concurrent writes to other keys."""
+class TestA10SaveDefaultModelLostUpdate:
+    """A10: a save of the default model must not clobber concurrent writes to other keys."""
 
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
@@ -161,10 +163,10 @@ class TestA10SaveLastModelLostUpdate:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     @pytest.mark.slow
-    def test_concurrent_work_dir_update_survives_save_last_model(self) -> None:
-        """A ``work_dir`` write racing ``_save_last_model`` must never be lost.
+    def test_concurrent_work_dir_update_survives_a_default_model_save(self) -> None:
+        """A ``work_dir`` write racing a ``default_model`` save must never be lost.
 
-        One thread hammers ``_save_last_model``; the main thread
+        One thread hammers ``save_config`` with the model alone; the main thread
         repeatedly persists a fresh ``work_dir`` marker and verifies it
         survives.  A large pass-through padding key widens the
         read-modify-write window so the buggy full-dict overlay loses
@@ -177,7 +179,7 @@ class TestA10SaveLastModelLostUpdate:
         def hammer() -> None:
             i = 0
             while not stop.is_set():
-                th._save_last_model(f"model-{i}")
+                vc.save_config({"default_model": f"model-{i}"})
                 i += 1
 
         t = threading.Thread(target=hammer)
@@ -199,9 +201,9 @@ class TestA10SaveLastModelLostUpdate:
             t.join(10)
         assert lost is None, (
             f"work_dir marker {lost!r} was clobbered by a concurrent "
-            "_save_last_model full-config overlay"
+            "default_model save's full-config overlay"
         )
-        assert str(vc.load_config()["last_model"]).startswith("model-")
+        assert str(vc.load_config()["default_model"]).startswith("model-")
         raw = json.loads(vc.CONFIG_PATH.read_text())
         assert len(raw["padding"]) == 500_000
 

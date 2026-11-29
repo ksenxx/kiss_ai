@@ -489,7 +489,7 @@
         </div>
       </section>
       <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Source Control section" aria-controls="scm-body" tabindex="0"></div>
-      <!-- Schedule, Machines, Skills Extensions Plugins and Connectors
+      <!-- Schedule, Machines, Skills · Extensions · Plugins and Connectors
            sections: global,
            not per task (the sidebarpanels block of main.js polls the
            daemon for them).  Schedule lists the scheduled cron jobs, each with
@@ -542,9 +542,9 @@
         </div>
       </section>
       <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Machines section" aria-controls="meta-machines-body" tabindex="0"></div>
-      <section class="meta-section" id="meta-skills" aria-label="Skills Extensions Plugins">
+      <section class="meta-section" id="meta-skills" aria-label="Skills &middot; Extensions &middot; Plugins">
         <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-skills-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Skills Extensions Plugins</span></button>
+          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-skills-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Skills &middot; Extensions &middot; Plugins</span></button>
           <button type="button" id="meta-skills-refresh" class="meta-section-refresh" title="Reload the skills, extensions and plugins" aria-label="Refresh skills, extensions and plugins"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
         </div>
         <!-- The tab strip picks the pane on show: the skills, the
@@ -598,7 +598,7 @@
           </div>
         </div>
       </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Skills Extensions Plugins section" aria-controls="meta-skills-body" tabindex="0"></div>
+      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Skills &middot; Extensions &middot; Plugins section" aria-controls="meta-skills-body" tabindex="0"></div>
       <section class="meta-section" id="meta-apps" aria-label="Connectors">
         <div class="sidebar-hdr meta-section-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-apps-list"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Connectors</span></button>
@@ -728,15 +728,26 @@
               <svg class="icon-eye-off" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none;"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a19.7 19.7 0 0 1 4.22-5.06"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 4c7 0 11 7 11 7a19.7 19.7 0 0 1-3.16 4.19"/><path d="M14.12 14.12A3 3 0 0 1 9.88 9.88"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
             </button>
           </template>
-          <!-- default_work_dir: the folder a new chat starts in.  The
-               list is the chat header's (the folders selected so far,
-               then "Choose ..."); the folder picked in the header
-               afterwards overrides it for the tasks that follow.  A
-               setting of this machine: hidden while the sheet shows a
+          <!-- work_dir: the folder a chat's tasks run in unless its
+               project names another one or the user picks one at the
+               top of the chat.  The list is the chat header's (the
+               folders selected so far, then "Choose ...").  A setting
+               of this machine: hidden while the sheet shows a
                registered machine's settings. -->
           <label class="config-label" id="cfg-default-work-dir-row">Default working directory:
-            <select id="cfg-default-work-dir" class="default-workdir-select" title="The folder a new chat starts in. The folder picked at the top of the chat overrides it."></select>
+            <select id="cfg-default-work-dir" class="default-workdir-select" title="The folder a chat's tasks run in. A project's default folder and the folder picked at the top of a chat come before it."></select>
           </label>
+          <!-- default_model: the model a chat's tasks run on unless its
+               project names another one or the user picks one in the
+               composer.  The button opens the composer's model list
+               under itself (main.js wireModelField).  Not a <label>:
+               a press on a row of the list would press the button
+               again.  A setting of this machine, like the folder. -->
+          <div class="config-label" id="cfg-default-model-row">Default model:
+            <div class="model-field">
+              <button type="button" id="cfg-default-model" class="model-field-btn" aria-haspopup="true" aria-label="Default model" title="The model a chat's tasks run on. A project's default model and the model picked under a chat's text box come before it."></button>
+            </div>
+          </div>
           <label class="config-label">Max budget per task ($)
             <input type="number" id="cfg-max-budget" min="0" step="1">
           </label>

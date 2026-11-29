@@ -18,6 +18,7 @@ import base64
 import hashlib
 import logging
 import math
+import os
 import queue
 import threading
 import time
@@ -46,7 +47,6 @@ from kiss.agents.sorcar.persistence import (
     _append_chat_event,
     _chat_project,
     _close_thread_db,
-    _load_last_model,
     _save_task_extra,
     _save_task_result,
     _set_chat_project,
@@ -94,6 +94,7 @@ from kiss.core.models.model_info import (
 from kiss.core.printer import parse_result_yaml
 from kiss.core.tool_verdict import Verdict
 from kiss.core.user_config import build_model_config, load_config
+from kiss.core.utils import is_root_dir
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.browser_tab import BrowserTabService
@@ -105,6 +106,7 @@ from kiss.server.json_printer import (
     prompt_ids_of,
     stamp_event_ts,
 )
+from kiss.server.tab_registry import TabRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -1224,7 +1226,7 @@ class _TaskRunnerMixin:
         _default_model: str
         _tab_chat_views: dict[str, str]
         _tab_opened_task_ids: dict[str, str]
-        _tab_models: dict[str, str]
+        tab_registry: TabRegistry
 
         def _tab_model(self, tab_id: str) -> str: ...
         def _registry_update_tab(
@@ -1237,6 +1239,7 @@ class _TaskRunnerMixin:
             scope_work_dir: str | None = None,
             task_id: str | None = None,
             create: bool = False,
+            by_run: bool = False,
         ) -> int: ...
         def _dispose_if_closed(self, tab_id: str) -> None: ...
         def _cmd_run(self, cmd: dict[str, Any]) -> None: ...
@@ -1342,20 +1345,18 @@ class _TaskRunnerMixin:
             # A registered command wins over the tab's prior SEA, on the
             # bare-command fallback below too.
             prior_sea_path = cmd["seaPath"] = str(command_path)
-        # The model the tab remembers from its picker is a persisted
-        # value of the tab, like the settings the tab sends as wire
+        # The model picked in the tab is a persisted value of the tab
+        # (its registry entry), like the settings the tab sends as wire
         # fields: it fills a missing ``model`` here, before the layers
         # are applied, so a SEA's ``model`` still wins over it and the
         # run's record counts it as the tab's, not as a daemon default.
-        # A tab that never picked (a dispatcher's fresh tab) keeps no
-        # model and ``_run_task`` falls back to the daemon default.
+        # ``_cmd_run`` has filled it in already
+        # (``_apply_project_defaults``); this is for a caller of
+        # ``_run_task`` itself.  A tab that never picked (a dispatcher's
+        # fresh tab) keeps no model and ``_run_task`` falls back to the
+        # daemon default.
         if not cmd.get("model"):
-            remembered = locked_call(
-                self._state_lock,
-                self._tab_models.get,
-                cmd.get("tabId", ""),
-                "",
-            )
+            remembered = self.tab_registry.picks(cmd.get("tabId", ""))[1]
             if remembered:
                 cmd["model"] = remembered
         picked = self._picker_sea(cmd)
@@ -1628,10 +1629,10 @@ class _TaskRunnerMixin:
                 # this run never reached.
                 with suppress(BaseException):
                     state = self._resolve_run_state(cmd)
-            # The saved model is read here, before the lock: the event
-            # loop takes ``_state_lock`` for every opening connection
-            # and would wait out a file read made under it.
-            last_model = _load_last_model()
+            # The default model of the run's project, for the pickers'
+            # hand-back (``_enter_project`` noted it; a run that ended
+            # before that has none).
+            project_model = str(cmd.get("_project_model") or "")
             # Prompts typed into the tab after the agent's last step
             # (during result broadcast, persistence and worktree
             # merge, while ``task_thread`` was still installed): no
@@ -1644,7 +1645,7 @@ class _TaskRunnerMixin:
                 cmd,
                 tab_id,
                 client_task_id,
-                last_model,
+                self._own_model(tab_id, project_model),
             )
             # A run_agent child's completion signal goes out only now,
             # with the thread slot released: a parent replay that read
@@ -1660,7 +1661,7 @@ class _TaskRunnerMixin:
             self._broadcast_status_end_to_viewers(
                 task_id_for_end,
                 tab_id,
-                last_model,
+                project_model,
                 client_task_id=client_task_id,
                 end_event=cmd.pop("_end_event", None),
             )
@@ -1749,7 +1750,7 @@ class _TaskRunnerMixin:
         cmd: dict[str, Any],
         tab_id: str,
         client_task_id: str,
-        last_model: str,
+        own_model: str,
     ) -> tuple[list[tuple[str, list[Attachment]]], bool, str | None]:
         """Under ``_state_lock``: free *state*'s run slot and end the tab's status.
 
@@ -1767,8 +1768,7 @@ class _TaskRunnerMixin:
             tab_id: The launcher tab.
             client_task_id: The client's run token, stamped on the
                 status event when known.
-            last_model: The saved model (``_load_last_model()``), read
-                by the caller before it took the lock.
+            own_model: See :meth:`_restore_user_model_pick`.
 
         Returns:
             ``(reruns, redispatch, task_id)``: the ``(prompt,
@@ -1822,10 +1822,10 @@ class _TaskRunnerMixin:
                 False,
             ):
                 state.agent = None
-        self._broadcast_run_end(tab_id, client_task_id, last_model)
+        self._broadcast_run_end(tab_id, client_task_id, own_model)
         return reruns, redispatch, task_id_for_end
 
-    def _broadcast_run_end(self, tab_id: str, client_task_id: str, last_model: str) -> None:
+    def _broadcast_run_end(self, tab_id: str, client_task_id: str, own_model: str) -> None:
         """Under ``_state_lock``: send *tab_id* the ``running=False`` of its run's end.
 
         For the launcher tab (:meth:`_release_run_state`) and for each
@@ -1837,15 +1837,32 @@ class _TaskRunnerMixin:
             tab_id: The tab whose run ended.
             client_task_id: The client's run token, stamped on the
                 event when known.
-            last_model: See :meth:`_restore_user_model_pick`.
+            own_model: See :meth:`_restore_user_model_pick`.
         """
         status_end: dict[str, Any] = {"type": "status", "running": False, "tabId": tab_id}
         if client_task_id:
             status_end["taskId"] = client_task_id
         self.printer.broadcast(status_end)
-        self._restore_user_model_pick(tab_id, last_model)
+        self._restore_user_model_pick(tab_id, own_model)
 
-    def _restore_user_model_pick(self, tab_id: str, last_model: str) -> None:
+    def _own_model(self, tab_id: str, project_model: str) -> str:
+        """Return the model picked in *tab_id*, else *project_model* (``""``: neither).
+
+        What :meth:`_restore_user_model_pick` hands the tab's picker
+        back to.  The tab registry is asked here, before ``_state_lock``
+        is taken for the run's end and never under it: the registry
+        writes ``tabs.json`` under its own lock, and a slow write of
+        another tab's pick would stall every command that waits for
+        ``_state_lock``.
+
+        Args:
+            tab_id: The tab whose picker is handed back.
+            project_model: The default model of the project the run's
+                chat is in; ``""`` when it has none.
+        """
+        return self.tab_registry.picks(tab_id)[1] or project_model
+
+    def _restore_user_model_pick(self, tab_id: str, own_model: str) -> None:
         """Under ``_state_lock``: put the user's own model back in *tab_id*'s picker.
 
         A finished agent's ``set_model`` override is display-only, so
@@ -1853,25 +1870,25 @@ class _TaskRunnerMixin:
         choice again — otherwise the next task they launch would
         silently inherit whatever model the agent happened to end on.
 
-        The model is the one selected in *that* tab: the picker is
-        per-tab, so a pick made in another window is none of this tab's
-        business.  Nothing is emitted unless an agent actually took the
-        picker over.
+        The model is the one the tab's next task runs on: the one
+        picked in *that* tab (the picker is per-tab, so a pick made in
+        another window is none of this tab's business), else the
+        default model of the run's project, else the daemon's.  Nothing
+        is emitted unless an agent actually took the picker over.
 
         Args:
             tab_id: The tab whose picker should be restored.
-            last_model: The saved model (``_load_last_model()``), read
-                by the caller before it took the lock.
+            own_model: The tab's pick, else the default model of the
+                run's project (:meth:`_own_model`, read before this
+                hold); ``""`` when it has neither.
         """
-        # The tab's own pick, else the last saved model, else the default.
-        model = self._tab_models.get(tab_id, "") or last_model or self._default_model
-        self.printer.restore_model_pick(model, tab_id)
+        self.printer.restore_model_pick(own_model or self._default_model, tab_id)
 
     def _broadcast_status_end_to_viewers(
         self,
         task_id: str | None,
         launcher_tab_id: str,
-        last_model: str,
+        project_model: str,
         *,
         client_task_id: str = "",
         end_event: dict[str, Any] | None = None,
@@ -1899,9 +1916,8 @@ class _TaskRunnerMixin:
             launcher_tab_id: The tab the task was launched in — its
                 ``running=False`` broadcast is emitted directly by
                 the caller, so skip it here to avoid duplication.
-            last_model: The saved model (``_load_last_model()``), for
-                the viewers' pickers: read by the caller, never under
-                the lock each viewer's status end takes.
+            project_model: The default model of the run's project, for
+                the viewers' pickers (:meth:`_restore_user_model_pick`).
             client_task_id: The client's run token, stamped on the
                 status events when known.
             end_event: The run's terminal event as the launcher tab was
@@ -1921,7 +1937,7 @@ class _TaskRunnerMixin:
                 viewer_tab_id,
                 task_key,
                 client_task_id,
-                last_model,
+                self._own_model(viewer_tab_id, project_model),
                 end_event,
             )
 
@@ -1930,7 +1946,7 @@ class _TaskRunnerMixin:
         viewer_tab_id: str,
         task_key: str,
         client_task_id: str,
-        last_model: str,
+        own_model: str,
         end_event: dict[str, Any] | None,
     ) -> None:
         """Under ``_state_lock``: send *viewer_tab_id* its ``running=False`` for *task_key*.
@@ -1977,7 +1993,7 @@ class _TaskRunnerMixin:
             return
         if end_event is not None:
             self.printer.broadcast({**end_event, "tabId": viewer_tab_id, "viewer": True})
-        self._broadcast_run_end(viewer_tab_id, client_task_id, last_model)
+        self._broadcast_run_end(viewer_tab_id, client_task_id, own_model)
 
     def _broadcast_dispatch_subagent_done(
         self,
@@ -2266,6 +2282,53 @@ class _TaskRunnerMixin:
         state.chat_id = chat_id
         self._tab_chat_views[tab_id] = chat_id
 
+    def _apply_project_defaults(self, cmd: dict[str, Any], chat_id: str) -> None:
+        """Settle the folder of the run *cmd* starts, and its model when its tab or project has one.
+
+        The folder a task runs in and the model it runs on are the
+        command's own (``workDir``, ``model``), else the ones picked in
+        its tab (:meth:`TabRegistry.picks`: the picks every page shows
+        for the tab, whichever page sent the command), else the default
+        of the run's project
+        (:func:`~kiss.agents.sorcar.projects.run_settings`), else the
+        daemon's.  ``_cmd_run`` calls this once the run's chat is known
+        and before the run is announced: ``cmd["workDir"]`` holds the
+        folder from here on, so the tab's registry row, the ``clear``
+        event and the run name one folder, and a picked model or a
+        project's default model is on the command like one the page
+        sent (a SEA's own ``work_dir`` or ``model`` still replaces
+        either).  A picked folder is used like one the command names: a
+        task whose folder is gone is started there all the same, and
+        its agent creates the folder.  A project folder that is not an
+        existing directory named by its absolute path, or is a
+        file-system root, is passed over with a warning.
+
+        Args:
+            cmd: The ``run`` command, completed in place.
+            chat_id: The chat the run was admitted on.
+        """
+        picked_folder, picked_model = self.tab_registry.picks(cmd.get("tabId", ""))
+        if not cmd.get("workDir") and picked_folder:
+            cmd["workDir"] = picked_folder
+        if not cmd.get("model") and picked_model:
+            cmd["model"] = picked_model
+        if cmd.get("workDir") and cmd.get("model"):
+            return
+        settings = projects.run_settings(chat_id, cmd.get("projectId"))
+        if not cmd.get("workDir"):
+            folder = settings.get("default_work_dir", "")
+            if folder and not (
+                os.path.isabs(folder) and os.path.isdir(folder) and not is_root_dir(folder)
+            ):
+                logger.warning(
+                    "The project's default folder %s cannot be used; the task runs in %s",
+                    folder, self.work_dir,
+                )
+                folder = ""
+            cmd["workDir"] = folder or self.work_dir
+        if not cmd.get("model") and settings.get("default_model"):
+            cmd["model"] = settings["default_model"]
+
     def _enter_project(self, cmd: dict[str, Any], chat_id: str) -> dict[str, Any]:
         """Put the run's chat in the project *cmd* names; return its project's settings.
 
@@ -2285,12 +2348,14 @@ class _TaskRunnerMixin:
 
         Returns:
             What the chat's project overrides
-            (:func:`~kiss.agents.sorcar.projects.chat_settings`).
+            (:func:`~kiss.agents.sorcar.projects.run_settings`).
         """
         named = cmd.get("projectId")
         if isinstance(named, str):
             self._move_chat_to_project(chat_id, named)
-        settings = projects.chat_settings(chat_id)
+        settings = projects.run_settings(chat_id)
+        # For the picker's hand-back at the run's end (``_run_task``).
+        cmd["_project_model"] = settings.get("default_model", "")
         overlay = config_module.current_run_overlay()
         if overlay is not None:
             overlay.update(projects.overlay_fields(settings))

@@ -1158,7 +1158,8 @@ class GeminiModel(Model):
         http_options = config.http_options
         options = types.HttpRetryOptions(attempts=1)  # the SDK's default: no retry
         if http_options is not None and http_options.retry_options is not None:
-            options = http_options.retry_options
+            if not self.send_once:  # sent once (Model.send_once): they are not applied
+                options = http_options.retry_options
             config = config.model_copy(
                 update={"http_options": http_options.model_copy(update={"retry_options": None})}
             )

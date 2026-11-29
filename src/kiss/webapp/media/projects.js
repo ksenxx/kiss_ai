@@ -7,13 +7,15 @@
 // panel per project.  A project is a named group of chats whose
 // settings override the product's (the daemon half is
 // kiss/agents/sorcar/projects.py).  A panel has the look of the
-// Settings sheet: name, description, default working directory, max
-// budget, the check boxes, the API keys, then Cancel and Save, and a
-// pin button at its top right corner.
+// Settings sheet: name, description, default working directory,
+// default model, max budget, the check boxes, the API keys, then
+// Cancel and Save, and a pin button at its top right corner.
 //
 //   const view = ProjectsView.create(host, {
 //     api,                 // saveProject / deleteProject / setProjectPinned
 //     wireWorkDirSelect,   // (select, value, noneLabel): fill the folder menu
+//     wireModelField,      // (button, value, noneLabel): show the model in
+//                          // the button, which opens the model list
 //     newFolder,           // (select): create a folder and select it
 //     dressSecretInput,    // (input, noun): mask a key box, add its eye toggle
 //     close,               // (): close the page's tab, content window too
@@ -32,9 +34,12 @@
 // Its form is locked while its create is on its way (lockForm).
 //
 // A panel is pre-filled with the product's settings overlaid with what
-// the project overrides.  Save sends what the project overrides and
-// what the user edited (collectSettings); the daemon keeps of it only
-// what differs from the product's settings.  A field the user left
+// the project overrides; its default folder and default model show
+// the project's own or "Same as <product>": the chats of a project
+// that names none run in the folder and on the model of the Settings
+// sheet.  Save sends what the project overrides and what the user
+// edited (collectSettings); the daemon keeps of it only what differs
+// from the product's settings.  A field the user left
 // alone is not sent, so it keeps following them: such a field is
 // filled again whenever the settings change, unsaved edits elsewhere
 // in the panel or not (paintSettings).
@@ -44,6 +49,10 @@
 
   const PRODUCT =
     (global.__BRAND__ && global.__BRAND__.productName) || 'KISS Sorcar';
+
+  // What a project's default folder and default model say while the
+  // project names none of its own.
+  const SAME_AS_PRODUCT = 'Same as ' + PRODUCT;
 
   // The check boxes of the Settings sheet, by the settings key each holds.
   const CHECKBOXES = [
@@ -216,6 +225,10 @@
     '<div class="config-label">Default working directory' +
     '<div class="project-workdir-row"><select class="project-workdir" aria-label="Default working directory"></select>' +
     '<button type="button" class="config-update-btn project-new-folder">New folder</button></div></div>' +
+    // Not a <label>: a press on a row of the model list, which opens
+    // inside it, would press the button again.
+    '<div class="config-label">Default model' +
+    '<div class="model-field"><button type="button" class="model-field-btn project-model" aria-haspopup="true" aria-label="Default model"></button></div></div>' +
     '<label class="config-label">Max budget per task ($)' +
     '<input type="number" class="project-max-budget" min="0" step="1"></label>' +
     CHECKBOXES.map(checkboxMarkup).join('') +
@@ -321,10 +334,12 @@
   }
 
   /**
-   * Fill *panel*'s settings fields (the folder, the budget, the check
-   * boxes and the keys) with the product's settings overlaid with what
-   * its project overrides.  A field the user edited keeps the edit; the
-   * others follow the settings as the page last heard of them.
+   * Fill *panel*'s settings fields (the folder, the model, the budget,
+   * the check boxes and the keys) with the product's settings overlaid
+   * with what its project overrides; the folder and the model show the
+   * project's own, or that it has none.  A field the user edited keeps
+   * the edit; the others follow the settings as the page last heard of
+   * them.
    */
   function paintSettings(panel, page) {
     const own = panel.project ? panel.project.settings : {};
@@ -334,9 +349,13 @@
     if (!panel.edited.has(workDir)) {
       page.deps.wireWorkDirSelect(
         workDir,
-        settings.default_work_dir || '',
-        'Same as ' + PRODUCT,
+        own.default_work_dir || '',
+        SAME_AS_PRODUCT,
       );
+    }
+    const model = field(panel, '.project-model');
+    if (!panel.edited.has(model)) {
+      page.deps.wireModelField(model, own.default_model || '', SAME_AS_PRODUCT);
     }
     const budget = field(panel, '.project-max-budget');
     if (!panel.edited.has(budget)) {
@@ -412,6 +431,8 @@
     });
     const workDir = field(panel, '.project-workdir');
     if (panel.edited.has(workDir)) settings.default_work_dir = workDir.value;
+    const model = field(panel, '.project-model');
+    if (panel.edited.has(model)) settings.default_model = model.dataset.value;
     // A number box holds a number or nothing, which follows the product.
     const budget = field(panel, '.project-max-budget');
     if (panel.edited.has(budget)) {
@@ -436,7 +457,7 @@
   class ProjectsPage {
     /**
      * @param {HTMLElement} host The empty element the page fills.
-     * @param {{api: object, wireWorkDirSelect: Function, newFolder: Function, dressSecretInput: Function, close: Function}} deps
+     * @param {{api: object, wireWorkDirSelect: Function, wireModelField: Function, newFolder: Function, dressSecretInput: Function, close: Function}} deps
      *   What the page needs from main.js (see the head of this file).
      */
     constructor(host, deps) {
@@ -706,8 +727,8 @@
    * Build the Projects page inside *host*.
    *
    * @param {HTMLElement} host The empty element the page fills.
-   * @param {object} deps `api`, `wireWorkDirSelect`, `newFolder`,
-   *   `dressSecretInput` and `close`.
+   * @param {object} deps `api`, `wireWorkDirSelect`, `wireModelField`,
+   *   `newFolder`, `dressSecretInput` and `close`.
    * @returns {ProjectsPage} The page.
    */
   function create(host, deps) {

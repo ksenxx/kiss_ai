@@ -107,9 +107,9 @@ function testModelsEventPropagatesIntoTabState() {
 }
 
 // A reconnect's `ready` is answered with the daemon's model list too.
-// The page stamps it like a getModels (`generation`, which the daemon
-// echoes), so the answer to a ready sent BEFORE the user's pick cannot
-// hand the tab the old default back.
+// Its `selected` is the daemon's default model, not the model of any
+// chat: the answer to a ready sent BEFORE the user's pick cannot hand
+// the tab the default back.
 function testReconnectReplyKeepsTheModelPickedSince() {
   const {win, posted} = makePage('model-a');
   const models = ['model-a', 'model-b'].map(name => {
@@ -119,20 +119,14 @@ function testReconnectReplyKeepsTheModelPickedSince() {
   send(win, {type: 'models', models, selected: 'model-a'});
   send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
   send(win, {type: 'daemonStatus', connected: true});
-  const ready = lastMsg(posted, 'ready');
-  assert.ok(ready.generation > 0, 'BUG: the reconnect ready is not stamped');
+  assert.ok(lastMsg(posted, 'ready'), 'the reconnect announces the page');
   win._testApi.endLaunch();
   win.document.getElementById('model-btn').click();
   Array.from(win.document.querySelectorAll('#model-list .model-item'))
     .find(el => el.textContent.includes('model-b'))
     .click();
-  // The daemon read its default before the pick: its late answer.
-  send(win, {
-    type: 'models',
-    models,
-    selected: 'model-a',
-    generation: ready.generation,
-  });
+  // The daemon's late answer to that ready.
+  send(win, {type: 'models', models, selected: 'model-a'});
   assert.strictEqual(
     pickerText(win),
     'model-b',

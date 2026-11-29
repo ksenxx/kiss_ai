@@ -16,7 +16,9 @@ mean:
 * a task of a chat in a project runs with those overrides on top of the
   configuration (:func:`config_with`) and reads the project's API keys
   and switches instead of the daemon's (:func:`overlay_fields`, the
-  values of ``kiss.core.config.run_overlay``).
+  values of ``kiss.core.config.run_overlay``);
+* a task whose command names no folder or no model takes its project's
+  default one before the product's (:func:`run_settings`).
 
 The settings apply to tasks that run on this machine.
 """
@@ -45,6 +47,7 @@ its chats, and most projects fit in one page.
 
 CONFIG_KEYS: tuple[str, ...] = (
     "default_work_dir",
+    "default_model",
     "max_budget",
     "use_web_browser",
     "use_memory",
@@ -53,7 +56,14 @@ CONFIG_KEYS: tuple[str, ...] = (
     "claude_code_use_subscription",
     "codex_use_subscription",
 )
-"""The ``config.json`` keys a project can override."""
+"""The settings a project can override, by their ``config.json`` key (see :data:`_PRODUCT_KEYS`)."""
+
+_PRODUCT_KEYS = {"default_work_dir": "work_dir"}
+"""The ``config.json`` key of a project setting that goes by another name.
+
+A project's default folder is compared with, typed like and overlaid on
+the product's default working directory.
+"""
 
 _OVERLAY_FIELDS = {
     "compaction": "tool_output_compaction",
@@ -61,6 +71,18 @@ _OVERLAY_FIELDS = {
     "codex_use_subscription": "codex_use_subscription",
 }
 """The ``kiss.core.config.Config`` field a run reads each of these settings from."""
+
+
+def product_key(key: str) -> str:
+    """Return the ``config.json`` key that project setting *key* overrides.
+
+    Args:
+        key: A key of :data:`CONFIG_KEYS`.
+
+    Returns:
+        *key* itself, but ``work_dir`` for ``default_work_dir``.
+    """
+    return _PRODUCT_KEYS.get(key, key)
 
 
 def _typed(key: str, value: object) -> object | None:
@@ -77,7 +99,7 @@ def _typed(key: str, value: object) -> object | None:
         A bool for a switch, a finite float for a number, a stripped
         string for a text; ``None`` for anything else.
     """
-    default = DEFAULTS[key]
+    default = DEFAULTS[product_key(key)]
     if isinstance(default, bool):
         return value if isinstance(value, bool) else None
     if isinstance(default, int | float):
@@ -118,7 +140,7 @@ def settings_overrides(
     kept: dict[str, Any] = {}
     for key in CONFIG_KEYS:
         value = _typed(key, raw.get(key))
-        if value is not None and value != "" and value != config.get(key):
+        if value is not None and value != "" and value != config.get(product_key(key)):
             kept[key] = value
     if isinstance(raw.get("victory_sound"), bool):
         kept["victory_sound"] = raw["victory_sound"]
@@ -135,23 +157,35 @@ def settings_overrides(
     return kept
 
 
-def chat_settings(chat_id: str) -> dict[str, Any]:
-    """Return what the project of chat *chat_id* overrides.
+def run_settings(chat_id: str, named: object = None) -> dict[str, Any]:
+    """Return what the project of a run overrides.
+
+    The project is the one the run's command names (its ``projectId``:
+    the run puts its chat there when it starts, see
+    ``TaskRunner._enter_project``), else the one its chat is in.
 
     Args:
-        chat_id: The chat session id.
+        chat_id: The run's chat (one not stored yet is in no project).
+        named: The command's ``projectId`` while the run has not put its
+            chat there yet: a project's id, ``""`` for none; anything
+            else, or a project that is gone, leaves the chat where it is.
 
     Returns:
-        The project's stored settings, ``{}`` for a chat in no project.
+        The project's stored settings, ``{}`` for a run in no project.
         Typed again on the way out (the stored JSON may have been
         edited by hand): a value of the wrong type is left out.
     """
-    project = persistence._get_project(persistence._chat_project(chat_id))
+    project = persistence._get_project(named) if isinstance(named, str) and named else None
+    if project is None and named != "":
+        project = persistence._get_project(persistence._chat_project(chat_id))
     return settings_overrides(project["settings"], {}, {}) if project else {}
 
 
 def config_with(config: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
     """Return *config* with the config keys project *settings* override.
+
+    A chat of the project starts in ``["work_dir"]`` of the result and on
+    its ``["default_model"]``, unless the chat picked its own.
 
     Args:
         config: The configuration (``load_config()``).
@@ -160,7 +194,7 @@ def config_with(config: dict[str, Any], settings: dict[str, Any]) -> dict[str, A
     Returns:
         A new dict; *config* is not modified.
     """
-    return config | {key: settings[key] for key in CONFIG_KEYS if key in settings}
+    return config | {product_key(key): settings[key] for key in CONFIG_KEYS if key in settings}
 
 
 def _api_keys(settings: dict[str, Any]) -> dict[str, str]:
