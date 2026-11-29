@@ -514,11 +514,14 @@ class TestSelectedModelIsolation(_RegistryCleanupTestCase):
 
     def setUp(self) -> None:
         self.server, self.events = _make_server()
+        # A pick is kept with its tab in the tab registry.
+        for tab in ("1", "2"):
+            self.server._handle_command({"type": "openTab", "tabId": tab})
 
     def tearDown(self) -> None:
         super().tearDown()
-        self.server._tab_models.pop("1", None)
-        self.server._tab_models.pop("2", None)
+        for tab in ("1", "2"):
+            self.server._handle_command({"type": "closeTab", "tabId": tab})
 
     def test_select_model_on_one_tab_does_not_affect_other(self) -> None:
         """Changing model on tab 1 leaves tab 2's pinned model unchanged."""
@@ -535,14 +538,16 @@ class TestSelectedModelIsolation(_RegistryCleanupTestCase):
         assert self.server._tab_model("1") == "gpt-4o"
         assert self.server._tab_model("2") == "model-b"
 
-    def test_select_model_updates_default_for_new_tabs(self) -> None:
-        """selectModel also updates the default so new tabs inherit it."""
+    def test_select_model_leaves_the_default_of_new_tabs_alone(self) -> None:
+        """A pick is its tab's alone: a tab that never picked stays on the default model."""
+        default = self.server._tab_model("99")
         self.server._handle_command({
             "type": "selectModel",
             "model": "gpt-4o",
             "tabId": "1",
         })
-        assert self.server._tab_model("99") == "gpt-4o"
+        assert self.server._tab_model("1") == "gpt-4o"
+        assert self.server._tab_model("99") == default == self.server._default_model != "gpt-4o"
 
 
 class TestBashBufferIsolation(unittest.TestCase):

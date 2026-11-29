@@ -64,8 +64,6 @@ def _picker_rows(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
     """The ``models`` event of the real ``AgentServer._get_models``, by model name."""
     import kiss.server.server as server_module
 
-    monkeypatch.setattr(server_module, "_load_last_model", lambda: "")
-    monkeypatch.setattr(server_module, "_save_last_model", lambda *_a, **_k: None, raising=False)
     server = server_module.AgentServer()
     events: list[dict[str, Any]] = []
     lock = threading.Lock()

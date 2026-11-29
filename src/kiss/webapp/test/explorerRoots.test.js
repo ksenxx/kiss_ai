@@ -9,9 +9,11 @@
 // * "Add Folder to Explorer..." (root context menu) opens the folder
 //   picker in `add` mode and shows the pick as another top-level
 //   folder, remembered in localStorage,
-// * every top-level folder row carries "Set as Working Directory" /
-//   "Remove Folder from Explorer" buttons (a check mark on the working
-//   directory), also reachable from its context menu and the Delete key,
+// * the row of an added top-level folder carries a "Remove Folder from
+//   Explorer" button, also reachable from its context menu and the
+//   Delete key; nothing in the Explorer makes a folder the working
+//   directory (the chat header's drop-down does, and the Explorer's
+//   first folder follows the chat on screen),
 // * requests for entries under an added folder are confined to THAT
 //   folder (listDir / openFile / fsAction workDir), nested top-level
 //   folders keep separate nodes, and a paste across two folders uses
@@ -29,10 +31,7 @@ const {
   stubRaf,
   fakeMatchMedia,
   ofType,
-  captureTimers,
-  fireCapturedTimers,
   stubClipboard,
-  pickMachine,
 } = require('./simplify2_harness');
 
 const {test, report} = require('./ui_antipattern_harness').makeRunner();
@@ -42,7 +41,6 @@ const {
   pick,
   CHOOSE,
 } = require('./workdir_helpers');
-const {MACHINES} = require('./settings_helpers');
 const {
   all,
   showSection,
@@ -231,23 +229,16 @@ async function main() {
       [WD, OTHER],
       'working directory first, then the added folder',
     );
-    assert.ok(roots[0].classList.contains('is-workdir'));
+    assert.strictEqual(roots[0].title, WD + ' (working directory)');
     assert.ok(
-      roots[0].querySelector('.explorer-root-mark'),
-      'check mark on the work dir',
-    );
-    assert.ok(
-      !roots[0].querySelector('.explorer-root-btn'),
+      !roots[0].querySelector('button'),
       'no buttons on the work dir',
     );
-    assert.ok(!roots[1].classList.contains('is-workdir'));
-    assert.ok(
-      roots[1].querySelector('.explorer-root-set'),
-      'set button on the added folder',
-    );
-    assert.ok(
-      roots[1].querySelector('.explorer-root-remove'),
-      'remove button on the added folder',
+    assert.strictEqual(roots[1].title, OTHER);
+    assert.deepStrictEqual(
+      Array.from(roots[1].querySelectorAll('button'), b => b.title),
+      ['Remove Folder from Explorer'],
+      'the added folder can be removed, and nothing else',
     );
     assert.ok(
       roots[1].classList.contains('expanded'),
@@ -329,34 +320,49 @@ async function main() {
     win.close();
   });
 
-  await test('Set as Working Directory: the folder becomes the workspace and the old one stays listed', async () => {
+  await test('The Explorer sets no working directory: no check mark, button or menu item; the folder picked in the chat header becomes its first folder', async () => {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
     addOtherFolder(win, posted, []);
     const before = posted.length;
-    click(win, rootRows(win)[1].querySelector('.explorer-root-set'));
-    // The check mark does what "..." > Working directory does: the
-    // daemon lists the folder first; nothing changes until it answers.
+    // No row offers to make its folder the working directory, and none
+    // carries a mark of being it.
+    for (const row of rootRows(win)) {
+      assert.strictEqual(
+        row.querySelector('.explorer-root-mark, .explorer-root-set'),
+        null,
+      );
+      rightClick(win, row);
+      assert.ok(menuLabels(win).indexOf('Add Folder to Explorer...') >= 0);
+      assert.ok(
+        menuLabels(win).every(label => !/working directory/i.test(label)),
+        'no menu item names the working directory',
+      );
+      key(win, win.document, 'Escape');
+    }
+    // A click on a top-level folder folds and unfolds it, no more.
+    click(win, rootRows(win)[1]);
+    click(win, rootRows(win)[1]);
     assert.ok(
       !posted
         .slice(before)
-        .some(m => m.type === 'saveConfig' || m.type === 'setWorkDir'),
-      'no saveConfig / setWorkDir before the daemon confirms the folder',
+        .some(
+          m =>
+            ['saveConfig', 'setWorkDir', 'pickWorkDir'].includes(m.type) ||
+            String(m.token).startsWith('workdir:'),
+        ),
+      'nothing in the Explorer asks for a working directory',
     );
-    assert.strictEqual(rootRows(win)[0].dataset.explorerPath, WD);
+
+    // The chat's folder is picked in the chat header: here, the folder
+    // the user had added.
+    send(win, {
+      type: 'configData',
+      config: {work_dir: WD, recent_work_dirs: [{path: OTHER, ts: 1}]},
+    });
+    pick(win, OTHER);
     answerWorkDirCheck(win, posted, OTHER);
-    const after = posted.slice(before);
-    // The daemon owns the one global working directory: the folder is
-    // handed to it as setWorkDir (it persists and broadcasts it), never
-    // as a settings save.
-    assert.strictEqual(
-      after.filter(m => m.type === 'saveConfig').length,
-      0,
-      'no saveConfig: the working directory is not a settings field',
-    );
-    const adopted = after.filter(m => m.type === 'setWorkDir');
-    assert.strictEqual(adopted.length, 1, 'exactly one setWorkDir');
-    assert.strictEqual(adopted[0].workDir, OTHER, 'setWorkDir OTHER');
+    assert.strictEqual(ofType(posted, 'setWorkDir').length, 0);
     // The tree on screen is kept, out of reach, until the folder it is
     // to show answers: it is never emptied to say "Loading...".
     const tree = byId(win, 'explorer-tree');
@@ -364,62 +370,24 @@ async function main() {
     assert.ok(tree.hasAttribute('inert'), 'the kept tree is out of reach');
     answer(win, posted, OTHER, []);
     assert.ok(!tree.hasAttribute('inert'), 'the new tree is in reach');
-    // The tree: OTHER first (working directory), the old work dir kept.
+    // The chat's folder is the first folder, shown once; the folder
+    // the chat left was the default's, not one the user added, and is
+    // not kept.
     const roots = rootRows(win);
     assert.deepStrictEqual(
       roots.map(r => r.dataset.explorerPath),
-      [OTHER, WD],
+      [OTHER],
     );
-    assert.ok(roots[0].classList.contains('is-workdir'));
-    assert.ok(roots[0].querySelector('.explorer-root-mark'));
+    assert.strictEqual(roots[0].title, OTHER + ' (working directory)');
+    assert.ok(roots[0].classList.contains('expanded'), 'the folder is open');
     assert.ok(
-      roots[1].querySelector('.explorer-root-set'),
-      'the old work dir can be switched back to',
+      !roots[0].querySelector('button'),
+      'the chat’s folder cannot be removed',
     );
     assert.deepStrictEqual(
-      JSON.parse(win.localStorage.getItem('kiss-explorer-roots')).sort(),
-      [OTHER, WD].sort(),
-    );
-    // The button click did not toggle the row it sits on.
-    assert.ok(roots[0].classList.contains('expanded'), 'new work dir expanded');
-    // Clicking the check mark on the working directory does nothing.
-    const n = posted.length;
-    click(win, roots[0].querySelector('.explorer-root-mark'));
-    assert.strictEqual(posted.length, n);
-    assert.ok(
-      roots[0].classList.contains('expanded'),
-      'row not collapsed by the mark click',
-    );
-    win.close();
-  });
-
-  await test('Set as Working Directory: the answer is the Explorer\u2019s still after a folder was picked on another machine', async () => {
-    const {win, posted} = makePage();
-    openExplorer(win, posted, []);
-    addOtherFolder(win, posted, []);
-    click(win, rootRows(win)[1].querySelector('.explorer-root-set'));
-    // Before this daemon answers, the chat goes to a registered machine
-    // and a folder is picked there: a check of that machine's own.
-    send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
-    pickMachine(win, 'gpu-box');
-    send(win, {
-      type: 'machineWorkDirs',
-      machine: 'gpu-box',
-      workDir: '/srv/proj',
-      recentWorkDirs: [{path: '/srv/other', ts: 1}],
-      error: '',
-    });
-    pick(win, '/srv/other');
-    // This daemon's answer is taken, and as the Explorer's: the folder
-    // that was the working directory stays an added folder.
-    answerWorkDirCheck(win, posted, OTHER);
-    assert.deepStrictEqual(
-      ofType(posted, 'setWorkDir').map(m => [m.machine || '', m.workDir]),
-      [['', OTHER]],
-    );
-    assert.deepStrictEqual(
-      JSON.parse(win.localStorage.getItem('kiss-explorer-roots')).sort(),
-      [OTHER, WD].sort(),
+      JSON.parse(win.localStorage.getItem('kiss-explorer-roots')),
+      [OTHER],
+      'the added folders are as the user left them',
     );
     win.close();
   });
@@ -428,16 +396,12 @@ async function main() {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
     addOtherFolder(win, posted, []);
-    // Context menu of the working directory: switch / remove disabled,
-    // no Rename / Delete (VS Code has none on a root either).
+    // Context menu of the working directory: remove disabled, no
+    // Rename / Delete (VS Code has none on a root either).
     rightClick(win, rootRows(win)[0]);
     const labels = menuLabels(win);
     assert.ok(labels.indexOf('Add Folder to Explorer...') >= 0);
     assert.ok(labels.indexOf('Rename...') < 0 && labels.indexOf('Delete') < 0);
-    assert.ok(
-      menuItem(win, 'Set as Working Directory').classList.contains('disabled'),
-      'work dir: Set as Working Directory disabled',
-    );
     assert.ok(
       menuItem(win, 'Remove Folder from Explorer').classList.contains(
         'disabled',
@@ -448,11 +412,8 @@ async function main() {
     // Delete on the working directory row is a no-op.
     key(win, rootRows(win)[0], 'Delete');
     assert.strictEqual(rootRows(win).length, 2);
-    // Context menu of the added folder: both enabled; Remove removes.
+    // Context menu of the added folder: Remove is enabled, and removes.
     rightClick(win, rootRows(win)[1]);
-    assert.ok(
-      !menuItem(win, 'Set as Working Directory').classList.contains('disabled'),
-    );
     const remove = menuItem(win, 'Remove Folder from Explorer');
     assert.ok(remove && !remove.classList.contains('disabled'));
     click(win, remove);
@@ -835,7 +796,7 @@ async function main() {
     win.close();
   });
 
-  await test('Set / Remove from the context menu keep the keyboard in the tree', async () => {
+  await test('Remove from the context menu keeps the keyboard in the tree', async () => {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
     addOtherFolder(win, posted, []);
@@ -846,26 +807,13 @@ async function main() {
       rootRows(win).map(r => r.dataset.explorerPath),
       [WD],
     );
-    let active = win.document.activeElement;
+    const active = win.document.activeElement;
     assert.ok(
       active && active.classList.contains('explorer-row'),
       'focus back on a row',
     );
-    assert.strictEqual(active.tabIndex, 0, 'on the tab stop');
-    addOtherFolder(win, posted, []);
-    rootRows(win)[1].focus();
-    rightClick(win, rootRows(win)[1]);
-    click(win, menuItem(win, 'Set as Working Directory'));
-    answerWorkDirCheck(win, posted, OTHER);
-    answer(win, posted, OTHER, []);
-    assert.strictEqual(rootRows(win)[0].dataset.explorerPath, OTHER);
-    active = win.document.activeElement;
-    assert.ok(
-      active && active.classList.contains('explorer-row'),
-      'focus on the rebuilt tree',
-    );
     assert.ok(active.isConnected, 'on a row of the tree on screen');
-    assert.strictEqual(active.tabIndex, 0);
+    assert.strictEqual(active.tabIndex, 0, 'on the tab stop');
     win.close();
   });
 
@@ -983,114 +931,13 @@ async function main() {
     win.close();
   });
 
-  await test('Set as Working Directory keeps the keyboard in the tree past the composer focus retries', () => {
-    let timers = [];
-    const {win, posted} = makePage(w => {
-      timers = captureTimers(w);
-    });
-    openExplorer(win, posted, []);
-    addOtherFolder(win, posted, []);
-    // The daemon's focusInput nudge (sent on every reconnect) focuses
-    // the composer and arms its deferred retries (100 / 300 ms); the
-    // user goes on to the tree before they fire.
-    const armedBefore = timers.length;
-    send(win, {type: 'focusInput'});
-    const retries = timers
-      .slice(armedBefore)
-      .filter(t => t.ms === 100 || t.ms === 300);
-    assert.deepStrictEqual(
-      retries.map(t => t.ms),
-      [100, 300],
-      'the nudge armed the composer retries',
-    );
-    rootRows(win)[1].focus();
-    rightClick(win, rootRows(win)[1]);
-    click(win, menuItem(win, 'Set as Working Directory'));
-    assert.ok(
-      retries.every(t => !t.cleared),
-      'the retries are still pending when the daemon answers the check',
-    );
-    answerWorkDirCheck(win, posted, OTHER);
-    // Run the pending timers now, as the clock would: the folder's
-    // listing, which the kept tree waits for, takes longer than they do.
-    fireCapturedTimers(win, timers, armedBefore);
-    assert.notStrictEqual(
-      win.document.activeElement,
-      byId(win, 'task-input'),
-      'the composer did not take the keyboard while the tree waited',
-    );
-    answer(win, posted, OTHER, []);
-    assert.strictEqual(rootRows(win)[0].dataset.explorerPath, OTHER);
-    const active = win.document.activeElement;
-    assert.ok(
-      active && active.isConnected && active.classList.contains('explorer-row'),
-      'focus on a row of the rebuilt tree after the retries, got ' +
-        (active ? active.id || active.className : 'none'),
-    );
-    win.close();
-  });
-
-  await test('Set as Working Directory on a folder the daemon refuses: an error notification, the tree unchanged', async () => {
-    const {win, posted} = makePage();
-    openExplorer(win, posted, []);
-    addOtherFolder(win, posted, []);
-    const before = posted.length;
-    click(win, rootRows(win)[1].querySelector('.explorer-root-set'));
-    answerWorkDirCheck(win, posted, OTHER, 'Not a directory: ' + OTHER);
-    assert.ok(
-      !posted
-        .slice(before)
-        .some(m => m.type === 'saveConfig' || m.type === 'setWorkDir'),
-      'a refused folder never reaches saveConfig / setWorkDir',
-    );
-    assert.deepStrictEqual(
-      rootRows(win).map(r => r.dataset.explorerPath),
-      [WD, OTHER],
-      'the working directory is unchanged',
-    );
-    assert.ok(rootRows(win)[0].classList.contains('is-workdir'));
-    // The refusal is an error notification.
-    const toast = win.document.querySelector('.kiss-notification');
-    assert.ok(toast, 'an error notification is shown');
-    assert.ok(
-      toast.textContent.indexOf('Not a directory: ' + OTHER) >= 0,
-      "the notification carries the daemon's reason",
-    );
-    win.close();
-  });
-
-  await test('Set as Working Directory: a late daemon reply leaves the keyboard where the user moved it', async () => {
+  await test("The chat header drop-down's pick never focuses the Explorer", async () => {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
     addOtherFolder(win, posted, []);
     rootRows(win)[1].focus();
-    click(win, rootRows(win)[1].querySelector('.explorer-root-set'));
-    // While the daemon checks the folder the user goes back to typing.
-    const input = byId(win, 'task-input');
-    input.focus();
-    assert.strictEqual(win.document.activeElement, input);
-    answerWorkDirCheck(win, posted, OTHER);
-    answer(win, posted, OTHER, []);
-    assert.strictEqual(rootRows(win)[0].dataset.explorerPath, OTHER);
-    assert.strictEqual(
-      win.document.activeElement,
-      input,
-      'the switch does not pull the keyboard back into the tree',
-    );
-    win.close();
-  });
-
-  await test("The chat header drop-down's own pick never focuses the Explorer, even after an abandoned check-mark switch", async () => {
-    const {win, posted} = makePage();
-    openExplorer(win, posted, []);
-    addOtherFolder(win, posted, []);
-    rootRows(win)[1].focus();
-    click(win, rootRows(win)[1].querySelector('.explorer-root-set'));
-    const tickCheck = ofType(posted, 'listDir')
-      .filter(m => String(m.token).startsWith('workdir:'))
-      .pop();
-    // Before the daemon answers, the user picks a third folder in the
-    // chat header's working directory drop-down.
+    // With the keyboard in the tree, the user picks a third folder in
+    // the chat header's working directory drop-down.
     send(win, {
       type: 'configData',
       config: {work_dir: WD, recent_work_dirs: [{path: '/data/third', ts: 1}]},
@@ -1099,14 +946,6 @@ async function main() {
     select.value = '/data/third';
     assert.strictEqual(select.value, '/data/third');
     select.dispatchEvent(new win.Event('change', {bubbles: true}));
-    // The check mark's own reply is stale now and changes nothing.
-    send(win, {
-      type: 'dirListing',
-      token: tickCheck.token,
-      path: OTHER,
-      root: OTHER,
-      entries: [],
-    });
     assert.strictEqual(rootRows(win)[0].dataset.explorerPath, WD);
     answerWorkDirCheck(win, posted, '/data/third');
     answer(win, posted, '/data/third', []);

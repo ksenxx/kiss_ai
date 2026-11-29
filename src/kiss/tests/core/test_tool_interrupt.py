@@ -869,7 +869,13 @@ class TestBashMonitor:
 
         thread = threading.Thread(target=target, daemon=True)
         thread.start()
-        time.sleep(0.5)
+        # Not a fixed sleep: the job is there 5 ms later on an idle
+        # machine and not half a second later on one running fifty test
+        # processes.
+        deadline = time.monotonic() + 60
+        while not tools._jobs:
+            assert thread.is_alive() and time.monotonic() < deadline, results
+            time.sleep(0.02)
         (job,) = tools._jobs.values()
         holder = threading.Thread(
             target=_hold_without_share_delete, args=(job.log_path, 1.0), daemon=True,

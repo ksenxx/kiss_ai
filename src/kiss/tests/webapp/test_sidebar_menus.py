@@ -38,9 +38,11 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+from kiss.core.user_config import recent_work_dirs
 from kiss.tests.conftest import (
     TRANSIENT_REPLACE_READ_ERRORS,
     goto_retrying_network_change,
+    wait_for,
 )
 from kiss.tests.server.test_scm_worktrees_and_actions import (
     harness,  # noqa: F401  (module fixture used by param name)
@@ -52,6 +54,7 @@ from kiss.tests.webapp.test_workspace_sections import (
     _open_add_folder_picker,
     _open_workdir_picker,
     _sent,
+    _set_work_dir,
 )
 
 
@@ -75,10 +78,11 @@ def _row_at(path: str, cls: str = "") -> str:
     return f".explorer-row{cls}[data-explorer-path='{_css(path)}']"
 
 
-def _click_root_button(page, root: str, action: str) -> None:
-    """Hover *root*'s Explorer row and click its ``set`` / ``remove`` button.
+def _click_root_remove(page, root: str) -> None:
+    """Hover the Explorer row of the added folder *root* and click its
+    one button, "Remove Folder from Explorer".
 
-    The buttons are shown by the row's ``:hover`` rule.  A tree
+    The button is shown by the row's ``:hover`` rule.  A tree
     re-render after the hover (a late explorer refresh from the daemon)
     replaces the row and the mouse, not having moved, leaves the new
     row un-hovered -- also between a successful visibility check and
@@ -87,7 +91,7 @@ def _click_root_button(page, root: str, action: str) -> None:
     """
     _show_panel(page)
     row = page.locator(_row_at(root, ".is-root"))
-    button = page.locator(f"{_row_at(root, '.is-root')} .explorer-root-{action}")
+    button = page.locator(f"{_row_at(root, '.is-root')} .explorer-root-remove")
     for _ in range(50):
         row.hover()
         try:
@@ -375,17 +379,25 @@ def test_explorer_folder_menu_and_root_guards(browser, harness, worktree):
         page.keyboard.press("Escape")
         # The workspace root cannot be cut or copied and, like VS Code's
         # root folder menu, offers no Rename / Delete: it ends with the
-        # top-level folder items instead (the working directory itself
-        # cannot be switched to or removed).
+        # two top-level folder items instead.  The chat's own folder
+        # cannot be removed, and nothing here makes a folder the working
+        # directory: that is chosen in the chat header's drop-down.
         page.locator(".explorer-row[aria-level='1']").click(button="right")
         root_labels = _menu_labels(page)
-        assert "Rename..." not in root_labels and "Delete" not in root_labels
-        assert root_labels[-3:] == [
+        assert root_labels == [
+            "New File...",
+            "New Folder...",
+            "Sort",
+            "Find in Folder...",
+            "Cut",
+            "Copy",
+            "Paste",
+            "Copy Path",
+            "Copy Relative Path",
             "Add Folder to Explorer...",
-            "Set as Working Directory",
             "Remove Folder from Explorer",
         ]
-        for label in ("Cut", "Copy", "Set as Working Directory", "Remove Folder from Explorer"):
+        for label in ("Cut", "Copy", "Remove Folder from Explorer"):
             assert "disabled" in (_menu_item(page, label).get_attribute("class") or ""), label
         # Keyboard: Down moves through enabled items, Enter runs one.
         page.keyboard.press("ArrowDown")
@@ -1381,7 +1393,17 @@ def test_graph_file_diff_without_monaco_is_a_unified_diff(browser, harness, work
 
 
 def test_folder_picker_changes_the_workspace(browser, harness, worktree):
+    """The header's "Choose ..." picks the folder of the chat on screen.
+
+    The Explorer and Source Control follow the chat's folder.  The
+    daemon keeps the folder with the chat's tab and records it among
+    the recent ones (``pickWorkDir``): its own working directory, the
+    default of every other chat, stays where it was (no ``setWorkDir``,
+    no ``saveConfig``).
+    """
     context, page, frames = _open_page(browser, harness)
+    repo = str(harness.work_dir)
+    plain = str(harness.plain_dir)
     try:
         _open_explorer(page)
         _open_workdir_picker(page)
@@ -1455,11 +1477,13 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         page.wait_for_selector(
             _explorer_row_sel("/plain/only.txt"), timeout=15000,
         )
-        # The daemon was told once, with setWorkDir (it persists the
-        # global value itself; no saveConfig); the Source Control view
-        # reports no repository.
-        assert _sent(frames, "setWorkDir")[-1]["workDir"] == str(harness.plain_dir)
-        assert not _sent(frames, "saveConfig")
+        # The folder is this chat's: the daemon lists it among the
+        # recent folders and keeps its own working directory.  The
+        # Source Control view reports no repository.
+        assert [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain]
+        assert wait_for(lambda: plain in [row["path"] for row in recent_work_dirs()])
+        assert harness.server._agent_server.work_dir == repo
+        assert page.eval_on_selector("#chat-workdir", "el => el.value") == plain
         _show_section(page, "meta-scm")
         page.wait_for_function(
             "document.getElementById('scm-changes').innerText.includes('Not a git repository')",
@@ -1470,11 +1494,10 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         _open_workdir_picker(page)
         page.keyboard.press("Escape")
         page.wait_for_selector("#folder-picker", state="hidden")
-        assert _sent(frames, "setWorkDir")[-1]["workDir"] == str(harness.plain_dir)
-        assert not _sent(frames, "saveConfig")
+        assert page.eval_on_selector("#chat-workdir", "el => el.value") == plain
+        assert [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain]
         # Highlighting a folder in the list and pressing Select picks it:
-        # back to the repo (restoring the saved workspace for the other
-        # tests too).
+        # back to the repo, the folder the chat has by default.
         _open_workdir_picker(page)
         inp.fill(harness.tmpdir)
         inp.press("Enter")
@@ -1487,7 +1510,8 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         page.click("#folder-picker .folder-picker-select")
         page.wait_for_selector("#folder-picker", state="hidden")
         _wait_explorer_root(page, "repo")
-        assert _sent(frames, "setWorkDir")[-1]["workDir"] == str(harness.work_dir)
+        assert [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain, repo]
+        assert page.eval_on_selector("#chat-workdir", "el => el.value") == repo
         # "Add Folder to Explorer..." offers the folders opened so far
         # (the daemon's recent_work_dirs) minus the ones already shown:
         # the plain folder opened above, not the repo.  One click adds it.
@@ -1502,16 +1526,19 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         )
         assert str(harness.plain_dir.resolve()) in recent
         assert str(harness.work_dir.resolve()) not in recent
-        plain = json.dumps(str(harness.plain_dir.resolve()))
-        page.click(f"#folder-picker .workdir-item[data-path={plain}]")
+        page.click(f"#folder-picker .workdir-item[data-path={json.dumps(plain)}]")
         page.wait_for_selector("#folder-picker", state="hidden")
         page.wait_for_selector(_explorer_row_sel("/plain/only.txt"), timeout=15000)
         roots = page.eval_on_selector_all(
             '.explorer-row[aria-level="1"]', "els => els.map(e => e.dataset.explorerPath)",
         )
         assert roots == [str(harness.work_dir.resolve()), str(harness.plain_dir.resolve())]
-        assert _sent(frames, "setWorkDir")[-1]["workDir"] == str(harness.work_dir)
+        # Adding a folder to the Explorer picks nothing, and none of
+        # the picks above reached the daemon's own working directory.
+        assert [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain, repo]
+        assert not _sent(frames, "setWorkDir")
         assert not _sent(frames, "saveConfig")
+        assert harness.server._agent_server.work_dir == repo
     finally:
         context.close()
 
@@ -2472,23 +2499,27 @@ def _wait_first_root(page, path: str) -> None:
     )
 
 
-def test_add_folder_set_work_dir_and_remove(browser, harness, worktree):
-    """Add Folder to Explorer / Set as Working Directory / Remove Folder.
+def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktree):
+    """Add Folder to Explorer / Remove Folder, beside the chat's own folder.
 
     The added folder is listed from the REAL file system, actions on it
-    are confined to it (a New File... lands on disk inside it), the
-    switch of the working directory reaches the daemon and the removed
-    folder leaves nothing behind but the files on disk.
+    are confined to it (a New File... lands on disk inside it) and the
+    removed folder leaves nothing behind but the files on disk.  The
+    Explorer has no control that makes a folder the working directory:
+    its first folder is the one the chat header's drop-down shows, and
+    it follows a pick made there.
     """
     context, page, frames = _open_page(browser, harness)
     plain = str(harness.plain_dir)
     repo = str(harness.work_dir)
+    root_buttons = "#explorer-tree > .explorer-row.is-root button"
     try:
         _open_explorer(page)
         assert _root_paths(page) == [repo]
-        # The working directory carries a check mark, no buttons.
-        assert page.locator(".explorer-row.is-workdir .explorer-root-mark").count() == 1
-        assert page.locator(".explorer-row.is-root .explorer-root-btn").count() == 0
+        # The chat's folder is the first row for good: it has no button.
+        first_root = page.locator("#explorer-tree > .explorer-row.is-root").first
+        assert first_root.get_attribute("title") == f"{repo} (working directory)"
+        assert page.locator(root_buttons).count() == 0
         # Add the plain folder through the picker in "add" mode.
         _open_add_folder_picker(page)
         assert page.locator("#folder-picker-title").inner_text() == "Add Folder to Explorer"
@@ -2499,7 +2530,6 @@ def test_add_folder_set_work_dir_and_remove(browser, harness, worktree):
         page.wait_for_selector(
             "#folder-picker .explorer-note:text-is('(no subfolders)')", timeout=15000,
         )
-        picks_before = len(_sent(frames, "setWorkDir"))
         page.click("#folder-picker .folder-picker-select")
         page.wait_for_selector("#folder-picker", state="hidden")
         page.wait_for_function(
@@ -2507,14 +2537,20 @@ def test_add_folder_set_work_dir_and_remove(browser, harness, worktree):
             timeout=15000,
         )
         assert _root_paths(page) == [repo, plain]
-        # Listed from disk, confined to itself; the work dir is untouched.
+        # Listed from disk, confined to itself; the chat's folder is
+        # untouched (an added folder is no pick of a working directory).
         only = page.locator(_row_at(os.path.join(plain, "only.txt")))
         only.wait_for(timeout=15000)
         assert only.get_attribute("data-explorer-root") == plain
         listed = [f for f in _sent(frames, "listDir") if f.get("path") == plain]
         assert listed and listed[-1]["workDir"] == plain
-        assert len(_sent(frames, "setWorkDir")) == picks_before
+        assert not _sent(frames, "pickWorkDir")
+        assert page.eval_on_selector("#chat-workdir", "el => el.value") == repo
         assert page.evaluate("JSON.parse(localStorage.getItem('kiss-explorer-roots'))") == [plain]
+        # The added folder's row has one button: the one that removes it.
+        assert page.eval_on_selector_all(root_buttons, "els => els.map(e => e.title)") == [
+            "Remove Folder from Explorer",
+        ]
         # A file of the added folder opens as a content tab.
         tabs_before = page.locator(".chat-tab").count()
         only.click()
@@ -2525,10 +2561,11 @@ def test_add_folder_set_work_dir_and_remove(browser, harness, worktree):
         plain_root = page.locator(_row_at(plain, ".is-root"))
         _panel_click(plain_root, button="right")
         labels = _menu_labels(page)
-        assert "Add Folder to Explorer..." in labels
-        assert "Set as Working Directory" in labels
-        assert "Remove Folder from Explorer" in labels
+        assert labels[-2:] == ["Add Folder to Explorer...", "Remove Folder from Explorer"]
+        assert "Set as Working Directory" not in labels
         assert "Rename..." not in labels and "Delete" not in labels
+        remove_item = _menu_item(page, "Remove Folder from Explorer")
+        assert "disabled" not in (remove_item.get_attribute("class") or "")
         _menu_item(page, "New File...").click()
         box = page.locator("#explorer-tree .explorer-input")
         box.wait_for(timeout=5000)
@@ -2539,48 +2576,43 @@ def test_add_folder_set_work_dir_and_remove(browser, harness, worktree):
         )
         assert (harness.plain_dir / "added.txt").is_file()
         (harness.plain_dir / "added.txt").unlink()
-        # Set as Working Directory (the buttons show on hover) is the
-        # chat header drop-down's flow for that folder: the daemon
-        # lists it first (the 'workdir:' listDir check), then setWorkDir
-        # makes it the global working directory (the daemon persists it;
-        # no saveConfig), and the old working directory stays listed as
-        # an added folder.
-        _click_root_button(page, plain, "set")
+        # The chat's folder is picked in the chat header.  Picking the
+        # added folder there makes it the tree's first folder: it is
+        # shown once, as the chat's folder, which no button removes.
+        # The pick is the chat's own: the daemon keeps its working
+        # directory.  (The panel slid away when the file tab opened; the
+        # tree catches up with the chat's folder when it is shown.)
+        _set_work_dir(page, plain)
+        _show_panel(page)
         _wait_first_root(page, plain)
-        assert _root_paths(page) == [plain, repo]
-        checks = [
-            f for f in _sent(frames, "listDir")
-            if str(f.get("token", "")).startswith("workdir:") and f.get("path") == plain
-        ]
-        assert checks and checks[-1]["workDir"] == plain
-        assert _sent(frames, "setWorkDir")[-1]["workDir"] == plain
-        assert not _sent(frames, "saveConfig")
-        assert page.locator(".explorer-row.is-workdir").get_attribute("data-explorer-path") == plain
+        assert _root_paths(page) == [plain]
+        assert first_root.get_attribute("title") == f"{plain} (working directory)"
+        assert page.locator(root_buttons).count() == 0
         page.wait_for_selector(
             _row_at(os.path.join(plain, "only.txt")), timeout=15000,
         )
-        # Switch back through the repo row's context menu.
-        page.locator(_row_at(repo, ".is-root")).click(button="right")
-        _menu_item(page, "Set as Working Directory").click()
+        assert [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain]
+        assert harness.server._agent_server.work_dir == repo
+        # Back on the repository, the added folder is a row of its own
+        # again.
+        _set_work_dir(page, repo)
         _wait_first_root(page, repo)
         assert _root_paths(page) == [repo, plain]
-        assert _sent(frames, "setWorkDir")[-1]["workDir"] == repo
+        assert not _sent(frames, "setWorkDir")
         assert not _sent(frames, "saveConfig")
         # Remove the plain folder with its button: gone from the tree and
         # from storage, still on disk.
         fs_before = len(_sent(frames, "fsAction"))
-        _click_root_button(page, plain, "remove")
+        _click_root_remove(page, plain)
         page.wait_for_function(
             "document.querySelectorAll('#explorer-tree > .explorer-row.is-root').length === 1",
             timeout=15000,
         )
         assert _root_paths(page) == [repo]
-        # The repo stayed remembered from the switch (it is shown once,
-        # as the working directory); the plain folder is forgotten.
-        assert page.evaluate("JSON.parse(localStorage.getItem('kiss-explorer-roots'))") == [repo]
+        assert page.evaluate("JSON.parse(localStorage.getItem('kiss-explorer-roots'))") == []
         assert len(_sent(frames, "fsAction")) == fs_before
         assert (harness.plain_dir / "only.txt").is_file()
-        # The Explorer keeps its working directory's tree through all this.
+        # The Explorer keeps the chat's folder tree through all this.
         page.wait_for_selector(".explorer-row.is-file", timeout=15000)
         _wait_explorer_root(page, "repo")
     finally:

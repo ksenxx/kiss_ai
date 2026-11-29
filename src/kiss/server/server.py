@@ -57,10 +57,11 @@ from kiss.agents.sorcar.persistence import (
     _history_date_range,
     _is_failed_result,
     _load_chat_events_by_task_id,
+    _load_default_model,
     _load_history,
     _load_input_texts,
-    _load_last_model,
     _load_latest_chat_events_by_chat_id,
+    _load_model_last_used,
     _load_model_usage,
     _load_subagent_rows_by_parent_task_id,
     _load_task_events_by_seq,
@@ -865,19 +866,11 @@ class AgentServer(
         # token in its ``acks`` (A18-1).
         self._tabs_state_acks: list[tuple[int, str]] = []
         self._tab_opened_task_ids: dict[str, str] = {}
-        self._tab_models: dict[str, str] = {}
         self._autocommit_tabs: set[str] = set()
         self._pr_tabs: set[str] = set()
-        persisted = _load_last_model()
-        self._default_model = persisted or os.environ.get("KISS_MODEL", "") or get_default_model()
-        # The newest ``selectModel`` pick as ``(generation, model)``
-        # (set under ``_state_lock``), and the count of picks whose
-        # write to the file is still in flight: ``_refresh_default_model``
-        # adopts the persisted model only when no pick is pending and
-        # none landed while it read the file, and a pick's own write
-        # ends by writing the newest pick when a later one superseded it.
-        self._model_pick: tuple[int, str] = (0, "")
-        self._model_picks_pending = 0
+        # The model of a task whose command, tab and project name none
+        # (``_refresh_default_model`` re-reads it).
+        self._default_model = _load_default_model()
         self._state_lock = agent_state.STATE_LOCK
         # ``_cmd_run`` waits here while ``_history_deletes`` is non-zero
         # (see ``_CommandsMixin``).
@@ -1209,6 +1202,7 @@ class AgentServer(
         scope_work_dir: str | None = None,
         task_id: str | None = None,
         create: bool = False,
+        by_run: bool = False,
     ) -> int:
         """Update the shared registry and broadcast when it changed.
 
@@ -1242,6 +1236,9 @@ class AgentServer(
             task_id: The specific historical task the tab shows
                 (``None`` keeps the current value, ``""`` clears it).
             create: Register the tab first when it is unknown.
+            by_run: The binding is that of a task started in the tab,
+                which keeps the picks made for a new chat's first task
+                (:meth:`TabRegistry.update_tab`).
         """
         changed, displaced, generation = self.tab_registry.update_tab(
             tab_id,
@@ -1251,6 +1248,7 @@ class AgentServer(
             scope_work_dir=scope_work_dir,
             task_id=task_id,
             create=create,
+            by_run=by_run,
         )
         for old_tab_id, removal_token in displaced:
             self._drop_tab_state(old_tab_id, removal_token=removal_token)
@@ -1301,19 +1299,20 @@ class AgentServer(
         return bound, adopted
 
     def _tab_model(self, tab_id: str) -> str:
-        """Return the model selected for *tab_id* (default when unset).
+        """Return the model picked in *tab_id*, else the default model.
+
+        The pick is the tab registry's, asked without ``_state_lock``:
+        the registry writes ``tabs.json`` under its own lock, and a
+        slow write of another tab's pick would stall every command
+        that waits for ``_state_lock`` were it held here.
 
         Args:
             tab_id: The frontend tab identifier string.
 
         Returns:
-            The tab's selected model name.
+            The model name.
         """
-        return locked_call(self._state_lock, self._tab_model_locked, tab_id)
-
-    def _tab_model_locked(self, tab_id: str) -> str:
-        """Under ``_state_lock``: *tab_id*'s pick or the default model."""
-        return self._tab_models.get(tab_id, "") or self._default_model
+        return self.tab_registry.picks(tab_id)[1] or self._default_model
 
     def _tab_chat_id_locked(self, tab_id: str) -> str:
         """Under ``_state_lock``: the chat *tab_id* shows, or ``""``.
@@ -1343,36 +1342,54 @@ class AgentServer(
                 event["tabId"] = tab_id
             self._broadcast_to_conn(event, cmd.get("connId", ""))
 
-    def _refresh_default_model(self, valid: set[str] | None = None) -> None:
-        """Re-read the persisted last model and adopt it as the default.
+    def _refresh_default_model(self, offered: list[dict[str, Any]]) -> None:
+        """Re-read the default model from ``config.json`` and adopt it.
 
-        ``kiss-web`` can outlive its clients.  A fresh page load asks
-        this long-lived daemon for ``getModels``; if the user selected
-        a different model in a previous session, that choice is
-        persisted in ``config.json`` and must
-        take precedence over this process's stale in-memory default.
+        The default is the Settings sheet's "Default model", else its
+        stand-ins (:func:`~kiss.agents.sorcar.persistence._load_default_model`);
+        a model picked in a chat is that chat's alone and never changes
+        it.  The file is read again for every ``models`` reply and every
+        new chat: a ``saveConfig`` just stored a new default, or another
+        process did.
 
-        The file is read OUTSIDE ``_state_lock`` (the lock is on the
-        path of every tab's commands, and ``_cmd_select_model`` must
-        not hold it while its write waits for the history database);
-        call this before taking the lock, not under it.  The in-memory
-        default is newer than the file while a pick of this process is
-        still being persisted, and a pick that lands while the file is
-        read replaces ``_model_pick``: in both cases the file is left
-        alone, so it never clobbers a fresh pick.
+        A source that names a model this daemon does not offer (one an
+        update dropped from the catalog, a custom model since removed)
+        is passed over for the next one.  When the last of them, the
+        catalog's model for the configured credentials, is not offered
+        either, the default is the first model offered that is no
+        model-routing SEA (a SEA is a valid pick but never what a stale
+        default lands on), and the catalog's all the same when nothing
+        is offered.
+
+        Read and adopted under ``_save_config_lock``, the lock a
+        ``saveConfig`` writes the file under, so a value read before a
+        save is never adopted after the one read after it.  That lock
+        comes before ``_state_lock`` (the lock on the path of every
+        tab's commands, which no file read is made under): call this
+        with neither held.  While the file cannot be read, the default
+        it gave last stands: taken for a file that names no model, it
+        would put new chats on the catalog's model until it reads
+        again.  Only a default that is no longer offered (the model of
+        an endpoint that file names) gives way to the catalog's.
 
         Args:
-            valid: When given, adopt the persisted model only when it
-                is in this set of currently-runnable model names.
+            offered: The models this daemon offers (:meth:`_offered_models`).
         """
-        with self._state_lock:
-            if self._model_picks_pending:
-                return
-            pick = self._model_pick
-        persisted = _load_last_model()
-        with self._state_lock:
-            if persisted and (valid is None or persisted in valid) and self._model_pick == pick:
-                self._default_model = persisted
+        names = [str(entry["name"]) for entry in offered]
+        with self._save_config_lock:
+            try:
+                model = _load_default_model(strict=True, offered=names)
+            except OSError:
+                logger.debug("Default model not re-read: config.json unreadable", exc_info=True)
+                model = self._default_model
+            if model not in names:
+                model = get_default_model()
+                if model not in names:
+                    model = next(
+                        (str(e["name"]) for e in offered if e["vendor"] != "Router"), model,
+                    )
+            with self._state_lock:
+                self._default_model = model
 
     def _printer_cleanup_tab(
         self, tab_id: str, keep_task_id: str = "", headless: bool = False,
@@ -1419,20 +1436,21 @@ class AgentServer(
             return ""
         return str(state.task_id or "")
 
-    def _get_models(self, conn_id: str = "", generation: int = 0) -> None:
-        """Send available models list with usage counts and pricing.
+    def _offered_models(self) -> list[dict[str, Any]]:
+        """Return the models this daemon offers, as the entries of the ``models`` reply.
 
-        Stamped with the requesting connection's ``conn_id`` (when
-        non-empty) so the reply reaches only the window that asked —
-        one window refreshing its model picker must not repaint
-        another window's picker or change its selected model.
+        In the picker's order: the model-routing SEAs, the custom models
+        of the settings, the custom endpoint's model, the catalog's
+        models a configured credential can run.  A default model must
+        be one of them (:meth:`_refresh_default_model`, ``saveConfig``).
+        The entries are without their pick counts and dates: nothing
+        here reads the history database, so a new chat and a
+        ``saveConfig`` never wait for a writer of it.
 
-        Args:
-            conn_id: Requesting connection id (``""`` for direct callers).
-            generation: The ``getModels`` command's generation, echoed
-                by the reply when non-zero.
+        Returns:
+            One entry per model: its ``name``, prices and ``vendor``
+            (``"Router"`` for a SEA), and its endpoint for a custom one.
         """
-        usage = _load_model_usage()
         models_list: list[dict[str, Any]] = []
         catalog_names = ranked_function_calling_models()
         for name in catalog_names:
@@ -1442,7 +1460,6 @@ class AgentServer(
                     "name": name,
                     "inp": info.input_price_per_1M,
                     "out": info.output_price_per_1M,
-                    "uses": usage.get(name, 0),
                     "vendor": model_vendor(name)[0],
                 }
             )
@@ -1482,7 +1499,6 @@ class AgentServer(
                     "name": cm["name"],
                     "inp": input_price,
                     "out": output_price,
-                    "uses": usage.get(cm["name"], 0),
                     "vendor": "Custom",
                     "endpoint": cm["endpoint"],
                     "api_key": cm["api_key"],
@@ -1495,34 +1511,47 @@ class AgentServer(
         # model: picking it runs every task through the SEA
         # (``_picker_sea`` in the task runner) on catalog models —
         # so the entries are offered only when at least one catalog model
-        # is runnable, and each is a valid pick but never the fallback a
-        # stale pick lands on (that stays the first real model).  They
-        # head the list.
+        # is runnable.  They head the list.
         routers = sea_commands.model_seas() if catalog_names else {}
-        available_names = {m["name"] for m in models_list} | set(routers)
-        self._refresh_default_model(available_names)
-        with self._state_lock:
-            if self._default_model not in available_names:
-                refreshed = get_default_model()
-                if refreshed in available_names:
-                    self._default_model = refreshed
-                elif models_list:
-                    self._default_model = str(models_list[0]["name"])
-                else:
-                    self._default_model = refreshed
-            selected = self._default_model
-
         models_list[:0] = [
             {
                 "name": name,
                 "inp": 0,
                 "out": 0,
-                "uses": usage.get(name, 0),
                 "vendor": "Router",
                 "cost_label": "routes by its own protocol",
             }
             for name in routers
         ]
+        return models_list
+
+    def _get_models(self, conn_id: str = "", generation: int = 0) -> None:
+        """Send available models list with usage counts and pricing.
+
+        Each model carries how often it was picked (``uses``) and when
+        last (``last``, epoch seconds, 0 for never or not known): the
+        picker lists the models picked last first, then the others
+        ever picked by how often.
+
+        Stamped with the requesting connection's ``conn_id`` (when
+        non-empty) so the reply reaches only the window that asked —
+        one window refreshing its model picker must not repaint
+        another window's picker or change its selected model.
+
+        Args:
+            conn_id: Requesting connection id (``""`` for direct callers).
+            generation: The ``getModels`` command's generation, echoed
+                by the reply when non-zero.
+        """
+        models_list = self._offered_models()
+        self._refresh_default_model(models_list)
+        with self._state_lock:
+            selected = self._default_model
+        usage = _load_model_usage()
+        last_used = _load_model_last_used()
+        for entry in models_list:
+            entry["uses"] = usage.get(entry["name"], 0)
+            entry["last"] = last_used.get(entry["name"], 0)
 
         event: dict[str, Any] = {
             "type": "models",
@@ -2741,7 +2770,6 @@ class AgentServer(
         self._printer_cleanup_tab(tab_id)
         self._tab_chat_views.pop(tab_id, None)
         self._tab_opened_task_ids.pop(tab_id, None)
-        self._tab_models.pop(tab_id, None)
 
     def _pin_opened_task(self, tab_id: str, task_id: str | None) -> None:
         """Record which task *tab_id* was opened on, under ``_state_lock``.
@@ -2766,10 +2794,11 @@ class AgentServer(
         run state (no active task, no in-progress merge, no pending
         worktree, no carried-over warnings) to guard against here.
 
-        Re-reads the last user-picked model from ``config.json`` so the
-        new tab uses the correct model even when the in-memory default
-        has drifted (e.g. after switching between tabs with different
-        models).
+        The tab starts with no folder and no model of its own (picks
+        made in it before are dropped, on every page): its tasks run in
+        the folder and on the model of their project, else on the
+        defaults, of which ``showWelcome`` names the model (re-read
+        from ``config.json`` first).
 
         Args:
             tab_id: The frontend tab identifier (a freshly-minted uuid).
@@ -2777,9 +2806,10 @@ class AgentServer(
         if not tab_id:
             logger.debug("newChat ignored: empty tabId")
             return
-        self._refresh_default_model()
+        self._refresh_default_model(self._offered_models())
+        if self.tab_registry.pick(tab_id, work_dir="", model=""):
+            self._publish_tabs_state()
         with self._state_lock:
-            self._tab_models[tab_id] = self._default_model
             self._tab_chat_views.pop(tab_id, None)
             self._tab_opened_task_ids.pop(tab_id, None)
             welcome_model = self._default_model
@@ -2999,9 +3029,11 @@ class AgentServer(
         behavior of synthesizing a phantom tab keyed by ``chat_id``
         violated per-tab state isolation (C2/C3 fix).
 
-        Loading a chat never touches the tab's ``use_parallel`` or
-        its model pick (``_tab_models``): those mirror the toolbar
-        toggles, which are global UI state the user owns.
+        Loading a chat never touches the tab's ``use_parallel``, which
+        mirrors a toolbar toggle (global UI state the user owns).  The
+        folder and the model picked in the tab were picked for the chat
+        it showed: the registry drops them when the tab comes to show
+        another one (:meth:`TabRegistry.update_tab`).
 
         Args:
             chat_id: The string chat session identifier to replay.

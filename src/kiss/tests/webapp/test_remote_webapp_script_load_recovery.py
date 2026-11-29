@@ -55,9 +55,19 @@ RELOAD_BUDGET = 3
 
 @pytest.fixture(scope="module")
 def browser():
-    """One shared headless Chromium for every test in this module."""
+    """One shared headless Chromium for every test in this module.
+
+    ``--ignore-certificate-errors`` accepts the daemon's self-signed
+    certificate in the network stack.  With a context's
+    ``ignore_https_errors`` alone each new connection fails on it
+    first and its request is restarted, and a reload's document
+    request ran out of restarts (``ERR_TOO_MANY_RETRIES``, Chromium's
+    error page): on Windows in the first attempt of the
+    ``highlight.min.js`` scenario of every module run, and in all
+    three of the full-suite run of 2026-11-29.
+    """
     with sync_playwright() as p:
-        b = p.chromium.launch(headless=True)
+        b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
         yield b
         b.close()
 
@@ -94,14 +104,16 @@ class _Loads:
         """Record requests the host, not the injected failure, made fail.
 
         ``ERR_NETWORK_CHANGED`` is the host's interface churn.
-        ``ERR_TOO_MANY_RETRIES`` hits the reload's document request or
+        ``ERR_TOO_MANY_RETRIES`` hit the reload's document request or
         one of the reloaded page's assets about once in five module runs
         on an idle box: Chromium's socket pool restarts a request whose
         connection reported the self-signed certificate
         (``ignore_https_errors``) and gives up after a few restarts
         (crbug "Socket pools should be aware of HTTPS certificate
         errors"); the burst of fresh connections after a reload makes it
-        likely.  The guard's next reload recovers the asset case.
+        likely.  The guard's next reload recovers the asset case.  The
+        ``browser`` fixture's switch takes the restarts away; one that
+        still happens is retried like the churn.
         """
         failure = request.failure or ""
         if "ERR_NETWORK_CHANGED" in failure or "ERR_TOO_MANY_RETRIES" in failure:

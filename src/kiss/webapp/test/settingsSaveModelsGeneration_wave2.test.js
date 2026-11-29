@@ -6,14 +6,12 @@
 'use strict';
 
 // This daemon answers a settings save with its model list, like a
-// getModels (new keys or endpoints change the list).  The user can pick
-// a model in the picker before that reply comes back, and the reply's
-// `selected` is the default the daemon had when it read the save, from
-// before the pick.  The save therefore carries a `generation` that the
-// daemon echoes on the reply (server/commands.py `_cmd_save_config`), so
-// main.js (noteMachineModels) can tell the reply is older than the pick
-// and keep the pick.  A registered machine's save brings back no model
-// list, so it is not numbered; the picker asks that machine anew.
+// getModels (new keys or endpoints change the list).  The reply's
+// `selected` is the daemon's default model, which a model picked for a
+// chat is not: whether the user picks before or after the save, the
+// pick stands and the chats without one follow the default the reply
+// names (main.js noteMachineModels).  A registered machine's save
+// brings back no model list; the picker asks that machine anew.
 
 const assert = require('assert');
 const {
@@ -36,6 +34,7 @@ const {test, report} = require('./ui_antipattern_harness').makeRunner();
 const MODELS = [
   {name: 'model-a', inp: 1, out: 2, uses: 0, vendor: 'anthropic'},
   {name: 'model-b', inp: 3, out: 4, uses: 0, vendor: 'openai'},
+  {name: 'model-c', inp: 5, out: 6, uses: 0, vendor: 'google'},
 ];
 
 /** A connected page with this daemon's model list (default model-a). */
@@ -93,30 +92,21 @@ function saveSettings(win, posted, config) {
 
 const LOCAL_CONFIG = {type: 'configData', config: {max_budget: 3}};
 
-/** This daemon's reply to *save*: its model list, echoing the save's generation. */
-function answerSave(win, save, selected) {
-  send(win, {
-    type: 'models',
-    models: MODELS,
-    selected,
-    generation: save.generation,
-  });
+/** This daemon's reply to a save: its model list and its default model. */
+function answerSave(win, selected) {
+  send(win, {type: 'models', models: MODELS, selected});
 }
 
 test("a pick made before the save's model list arrives stands", () => {
   const {win, posted} = pickerPage();
-  const save = saveSettings(win, posted, LOCAL_CONFIG);
-  assert.ok(
-    Number.isInteger(save.generation) && save.generation > 0,
-    'the save of this daemon is numbered: ' + JSON.stringify(save),
-  );
+  saveSettings(win, posted, LOCAL_CONFIG);
   pick(win, 'model-b');
   assert.strictEqual(label(win), 'model-b');
-  answerSave(win, save, 'model-a');
+  answerSave(win, 'model-a');
   assert.strictEqual(
     label(win),
     'model-b',
-    "the save's reply carries the default from before the pick",
+    "the save's reply names the default, not the chat's model",
   );
   byId(win, 'task-input').value = 'go';
   click(win, byId(win, 'send-btn'));
@@ -125,17 +115,24 @@ test("a pick made before the save's model list arrives stands", () => {
   win.close();
 });
 
-test('the model list of a save made after the pick is current', () => {
+test('the model list of a save made after the pick moves the chats without a pick only', () => {
   const {win, posted} = pickerPage();
-  pick(win, 'model-b');
-  const save = saveSettings(win, posted, LOCAL_CONFIG);
-  // Another surface made model-a the default since the pick.
-  answerSave(win, save, 'model-a');
+  const picked = win._testApi.getActiveTabId();
+  win._testApi.createNewTab();
+  const follower = win._testApi.getActiveTabId();
   assert.strictEqual(label(win), 'model-a');
+  win._testApi.switchToTab(picked);
+  pick(win, 'model-b');
+  saveSettings(win, posted, LOCAL_CONFIG);
+  // Another surface made model-c the default since the pick.
+  answerSave(win, 'model-c');
+  assert.strictEqual(label(win), 'model-b', 'the pick stands');
+  win._testApi.switchToTab(follower);
+  assert.strictEqual(label(win), 'model-c', 'the default is followed');
   win.close();
 });
 
-test("a registered machine's save is not numbered and asks for its list", () => {
+test("a registered machine's save asks for its list", () => {
   const {win, posted} = pickerPage();
   pickMachine(win, 'gpu-box');
   const from = posted.length;
@@ -146,7 +143,6 @@ test("a registered machine's save is not numbered and asks for its list", () => 
     config: {max_budget: 42},
   });
   assert.strictEqual(save.machine, 'gpu-box');
-  assert.ok(!('generation' in save), JSON.stringify(save));
   const asks = ofType(posted.slice(from), 'getModels').filter(
     m => m.machine === 'gpu-box',
   );

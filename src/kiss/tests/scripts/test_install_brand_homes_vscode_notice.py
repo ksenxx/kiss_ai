@@ -33,6 +33,7 @@ Covered:
 * the new second line of the password box.
 """
 
+import json
 import os
 import shutil
 import signal
@@ -294,6 +295,12 @@ class BrandHomesAndVscodeNoticeTest(unittest.TestCase):
         self.assertIn(
             '"remote_password": "pw-.kiss"', (self.home / ".kiss" / "config.json").read_text()
         )
+        # Every home has its Chrome extension folder once the install is
+        # over, whichever daemon is restarted and whatever its settings say.
+        for home in (brandx, brandy, self.home / ".kiss"):
+            manifest = json.loads((home / "chrome_extension" / "manifest.json").read_text())
+            worker = home / "chrome_extension" / manifest["background"]["service_worker"]
+            self.assertTrue(worker.is_file(), worker)
         self.assertEqual(
             sorted(self._marks("hooks")),
             sorted([

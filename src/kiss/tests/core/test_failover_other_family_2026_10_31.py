@@ -32,15 +32,20 @@ choice does not depend on which providers this machine has keys for.
 from __future__ import annotations
 
 import json
+import socketserver
+import ssl
 import threading
-from collections.abc import Generator, Iterator
+import time
+from collections.abc import Callable, Generator, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import anthropic
 import pytest
 
 from kiss.core import config as config_module
+from kiss.core import stop_signal
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import ContentFilterError, KISSError, OutputCapError
 from kiss.core.models import model_families
@@ -49,6 +54,7 @@ from kiss.core.models.model_info import MODEL_INFO, ModelInfo
 from kiss.core.models.openai_compatible_model import OpenAICompatibleBase, OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.core.printer import Printer
+from kiss.core.tls_certs import generate_local_ca
 from kiss.tests.core.models.openai_sse_harness import (
     Reply,
     Request,
@@ -220,6 +226,11 @@ def _chat_cut_short(finish_reason: str, model: str) -> Reply:
 
 def _chat_finish(model: str) -> Reply:
     """A Chat Completions turn calling ``finish``."""
+    return _chat_tool_call(model, "finish", {"result": "done"})
+
+
+def _chat_tool_call(model: str, name: str, arguments: dict[str, Any]) -> Reply:
+    """A Chat Completions turn calling the tool *name* with *arguments*."""
     return Reply(
         json_body={
             "id": "chatcmpl-finish",
@@ -236,10 +247,7 @@ def _chat_finish(model: str) -> Reply:
                             {
                                 "id": "call_finish",
                                 "type": "function",
-                                "function": {
-                                    "name": "finish",
-                                    "arguments": json.dumps({"result": "done"}),
-                                },
+                                "function": {"name": name, "arguments": json.dumps(arguments)},
                             }
                         ],
                     },
@@ -760,6 +768,8 @@ class _AnthropicHandler(BaseHTTPRequestHandler):
             _ANTHROPIC_BODIES.append(body)
             scripts = _ANTHROPIC_SCRIPTS[model]
             chunks = scripts.pop(0) if len(scripts) > 1 else scripts[0]
+        if not chunks:  # a lost response: the connection closes without an answer
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -1023,3 +1033,270 @@ def test_anthropic_native_low_effort_switches_without_a_retry(
         f"Switched model from {_ANTHROPIC_PRIMARY} to {_OPENAI_OTHER} after an output "
         'cap cut-off (stop_reason="max_tokens")'
     ]
+
+
+# --- A provider that cannot be connected to: wait, then its fallback -------------------
+#
+# The 2026-11-28 report.  A task 124 steps in died of "3 consecutive errors.  Last
+# error: Connection error." within two seconds, and so did "continue the task" a
+# minute later, both after the network was back: the Anthropic host still resolved to
+# an address whose certificate failed verification, while OpenAI's host answered.
+
+
+def note(text: str) -> str:
+    """Keep a note.
+
+    Args:
+        text: The note.
+    """
+    return "noted"
+
+
+def _after_first_step(request: Request) -> bool:
+    """Whether *request* follows the turn in which the model called ``note``."""
+    return any(message.get("role") == "tool" for message in request.body["messages"])
+
+
+@pytest.fixture
+def untrusted_host(tmp_path: Path) -> Generator[str]:
+    """The URL of a TLS endpoint whose certificate no client trusts: no request
+    connects to it.  The endpoint keeps its port for the whole test.
+
+    The client ends each connection once it has seen the certificate, so the
+    handler has nothing to read: the base handler closes the connection.
+    """
+    generate_local_ca(tmp_path / "cert.pem", tmp_path / "key.pem")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(tmp_path / "cert.pem", tmp_path / "key.pem")
+    handler = socketserver.BaseRequestHandler
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler) as server:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"https://127.0.0.1:{server.server_address[1]}"
+        server.shutdown()
+
+
+def _run_routed(
+    endpoint: Callable[[int, str], str],
+    printer: CapturePrinter | None,
+    tools: list[Callable[..., Any]] | None = None,
+    prompt: str = "Do the task.",
+) -> str:
+    """Run an agent on the primary model; *endpoint* gives the base URL each step
+    connects to, from the step's number and the name of the model it runs on."""
+    agent = KISSAgent("failover-under-test")
+
+    def route(m: Any) -> None:
+        m.base_url = endpoint(agent.step_count, m.model_name)
+
+    agent.pre_step_hook = route
+    return agent.run(
+        model_name=_OPENAI_PRIMARY,
+        prompt_template=prompt,
+        tools=tools,
+        max_steps=8,
+        max_budget=1.0,
+        verbose=False,
+        printer=printer,
+        model_config={
+            "base_url": endpoint(1, _OPENAI_PRIMARY),
+            "api_key": "sk-test",
+            "use_responses_api": False,
+        },
+    )
+
+
+def _retries(notices: list[str]) -> list[str]:
+    """What each notice says after the cause, e.g. ``retrying in 2 s (attempt 3 of 12)``."""
+    return [notice.rpartition("; ")[2] for notice in notices]
+
+
+def test_a_working_run_waits_out_a_provider_it_cannot_connect_to(
+    monkeypatch: pytest.MonkeyPatch, untrusted_host: str
+) -> None:
+    """Once a model has answered, a request that cannot connect is sent again: at
+    once after the first failure, then after 1 s, 2 s, ...  As many failures in a
+    row as used to end the run are waited out and the run finishes on the same
+    model.  None of them reached the provider."""
+    _register(monkeypatch, _OPENAI_PRIMARY, None)
+    printer = CapturePrinter()
+
+    def respond(request: Request) -> Reply:
+        if _after_first_step(request):
+            return _chat_finish(_OPENAI_PRIMARY)
+        return _chat_tool_call(_OPENAI_PRIMARY, "note", {"text": "started"})
+
+    started = time.monotonic()
+    with ScriptedOpenAIServer(respond) as server:
+
+        def endpoint(step: int, model: str) -> str:
+            return untrusted_host if step in (2, 3, 4) else server.base_url
+
+        result = _run_routed(endpoint, printer, [note])
+        requests = len(server.requests)
+
+    assert result == "done"
+    assert requests == 2
+    assert time.monotonic() - started >= 3
+    notices = printer.notices()
+    untrusted = f"No connection to {_OPENAI_PRIMARY} (SSLCertVerificationError: "
+    assert all(notice.startswith(untrusted) for notice in notices)
+    assert _retries(notices) == [
+        "retrying in 1 s (attempt 2 of 12)",
+        "retrying in 2 s (attempt 3 of 12)",
+    ]
+
+
+def test_a_provider_that_cannot_be_connected_to_hands_over_to_its_fallback(
+    monkeypatch: pytest.MonkeyPatch, untrusted_host: str
+) -> None:
+    """Before any model has answered the endpoint may simply be wrong: it gets the
+    three attempts of before, and then the run goes on with the model's fallback,
+    which is reached where the model is not."""
+    _register(monkeypatch, _OPENAI_PRIMARY, _ANTHROPIC_OTHER)
+    _register(monkeypatch, _ANTHROPIC_OTHER, None)
+    printer = CapturePrinter()
+
+    def respond(request: Request) -> Reply:
+        return _chat_finish(str(request.body.get("model")))
+
+    with ScriptedOpenAIServer(respond) as server:
+
+        def endpoint(step: int, model: str) -> str:
+            return untrusted_host if model == _OPENAI_PRIMARY else server.base_url
+
+        result = _run_routed(endpoint, printer)
+        seen = _models_seen(server)
+
+    assert result == "done"
+    assert seen == [_ANTHROPIC_OTHER]
+    assert _retries(printer.notices()) == [
+        "retrying in 1 s (attempt 2 of 3)",
+        f"Switched model from {_OPENAI_PRIMARY} to {_ANTHROPIC_OTHER} after repeated "
+        "failures to connect",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("unreachable", "fallback", "delivered"),
+    [
+        ((), None, [_OPENAI_PRIMARY] * 6),
+        ((1,), None, [_OPENAI_PRIMARY] * 2),
+        ((1, 3), _ANTHROPIC_OTHER, [_OPENAI_PRIMARY, _ANTHROPIC_OTHER]),
+    ],
+    ids=["as-before", "sent-once", "over-to-the-fallback"],
+)
+def test_three_failures_that_may_have_reached_the_provider_end_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+    untrusted_host: str,
+    unreachable: tuple[int, ...],
+    fallback: str | None,
+    delivered: list[str],
+) -> None:
+    """A connection lost after the request was sent is not waited out: the provider
+    may bill every copy of such a request, so three in a row end the run, each sent a
+    second time by the SDK without saying so, as before.  That silent second attempt
+    hides what became of the first, so a failure to connect counts as one of the
+    three, and from then on each request is sent once.  When a further failure to
+    connect hands the run over to the fallback, the errors counted so far stay counted
+    and that model sends once as well, until it has answered: the switch gives the run
+    no new errors to spend on copies whose response may be lost."""
+    _register(monkeypatch, _OPENAI_PRIMARY, fallback)
+    _register(monkeypatch, _ANTHROPIC_OTHER, None)
+    printer = CapturePrinter()
+
+    def respond(request: Request) -> Reply:
+        return Reply(drop=True)
+
+    with ScriptedOpenAIServer(respond) as server, pytest.raises(KISSError) as info:
+
+        def endpoint(step: int, model: str) -> str:
+            return untrusted_host if step in unreachable else server.base_url
+
+        _run_routed(endpoint, printer)
+
+    assert "failed with 3 consecutive errors. Last error: Connection error." in str(info.value)
+    assert _models_seen(server) == delivered
+    switch = (
+        f"Switched model from {_OPENAI_PRIMARY} to {fallback} after repeated failures to connect"
+    )
+    assert printer.notices() == ([switch] if fallback else [])
+
+
+def test_anthropic_request_is_sent_once_after_a_failed_connect(
+    monkeypatch: pytest.MonkeyPatch,
+    anthropic_server: str,
+    anthropic_scripts: dict[str, list[list[bytes]]],
+    untrusted_host: str,
+) -> None:
+    """The Anthropic adapter sends once as well: after the step that could not connect,
+    the two requests whose responses are lost reach the provider once each."""
+    _register(monkeypatch, _ANTHROPIC_PRIMARY, None, extended_thinking=False)
+    anthropic_scripts[_ANTHROPIC_PRIMARY] = [[]]
+    agent = KISSAgent("failover-under-test")
+
+    def route(m: Any) -> None:
+        url = untrusted_host if agent.step_count == 1 else anthropic_server
+        if url not in str(m.client.base_url):
+            m.client = anthropic.Anthropic(api_key="test-key", base_url=url, max_retries=1)
+
+    agent.pre_step_hook = route
+    with pytest.raises(KISSError) as info:
+        _run_anthropic(agent, CapturePrinter(), {})
+
+    assert "failed with 3 consecutive errors. Last error: Connection error." in str(info.value)
+    assert _ANTHROPIC_SEEN == [_ANTHROPIC_PRIMARY] * 2
+
+
+def test_a_host_with_an_untrusted_certificate_ends_the_run_naming_it(
+    monkeypatch: pytest.MonkeyPatch, untrusted_host: str
+) -> None:
+    """With no fallback, the error names what the SDK's "Connection error." hides:
+    the certificate that failed verification and how such a host can come to answer.
+    The wait before the last attempt does not need a printer to announce it.  The
+    adapter sends a text with a lone surrogate from the handler of the encoding
+    error; that error is not taken for the cause."""
+    _register(monkeypatch, _OPENAI_PRIMARY, None)
+
+    def endpoint(step: int, model: str) -> str:
+        return untrusted_host
+
+    started = time.monotonic()
+    with pytest.raises(KISSError) as info:
+        _run_routed(endpoint, None, prompt="Do the task \ud800.")
+
+    assert time.monotonic() - started >= 1
+    error = str(info.value)
+    assert "failed with 3 consecutive errors. Last error: SSLCertVerificationError: " in error
+    assert "certificate verify failed" in error
+    assert "a router or a captive portal" in error
+
+
+def test_a_stop_ends_the_wait_to_reconnect(
+    monkeypatch: pytest.MonkeyPatch, untrusted_host: str
+) -> None:
+    """A run waiting to reconnect (4 s, at its third wait) ends when the user presses
+    Stop, not when the wait is over."""
+    _register(monkeypatch, _OPENAI_PRIMARY, None)
+    stop = threading.Event()
+    third_wait: list[float] = []
+
+    def respond(request: Request) -> Reply:
+        return _chat_tool_call(_OPENAI_PRIMARY, "note", {"text": "started"})
+
+    stop_signal.set_thread_stop_event(stop)
+    try:
+        with ScriptedOpenAIServer(respond) as server, pytest.raises(KeyboardInterrupt):
+
+            def endpoint(step: int, model: str) -> str:
+                if step == 5:  # the fourth failure in a row: the third wait follows it
+                    third_wait.append(time.monotonic())
+                    threading.Timer(0.5, stop.set).start()
+                return server.base_url if step == 1 else untrusted_host
+
+            _run_routed(endpoint, CapturePrinter(), [note])
+        ended = time.monotonic()
+    finally:
+        stop_signal.set_thread_stop_event(None)
+
+    assert ended - third_wait[0] < 2.5

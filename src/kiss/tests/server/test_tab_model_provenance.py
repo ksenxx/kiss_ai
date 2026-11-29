@@ -1,7 +1,7 @@
 """The tab's remembered model is a persisted value of the tab, not a daemon default.
 
-A chat tab that picked a model keeps it in the daemon's ``_tab_models``
-table, and a run command of the tab that carries no ``model`` gets that
+A chat tab that picked a model keeps it on its entry of the daemon's tab
+registry, and a run command of the tab that carries no ``model`` gets that
 model (``_run_task``) before the daemon-wide default would apply.  The
 run's provenance record must say so: ``model`` is then neither in
 ``defaulted`` nor, when a SEA pins it, missing from ``pinned``.
@@ -61,6 +61,12 @@ def server() -> Iterator[AgentServer]:
         home.cleanup()
 
 
+def _pick(server: AgentServer, model: str) -> None:
+    """Pick *model* in tab ``t``, as the tab's composer does."""
+    server._handle_command({"type": "openTab", "tabId": "t"})
+    server._handle_command({"type": "selectModel", "tabId": "t", "model": model})
+
+
 def _run(tmp_path: Path, sea_body: str) -> dict[str, Any]:
     sea = tmp_path / "pin_sea.py"
     sea.write_text(sea_body, encoding="utf-8")
@@ -74,7 +80,7 @@ def test_remembered_tab_model_is_the_tabs_value_not_a_default(
     server: AgentServer, tmp_path: Path,
 ) -> None:
     """A tab that picked a model runs on it, and the record does not call it defaulted."""
-    server._tab_models["t"] = _TAB_MODEL
+    _pick(server, _TAB_MODEL)
     cmd = _run(tmp_path, _PLAIN_SEA)
     server._apply_sea(cmd)
     record = cmd[RUN_CONFIG_FIELD]
@@ -87,7 +93,7 @@ def test_sea_model_beats_the_tabs_and_the_record_shows_what_it_replaced(
     server: AgentServer, tmp_path: Path,
 ) -> None:
     """The SEA's model wins over the tab's remembered one; ``pinned`` names both."""
-    server._tab_models["t"] = _TAB_MODEL
+    _pick(server, _TAB_MODEL)
     cmd = _run(tmp_path, _MODEL_SEA)
     server._apply_sea(cmd)
     record = cmd[RUN_CONFIG_FIELD]
@@ -100,7 +106,6 @@ def test_a_tab_without_a_remembered_model_is_defaulted(
     server: AgentServer, tmp_path: Path,
 ) -> None:
     """With nothing remembered the command keeps no model and the record says defaulted."""
-    server._tab_models.pop("t", None)
     cmd = _run(tmp_path, _PLAIN_SEA)
     server._apply_sea(cmd)
     record = cmd[RUN_CONFIG_FIELD]

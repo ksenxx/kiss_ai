@@ -23,7 +23,7 @@ const {
 
 // How many frames of each subpanel command one connection carries:
 // one each, and one getPackages for the extensions and one for the
-// plugins of the Skills Extensions Plugins subpanel.
+// plugins of the Skills · Extensions · Plugins subpanel.
 const ONCE = {
   getCronJobs: 1,
   getMachines: 1,

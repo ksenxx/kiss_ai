@@ -58,7 +58,7 @@ from kiss.agents.sorcar.git_worktree import (
     inside_kiss_worktree,
     repo_lock,
 )
-from kiss.agents.sorcar.persistence import _load_last_model, _record_model_charge
+from kiss.agents.sorcar.persistence import _load_default_model, _record_model_charge
 from kiss.agents.sorcar.project_interpreter import project_interpreter
 from kiss.agents.sorcar.relentless_agent import (
     _OFFSET_PUBLISH_LOCK,
@@ -1994,10 +1994,8 @@ class SorcarAgent(RelentlessAgent):
 
             The tabs watching this task show the new model in their
             picker for as long as the task runs, then revert to the
-            user's own choice.  The switch is display-only: it never
-            persists ``last_model``, so the user's picker preference
-            survives untouched — only an explicit picker selection
-            updates that.
+            user's own choice.  The switch is display-only: it changes
+            neither the model picked in a tab nor any default model.
 
             Args:
                 model_name: New LLM model name (for example
@@ -2368,22 +2366,22 @@ class SorcarAgent(RelentlessAgent):
     def _resolve_model_name(model_name: str | None) -> str:
         """The model a run asked to use *model_name* actually runs with.
 
-        The caller's model, else the user's last-selected model, else
-        the configured default.  The fallback re-reads the user's
-        config, which another thread (the model picker) may change at
-        any time, so a run resolves it ONCE — :meth:`run` stores the
-        result in ``_launch_model_name`` and passes it to the
-        classifier, the memory-root gate and ``_reset`` — and
-        ``ChatSorcarAgent.run``, which records the run's settings
-        before :meth:`run` executes, resolves first and passes the
-        result down as *model_name*.
+        The caller's model, else the default model, by the chain the
+        daemon uses
+        (:func:`~kiss.agents.sorcar.persistence._load_default_model`).
+        The fallback re-reads the user's config, which another thread
+        (a settings save) may change at any time, so a run resolves it
+        ONCE — :meth:`run` stores the result in ``_launch_model_name``
+        and passes it to the classifier, the memory-root gate and
+        ``_reset`` — and ``ChatSorcarAgent.run``, which records the
+        run's settings before :meth:`run` executes, resolves first and
+        passes the result down as *model_name*.
 
-        The picker persists a model-picker SEA (``autorouter``,
-        ``bestrouter``; :func:`kiss.agents.sorcar.sea_commands.model_sea`)
-        like any pick, but it is not a model: the daemon resolves it into
-        a SEA run before any agent sees it, and a run launched
-        without the daemon cannot route, so here it counts as no pick at
-        all.
+        The default may name a model-picker SEA (``autorouter``,
+        ``bestrouter``; :func:`kiss.agents.sorcar.sea_commands.model_sea`),
+        which is not a model: the daemon resolves it into a SEA run
+        before any agent sees it, and a run launched without the daemon
+        cannot route, so here it counts as no default at all.
 
         Args:
             model_name: The caller-supplied model name, possibly None.
@@ -2393,10 +2391,8 @@ class SorcarAgent(RelentlessAgent):
         """
         if model_name:
             return model_name
-        last_model = _load_last_model()
-        if last_model and model_sea(last_model) is not None:
-            last_model = ""
-        return last_model or get_default_model()
+        default = _load_default_model()
+        return get_default_model() if model_sea(default) is not None else default
 
     def _system_prompt_task_settings(self) -> dict[str, str]:
         """Extend the base settings with this agent's parallel mode, scratch dir and Python.

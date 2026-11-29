@@ -302,8 +302,12 @@ def _syn_dropping_listener() -> tuple[socket.socket, list[socket.socket]]:
     never reach.  A queue of 1 is full after one connection on macOS and
     two on Linux (which admits ``backlog + 1``).  Windows answers a full
     queue with a reset instead of silence, so the test skips there.
-    macOS 27 resets the connection too (``ECONNRESET``, where Windows
-    refuses): the black hole there is :func:`_silent_bound_socket`.
+    macOS 27 resets the connection too, after the handshake: in the
+    connect (``ECONNRESET``, where Windows refuses) or, on an idle
+    machine in two runs of five, microseconds after every connect has
+    returned, so that no connect ever fails.  A connection that is not
+    silent is therefore no filler, and the black hole there is
+    :func:`_silent_bound_socket`.
 
     Returns:
         ``(listener, fillers)``; the caller closes all of them.
@@ -322,9 +326,7 @@ def _syn_dropping_listener() -> tuple[socket.socket, list[socket.socket]]:
             return listener, fillers
         except ConnectionResetError:
             probe.close()
-            for sock in [*fillers, listener]:
-                sock.close()
-            return _silent_bound_socket(), []
+            break
         except ConnectionRefusedError:
             probe.close()
             for sock in [*fillers, listener]:
@@ -333,7 +335,17 @@ def _syn_dropping_listener() -> tuple[socket.socket, list[socket.socket]]:
                 "this kernel resets connections to a full accept queue instead of dropping them"
             )
         fillers.append(probe)
-    raise AssertionError("the listener's accept queue never filled up")
+        probe.settimeout(0.05)
+        try:
+            probe.recv(1)
+        except TimeoutError:
+            continue  # silent: it sits in the queue
+        except ConnectionResetError:
+            pass
+        break
+    for sock in [*fillers, listener]:
+        sock.close()
+    return _silent_bound_socket(), []
 
 
 def _embed_into(

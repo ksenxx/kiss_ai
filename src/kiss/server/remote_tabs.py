@@ -665,6 +665,12 @@ class RemoteTabs:
                 if name == "submit":
                     self._unbind(tab_id)
                 return False
+            # The model picked in the tab for this machine is kept here,
+            # with the tab; the machine's own registry may not list the
+            # tab yet.  What the command names comes first.
+            picked = self._backend._agent_server.tab_registry.picks(tab_id, machine_name)[1]
+            if picked and not cmd.get("model"):
+                cmd["model"] = picked
             tab = self._bind(tab_id, machine_name, cmd, str(cmd.get("prompt", "") or ""))
             if tab is None:
                 return True
@@ -1451,6 +1457,13 @@ class RemoteTabs:
         same way, but keeps it on a resume of another task the stream
         never saw: answered here with nothing running, while the
         sub-agent runs on.
+
+        The folder and the model picked in the tab
+        (:meth:`~kiss.server.tab_registry.TabRegistry.pick`) were picked
+        for the chat it showed: a machine's chat that is another one
+        drops them, as a local chat does in the registry itself (the
+        entry of a bound tab names no chat, so the registry cannot
+        tell).
         """
         machine_name = str(cmd.get("machine", "") or "")
         if machine_name:
@@ -1466,7 +1479,9 @@ class RemoteTabs:
                         # (a later ``ready`` replays those); taken from the
                         # click, not from the replay it gets, which can cross a
                         # later submit on the socket.
-                        tab.chat_id = str(cmd.get("chatId") or cmd.get("id") or "")
+                        chat_id = str(cmd.get("chatId") or cmd.get("id") or "")
+                        another_chat = bool(chat_id) and chat_id != tab.chat_id
+                        tab.chat_id = chat_id
                         tab.shown_task_id = str(cmd.get("taskId") or "")
                         if cmd.get("scoped") and conn_id:
                             tab.stamp_replay(cmd, conn_id)
@@ -1476,6 +1491,9 @@ class RemoteTabs:
                     # each other leave exactly one tab.
                     displaced = self._displace_locked(tab)
                 self._close_displaced(displaced)
+                server = self._backend._agent_server
+                if another_chat and server.tab_registry.pick(tab_id, work_dir="", model=""):
+                    server._publish_tabs_state()
                 self._forward(tab, tab_id, cmd)
             return True
         ended: RemoteTab | None = None

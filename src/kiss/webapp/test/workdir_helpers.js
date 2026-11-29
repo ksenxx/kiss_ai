@@ -30,6 +30,9 @@ function makePage(opts) {
   const {desktop = false} = opts || {};
   const page = harness.makePage({
     bodyClass: 'remote-chat',
+    // Named for chatDefaults.coverage.js, which measures the folder
+    // code chatWorkDirSelect.test.js runs.
+    sourceUrl: 'chatdefaults-main.js',
     beforeScripts(win) {
       openWindows.push(win);
       if (desktop) {

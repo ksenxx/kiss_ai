@@ -20,8 +20,8 @@ Both halves of the fix run against a real in-process daemon whose
 watchdog ticks every 50 ms and a link whose keepalive runs every
 300 ms, so a few seconds stand in for the field's minutes:
 
-* the request socket has no queue limit, so an idle link sees
-  hundreds of heartbeats and still answers the next request;
+* the request socket has no queue limit, so an idle link sees more
+  heartbeats than that limit and still answers the next request;
 * a socket the daemon closed meanwhile is replaced by a fresh one
   within the same request, without the back-off that would have
   closed an SSH machine's tunnel.
@@ -50,9 +50,14 @@ from kiss.tests.persistence_helpers import close_db
 
 WATCHDOG_INTERVAL = 0.05
 KEEPALIVE = 0.3
-# Longer than the library's queue limit of 16 heartbeats plus several
-# keepalive rounds: ~60 heartbeats and ~10 keepalive pings.
-IDLE_SECONDS = 3.0
+# What a pong may take.  Not KEEPALIVE: a machine running a hundred test
+# processes answers a ping later than that, and the keepalive then closed
+# a socket that nothing was wrong with.
+PONG_TIMEOUT = 10.0
+# Twice the library's queue limit of 16 frames, at which the reader of a
+# socket that has the limit stops.  A watchdog tick takes ~0.2 s with
+# its checks, so these are ~6 idle seconds and ~20 keepalive pings.
+UNREAD_FRAMES = 32
 
 
 class TestMachineLinkIdleHeartbeats(TestCase):
@@ -74,7 +79,7 @@ class TestMachineLinkIdleHeartbeats(TestCase):
         # The watchdog reads the module constant on every tick.
         web_server.TUNNEL_CHECK_INTERVAL = WATCHDOG_INTERVAL  # type: ignore[assignment]
         mach.LINK_PING_INTERVAL = KEEPALIVE
-        mach.LINK_PING_TIMEOUT = KEEPALIVE
+        mach.LINK_PING_TIMEOUT = PONG_TIMEOUT
         certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
         self.port = find_free_port()
@@ -114,10 +119,20 @@ class TestMachineLinkIdleHeartbeats(TestCase):
         return [ws for srv in servers if srv is not None for ws in srv.connections]
 
     def test_idle_link_survives_many_heartbeats(self) -> None:
-        """Hundreds of unread heartbeats do not kill the request socket."""
+        """More unread heartbeats than the library's queue limit do not kill the request socket."""
         self.assertEqual(self.link.request({"type": "ping"}, "pong")["type"], "pong")
         socket_before = self.link._ws
-        time.sleep(IDLE_SECONDS)
+        assert socket_before is not None
+        # The idle link reads nothing, so the heartbeats pile up in its
+        # socket.  With a queue limit the reader stops at 17 of them,
+        # pongs go unread and the keepalive closes the socket.
+        unread = socket_before.recv_messages.frames
+        deadline = time.monotonic() + 120
+        while unread.qsize() < UNREAD_FRAMES:
+            stopped = f"at {unread.qsize()} unread frames"
+            self.assertEqual(socket_before.protocol.state.name, "OPEN", stopped)
+            self.assertLess(time.monotonic(), deadline, stopped)
+            time.sleep(0.05)
         # Still the same, living socket: the daemon kept its side open
         # and the link's keepalive never gave up on it.
         self.assertEqual(self.link.request({"type": "ping"}, "pong")["type"], "pong")

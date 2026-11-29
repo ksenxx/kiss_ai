@@ -138,25 +138,21 @@ class TestModelPickerRefresh(TestCase):
             _restore_keys(saved)
 
     def test_picker_keeps_valid_user_selection(self) -> None:
-        """A model the user explicitly selected must not be overridden by
+        """The default model the user set must not be overridden by
         ``_get_models`` as long as it is still available.
 
-        ``_get_models`` deliberately re-adopts the *persisted*
-        ``last_model`` preference (see ``_refresh_default_model``), so a
-        real user selection is modelled the same way
-        ``_cmd_select_model`` records it: both the in-memory
-        ``_default_model`` AND the persisted ``last_model`` are set.
-        The config store is pointed at a fresh temp dir so a
-        ``last_model`` leaked into the session-shared config by earlier
-        tests (e.g. CLI-client ``selectModel`` round-trips) cannot
-        override this test's selection.
+        ``_get_models`` re-reads the stored ``default_model`` (see
+        ``_refresh_default_model``), the Settings sheet's "Default
+        model", and names it as ``selected``.  The config store is
+        pointed at a fresh temp dir so a default left in the
+        session-shared config by earlier tests cannot override this
+        test's.
         """
         import shutil
         import tempfile
         from pathlib import Path
 
         import kiss.core.user_config as vc
-        from kiss.agents.sorcar.persistence import _save_last_model
 
         saved = _clear_all_keys()
         saved_config_dir = vars(vc).get("CONFIG_DIR")
@@ -180,8 +176,8 @@ class TestModelPickerRefresh(TestCase):
 
             server.printer.broadcast = capture  # type: ignore[assignment]
 
-            server._default_model = "claude-sonnet-4-5"
-            _save_last_model("claude-sonnet-4-5")
+            assert server._default_model != "claude-sonnet-4-5"
+            vc.save_config({"default_model": "claude-sonnet-4-5"})
             server._get_models()
 
             with lock:

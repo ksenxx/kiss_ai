@@ -6,20 +6,18 @@
 
 Reproduces the chat-page scenario with REAL LLM calls (no mocks):
 
-1. The user picks model A in the model picker (``_cmd_select_model`` —
-   this is the only action allowed to persist the global ``last_model``
-   preference in ``~/.kiss/config.json``).
+1. The default model is A (the Settings sheet's "Default model",
+   ``default_model`` in ``~/.kiss/config.json``), and the user picks
+   model A in the tab's model picker (``_cmd_select_model``).
 2. Task 1 runs on the daemon's real task-runner path
    (``_TaskRunnerMixin._run_task``) with model A; the prompt instructs
    the agent to call the ``set_model`` tool to switch itself to model B
    mid-task, then finish.
-3. After task 1 the global model preference — the persisted
-   ``last_model``, the daemon-wide ``_default_model`` (what the picker
-   shows), and the tab's model in ``_tab_models`` — must all still be
-   model A.
+3. After task 1 the stored ``default_model``, the daemon-wide
+   ``_default_model`` (what a new chat's picker shows), and the tab's
+   model pick in the tab registry must all still be model A.
 4. Task 2 is submitted the way the chat page does it (the frontend
-   sends the picker's current model, which mirrors the daemon's
-   ``_default_model``); the agent that executes task 2 must run on
+   sends the tab's model); the agent that executes task 2 must run on
    model A, not on the model B that task 1's agent switched itself to.
 
 The agent under test is the production ``ChatSorcarAgent`` that
@@ -39,7 +37,7 @@ import pytest
 
 import kiss.core.user_config as user_config
 from kiss.agents.sorcar import persistence as sorcar_persistence
-from kiss.agents.sorcar.persistence import _load_last_model
+from kiss.agents.sorcar.persistence import _load_default_model
 from kiss.core.models.model_info import get_available_models
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
@@ -184,12 +182,14 @@ class TestSetModelDoesNotLeakIntoNextChatPageTask:
         assert MODEL_A in available, f"{MODEL_A} not available"
         assert MODEL_B in available, f"{MODEL_B} not available"
 
+        user_config.save_config({"default_model": MODEL_A})
         server, events = _make_server()
         baseline = _persisted_task_models()
 
+        server._handle_command({"type": "openTab", "tabId": TAB_ID})
         server._cmd_select_model({"tabId": TAB_ID, "model": MODEL_A})
-        assert _load_last_model() == MODEL_A
-        assert server._tab_models[TAB_ID] == MODEL_A
+        assert server._default_model == MODEL_A
+        assert server.tab_registry.picks(TAB_ID)[1] == MODEL_A
 
         cmd1: dict[str, Any] = {
             "tabId": TAB_ID,
@@ -208,20 +208,20 @@ class TestSetModelDoesNotLeakIntoNextChatPageTask:
             f"{[e.get('type') for e in events][-20:]}"
         )
 
-        assert _load_last_model() == MODEL_A, (
-            "set_model leaked into the persisted last_model "
-            f"(global config): {_load_last_model()!r}"
+        assert _load_default_model() == MODEL_A, (
+            "set_model leaked into the stored default model "
+            f"(global config): {_load_default_model()!r}"
         )
         assert server._default_model == MODEL_A, (
             "set_model leaked into the daemon-wide default model "
-            f"(the model picker's selection): {server._default_model!r}"
+            f"(what a new chat's picker shows): {server._default_model!r}"
         )
-        assert server._tab_models[TAB_ID] == MODEL_A, (
+        assert server.tab_registry.picks(TAB_ID)[1] == MODEL_A, (
             "set_model leaked into the tab's selected model: "
-            f"{server._tab_models[TAB_ID]!r}"
+            f"{server.tab_registry.picks(TAB_ID)[1]!r}"
         )
 
-        picker_model = server._default_model
+        picker_model = server._tab_model(TAB_ID)
         cmd2: dict[str, Any] = {
             "tabId": TAB_ID,
             "prompt": TASK_2_PROMPT,
@@ -275,7 +275,6 @@ class TestSetModelDoesNotLeakIntoPersistedTaskModel:
     def test_persisted_model_is_launch_model(self, tmp_path: Any) -> None:
         """A run that switches to model B must still be recorded as A."""
         from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-        from kiss.agents.sorcar.persistence import _save_last_model
 
         available = get_available_models()
         assert MODEL_A in available, f"{MODEL_A} not available"
@@ -287,7 +286,7 @@ class TestSetModelDoesNotLeakIntoPersistedTaskModel:
         agent: ChatSorcarAgent | None = None
         baseline: list[str] = []
         for _attempt in range(3):
-            _save_last_model(MODEL_A)
+            user_config.save_config({"default_model": MODEL_A})
             baseline = _persisted_task_models()
 
             agent = ChatSorcarAgent("set-model-persist-live")
@@ -307,9 +306,9 @@ class TestSetModelDoesNotLeakIntoPersistedTaskModel:
             f"agent still on {agent.model_name!r}"
         )
 
-        assert _load_last_model() == MODEL_A, (
-            "set_model leaked into the persisted last_model "
-            f"(global config): {_load_last_model()!r}"
+        assert _load_default_model() == MODEL_A, (
+            "set_model leaked into the stored default model "
+            f"(global config): {_load_default_model()!r}"
         )
 
         persisted = _persisted_task_models()[len(baseline):]

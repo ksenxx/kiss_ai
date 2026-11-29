@@ -248,7 +248,7 @@ function startOnChat(win, tabId) {
 
 /**
  * Take the workspace (Explorer, Source Control) and global (Schedule,
- * Machines, Skills Extensions Plugins, Connectors, Spend) sections out
+ * Machines, Skills · Extensions · Plugins, Connectors, Spend) sections out
  * of the stack (the
  * `hidden` attribute, which the page watches to re-apply the layout),
  * leaving only the two per-task sections: the page itself keeps
@@ -303,7 +303,7 @@ async function main() {
     // The section keeps the id it had when it was headed "Skills".
     assert.strictEqual(
       toggleOf(skills).textContent,
-      'Skills Extensions Plugins',
+      'Skills · Extensions · Plugins',
     );
     // The section keeps the id it had when it was headed "Apps".
     assert.strictEqual(toggleOf(apps).textContent, 'Connectors');
@@ -351,7 +351,7 @@ async function main() {
         assert.strictEqual(control.getAttribute('aria-controls'), body.id);
       assert.strictEqual(bodyLayout(body), 'equal');
     }
-    // The Skills Extensions Plugins body scrolls under its tab strip
+    // The Skills · Extensions · Plugins body scrolls under its tab strip
     // and its search row, which keep their own height.
     assert.strictEqual(
       toggleOf(skills).getAttribute('aria-controls'),

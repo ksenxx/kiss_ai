@@ -96,19 +96,21 @@ class _FinishingModel(BaseHTTPRequestHandler):
     ``run_parallel`` of one sub-task instead (the sub-agent's own call,
     the second one, is answered after ``hold_sub_agent`` seconds, or
     once ``released`` is set, so a viewer can attach while it runs);
-    the counter is per test.
+    the counter and the models asked for (``asked``) are per test.
     """
 
     parallel_on_first_call = False
     hold_sub_agent = 2.0
     released = threading.Event()
     calls = 0
+    asked: list[str] = []
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
 
     def do_POST(self) -> None:  # noqa: N802
-        self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+        _FinishingModel.asked.append(json.loads(body)["model"])
         _FinishingModel.calls += 1
         if _FinishingModel.parallel_on_first_call and _FinishingModel.calls == 1:
             function = {
@@ -195,6 +197,7 @@ class RemoteTabsHarness(IsolatedAsyncioTestCase):
         _FinishingModel.hold_sub_agent = 2.0
         _FinishingModel.released = threading.Event()
         _FinishingModel.calls = 0
+        _FinishingModel.asked = []
         self.model_port = find_free_port()
         self.model_server = HTTPServer(("127.0.0.1", self.model_port), _FinishingModel)
         self.addCleanup(self.model_server.server_close)
@@ -484,6 +487,21 @@ class TestRemoteTabs(RemoteTabsHarness):
             [f["machine"] for f in frames if f["type"] == "tabMachine"], [""],
             "the unbinding is announced",
         )
+
+    async def test_a_task_that_names_no_model_runs_on_the_model_picked_in_its_tab_for_the_machine(
+        self,
+    ) -> None:
+        """The model picked in a tab for a machine is kept here, and its tasks there take it."""
+        tab = "tab-picked"
+        await self._send({"type": "openTab", "tabId": tab})
+        await self._pick_in(tab, self.model)
+        await self._send({
+            "type": "submit", "prompt": "Say hello", "tabId": tab, "machine": "box",
+            "workDir": self.tmpdir,
+        })
+        frames = await self._run_until_idle(tab)
+        self.assertIn(SUMMARY, json.dumps(frames))
+        self.assertEqual(set(_FinishingModel.asked), {self.model})
 
     async def test_a_fetch_into_a_tab_whose_first_task_is_starting_leaves_it_bound(self) -> None:
         """A page's fetch of the chat the tab showed before a submit bound it reads the tab.
@@ -1638,6 +1656,25 @@ class TestRemoteTabs(RemoteTabsHarness):
             writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
             await writer.drain()
 
+    def _picks_of(self, tab: str) -> dict[str, str]:
+        """What the tab registry holds as picked for the chat *tab* shows."""
+        rows = self.server._agent_server.tab_registry.snapshot()
+        row = next((r for r in rows if r["tabId"] == tab), {})
+        return {key: value for key, value in row.items() if key.startswith("picked")}
+
+    async def _pick_in(self, tab: str, model: str = "its-model") -> None:
+        """Pick a folder of this machine and *model* of box for the chat *tab* shows."""
+        await self._send({"type": "pickWorkDir", "tabId": tab, "workDir": self.tmpdir})
+        await self._send({"type": "selectModel", "tabId": tab, "model": model, "machine": "box"})
+        picked = {
+            "pickedWorkDir": self.tmpdir, "pickedModel": model, "pickedModelMachine": "box",
+        }
+        for _ in range(200):
+            if self._picks_of(tab) == picked:
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"not picked: {self._picks_of(tab)}")
+
     async def _replay_of(self, tab: str) -> dict[str, Any]:
         """The binding and transcript a resume of *tab* answers with, by frame type."""
         seen: dict[str, dict[str, Any]] = {}
@@ -1656,7 +1693,9 @@ class TestRemoteTabs(RemoteTabsHarness):
         the tab to it and forwards the resume, the machine replays the
         chat into the tab, the tab's next prompt continues that chat on
         the machine, and every surface shows it; the machine's own web
-        UI is never involved.
+        UI is never involved.  The folder and the model picked in the tab
+        go when it comes to show another chat, and stay for the next
+        task and for another task of the chat it shows.
         """
         remote_tabs = self.server._server_api.remote_tabs
         # Two chats on box, their tabs closed: nothing of them is shown here.
@@ -1674,8 +1713,10 @@ class TestRemoteTabs(RemoteTabsHarness):
         # The click: a fresh tab, bound to box on the resume.
         tab = "tab-click"
         await self._send({"type": "openTab", "tabId": tab, "title": "Say hello"})
+        await self._pick_in(tab)
         await self._click_history_row(tab, hello)
         seen = await self._replay_of(tab)
+        self.assertEqual(self._picks_of(tab), {}, "picked for the new chat the tab showed")
         self.assertEqual(seen["tabMachine"]["machine"], "box", "the binding is announced")
         self.assertEqual(seen["task_events"]["task"], "Say hello")
         self.assertEqual(seen["task_events"]["chat_id"], hello["id"])
@@ -1691,6 +1732,7 @@ class TestRemoteTabs(RemoteTabsHarness):
 
         # The next prompt continues the chat on box (the chat header's
         # drop-down shows the binding, so the submit names the machine).
+        await self._pick_in(tab)
         await self._submit(tab, "Say hello again", "box")
         frames = await self._run_until_idle(tab)
         self.assertIn(SUMMARY, json.dumps(next(f for f in frames if f["type"] == "result")))
@@ -1709,6 +1751,7 @@ class TestRemoteTabs(RemoteTabsHarness):
         await self._click_history_row(tab, hello)
         seen = await self._replay_of(tab)
         self.assertEqual(seen["task_events"]["task"], "Say hello")
+        self.assertEqual(len(self._picks_of(tab)), 3, "the chat the picks were made for")
         late = await self._late_replay(tab)
         self.assertEqual(late["task_events"]["task"], "Say hello")
 
@@ -1729,6 +1772,7 @@ class TestRemoteTabs(RemoteTabsHarness):
         await self._click_history_row(tab, goodbye)
         seen = await self._replay_of(tab)
         self.assertEqual(seen["task_events"]["chat_id"], goodbye["id"])
+        self.assertEqual(self._picks_of(tab), {}, "picked for the chat the tab showed")
         self.assertEqual(machine_of(remote_tabs, tab), "box")
         late = await self._late_replay(tab)
         self.assertEqual(late["task_events"]["chat_id"], goodbye["id"])

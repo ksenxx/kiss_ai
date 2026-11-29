@@ -488,60 +488,68 @@ function listed(win, check, path) {
 
 function testAFolderCheckInFlightIsItsMachinesOwn() {
   const {win, posted} = boot();
-  // Two projects: the folder of one is this machine's working directory
-  // already, the other has a folder of its own.
-  const project = (id, dir) => ({
-    id,
-    name: id,
-    description: '',
-    settings: {default_work_dir: dir},
-    isPinned: false,
-  });
+  // A project with a default folder of its own.
   send(win, {
     type: 'projects',
-    projects: [project('here', '/work/ws'), project('there', '/home/u/older')],
+    projects: [
+      {
+        id: 'there',
+        name: 'there',
+        description: '',
+        settings: {default_work_dir: '/home/u/proj'},
+        isPinned: false,
+      },
+    ],
     chatProjects: {},
   });
-  const adopted = () => msgs(posted, 'setWorkDir').map(m => [m.machine || '', m.workDir]);
+  // What the machine's daemon was told to adopt, and the folders
+  // picked for the chat of this machine (this daemon records them).
+  const adopted = () =>
+    msgs(posted, 'setWorkDir').map(m => [m.machine || '', m.workDir]);
+  const recorded = () => msgs(posted, 'pickWorkDir').map(m => m.workDir);
 
   // The machine is checking a pick when the chat, back on this machine,
-  // is put in a project whose folder is the working directory here:
-  // nothing is asked, and the machine's answer still counts.
+  // is put in the project: the project's folder is the chat's at once,
+  // nothing is asked of this daemon, and the machine's answer still
+  // counts.
   let box = pickOnTheBox(win, posted);
   pickMachine(win, '');
-  pickProject(win, 'here');
+  pickProject(win, 'there');
+  assert.strictEqual(currentDir(win), '/home/u/proj');
   assert.strictEqual(msgs(posted, 'listDir').length, 1);
   listed(win, box, '/srv/other');
   assert.deepStrictEqual(adopted(), [['gpu-box', '/srv/other']]);
 
-  // A project with another folder asks this daemon, beside the
+  // A folder picked for the chat here asks this daemon, beside the
   // machine's check: each answer is taken, the machine's first here.
   box = pickOnTheBox(win, posted);
   pickMachine(win, '');
-  pickProject(win, 'there');
+  pick(win, '/home/u/older');
   let here = msgs(posted, 'listDir').pop();
   assert.deepStrictEqual([here.machine, here.path], [undefined, '/home/u/older']);
   listed(win, box, '/srv/other');
   listed(win, here, '/home/u/older');
-  assert.deepStrictEqual(adopted().slice(1), [
-    ['gpu-box', '/srv/other'],
-    ['', '/home/u/older'],
-  ]);
+  assert.deepStrictEqual(adopted().slice(1), [['gpu-box', '/srv/other']]);
+  assert.deepStrictEqual(recorded(), ['/home/u/older']);
   assert.strictEqual(currentDir(win), '/home/u/older');
 
-  // The other way round: this daemon is checking a project's folder
-  // when a folder is picked on the machine.  This daemon's answer
-  // first, naming no folder: the one adopted is the one asked of this
-  // daemon, not the machine's.
-  pickProject(win, 'here');
+  // The other way round: this daemon is checking a folder picked for
+  // the chat when a folder is picked on the machine.  This daemon's
+  // answer first, naming no folder: the chat's folder is the one asked
+  // of this daemon, not the machine's, and the machine adopts its own.
+  pick(win, '/work/ws');
   here = msgs(posted, 'listDir').pop();
   box = pickOnTheBox(win, posted);
   listed(win, here);
   listed(win, box, '/srv/other');
-  assert.deepStrictEqual(adopted().slice(3), [
-    ['', '/work/ws'],
-    ['gpu-box', '/srv/other'],
-  ]);
+  assert.deepStrictEqual(recorded(), ['/home/u/older', '/work/ws']);
+  assert.deepStrictEqual(adopted().slice(2), [['gpu-box', '/srv/other']]);
+  assert.ok(
+    adopted().every(a => a[0] === 'gpu-box'),
+    'no pick changed the default folder of this daemon',
+  );
+  pickMachine(win, '');
+  assert.strictEqual(currentDir(win), '/work/ws');
 }
 
 const tests = [
@@ -574,7 +582,7 @@ const tests = [
     testANewMachineUnfoldsTheMachinesSubpanel,
   ],
   [
-    "a folder check in flight is its machine's own: a default folder applied here leaves the machine's pick alone, and a pick there this daemon's",
+    "a folder check in flight is its machine's own: a project's folder and a pick for the chat here leave the machine's pick alone, and a pick there this chat's",
     testAFolderCheckInFlightIsItsMachinesOwn,
   ],
 ];

@@ -6,10 +6,10 @@
 
 ``{"type": "newChat"}`` without a ``tabId`` used to create a permanent
 registry entry keyed ``""`` that could never be disposed.  In the
-task-keyed architecture the equivalent hazard is a phantom ``""`` key
-in the per-tab stickiness dicts (``_tab_models``) or a phantom entry in
-``kiss.server.agent_state.agent_states``.  ``selectModel`` without a
-``tabId`` must only update the daemon-wide default model.
+task-keyed architecture the equivalent hazard is a phantom ``""`` tab
+in the tab registry (which keeps each tab's model pick) or a phantom
+entry in ``kiss.server.agent_state.agent_states``.  ``selectModel``
+without a ``tabId`` is nobody's pick and changes nothing.
 """
 
 from __future__ import annotations
@@ -58,24 +58,32 @@ class TestEmptyTabIdPhantom(unittest.TestCase):
 
     def test_new_chat_empty_tab_id_creates_no_phantom(self) -> None:
         self.server._handle_command({"type": "newChat"})
-        assert "" not in self.server._tab_models, (
-            'BUG: newChat without tabId minted a phantom "" entry in '
-            "_tab_models that _cmd_close_tab can never dispose"
+        assert self.server.tab_registry.snapshot() == [], (
+            'BUG: newChat without tabId minted a phantom "" tab '
+            "that _cmd_close_tab can never dispose"
         )
         assert "" not in agent_state.agent_states, (
             'BUG: newChat without tabId minted a phantom "" AgentState'
         )
 
     def test_select_model_empty_tab_id_creates_no_phantom(self) -> None:
+        default = self.server._default_model
         self.server._handle_command({"type": "selectModel", "model": "m-x"})
-        assert "" not in self.server._tab_models, (
-            'BUG: selectModel without tabId minted a phantom "" entry in '
-            "_tab_models that _cmd_close_tab can never dispose"
+        assert self.server.tab_registry.snapshot() == [], (
+            'BUG: selectModel without tabId minted a phantom "" tab '
+            "that _cmd_close_tab can never dispose"
         )
         assert "" not in agent_state.agent_states, (
             'BUG: selectModel without tabId minted a phantom "" AgentState'
         )
-        assert self.server._default_model == "m-x"
+        # A pick is a tab's model; one that names no tab is nobody's, and
+        # never the default model.
+        assert self.server._default_model == default != "m-x"
+        # One that names no model is no pick either, and a pick opens no tab.
+        self.server._handle_command({"type": "selectModel", "tabId": "tab-1", "model": ""})
+        self.server._handle_command({"type": "selectModel", "tabId": "tab-1", "model": "m-x"})
+        assert self.server.tab_registry.snapshot() == []
+        assert self.server._tab_model("tab-1") == default
 
 
 if __name__ == "__main__":

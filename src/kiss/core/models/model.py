@@ -1556,6 +1556,17 @@ class Model(ABC):
     #: executor only for a model that does.
     serves_tools_natively = False
 
+    #: Whether each request is sent once.  The Anthropic and OpenAI SDKs send
+    #: a request that failed a second time without saying so, as a caller's
+    #: ``retry_options`` have the Gemini adapter do, so an error says what
+    #: became of the last attempt only.  The agent sets this after a failed
+    #: connect, and on the fallback it switches to after repeated ones, until
+    #: a step succeeds (:meth:`~kiss.core.kiss_agent.KISSAgent._run_agentic_loop`):
+    #: a request that then cannot connect has not reached the provider on an
+    #: earlier attempt either, and one whose response is lost reached it once
+    #: at most.
+    send_once = False
+
     @contextlib.contextmanager
     def native_tools_exposed(
         self,

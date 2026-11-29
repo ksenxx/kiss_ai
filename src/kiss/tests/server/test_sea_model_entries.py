@@ -314,18 +314,19 @@ class SeaModelEntriesTest(DaemonRunApiHarness):
         assert sea_commands.model_sea("myrouter") is None
 
     def test_picker_keeps_a_router_as_the_selected_model(self) -> None:
-        """A persisted router pick survives the availability check."""
+        """A router stored as the default model survives the availability check."""
         vs = self.server._agent_server
         for pick in (AUTOROUTER, BESTROUTER):
-            with vs._state_lock:
-                vs._default_model = pick
+            save_config({"default_model": pick})
             event = self._models_event()
             assert event["selected"] == pick
             assert vs._default_model == pick
 
     def test_stale_pick_falls_back_to_a_real_model_not_a_router(self) -> None:
-        """An unavailable cached pick lands on the first real model, never a router."""
+        """An unavailable default model lands on the first real model, never a router."""
         vs = self.server._agent_server
+        # As in a daemon started with that default stored.
+        save_config({"default_model": "stale-unavailable-model"})
         with vs._state_lock:
             vs._default_model = "stale-unavailable-model"
         event = self._models_event()
@@ -519,14 +520,20 @@ class Sea(BaseSea):
         assert runs == []
 
     def test_persisted_router_pick_is_not_a_model_for_direct_runs(self) -> None:
-        """Outside the daemon, a persisted router pick counts as no pick."""
-        for pick in (AUTOROUTER, BESTROUTER):
-            save_config({"last_model": pick})
-            assert SorcarAgent._resolve_model_name(None) == get_default_model()
-        assert SorcarAgent._resolve_model_name("gpt-6-astra") == "gpt-6-astra"
+        """Outside the daemon, a router stored as the default model counts as no default."""
         real = orchestrator_model()
-        save_config({"last_model": real})
+        for key in ("last_model", "default_model"):
+            for pick in (AUTOROUTER, BESTROUTER):
+                save_config({key: pick})
+                assert SorcarAgent._resolve_model_name(None) == get_default_model()
+            assert SorcarAgent._resolve_model_name("gpt-6-astra") == "gpt-6-astra"
+            save_config({key: real})
+            assert SorcarAgent._resolve_model_name(None) == real
+        # The Settings sheet's default comes before the retired ``last_model``.
+        save_config({"last_model": "picked-before-the-update"})
         assert SorcarAgent._resolve_model_name(None) == real
+        save_config({"default_model": ""})
+        assert SorcarAgent._resolve_model_name(None) == "picked-before-the-update"
 
     def test_slash_command_keeps_its_own_agent(self) -> None:
         """``/sh ...`` runs the sh SEA directly as the tab's agent, on top of the pick.
@@ -641,7 +648,7 @@ class Sea(BaseSea):
         )
         self._send(
             {"type": "selectModel", "tabId": tab_id, "model": real},
-            lambda: vs._tab_models.get(tab_id) == real,
+            lambda: vs.tab_registry.picks(tab_id)[1] == real,
         )
         time.sleep(0.5)
         assert load_jobs() == []
@@ -652,7 +659,7 @@ class Sea(BaseSea):
         (job,) = load_jobs()
         assert job["name"] == autorouter_sea.RSI7D_JOB_NAME and job["enabled"] is True
         assert job["work_dir"] == autorouter_sea.kiss_checkout(self.repo) == ""
-        assert vs._tab_models[tab_id] == AUTOROUTER
+        assert vs.tab_registry.picks(tab_id)[1] == AUTOROUTER
 
     def test_blocking_hook_is_abandoned_and_the_run_goes_on(self) -> None:
         """A hook that never returns holds the run for the timeout only, then is logged."""

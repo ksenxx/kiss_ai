@@ -3,31 +3,28 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// End-to-end (JSDOM) tests for the Settings panel having NO "Working
-// directory" (and no "Memory directory") field, and for how the config
-// reply carries the ONE global working directory instead.
+// End-to-end (JSDOM) tests for the Settings sheet's "Default working
+// directory:" and for how the config reply carries that folder.
 //
-// The working directory is a single daemon-wide value (config.json
-// work_dir) that every task runs in.  The web client treats
-// `configData.config.work_dir` this way:
+// The default working directory is one daemon-wide value (config.json
+// work_dir): the folder the tasks of a chat run in unless its project
+// names another one or a folder was picked for the chat at the top of
+// it (chatFolderRule.test.js covers the three levels).  The web client
+// treats `configData.config.work_dir` this way:
 //
-//   * it is adopted as-is -- no `setWorkDir` echo back to the daemon
-//     (that used to re-pin the connection; there is no connection pin
-//     any more);
-//   * the Settings form never carries `work_dir` in `saveConfig`, because
-//     the folder is changed only through the chat header's working
-//     directory drop-down (a `listDir` check, then `setWorkDir`;
-//     the daemon persists it and broadcasts `workDirChanged`);
-//   * a `workDirChanged` broadcast from the daemon (a pick made in another
-//     browser tab) re-scopes this client without any echo.
+//   * it is adopted as-is -- no `setWorkDir` echo back to the daemon;
+//   * the sheet shows it in a drop-down of the chat header's folders
+//     (no entry for none: there always is one) and sends it as
+//     `saveConfig {config: {work_dir}}` only when the user picked
+//     another folder there; the daemon checks the folder, stores it and
+//     broadcasts `workDirChanged`, or refuses it with a `notice`;
+//   * the chats that follow the default move when the daemon's word
+//     comes, the others stay where they are;
+//   * "Choose ..." picks through the folder dialog, and a registered
+//     machine's sheet has no such row: the default is a folder of this
+//     machine.
 //
-// What the sheet does have is "Default working directory:", a drop-down
-// of the chat header's folders for the folder a NEW chat starts in
-// (config.json default_work_dir).  The last three tests pin it: the pick
-// is saved with the sheet and adopted by a chat no task has touched, the
-// folder picked in the chat header overrides it, "Choose ..." picks
-// through the folder dialog, and a registered machine's sheet has no
-// such row.
+// The sheet has no "Memory directory" field.
 
 'use strict';
 
@@ -65,13 +62,11 @@ function makePage() {
   });
 }
 
-function assertNoDirectoryFields(win) {
-  const labels = Array.from(
+/** The texts the rows of the Settings sheet start with. */
+function settingsLabels(win) {
+  return Array.from(
     win.document.querySelectorAll('#settings-panel .config-label'),
-  ).map(l => l.textContent.trim());
-  assert.ok(
-    !labels.some(t => /^(Working|Memory) directory/.test(t)),
-    'no settings label may read "Working directory" or "Memory directory"',
+    l => l.textContent.trim(),
   );
 }
 
@@ -99,11 +94,30 @@ function headerWorkDir(win) {
   return win.document.getElementById('chat-workdir').value;
 }
 
-function testRemoteSettingsHaveNoDirectoryFieldsAndSaveNoWorkDir() {
+/** Type `text` into the composer and send it; returns the submit posted. */
+function submitPrompt(win, posted, text) {
+  const before = ofType(posted, 'submit').length;
+  byId(win, 'task-input').value = text;
+  click(win, byId(win, 'send-btn'));
+  const sent = ofType(posted, 'submit');
+  assert.strictEqual(sent.length, before + 1, 'one submit is posted');
+  return sent[sent.length - 1];
+}
+
+function testAnEditOfAnotherFieldSavesNoDirectory() {
   const {win, posted} = makePage();
   openSettings(win);
   send(win, {type: 'configData', config: {work_dir: '/srv/project'}});
-  assertNoDirectoryFields(win);
+  const labels = settingsLabels(win);
+  assert.strictEqual(
+    labels.filter(t => /^Default working directory:/.test(t)).length,
+    1,
+    'the sheet has one row for the default working directory',
+  );
+  assert.ok(
+    !labels.some(t => /^(Working|Memory) directory/.test(t)),
+    'and none that reads "Working directory" or "Memory directory"',
+  );
 
   typeInto(win, 'cfg-max-budget', '77');
   closeSettings(win);
@@ -113,11 +127,11 @@ function testRemoteSettingsHaveNoDirectoryFieldsAndSaveNoWorkDir() {
   assert.strictEqual(saved.config.max_budget, 77, 'the edit is saved');
   assert.ok(
     !('work_dir' in saved.config) && !('memory_dir' in saved.config),
-    'the form has no directory boxes, so it must not invent either key ' +
-      '(the daemon merges the payload; a blank would wipe the stored value)',
+    'the folder was not touched, so it is not sent ' +
+      '(the daemon merges the payload and would check the folder again)',
   );
   win.close();
-  console.log('  ok - the web client settings carry no directory fields');
+  console.log('  ok - an edit of another field saves no directory');
 }
 
 function testRemoteBlankWhenNothingIsStored() {
@@ -174,39 +188,38 @@ function testRemoteAdoptsGlobalWorkDirWithoutEcho() {
   console.log('  ok - the web client adopts the global directory without echo');
 }
 
-// Changing the folder through the chat header's drop-down (listDir
-// confirm, then setWorkDir, never saveConfig, re-scoped at once) and
-// following the daemon's workDirChanged broadcast are pinned by
+// A folder picked for one chat in its header (listDir check, then
+// pickWorkDir, never setWorkDir or saveConfig) is pinned by
 // chatWorkDirSelect.test.js.
 
 // ---- "Default working directory" ---------------------------------------
 
 // The folders selected so far on the daemon, as configData lists them.
 const FOLDERS = [
-  {path: '/srv/project', ts: 2},
-  {path: '/srv/other', ts: 1},
+  {path: '/srv/project', ts: 3},
+  {path: '/srv/other', ts: 2},
+  {path: '/srv/third', ts: 1},
 ];
 
-/**
- * A page of a daemon that runs in /srv/project, has selected /srv/other
- * too and stores `defaultDir` as its default working directory.
- */
-function makeFolderPage(defaultDir) {
+/** A page of a daemon whose default working directory is `workDir`. */
+function makeFolderPage(workDir) {
   const page = makePage();
-  sendConfig(page.win, '/srv/project', defaultDir);
+  sendConfig(page.win, workDir);
   return page;
 }
 
-/** The daemon's configData: it runs in `workDir`, its default is `defaultDir`. */
-function sendConfig(win, workDir, defaultDir) {
+/** The daemon's configData: its default working directory is `workDir`. */
+function sendConfig(win, workDir) {
   send(win, {
     type: 'configData',
-    config: {
-      work_dir: workDir,
-      default_work_dir: defaultDir,
-      recent_work_dirs: FOLDERS,
-    },
+    config: {work_dir: workDir, recent_work_dirs: FOLDERS},
   });
+}
+
+/** The daemon stored `workDir` as its default: its broadcast, then its reply. */
+function daemonAdopts(win, workDir) {
+  send(win, {type: 'workDirChanged', workDir});
+  sendConfig(win, workDir);
 }
 
 /** The texts of the Settings drop-down's entries, in order. */
@@ -214,162 +227,139 @@ function defaultDirEntries(win) {
   return Array.from(byId(win, 'cfg-default-work-dir').options, o => o.textContent);
 }
 
+/** What a browser fires at a drop-down the user picked an entry of. */
+function firePick(win, select) {
+  select.dispatchEvent(new win.Event('input', {bubbles: true}));
+  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+}
+
 /** Pick the entry valued `value` in the Settings drop-down, as the user does. */
 function pickDefaultDir(win, value) {
   const select = byId(win, 'cfg-default-work-dir');
   select.value = value;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+  firePick(win, select);
 }
 
-/** How many folders the page has asked the daemon to check before adopting them. */
-function workDirChecks(posted) {
-  return ofType(posted, 'listDir').filter(m =>
-    String(m.token).startsWith('workdir:'),
-  ).length;
+/** Pick "Choose ..." in the Settings drop-down, as the user does. */
+function pickChoose(win) {
+  const select = byId(win, 'cfg-default-work-dir');
+  Array.from(select.options).find(o => o.dataset.choose).selected = true;
+  firePick(win, select);
 }
 
-/** Have the chat on screen run a task, then press "+": a new chat. */
-function runTaskThenOpenNewChat(win, chatId) {
-  send(win, {
-    type: 'task_events',
-    events: [],
-    task: 'write it',
-    tabId: win._testApi.getActiveTabId(),
-    chat_id: chatId,
-  });
-  click(win, byId(win, 'new-chat-btn'));
+/** The `config` of every saveConfig the page posted, as plain objects. */
+function savedConfigs(posted) {
+  return ofType(posted, 'saveConfig').map(m => JSON.parse(JSON.stringify(m.config)));
 }
 
-function testDefaultWorkDirIsSavedAdoptedByNewChatsAndOverriddenByTheHeader() {
-  const {win, posted} = makeFolderPage('');
+function testDefaultWorkDirIsSavedWithTheSheetAndFollowedByTheChatsWithoutAFolderOfTheirOwn() {
+  const {win, posted} = makeFolderPage('/srv/project');
+  // Two chats: the first follows the default, the second is given a
+  // folder of its own in its header.
+  const follower = win._testApi.getActiveTabId();
+  win._testApi.createNewTab();
+  const own = win._testApi.getActiveTabId();
+  pickHeaderDir(win, '/srv/third');
+  answerWorkDirCheck(win, posted, '/srv/third');
+  assert.strictEqual(currentDir(win), '/srv/third');
+
   openSettings(win);
   const row = byId(win, 'cfg-default-work-dir-row');
   const select = byId(win, 'cfg-default-work-dir');
   assert.ok(row.textContent.trim().startsWith('Default working directory:'));
   assert.strictEqual(select.parentNode, row, 'the label is followed by the drop-down');
+  const following = win.Node.DOCUMENT_POSITION_FOLLOWING;
+  const modelRow = byId(win, 'cfg-default-model-row');
+  assert.ok(row.compareDocumentPosition(modelRow) & following, 'ahead of Default model');
   assert.ok(
-    row.compareDocumentPosition(byId(win, 'cfg-max-budget')) &
-      win.Node.DOCUMENT_POSITION_FOLLOWING,
-    'ahead of Max budget',
+    modelRow.compareDocumentPosition(byId(win, 'cfg-max-budget')) & following,
+    'which is ahead of Max budget',
   );
-  // The folders of the chat header's drop-down, after an entry for none.
+  // The folders of the chat header's drop-down, with no entry for
+  // none, and the default selected -- not the folder of the chat on
+  // screen.
   assert.deepStrictEqual(defaultDirEntries(win), [
-    'None',
     '/srv/project',
     '/srv/other',
+    '/srv/third',
     'Choose ...',
   ]);
-  assert.strictEqual(select.value, '');
+  assert.strictEqual(select.value, '/srv/project');
 
-  // The pick is saved with the sheet, alone...
+  // The pick is saved with the sheet, alone, and moves nothing before
+  // the daemon has stored it.
   pickDefaultDir(win, '/srv/other');
   closeSettings(win);
-  assert.deepStrictEqual(
-    JSON.parse(JSON.stringify(lastMsg(posted, 'saveConfig').config)),
-    {default_work_dir: '/srv/other'},
-  );
-  // ...and the chat on screen, which no task has touched, starts
-  // there: the folder is checked, then adopted, as a pick in the chat
-  // header is.
-  answerWorkDirCheck(win, posted, '/srv/other');
-  assert.deepStrictEqual(setWorkDirs(posted), ['/srv/other']);
-  assert.strictEqual(currentDir(win), '/srv/other');
+  assert.deepStrictEqual(savedConfigs(posted), [{work_dir: '/srv/other'}]);
+  assert.deepStrictEqual(setWorkDirs(posted), [], 'a default is a setting, not a pick');
+  assert.strictEqual(currentDir(win), '/srv/third');
+  win._testApi.switchToTab(follower);
+  assert.strictEqual(currentDir(win), '/srv/project');
 
-  // The folder picked at the top of the chat overrides the default:
-  // neither the save's echo nor the sheet puts the default back.
-  pickHeaderDir(win, '/srv/project');
-  answerWorkDirCheck(win, posted, '/srv/project');
-  const checks = workDirChecks(posted);
-  sendConfig(win, '/srv/project', '/srv/other');
+  // The daemon's word: the chat that follows the default is in the new
+  // one at once, and its next task runs there; the chat with a folder
+  // of its own stays in it.
+  daemonAdopts(win, '/srv/other');
+  assert.strictEqual(currentDir(win), '/srv/other');
+  assert.strictEqual(mentionWorkDir(win, posted), '/srv/other');
+  assert.strictEqual(submitPrompt(win, posted, 'go').workDir, '/srv/other');
+  send(win, {type: 'status', running: false, tabId: follower});
+  win._testApi.switchToTab(own);
+  assert.strictEqual(currentDir(win), '/srv/third');
+
+  // The sheet shows the default, whatever the chat on screen runs in,
+  // and saves nothing when it is closed untouched.
   openSettings(win);
-  assert.strictEqual(select.value, '/srv/other', 'the sheet shows the default');
+  assert.strictEqual(select.value, '/srv/other');
+  // Another surface saves another default while the sheet is open: an
+  // untouched drop-down follows.
+  daemonAdopts(win, '/srv/project');
+  assert.strictEqual(select.value, '/srv/project');
   closeSettings(win);
-  assert.strictEqual(workDirChecks(posted), checks);
-  assert.strictEqual(currentDir(win), '/srv/project');
-  assert.deepStrictEqual(setWorkDirs(posted), ['/srv/other', '/srv/project']);
-
-  // The next new chat starts in the default again.
-  runTaskThenOpenNewChat(win, 'c1');
-  answerWorkDirCheck(win, posted, '/srv/other');
-  assert.strictEqual(currentDir(win), '/srv/other');
-  // "+" on a chat that is still new opens none: its folder stays.
-  pickHeaderDir(win, '/srv/project');
-  answerWorkDirCheck(win, posted, '/srv/project');
-  click(win, byId(win, 'new-chat-btn'));
-  assert.strictEqual(workDirChecks(posted), checks + 2);
-  assert.strictEqual(currentDir(win), '/srv/project');
-  // "+" from a chat with a task goes to a new chat that is open
-  // already, and that one starts in the default too.
-  win._testApi.createNewTab();
-  send(win, {
-    type: 'task_events',
-    events: [],
-    task: 'write it',
-    tabId: win._testApi.getActiveTabId(),
-    chat_id: 'c2',
-  });
-  click(win, byId(win, 'new-chat-btn'));
-  assert.strictEqual(workDirChecks(posted), checks + 3);
-  answerWorkDirCheck(win, posted, '/srv/other');
-  assert.strictEqual(currentDir(win), '/srv/other');
+  assert.strictEqual(savedConfigs(posted).length, 1);
+  assert.deepStrictEqual(setWorkDirs(posted), []);
   win.close();
-  console.log('  ok - a default working directory is saved, adopted by new chats and overridden by the header');
+  console.log('  ok - a default working directory is saved with the sheet and followed by the chats without a folder of their own');
 }
 
-function testDefaultWorkDirLeavesChatsWithTasksAndOtherMachinesAlone() {
-  // A default the header's list does not have (selected on another
-  // surface, say) is listed, first.
+function testADefaultTheDaemonRefusesIsNotAdopted() {
+  // A default the header's list does not have (selected before the
+  // list was kept, say) is listed, first.
   const {win, posted} = makeFolderPage('/srv/elsewhere');
   openSettings(win);
+  const select = byId(win, 'cfg-default-work-dir');
   assert.deepStrictEqual(defaultDirEntries(win), [
-    'None',
     '/srv/elsewhere',
     '/srv/project',
     '/srv/other',
+    '/srv/third',
     'Choose ...',
   ]);
-  assert.strictEqual(byId(win, 'cfg-default-work-dir').value, '/srv/elsewhere');
-  closeSettings(win);
+  assert.strictEqual(select.value, '/srv/elsewhere');
 
-  // A chat that has run a task keeps the folder it is in when the
-  // default changes...
-  runTaskThenOpenNewChat(win, 'c1');
-  answerWorkDirCheck(win, posted, '/srv/elsewhere');
-  send(win, {
-    type: 'task_events',
-    events: [],
-    task: 'again',
-    tabId: win._testApi.getActiveTabId(),
-    chat_id: 'c2',
-  });
-  const checks = workDirChecks(posted);
-  openSettings(win);
+  // The folder picked was deleted meanwhile: the daemon says so and
+  // names the folder it keeps.
   pickDefaultDir(win, '/srv/other');
   closeSettings(win);
-  assert.strictEqual(lastMsg(posted, 'saveConfig').config.default_work_dir, '/srv/other');
-  assert.strictEqual(workDirChecks(posted), checks);
-  assert.strictEqual(currentDir(win), '/srv/elsewhere');
-
-  // ...a default that is the working directory already is not asked
-  // for again, and "None" leaves a new chat where the last one was.
-  sendConfig(win, '/srv/elsewhere', '/srv/elsewhere');
-  click(win, byId(win, 'new-chat-btn'));
+  assert.deepStrictEqual(savedConfigs(posted), [{work_dir: '/srv/other'}]);
+  const refusal =
+    'That folder cannot be used as the working directory; keeping /srv/elsewhere.';
+  send(win, {type: 'notice', text: refusal});
+  sendConfig(win, '/srv/elsewhere');
+  assert.strictEqual(currentDir(win), '/srv/elsewhere', 'the chat never moved');
+  assert.ok(
+    win.document.getElementById('output').textContent.includes(refusal),
+    'the refusal is shown',
+  );
+  // The sheet shows the folder the daemon kept: the refused pick is no
+  // unsaved edit, and closing the sheet does not send it again.
   openSettings(win);
-  pickDefaultDir(win, '');
+  assert.strictEqual(select.value, '/srv/elsewhere');
   closeSettings(win);
-  assert.strictEqual(lastMsg(posted, 'saveConfig').config.default_work_dir, '');
-  runTaskThenOpenNewChat(win, 'c3');
-  assert.strictEqual(workDirChecks(posted), checks);
-
-  // The default is a folder of this machine: a chat whose tasks run on
-  // a registered machine does not start in it.
-  sendConfig(win, '/srv/elsewhere', '/srv/other');
-  send(win, {type: 'machines', machines: MACHINES});
-  pickMachine(win, 'gpu-box');
-  runTaskThenOpenNewChat(win, 'c4');
-  assert.strictEqual(workDirChecks(posted), checks);
+  assert.strictEqual(savedConfigs(posted).length, 1);
+  assert.strictEqual(submitPrompt(win, posted, 'go').workDir, '/srv/elsewhere');
   win.close();
-  console.log('  ok - a default working directory leaves chats with tasks and other machines alone');
+  console.log('  ok - a default the daemon refuses is not adopted');
 }
 
 function testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault() {
@@ -382,8 +372,7 @@ function testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault() {
 
   // "Choose ..." is not a value: the drop-down springs back, the sheet
   // hears of no edit, and the folder dialog opens at the default.
-  Array.from(select.options).find(o => o.dataset.choose).selected = true;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+  pickChoose(win);
   assert.strictEqual(select.value, '/srv/other');
   const dialog = byId(win, 'folder-picker');
   assert.ok(!dialog.hidden);
@@ -393,6 +382,17 @@ function testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault() {
   );
   const listing = ofType(posted, 'listDir').pop();
   assert.strictEqual(listing.path, '/srv/other');
+  // A file-system root is no folder to run in: the dialog says so and
+  // stays open.
+  const typed = dialog.querySelector('.folder-picker-input');
+  typed.value = '/';
+  click(win, dialog.querySelector('.folder-picker-select'));
+  assert.ok(!dialog.hidden);
+  assert.strictEqual(
+    dialog.querySelector('.folder-picker-note').textContent,
+    'A file-system root cannot be the working directory; pick a folder.',
+  );
+  assert.strictEqual(select.value, '/srv/other');
   click(win, dialog.querySelector('.folder-picker-cancel'));
   closeSettings(win);
   assert.strictEqual(lastMsg(posted, 'saveConfig'), null, 'nothing was edited');
@@ -401,9 +401,7 @@ function testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault() {
   // sheet: a repaint by the daemon's configData keeps it, and closing
   // the sheet saves it.
   openSettings(win);
-  Array.from(select.options).find(o => o.dataset.choose).selected = true;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
-  const typed = dialog.querySelector('.folder-picker-input');
+  pickChoose(win);
   typed.value = '/srv/new';
   click(win, dialog.querySelector('.folder-picker-select'));
   send(win, {
@@ -414,29 +412,39 @@ function testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault() {
   });
   assert.ok(dialog.hidden);
   assert.strictEqual(select.value, '/srv/new');
-  assert.strictEqual(defaultDirEntries(win)[1], '/srv/new');
-  sendConfig(win, '/srv/project', '/srv/other');
+  assert.strictEqual(defaultDirEntries(win)[0], '/srv/new');
+  sendConfig(win, '/srv/other');
   assert.strictEqual(select.value, '/srv/new', 'the unsaved pick is kept');
+  assert.strictEqual(currentDir(win), '/srv/other', 'and is no folder of any chat yet');
   closeSettings(win);
-  assert.strictEqual(lastMsg(posted, 'saveConfig').config.default_work_dir, '/srv/new');
+  assert.deepStrictEqual(savedConfigs(posted), [{work_dir: '/srv/new'}]);
+  assert.strictEqual(
+    lastMsg(posted, 'pickWorkDir'),
+    null,
+    'the daemon records its default among the folders itself',
+  );
 
-  // The sheet of a registered machine has no such row: the default is
-  // a folder of this machine.
+  // The sheet of a registered machine has no such row, nor one for the
+  // default model: both are settings of this machine.
   send(win, {type: 'machines', machines: MACHINES});
   pickMachine(win, 'gpu-box');
   openSettings(win);
   assert.ok(byId(win, 'settings-panel').classList.contains('for-machine'));
   assert.strictEqual(win.getComputedStyle(row).display, 'none');
+  assert.strictEqual(
+    win.getComputedStyle(byId(win, 'cfg-default-model-row')).display,
+    'none',
+  );
   win.close();
   console.log('  ok - Choose ... picks a default through the folder dialog; a machine\u2019s sheet has no default');
 }
 
 function main() {
-  testRemoteSettingsHaveNoDirectoryFieldsAndSaveNoWorkDir();
+  testAnEditOfAnotherFieldSavesNoDirectory();
   testRemoteBlankWhenNothingIsStored();
   testRemoteAdoptsGlobalWorkDirWithoutEcho();
-  testDefaultWorkDirIsSavedAdoptedByNewChatsAndOverriddenByTheHeader();
-  testDefaultWorkDirLeavesChatsWithTasksAndOtherMachinesAlone();
+  testDefaultWorkDirIsSavedWithTheSheetAndFollowedByTheChatsWithoutAFolderOfTheirOwn();
+  testADefaultTheDaemonRefusesIsNotAdopted();
   testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault();
   console.log('settingsWorkDirField.test.js: all tests passed');
 }

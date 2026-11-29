@@ -2,24 +2,23 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""E2E: the persisted ``last_model`` and the daemon's default end on the same model pick.
+"""E2E: a model pick is its tab's alone; the default model is a setting of ``config.json``.
 
-``_cmd_select_model`` updates the in-memory default under
-``_state_lock`` and persists the pick after releasing it.  Picks that
-overlap (one per connection) save themselves one at a time, each with
-one write and only while it is still the newest, so the file ends on
-the newest pick.  A pick ``config.json`` cannot record puts the default
-back on the last pick the file did record, which is the model a
-restart would start new chats on.
+``_cmd_select_model`` sets the picking tab's model and counts and dates
+the pick for the picker's lists.  It changes no default and writes
+nothing to ``config.json``.  The daemon's default model is the Settings
+sheet's ``default_model`` (a ``saveConfig`` stores it when the daemon
+offers the model; ``""`` clears it, and the model picked last under the
+releases that stored one stands in): what a new chat starts on and what
+the ``models`` reply names as ``selected``.
 
-Real daemon over its local WSS endpoint and real client connections;
-:class:`Pause` holds daemon threads at the entry of the real
-persistence functions to land each write in the losing order.
+Real daemon over its local WSS endpoint and real client connections.
 """
 
 from __future__ import annotations
 
 import functools
+import json
 import sqlite3
 import sys
 import unittest
@@ -28,8 +27,8 @@ from typing import Any
 
 from kiss.agents.sorcar import persistence
 from kiss.core import user_config
+from kiss.core.models.model_info import get_default_model
 from kiss.tests.conftest import is_root
-from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 FIRST = "gpt-5.5"
@@ -42,21 +41,8 @@ _needs_unreadable_file = unittest.skipIf(
 )
 
 
-def _note_write(writes: list[str], frame_locals: dict[str, Any]) -> bool:
-    """Note the model a ``_save_last_model`` call is about to write; holds nobody."""
-    writes.append(frame_locals["model"])
-    return False
-
-
-def _unreadable_once_saved(frame_locals: dict[str, Any]) -> bool:
-    """Make ``config.json`` unreadable once it holds the model being written; holds nobody."""
-    if persistence._load_last_model() == frame_locals["model"]:
-        user_config.CONFIG_PATH.chmod(0)
-    return False
-
-
 class ModelPickPersistTest(TwoClientHarness):
-    """The file names the newest pick it could record, and new chats start on that one."""
+    """A pick stays in its tab; new chats start on the default model of the settings."""
 
     def _pages(self) -> list[Client]:
         """The ready pages a, b and c."""
@@ -66,193 +52,240 @@ class ModelPickPersistTest(TwoClientHarness):
             self.wait_event(page, "models")
         return pages
 
-    def _pages_with_first_saved(self) -> list[Client]:
-        """:meth:`_pages`, once a's pick of ``FIRST`` is saved and no pick is in flight."""
-        pages = self._pages()
-        pages[0].send({"type": "selectModel", "tabId": pages[0].tab_id, "model": FIRST})
-        self._wait_picks_done(FIRST)
-        self.assertEqual(persistence._load_last_model(), FIRST)
-        return pages
-
-    def _picks_done(self, newest: str) -> bool:
-        """Whether *newest* is the newest pick and no pick is in flight."""
+    def _picked(self, page: Client, model: str, uses: int) -> bool:
+        """Whether *model* is the model of *page*'s tab and was picked *uses* times."""
         agent_server = self.server._agent_server
-        with agent_server._state_lock:
-            return agent_server._model_pick[1] == newest and not agent_server._model_picks_pending
+        return (
+            agent_server.tab_registry.picks(page.tab_id)[1] == model
+            and persistence._load_model_usage().get(model, 0) == uses
+        )
 
-    def _wait_picks_done(self, newest: str) -> None:
-        """Wait until *newest* is the newest pick and no pick is in flight."""
-        self.wait_for(functools.partial(self._picks_done, newest), what="every pick finished")
+    def _pick(self, page: Client, model: str, uses: int = 1) -> None:
+        """Pick *model* in *page*'s tab and wait until it is its *uses*-th pick.
+
+        The tab is opened first, as the page does: a pick is kept with its tab.
+        """
+        page.send({"type": "openTab", "tabId": page.tab_id})
+        page.send({"type": "selectModel", "tabId": page.tab_id, "model": model})
+        self.wait_for(functools.partial(self._picked, page, model, uses), what=f"{model} picked")
 
     def _new_chat_model(self, page: Client) -> str:
         """The model a new chat of *page* starts on."""
+        shown = len(page.of_type("showWelcome", tabId=page.tab_id))
         page.send({"type": "newChat", "tabId": page.tab_id})
-        return str(self.wait_event(page, "showWelcome", tabId=page.tab_id).get("model"))
+        self.wait_for(
+            lambda: len(page.of_type("showWelcome", tabId=page.tab_id)) > shown,
+            what="the new chat's welcome",
+        )
+        return str(page.of_type("showWelcome", tabId=page.tab_id)[-1].get("model"))
 
-    def test_the_newest_of_overlapping_picks_is_the_one_saved(self) -> None:
-        """A's write is held while B and then C pick: the file ends on C, and B never writes.
+    def _models(self, page: Client, generation: int) -> dict[str, Any]:
+        """The ``models`` reply the picker of *page* is sent now."""
+        page.send({"type": "getModels", "generation": generation})
+        return self.wait_event(page, "models", generation=generation)
 
-        A was the newest pick when its turn came, so its write lands
-        first.  B is superseded by C before its turn and writes
-        nothing, whichever of the two gets its turn first; a write of
-        B's landing after C's would leave the file on B while memory
-        said C.  B's tab still runs on B's pick, so it is counted like
-        the other two.
+    def _listed(self, page: Client, generation: int) -> dict[str, dict[str, Any]]:
+        """The models the picker of *page* is sent now, by name."""
+        return {model["name"]: model for model in self._models(page, generation)["models"]}
+
+    def _save(self, page: Client, generation: int, **config: Any) -> dict[str, Any]:
+        """Save *config* from the Settings sheet of *page*; return the ``models`` reply."""
+        page.send({"type": "saveConfig", "config": config, "generation": generation})
+        return self.wait_event(page, "models", generation=generation)
+
+    def test_the_picker_is_told_how_often_and_when_each_model_was_picked(self) -> None:
+        """Each pick is counted and dated in the list the picker is sent.
+
+        The picker shows the three models picked last first and then
+        the others ever picked by how often, so the list carries both.
+        """
+        a = self.open_client("a")
+        a.ready()
+        self.wait_event(a, "models")
+        before = self._listed(a, 1)
+        if len(before) < 3:
+            self.skipTest("the daemon lists models only with a provider credential")
+        # The list's last three: models, not the routers that head it.
+        first, second, third = list(before)[-3:]
+        self.assertEqual([before[model]["last"] for model in (first, second, third)], [0, 0, 0])
+        for model, uses in ((first, 1), (second, 1), (first, 2)):
+            self._pick(a, model, uses)
+        listed = self._listed(a, 2)
+        self.assertEqual([listed[model]["uses"] for model in (first, second, third)], [2, 1, 0])
+        self.assertGreater(listed[first]["last"], listed[second]["last"])
+        self.assertGreater(listed[second]["last"], 0)
+        self.assertEqual(listed[third]["last"], 0)
+
+    def test_the_custom_endpoints_model_is_counted_like_any_other(self) -> None:
+        """The model of the configured custom endpoint carries its picks too.
+
+        Its row was built with ``uses: 0`` and never given its count:
+        however often it was picked, the picker never showed it under
+        "Frequently Used".
+        """
+        a = self.open_client("a")
+        a.ready()
+        self.wait_event(a, "models")
+        self._save(a, 1, custom_endpoint="https://router.example.test/v1")
+        for uses in (1, 2):
+            self._pick(a, "custom/v1", uses)
+        row = self._listed(a, 2)["custom/v1"]
+        self.assertEqual(row["uses"], 2)
+        self.assertGreater(row["last"], 0)
+
+    def test_a_pick_is_its_tabs_alone_and_changes_no_default(self) -> None:
+        """A and B pick: each tab runs on its own pick, and nothing else moves.
+
+        A pick used to become the daemon's default and to be written to
+        ``config.json`` as ``last_model``: every new chat, on every
+        page, started on the model picked last anywhere.
         """
         agent_server = self.server._agent_server
         a, b, c = self._pages()
-        counted = persistence._load_model_usage()
-        writes: list[str] = []
-        a_write = Pause(
-            persistence._save_last_model.__code__,
-            lambda frame_locals: frame_locals["model"] == FIRST,
-        )
-        every_write = Pause(
-            persistence._save_last_model.__code__, functools.partial(_note_write, writes),
-        )
-        with Pauses(every_write, a_write):
-            a.send({"type": "selectModel", "tabId": a.tab_id, "model": FIRST})
-            self.assertTrue(a_write.paused.wait(10.0), "A reached its write")
-            b.send({"type": "selectModel", "tabId": b.tab_id, "model": SECOND})
-            self.wait_for(lambda: agent_server._model_pick[1] == SECOND, what="B picked")
-            c.send({"type": "selectModel", "tabId": c.tab_id, "model": THIRD})
-            self.wait_for(lambda: agent_server._model_pick[1] == THIRD, what="C picked")
-            a_write.release()
-            self._wait_picks_done(THIRD)
-        self.assertEqual(writes, [FIRST, THIRD])
-        usage = persistence._load_model_usage()
+        default = self._models(c, 1)["selected"]
+        self.assertEqual(agent_server._default_model, default)
+        stored = user_config.CONFIG_PATH.read_bytes()
+        self._pick(a, FIRST)
+        self._pick(b, SECOND)
+        # C picked nothing: its tab runs on the default.
         self.assertEqual(
-            [usage.get(model, 0) - counted.get(model, 0) for model in (FIRST, SECOND, THIRD)],
-            [1, 1, 1],
+            [agent_server._tab_model(page.tab_id) for page in (a, b, c)], [FIRST, SECOND, default],
         )
-        self.assertEqual(persistence._load_last_model(), THIRD)
-        self.assertEqual(self._new_chat_model(c), THIRD)
+        # The default did not move: the daemon's, the one the picker is
+        # told, the one a new chat starts on; and config.json is as it was.
+        self.assertEqual(agent_server._default_model, default)
+        self.assertEqual(self._models(c, 2)["selected"], default)
+        self.assertEqual(self._new_chat_model(c), default)
+        self.assertEqual(user_config.CONFIG_PATH.read_bytes(), stored)
+        self.assertNotIn(b"model", stored)
+        # A new chat in a tab that picked has no pick: it runs on the default.
+        self.assertEqual(self._new_chat_model(a), default)
+        self.assertEqual(agent_server.tab_registry.picks(a.tab_id), ("", ""))
+        self.assertEqual(agent_server._tab_model(b.tab_id), SECOND)
 
-    def test_a_pick_whose_usage_insert_fails_is_still_persisted(self) -> None:
-        """The usage counter cannot be written; the pick still reaches ``config.json``.
+    def test_the_default_model_is_the_one_the_settings_sheet_saved(self) -> None:
+        """``saveConfig`` with ``default_model`` sets the default; ``""`` clears it.
 
-        The ``model_usage`` table is dropped behind the daemon's back,
-        so the real insert raises ``sqlite3.OperationalError``.  The
-        pick used to skip its file write, and the next ``newChat``
-        reverted the default to the previous pick.
+        The ``models`` reply a save sends names the new default as
+        ``selected``, every new chat starts on it, and a tab's own pick
+        stays.  Cleared, the model picked last under the releases that
+        stored one (``last_model``) stands in, then the catalog's.
+        """
+        agent_server = self.server._agent_server
+        a, b, _ = self._pages()
+        listed = self._listed(a, 1)
+        if len(listed) < 3:
+            self.skipTest("the daemon lists models only with a provider credential")
+        usual, legacy, catalog = list(listed)[-3], list(listed)[-2], agent_server._default_model
+        self._pick(b, FIRST)
+        self.assertEqual(self._save(a, 2, default_model=usual)["selected"], usual)
+        self.assertEqual(json.loads(user_config.CONFIG_PATH.read_text())["default_model"], usual)
+        self.assertEqual(agent_server._default_model, usual)
+        self.assertEqual(self._new_chat_model(a), usual)
+        self.assertEqual(agent_server._tab_model(b.tab_id), FIRST)
+        # Another page learns the default with its next list.
+        self.assertEqual(self._models(b, 3)["selected"], usual)
+        # Cleared: the model the releases before stored as picked last, when there is one.
+        user_config.save_config({"last_model": legacy})
+        self.assertEqual(self._save(a, 4, default_model="")["selected"], legacy)
+        self.assertEqual(self._new_chat_model(a), legacy)
+        user_config.save_config({"last_model": ""})
+        self.assertEqual(self._models(a, 5)["selected"], catalog)
+        self.assertEqual(self._new_chat_model(a), catalog)
+
+    def test_a_default_model_the_daemon_does_not_offer_is_not_stored(self) -> None:
+        """A ``saveConfig`` naming a model the picker does not list keeps the default as it is.
+
+        Any string was stored, and every new chat then started on a
+        model no task can run on.  The name is refused to its sender (a
+        ``notice``, as a refused folder is) and the other fields of the
+        save are stored all the same.
+        """
+        agent_server = self.server._agent_server
+        a, b, _ = self._pages()
+        # A model the daemon offers whatever credentials the environment has.
+        self._save(a, 1, custom_endpoint="https://router.example.test/v1")
+        self.assertEqual(self._save(a, 2, default_model="custom/v1")["selected"], "custom/v1")
+        for page in (a, b):
+            page.events.clear()
+        reply = self._save(a, 3, default_model="offered-by-no-daemon", max_budget=7)
+        self.assertEqual(reply["selected"], "custom/v1")
+        self.wait_event(a, "configData")
+        (notice,) = a.of_type("notice")
+        self.assertIn('"offered-by-no-daemon"', notice["text"])
+        self.assertIn("custom/v1", notice["text"])
+        stored = json.loads(user_config.CONFIG_PATH.read_text())
+        self.assertEqual((stored["default_model"], stored["max_budget"]), ("custom/v1", 7))
+        self.assertEqual(agent_server._default_model, "custom/v1")
+        self.assertEqual(self._new_chat_model(a), "custom/v1")
+        # The other page heard of no refusal (its list is its answer to what was sent before).
+        self._models(b, 4)
+        self.assertEqual(b.of_type("notice"), [])
+
+    def test_a_pick_whose_usage_insert_fails_is_still_the_tabs_model(self) -> None:
+        """The usage counter cannot be written; the tab runs on the pick all the same.
+
+        The ``model_usage`` table is replaced by a view behind the
+        daemon's back (a dropped table would be created again by the
+        next connection), so the real insert raises
+        ``sqlite3.OperationalError``, which is logged: the pick is not
+        lost and its sender gets no error.
         """
         agent_server = self.server._agent_server
         a = self.open_client("a")
         a.ready()
         self.wait_event(a, "models")
-        a.send({"type": "selectModel", "tabId": a.tab_id, "model": FIRST})
-        self.wait_for(lambda: persistence._load_last_model() == FIRST, what="first pick")
-        self.wait_for(lambda: agent_server._model_picks_pending == 0, what="first pick done")
-
+        self._pick(a, FIRST)
         with closing(sqlite3.connect(persistence._DB_PATH)) as db, db:
             db.execute("DROP TABLE model_usage")
-        a.send({"type": "selectModel", "tabId": a.tab_id, "model": SECOND})
-        self.wait_for(
-            lambda: agent_server._model_pick[1] == SECOND
-            and agent_server._model_picks_pending == 0,
-            what="the second pick done",
-        )
-        self.assertEqual(persistence._load_last_model(), SECOND)
-        a.send({"type": "newChat", "tabId": a.tab_id})
-        welcome = self.wait_event(a, "showWelcome", tabId=a.tab_id)
-        self.assertEqual(welcome.get("model"), SECOND)
+            db.execute(
+                "CREATE VIEW model_usage AS "
+                "SELECT '' AS model, 0 AS count, 0 AS is_last, 0 AS last_used WHERE 0"
+            )
+        with self.assertLogs("kiss.server.commands", level="WARNING") as logs:
+            a.send({"type": "selectModel", "tabId": a.tab_id, "model": SECOND})
+            self.wait_for(
+                lambda: agent_server.tab_registry.picks(a.tab_id)[1] == SECOND and logs.output,
+                what="the second pick",
+            )
+        self.assertIn("Could not count the pick", logs.output[0])
+        self.assertEqual(a.of_type("error"), [])
 
     @_needs_unreadable_file
-    def test_picks_the_config_cannot_record_are_reported_and_not_the_default(self) -> None:
-        """``config.json`` is unreadable: each sender is told, new chats keep the saved model.
+    def test_an_unreadable_config_costs_neither_a_pick_nor_the_default(self) -> None:
+        """``config.json`` is unreadable: a pick still lands, new chats keep the default.
 
-        The write's ``PermissionError`` used to escape the handler: no
-        answer, and the unsaved pick stayed the daemon's default, so
-        every new chat started on a model a restart would forget.  A is
-        held inside its write until B has picked, so the default B
-        replaced is A's pick, which is not saved either: the default
-        goes back to the one the file holds.  Each picking tab keeps
-        the model its picker shows.
+        A pick writes no file, so it has nothing to report.  The
+        default model is re-read for every new chat and every list: a
+        file that cannot be read is not taken for one that names no
+        model, which would put new chats on the catalog's model until
+        the file reads again.  A default the daemon offers only with
+        the file (the model of the endpoint the settings name) does
+        give way to the catalog's for as long.
         """
         agent_server = self.server._agent_server
-        a, b, c = self._pages_with_first_saved()
-        a_write = Pause(
-            persistence._save_last_model.__code__,
-            lambda frame_locals: frame_locals["model"] == SECOND,
-        )
+        a, _, c = self._pages()
+        listed = self._listed(a, 1)
+        if len(listed) < 3:
+            self.skipTest("the daemon lists models only with a provider credential")
+        usual = list(listed)[-3]
+        self.assertNotEqual(usual, agent_server._default_model)
+        self._save(a, 2, default_model=usual)
         user_config.CONFIG_PATH.chmod(0)
         try:
-            with a_write:
-                a.send({"type": "selectModel", "tabId": a.tab_id, "model": SECOND})
-                self.assertTrue(a_write.paused.wait(10.0), "A reached its own write")
-                b.send({"type": "selectModel", "tabId": b.tab_id, "model": THIRD})
-                self.wait_for(lambda: agent_server._model_pick[1] == THIRD, what="B picked")
-                a_write.release()
-                error = self.wait_event(b, "error", command="selectModel")
-                self.assertIn("Could not save the model pick", error["text"])
-                self.wait_event(a, "error", command="selectModel")
-            self._wait_picks_done(THIRD)
-            self.assertEqual(agent_server._tab_model(a.tab_id), SECOND)
-            self.assertEqual(agent_server._tab_model(b.tab_id), THIRD)
-            self.assertEqual(self._new_chat_model(c), FIRST)
-            self.assertEqual(c.of_type("error"), [])
+            self._pick(a, FIRST)
+            self.assertEqual(self._new_chat_model(c), usual)
+            self.assertEqual(self._models(c, 3)["selected"], usual)
+            self.assertEqual(a.of_type("error") + c.of_type("error"), [])
         finally:
             # Readable again before the daemon stops (it may read or write it).
             user_config.CONFIG_PATH.chmod(0o600)
-        self.assertEqual(persistence._load_last_model(), FIRST)
-
-    @_needs_unreadable_file
-    def test_a_saved_pick_stays_when_the_config_turns_unreadable(self) -> None:
-        """``config.json`` turns unreadable as soon as it holds the pick: the pick stays.
-
-        The handler used to write the file once more after the write
-        that saved the pick, and took the failure of that second write
-        for an unsaved pick: the sender got an ``error`` and new chats
-        went back to the previous model, which a restart would not.
-        """
-        a, _, c = self._pages_with_first_saved()
+        self.assertEqual(self._new_chat_model(c), usual)
+        self._save(a, 4, custom_endpoint="https://router.example.test/v1")
+        self.assertEqual(self._save(a, 5, default_model="custom/v1")["selected"], "custom/v1")
+        user_config.CONFIG_PATH.chmod(0)
         try:
-            with Pause(persistence._save_last_model.__code__, _unreadable_once_saved):
-                a.send({"type": "selectModel", "tabId": a.tab_id, "model": SECOND})
-                self._wait_picks_done(SECOND)
-            user_config.CONFIG_PATH.chmod(0)
-            self.assertEqual(self._new_chat_model(c), SECOND)
-            self.assertEqual(a.of_type("error"), [])
+            self.assertEqual(self._new_chat_model(c), get_default_model())
         finally:
             user_config.CONFIG_PATH.chmod(0o600)
-        self.assertEqual(persistence._load_last_model(), SECOND)
-
-    @_needs_unreadable_file
-    def test_a_pick_that_fails_goes_back_to_the_pick_saved_before_it(self) -> None:
-        """A's pick is saved and B's newer one is not: new chats start on A's, as after a restart.
-
-        B picks while A's write is held, so both picks are in flight
-        together, and the file turns unreadable between A's write and
-        B's.  The default used to go back to the one in force before
-        both picks, although the file had moved on.
-        """
-        agent_server = self.server._agent_server
-        a, b, c = self._pages_with_first_saved()
-        a_write = Pause(
-            persistence._save_last_model.__code__,
-            lambda frame_locals: frame_locals["model"] == SECOND,
-        )
-        b_write = Pause(
-            persistence._save_last_model.__code__,
-            lambda frame_locals: frame_locals["model"] == THIRD,
-        )
-        try:
-            with Pauses(a_write, b_write):
-                a.send({"type": "selectModel", "tabId": a.tab_id, "model": SECOND})
-                self.assertTrue(a_write.paused.wait(10.0), "A reached its write")
-                b.send({"type": "selectModel", "tabId": b.tab_id, "model": THIRD})
-                self.wait_for(lambda: agent_server._model_pick[1] == THIRD, what="B picked")
-                a_write.release()
-                self.assertTrue(b_write.paused.wait(10.0), "B reached its write")
-                self.wait_for(
-                    lambda: agent_server._model_picks_pending == 1, what="A's pick finished",
-                )
-                user_config.CONFIG_PATH.chmod(0)
-                b_write.release()
-                self.wait_event(b, "error", command="selectModel")
-                self._wait_picks_done(THIRD)
-            self.assertEqual(self._new_chat_model(c), SECOND)
-            self.assertEqual(a.of_type("error"), [])
-        finally:
-            user_config.CONFIG_PATH.chmod(0o600)
-        self.assertEqual(persistence._load_last_model(), SECOND)
+        self.assertEqual(self._new_chat_model(c), "custom/v1")

@@ -192,6 +192,30 @@ class TestSilentSdkRetriesAreBounded:
             model.generate()
         assert len(always_drop_server.requests) == 2
 
+    @pytest.mark.parametrize(
+        ("config", "path"),
+        [
+            ({}, "/v1/chat/completions"),
+            ({"use_responses_api": True, "reasoning_effort": "high"}, "/v1/responses"),
+        ],
+        ids=["chat", "delegated-responses"],
+    )
+    def test_a_request_to_send_once_is_not_repeated(
+        self, always_drop_server: ScriptedOpenAIServer, config: dict[str, Any], path: str
+    ) -> None:
+        """While the agent has the model send each request once (``send_once``, after a
+        failed connect) the SDK does not repeat it, nor does the Responses transport a
+        tool turn is delegated to.  The silent retry is back when that is over."""
+        model = OpenAICompatibleModel(
+            _MODEL, base_url=always_drop_server.base_url, api_key="test-key", model_config=config
+        )
+        model.initialize("Use the finish tool.")
+        for send_once, requests in ((True, 1), (False, 3)):
+            model.send_once = send_once
+            with pytest.raises(APIConnectionError):
+                model.generate_and_process_with_tools({}, tools_schema=_tool_schema())
+            assert [r.path for r in always_drop_server.requests] == [path] * requests
+
     def test_dropped_connection_recovers_on_the_single_retry(
         self, drop_once_server: ScriptedOpenAIServer
     ) -> None:

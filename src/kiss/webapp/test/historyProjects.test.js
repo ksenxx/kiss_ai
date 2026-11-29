@@ -41,8 +41,6 @@ const {
   sleep,
   captureTimers,
   fireCapturedTimers,
-  recordTimers,
-  fireTimers,
 } = require('./simplify2_harness');
 const {makeRunner, key} = require('./ui_antipattern_harness');
 const {MACHINES} = require('./settings_helpers');
@@ -56,11 +54,7 @@ const {
   rowByTitle,
   chatHeader,
 } = require('./history_helpers');
-const {
-  answerWorkDirCheck,
-  currentDir,
-  errorNotifications,
-} = require('./workdir_helpers');
+const {currentDir, errorNotifications} = require('./workdir_helpers');
 
 const windows = [];
 const {test, report} = makeRunner({windows});
@@ -1009,67 +1003,69 @@ test('a project with a running task is listed under Running; the project of the 
   assert.ok(!panelOf(win, 'p1').classList.contains('history-active-project'));
 });
 
-/** The folders the page asked the daemon to check before adopting them, in order. */
+/** The folders the page asked the daemon to check before taking them, in order. */
 function workDirChecks(posted) {
   return ofType(posted, 'listDir')
     .filter(m => String(m.token).startsWith('workdir:'))
     .map(m => m.path);
 }
 
-test('a chat opened from the list comes on screen in its default folder: its project\u2019s, else the Settings sheet\u2019s', () => {
+test('a chat opened from the list comes on screen in its folder: its project\u2019s default, else the default of Settings; nothing is asked of the daemon', () => {
   const paper = project('p1', 'Paper', {settings: {default_work_dir: '/work/paper'}});
   const elsewhere = groupedSession('c9', 15, T - 60, {machine: 'gpu-box'});
   const {win, posted} = openList([paper, SITE], CHAT_PROJECTS, STREAM.concat(elsewhere));
-  // The timers that give an unanswered check up (10 s), fired by hand.
-  const timers = recordTimers(win, 10000);
   press(win, 'p1', 'history-project-collapse');
   sendProjectPage(win, posted, 'p1', PAPER_ROWS);
+  // Press a row, then the daemon replays that task of that chat into
+  // the tab on screen.
+  const open = (row, chatId, taskId) => {
+    click(win, row);
+    send(win, {
+      type: 'task_events',
+      events: [],
+      task: 'task ' + taskId,
+      task_id: taskId,
+      tabId: win._testApi.getActiveTabId(),
+      chat_id: chatId,
+    });
+  };
 
-  // A task's row of a chat in Paper: the folder is checked, then
-  // adopted, as a pick of it in the chat header is.
-  click(win, rowByTitle(win, 'task 11'));
-  assert.deepStrictEqual(workDirChecks(posted), ['/work/paper']);
-  // A chat in no project, while the Settings sheet names no default,
-  // has no folder of its own: nothing is asked, and the check in
-  // flight is still the one whose answer counts.
-  click(win, chatHeader(win, 'c4'));
-  answerWorkDirCheck(win, posted, '/work/paper');
+  // A task's row of a chat in Paper: the chat runs in Paper's folder.
+  open(rowByTitle(win, 'task 11'), 'c1', 11);
   assert.strictEqual(currentDir(win), '/work/paper');
-  // The chat's panel of Paper: the folder is the working directory, so
-  // nothing is asked.
-  click(win, chatHeader(win, 'c1'));
-  assert.deepStrictEqual(workDirChecks(posted), ['/work/paper']);
+  // A chat in no project runs in the default folder of Settings, and
+  // the chat's panel of Paper in Paper's again.
+  open(chatHeader(win, 'c4'), 'c4', 14);
+  assert.strictEqual(currentDir(win), '/work/ws');
+  open(chatHeader(win, 'c1'), 'c1', 11);
+  assert.strictEqual(currentDir(win), '/work/paper');
 
-  // The Settings sheet's default is that of a chat in no project and of
-  // one whose project (Site) has no folder of its own.
-  send(win, {
-    type: 'configData',
-    config: {work_dir: '/work/paper', default_work_dir: '/work/default'},
-    apiKeys: {},
-  });
-  click(win, chatHeader(win, 'c4'));
-  assert.deepStrictEqual(workDirChecks(posted).slice(1), ['/work/default']);
+  // The default of Settings changes: Paper's chat stays where it is; a
+  // chat in no project, and one whose project (Site) has no folder of
+  // its own, are in the new default.
+  send(win, {type: 'workDirChanged', workDir: '/work/default'});
+  assert.strictEqual(currentDir(win), '/work/paper');
+  open(chatHeader(win, 'c4'), 'c4', 14);
+  assert.strictEqual(currentDir(win), '/work/default');
   press(win, 'p2', 'history-project-collapse');
   sendProjectPage(win, posted, 'p2', [STREAM[2]]);
-  click(win, rowByTitle(win, 'task 13'));
-  assert.deepStrictEqual(workDirChecks(posted).slice(2), ['/work/default']);
-  // That check is still in flight when a chat of Paper is opened, whose
-  // folder is the working directory already: nothing is asked, and the
-  // late answer for the chat left behind does not move the folder.
-  click(win, chatHeader(win, 'c1'));
-  assert.strictEqual(workDirChecks(posted).length, 3);
-  answerWorkDirCheck(win, posted, '/work/default');
-  assert.strictEqual(currentDir(win), '/work/paper');
-  assert.deepStrictEqual(
-    ofType(posted, 'setWorkDir').map(m => m.workDir),
-    ['/work/paper'],
-  );
+  open(rowByTitle(win, 'task 13'), 'c3', 13);
+  assert.strictEqual(currentDir(win), '/work/default');
   // A chat of another machine: the defaults are this machine's folders.
+  open(chatHeader(win, 'c1'), 'c1', 11);
+  assert.strictEqual(currentDir(win), '/work/paper');
   click(win, rowByTitle(win, 'task 15'));
-  assert.strictEqual(workDirChecks(posted).length, 3);
-  // Every check ended, the one a chat left behind too: none is given
-  // up later for want of an answer.
-  fireTimers(timers);
+  send(win, {
+    type: 'tabMachine',
+    tabId: win._testApi.getActiveTabId(),
+    machine: 'gpu-box',
+  });
+  assert.notStrictEqual(currentDir(win), '/work/paper');
+  assert.notStrictEqual(currentDir(win), '/work/default');
+
+  // No folder was checked and the daemon's default was not moved.
+  assert.deepStrictEqual(workDirChecks(posted), []);
+  assert.strictEqual(ofType(posted, 'setWorkDir').length, 0);
   assert.deepStrictEqual(errorNotifications(win), []);
 });
 

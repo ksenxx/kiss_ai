@@ -190,6 +190,16 @@ def _save_new_project(page, name):
     page.wait_for_function(_NO_CONTENT_TAB_JS)
 
 
+def _pick_folder(page, select, folder):
+    """Pick *folder* in the default-folder drop-down *select* through its "Choose ..." dialog."""
+    page.select_option(select, label="Choose ...")
+    page.wait_for_selector("#folder-picker:not([hidden])", timeout=15000)
+    page.fill("#folder-picker .folder-picker-input", folder)
+    page.click("#folder-picker .folder-picker-select")
+    page.wait_for_selector("#folder-picker", state="hidden", timeout=15000)
+    assert page.eval_on_selector(select, "el => el.value") == folder
+
+
 def _stored_projects(harness):  # noqa: F811
     """Every project the daemon stores, read over a connection of its own."""
     return _request(harness, {"type": "getProjects"}, "projects")["projects"]
@@ -231,6 +241,29 @@ def test_new_project_saved_or_cancelled_closes_tab_and_content_window(
         page.click(f"{_NEW} .project-cancel")
         page.wait_for_function(_NO_CONTENT_TAB_JS)
         assert not page.evaluate(_PANE_OPEN_JS), "Cancel takes the content window away"
+        assert page.evaluate(_HEADER_PROJECTS_JS)["options"] == before, "nothing was stored"
+
+        # The same once the panel's folder and model were set, Cancel pressed
+        # with the model list still open under the panel's button: the list
+        # is the one of the button under the text box, which opens it again.
+        _open_projects(page)
+        page.click(".projects-new-btn")
+        _pick_folder(page, f"{_NEW} .project-workdir", str(harness.plain_dir))
+        model = page.locator(f"{_NEW} .project-model")
+        model.click()
+        page.wait_for_selector("#model-dropdown.open", state="visible")
+        page.locator("#model-list .model-item").last.click()
+        page.wait_for_selector("#model-dropdown:not(.open)", state="attached")
+        model.click()
+        page.wait_for_selector("#model-dropdown.open", state="visible")
+        page.click(f"{_NEW} .project-cancel")
+        page.wait_for_function(_NO_CONTENT_TAB_JS)
+        assert not page.evaluate(_PANE_OPEN_JS), "Cancel takes the content window away"
+        assert page.locator("#model-dropdown.open").count() == 0, "and closes the list"
+        page.click("#model-btn")
+        page.wait_for_selector("#model-dropdown.open", state="visible")
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#model-dropdown:not(.open)", state="attached")
         assert page.evaluate(_HEADER_PROJECTS_JS)["options"] == before, "nothing was stored"
 
         _save_new_project(page, "Closes on save")

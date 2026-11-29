@@ -288,6 +288,7 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ),
     ApiCommand("terminalClose", required=("tab_id",), handler="terminal_close"),
     ApiCommand("setWorkDir", required=("workDir",), handler="set_work_dir"),
+    ApiCommand("pickWorkDir", required=("tabId", "workDir")),
     ApiCommand("setMachine", required=("machine",)),
     ApiCommand(
         "getMachineWorkDirs", required=("machine",), handler="get_machine_work_dirs"
@@ -912,9 +913,13 @@ class ServerApi:
            treated exactly like an absent one: a client whose cwd
            degenerated to the root can never make the daemon's single
            global working directory the whole disk, nor run a task
-           there.  A command without a ``workDir`` resolves to that
-           global directory (``config.json`` ``work_dir``, set from any
-           surface's chat-header work-dir drop-down via ``setWorkDir``).
+           there.  A task whose command names no ``workDir`` runs in
+           the folder picked in its chat's header (``pickWorkDir``: the
+           tab's alone, it changes no default), else in its project's,
+           else in that global directory (``config.json`` ``work_dir``:
+           the default the Settings sheet stores with ``saveConfig``;
+           ``setWorkDir`` sets it for API clients and for the header of
+           a chat of another daemon whose tasks run on this machine).
         6. Sends a task command of a tab bound to a remote machine to
            that machine (:class:`~kiss.server.remote_tabs.RemoteTabs`),
            and a workspace command stamped ``machine`` (the Explorer,
@@ -976,8 +981,8 @@ class ServerApi:
             # Blank it HERE — the one chokepoint every transport
             # shares — so a root can neither become the global working
             # directory via ``setWorkDir`` nor root a task or the
-            # @-mention file scan at the whole disk.  The command then
-            # falls back to the daemon's configured folder.
+            # @-mention file scan at the whole disk.  The command is
+            # then one that names no folder.
             cmd["workDir"] = ""
         if self._dispatch_detached(cmd, tab_id, ctx):
             return
@@ -1024,6 +1029,12 @@ class ServerApi:
         machine = str(cmd.get("machine") or "")
         forwarder = sidebar_panels.MACHINE_FORWARDERS.get(name) if machine else None
         if forwarder is not None:
+            if name == "selectModel":
+                # The model picked for the machine is the tab's on every
+                # page: this daemon's tab registry keeps it
+                # (``_cmd_select_model``).  The machine's daemon, sent
+                # the command below, counts the pick.
+                await self._backend._run_cmd(cmd)
             history_writes = (*sidebar_panels.MACHINE_HISTORY_WRITES, "setTaskTags")
             forwarded = self._forwarded_reply(
                 ctx.endpoint, forwarder, machine, cmd,
@@ -2257,7 +2268,7 @@ class ServerApi:
         """Send a client the skills the agent can use.
 
         Feeds the list of the Skills tab of the right sidebar's "Skills
-        Extensions Plugins" subpanel.  The direct reply is the ``skills``
+        · Extensions · Plugins" subpanel.  The direct reply is the ``skills``
         event of
         :func:`kiss.agents.sorcar.skill_install.skills_reply`: the
         bundled and the user's skills plus the project skills of the
@@ -2419,7 +2430,7 @@ class ServerApi:
         """Send a client the installed extensions or plugins.
 
         Feeds the list of the Extensions or of the Plugins tab of the
-        right sidebar's "Skills Extensions Plugins" subpanel.  The direct
+        right sidebar's "Skills · Extensions · Plugins" subpanel.  The direct
         reply is the ``packages`` event of
         :func:`kiss.agents.sorcar.package_install.packages_reply`: the
         packages of ``kind`` (``extension`` or ``plugin``) with what

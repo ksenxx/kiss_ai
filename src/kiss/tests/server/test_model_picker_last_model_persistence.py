@@ -2,15 +2,17 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Integration regression: model picker refresh re-reads persisted last_model.
+"""Integration regression: model picker refresh re-reads the default model of ``config.json``.
 
 A long-running ``kiss-web`` daemon can outlive a browser window.  If the
-persisted ``last_model`` preference in ``~/.kiss/config.json`` changes while
-that daemon is alive, a freshly loaded chat page asks the daemon for the model
-list via ``getModels``.  The reply must select the persisted last model rather
-than the daemon's stale in-memory default, otherwise reloading the page shows an
-older default such as ``gpt-5.5`` even though the user previously selected a
-Claude model.
+default model stored in ``~/.kiss/config.json`` changes while that
+daemon is alive (the Settings sheet's ``default_model``; the
+``last_model`` of the releases that stored the model picked last stands
+in while none is set), a freshly loaded chat page asks the daemon for
+the model list via ``getModels``.  The reply must select the stored
+default rather than the daemon's stale in-memory one, otherwise
+reloading the page shows an older default such as ``gpt-5.5`` even
+though the user chose a Claude model.
 """
 
 from __future__ import annotations
@@ -19,17 +21,15 @@ import os
 import shutil
 import tempfile
 import threading
-import time
 from collections.abc import Generator
 from pathlib import Path
 
 import pytest
 
 from kiss.core import config as config_module
-from kiss.core.user_config import load_config, save_config
+from kiss.core.user_config import save_config
 from kiss.server.server import AgentServer
 from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.pause import Pause
 
 _API_KEY_NAMES = (
     "ANTHROPIC_API_KEY",
@@ -69,11 +69,16 @@ def _isolated_state(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
 
 
 class TestModelPickerLastModelPersistence:
-    """Fresh ``getModels`` replies must honor the persisted last model."""
+    """Fresh ``getModels`` replies must honor the stored default model."""
 
-    def test_get_models_reloads_last_model_changed_after_daemon_start(self) -> None:
-        """A daemon started with ``gpt-5.5`` must not keep selecting it
-        after ``config.json`` is updated to ``claude-opus-4-8``."""
+    def test_get_models_reloads_the_default_model_changed_after_daemon_start(self) -> None:
+        """A daemon started on ``gpt-5.5`` must not keep selecting it
+        after ``config.json`` names ``claude-opus-4-8`` as the default.
+
+        The daemon starts on the model the releases before stored as
+        picked last (``last_model``), which stands in while no default
+        model is set; the Settings sheet's ``default_model`` comes
+        before it."""
         for name in _API_KEY_NAMES:
             os.environ.pop(name, None)
         os.environ["OPENAI_API_KEY"] = "test-openai-key"
@@ -84,7 +89,7 @@ class TestModelPickerLastModelPersistence:
         server = AgentServer()
         assert server._default_model == "gpt-5.5"
 
-        save_config({"last_model": "claude-opus-4-8"})
+        save_config({"default_model": "claude-opus-4-8"})
 
         events: list[dict] = []
         lock = threading.Lock()
@@ -105,7 +110,7 @@ class TestModelPickerLastModelPersistence:
         available = {model["name"] for model in event["models"]}
         assert "claude-opus-4-8" in available
         assert event["selected"] == "claude-opus-4-8", (
-            "getModels should re-read config.json last_model on each refresh; "
+            "getModels should re-read config.json default_model on each refresh; "
             f"got selected={event['selected']!r}"
         )
 
@@ -126,7 +131,7 @@ class TestModelPickerLastModelPersistence:
             config_module.DEFAULT_CONFIG = config_module.Config()
             save_config({
                 "custom_endpoint": "http://localhost:9999/v1",
-                "last_model": "stale-unavailable-model",
+                "default_model": "stale-unavailable-model",
             })
 
             server = AgentServer()
@@ -157,158 +162,3 @@ class TestModelPickerLastModelPersistence:
         finally:
             os.environ["PATH"] = saved_path
             codex_module._UI_CANDIDATE_PATHS = saved_codex_paths
-
-    def test_concurrent_get_models_does_not_revert_just_picked_model(self) -> None:
-        """A concurrent ``_get_models`` must not clobber a just-picked
-        in-memory selection with the stale on-disk persisted value
-        while ``_cmd_select_model``'s ``_save_last_model`` is still in
-        flight.
-
-        Reproduces the race between ``_cmd_select_model`` (which updates
-        ``self._default_model`` under the lock, then releases the lock
-        before persisting to disk via ``_record_model_usage`` →
-        ``_save_last_model``) and ``_get_models`` (which reads
-        ``_load_last_model()`` outside the lock and assigns
-        ``self._default_model = persisted``).  Without the fix, the
-        racing ``_get_models`` reads the OLD on-disk value and reverts
-        the user's just-picked model.
-        """
-        import kiss.agents.sorcar.persistence as pm
-
-        for name in _API_KEY_NAMES:
-            os.environ.pop(name, None)
-        os.environ["OPENAI_API_KEY"] = "test-openai-key"
-        os.environ["ANTHROPIC_API_KEY"] = "test-anthropic-key"
-        config_module.DEFAULT_CONFIG = config_module.Config()
-
-        save_config({"last_model": "gpt-5.5"})
-        server = AgentServer()
-        assert server._default_model == "gpt-5.5"
-
-        events: list[dict] = []
-        elock = threading.Lock()
-        orig_broadcast = server.printer.broadcast
-
-        def capture(event: dict) -> None:
-            with elock:
-                events.append(dict(event))
-            orig_broadcast(event)
-
-        server.printer.broadcast = capture  # type: ignore[method-assign]
-
-        held = Pause(pm._save_last_model.__code__, lambda frame_locals: True)
-        save_started = held.paused
-        with held:
-            sel_thread = threading.Thread(
-                target=server._cmd_select_model,
-                args=({"tabId": "tabA", "model": "claude-opus-4-8"},),
-                daemon=True,
-            )
-            sel_thread.start()
-            assert save_started.wait(timeout=30.0), (
-                "test bug: _save_last_model not entered within timeout"
-            )
-
-            assert server._default_model == "claude-opus-4-8"
-            assert load_config()["last_model"] == "gpt-5.5"
-
-            get_thread = threading.Thread(
-                target=server._get_models, daemon=True,
-            )
-            get_thread.start()
-            time.sleep(0.05)
-
-            held.release()
-            sel_thread.join(timeout=30.0)
-            get_thread.join(timeout=30.0)
-            assert not sel_thread.is_alive(), (
-                "test bug: select thread did not finish"
-            )
-            assert not get_thread.is_alive(), (
-                "test bug: get thread did not finish"
-            )
-
-        with elock:
-            model_events = [e for e in events if e.get("type") == "models"]
-        assert model_events, "Expected a models broadcast"
-        event = model_events[-1]
-        assert event["selected"] == "claude-opus-4-8", (
-            "_get_models reverted the just-picked model to the stale "
-            "on-disk value; got selected="
-            f"{event['selected']!r}"
-        )
-        assert server._default_model == "claude-opus-4-8", (
-            "_get_models clobbered self._default_model with the stale "
-            "on-disk value; got "
-            f"{server._default_model!r}"
-        )
-
-    def test_concurrent_new_chat_does_not_revert_just_picked_model(self) -> None:
-        """A concurrent ``_new_chat`` must not clobber a just-picked
-        in-memory selection with the stale on-disk persisted value
-        while ``_cmd_select_model``'s ``_save_last_model`` is still in
-        flight.
-
-        Reproduces the race between ``_cmd_select_model`` (which now
-        persists to disk under ``_state_lock``) and ``_new_chat``
-        (which reads ``_load_last_model()`` and assigns
-        ``self._default_model = persisted`` outside the lock).
-        Without the fix, the racing ``_new_chat`` reads the OLD
-        on-disk value and reverts the user's just-picked model on the
-        daemon's in-memory state AND on the new tab's
-        ``selected_model``.
-        """
-        import kiss.agents.sorcar.persistence as pm
-
-        for name in _API_KEY_NAMES:
-            os.environ.pop(name, None)
-        os.environ["OPENAI_API_KEY"] = "test-openai-key"
-        os.environ["ANTHROPIC_API_KEY"] = "test-anthropic-key"
-        config_module.DEFAULT_CONFIG = config_module.Config()
-
-        save_config({"last_model": "gpt-5.5"})
-        server = AgentServer()
-
-        held = Pause(pm._save_last_model.__code__, lambda frame_locals: True)
-        save_started = held.paused
-        with held:
-            sel_thread = threading.Thread(
-                target=server._cmd_select_model,
-                args=({"tabId": "tabA", "model": "claude-opus-4-8"},),
-                daemon=True,
-            )
-            sel_thread.start()
-            assert save_started.wait(timeout=30.0), (
-                "test bug: _save_last_model not entered within timeout"
-            )
-
-            assert server._default_model == "claude-opus-4-8"
-            assert load_config()["last_model"] == "gpt-5.5"
-
-            new_thread = threading.Thread(
-                target=server._new_chat, args=("tabB",), daemon=True,
-            )
-            new_thread.start()
-            time.sleep(0.05)
-
-            held.release()
-            sel_thread.join(timeout=30.0)
-            new_thread.join(timeout=30.0)
-            assert not sel_thread.is_alive(), (
-                "test bug: select thread did not finish"
-            )
-            assert not new_thread.is_alive(), (
-                "test bug: new_chat thread did not finish"
-            )
-
-        assert server._default_model == "claude-opus-4-8", (
-            "_new_chat clobbered self._default_model with the stale "
-            "on-disk value; got "
-            f"{server._default_model!r}"
-        )
-        tab_b_model = server._tab_models.get("tabB")
-        assert tab_b_model == "claude-opus-4-8", (
-            "_new_chat set the new tab's selected model to the stale "
-            "on-disk value; got "
-            f"{tab_b_model!r}"
-        )

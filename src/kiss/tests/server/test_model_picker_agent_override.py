@@ -26,14 +26,12 @@ import shutil
 import tempfile
 import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as user_config
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.persistence import _load_last_model
 from kiss.agents.sorcar.sorcar_agent import _broadcast_subagent_done
 from kiss.core.models.model_info import get_available_models
 from kiss.core.models.model_info import model as model_factory
@@ -42,7 +40,6 @@ from kiss.server.server import AgentServer
 from kiss.tests.conftest import executor_of
 from kiss.tests.server._memory_printer import MemoryPrinter
 from kiss.tests.server.conftest import init_repo
-from kiss.tests.server.pause import Pause
 
 
 def _model_picks(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -344,18 +341,29 @@ class TestAgentOverrideAndRestore(_ServerTestCase):
     """An agent's switch shows up live, and is undone when it finishes."""
 
     def _user_picks(self, tab_id: str, model: str) -> None:
-        """Pick *model* in *tab_id* exactly as clicking the picker does."""
+        """Pick *model* in *tab_id* exactly as clicking the picker does.
+
+        The tab is one a page shows (``openTab``): a pick is kept on
+        its row of the tab registry.
+        """
+        self.server._handle_command({"type": "openTab", "tabId": tab_id})
         self.server._cmd_select_model(
             {"type": "selectModel", "model": model, "tabId": tab_id},
         )
 
     def _start_task(
-        self, tab_id: str, agent: ChatSorcarAgent,
+        self, tab_id: str, agent: ChatSorcarAgent, chat_id: str = "", **fields: Any,
     ) -> threading.Thread:
-        """Start a real task for *agent* in *tab_id* and return its worker."""
+        """Start a real task for *agent* in *tab_id* and return its worker.
+
+        *chat_id* is the chat the run was admitted on (``_cmd_run``
+        names one for every run; none here leaves it to the agent),
+        *fields* are further fields of the ``run`` command.
+        """
         state = agent_state.AgentState(
             f"pretask-{tab_id}",
             agent=agent,
+            chat_id=chat_id,
             tab_id=tab_id,
             server_owned=True,
             stop_event=threading.Event(),
@@ -370,6 +378,7 @@ class TestAgentOverrideAndRestore(_ServerTestCase):
                 "model": self.server._tab_model(tab_id),
                 "workDir": self.tmpdir,
                 "tabId": tab_id,
+                **fields,
             },),
             daemon=True,
         )
@@ -377,10 +386,10 @@ class TestAgentOverrideAndRestore(_ServerTestCase):
         worker.start()
         return worker
 
-    def _run_switching_task(self, tab_id: str, target: str) -> None:
+    def _run_switching_task(self, tab_id: str, target: str, **fields: Any) -> None:
         """Run a real task whose agent switches to *target*, then stops."""
         agent = _SwitchingAgent(target)
-        worker = self._start_task(tab_id, agent)
+        worker = self._start_task(tab_id, agent, **fields)
         worker.join(timeout=120)
         self.assertFalse(worker.is_alive(), "task worker never finished")
         self.assertTrue(agent.switched.is_set(), "agent never switched model")
@@ -449,15 +458,17 @@ class TestAgentOverrideAndRestore(_ServerTestCase):
         if not self.agent_target:
             self.skipTest("needs two available models to switch between")
         self._user_picks("tab-run", self.model)
+        default, config = self.server._default_model, user_config.load_config()
 
         self._run_switching_task("tab-run", self.agent_target)
 
-        self.assertEqual(_load_last_model(), self.model)
         self.assertEqual(
             self.server._tab_model("tab-run"),
             self.model,
             "the tab must still be set to run the user's model next time",
         )
+        self.assertEqual(self.server._default_model, default)
+        self.assertEqual(user_config.load_config(), config)
 
     def test_an_agent_that_never_switches_costs_nothing(self) -> None:
         """A task that leaves the picker alone must not put a single
@@ -470,28 +481,27 @@ class TestAgentOverrideAndRestore(_ServerTestCase):
 
         self.assertEqual(self.picks(), [])
 
-    def _note_state_lock_free(self, _locals: dict[str, Any]) -> bool:
-        """Pause matcher that never holds: can another thread take ``STATE_LOCK`` right now?"""
-        with ThreadPoolExecutor(max_workers=1) as other:
-            free = other.submit(agent_state.STATE_LOCK.acquire, timeout=2).result()
-            if free:
-                other.submit(agent_state.STATE_LOCK.release).result()
-        self._lock_free.append(free)
-        return False
+    def test_a_tab_without_a_pick_gets_the_default_of_its_project_else_the_daemons(self) -> None:
+        """The picker goes back to the model the tab's next task runs on."""
+        if not self.agent_target:
+            self.skipTest("needs two available models to switch between")
+        self.server._handle_command({"type": "saveProject", "project": {
+            "name": "Paper", "settings": {"default_model": "the-projects-model"},
+        }})
+        (paper,) = th._list_projects()
 
-    def test_a_finishing_task_reads_the_saved_model_outside_the_state_lock(self) -> None:
-        """The event loop takes ``STATE_LOCK`` for every opening connection:
-        a slow ``config.json`` read made under it stalled every client."""
-        self._lock_free: list[bool] = []
-
-        # A tab without a pick of its own falls back to the saved model.
-        with Pause(_load_last_model.__code__, self._note_state_lock_free):
-            worker = self._start_task("tab-run", _QuietAgent())
-            worker.join(timeout=120)
-        self.assertFalse(worker.is_alive(), "task worker never finished")
-
-        self.assertTrue(self._lock_free, "the finishing task never read the saved model")
-        self.assertNotIn(False, self._lock_free, "the saved model was read under STATE_LOCK")
+        for tab_id, project_id, restored in (
+            ("tab-paper", paper["id"], "the-projects-model"),
+            ("tab-none", "", self.server._default_model),
+        ):
+            self._run_switching_task(
+                tab_id, self.agent_target,
+                chat_id=f"chat-of-{tab_id}", model=self.model, projectId=project_id,
+            )
+            self.assertEqual(
+                [(p["source"], p["model"]) for p in self.picks() if p["tabId"] == tab_id],
+                [("agent", self.agent_target), ("restore", restored)],
+            )
 
     def test_a_tab_the_daemon_no_longer_knows_still_gets_its_picker_back(
         self,
@@ -500,7 +510,7 @@ class TestAgentOverrideAndRestore(_ServerTestCase):
         back a model rather than left on the agent's."""
         self.server.printer._model_override_tabs.add("tab-gone")
 
-        self.server._restore_user_model_pick("tab-gone", _load_last_model())
+        self.server._restore_user_model_pick("tab-gone", "")
 
         picks = self.picks()
         self.assertEqual([p["tabId"] for p in picks], ["tab-gone"])

@@ -9,15 +9,22 @@
 // directory selected so far (configData.recent_work_dirs, most recent
 // first) and a final "Choose ..." entry that opens a folder picker.
 //
-// The working directory is ONE global value (config.json work_dir) that
-// every task runs in; a pick changes it for every tab.  A listed
+// A chat of this machine runs in its own pick, else in the default
+// folder of its project, else in the daemon's default (config.json
+// work_dir, the Settings sheet's "Default working directory"); a pick
+// changes the folder of the chat on screen and of no other.  A listed
 // directory is checked through the daemon's listDir ('workdir:<n>'
-// token) and then sent as setWorkDir (never saveConfig); "Choose ..."
-// opens the in-page folder browser.  `submit` carries no workDir (the
-// daemon runs the task in the global value), a running task never blocks
-// a pick (it keeps the folder it started in), a refusal is an error
-// notification, and the daemon's workDirChanged broadcast re-scopes the
-// page to a pick made in another browser.
+// token), becomes the chat's folder and is told to the daemon as the
+// tab's (pickWorkDir, which keeps it with the tab and among the
+// folders on offer; never setWorkDir or saveConfig: no default is
+// written from the header); "Choose ..." opens the in-page folder
+// browser.  `submit`
+// carries the chat's folder as workDir, a running task never blocks a
+// pick (it keeps the folder it started in), a refusal is an error
+// notification, and the daemon's workDirChanged broadcast (a default
+// saved in Settings, here or in another browser) moves the chats that
+// follow the default.  chatFolderRule.test.js covers the three levels
+// of the rule.
 
 /* global require */
 
@@ -77,17 +84,15 @@ function explorerHeld(win) {
   return tree.hasAttribute('inert') && tree.classList.contains('is-held');
 }
 
-// A26_astra-2: the listing proves the folder exists, not that the
-// daemon adopted it (config.json may refuse the write: a permission
-// error, the config lock).  The pick asks for the daemon's answer, the
-// configData of the directory it ended on, so a refusal (a `notice`,
-// and the unchanged configuration) takes the optimistic adoption back:
-// the drop-down, the Explorer's root and the recent list are the
-// daemon's again.  The Explorer asks for the picked folder ahead and
-// keeps the tree it shows, out of reach, until that folder answers, so
-// a refusal finds the daemon's directory still on screen: the tree is
-// put back in reach as it is and nothing is listed again.
-function testRefusedAdoptionIsTakenBack() {
+// A pick is the page's own (the daemon only records it among the
+// recent folders), so nothing can refuse it once its listing came: the
+// drop-down shows it at once.  The Explorer asks for the picked folder
+// ahead and keeps the tree it shows, out of reach, until that folder
+// answers, so a user who picks the earlier folder back meanwhile finds
+// it still on screen: the tree is put back in reach as it is and
+// nothing is listed again.  (A default folder the daemon refuses is
+// the Settings sheet's: settingsWorkDirField.test.js.)
+function testPickTakenBackBeforeTheExplorerMoved() {
   const {win, posted} = makePage({desktop: true});
   send(win, {
     type: 'configData',
@@ -107,13 +112,8 @@ function testRefusedAdoptionIsTakenBack() {
     path: '/home/u/middle',
     entries: [],
   });
-  const sets = msgs(posted, 'setWorkDir');
-  assert.strictEqual(sets.length, 1);
-  assert.strictEqual(
-    sets[0].reply,
-    true,
-    'BUG - the pick does not ask the daemon whether it adopted the folder',
-  );
+  assert.strictEqual(msgs(posted, 'setWorkDir').length, 0);
+  assert.strictEqual(msgs(posted, 'pickWorkDir').length, 1);
   assert.strictEqual(currentDir(win), '/home/u/middle', 'adopted at once');
   assert.deepStrictEqual(explorerLists(posted), ['/work/ws', '/home/u/middle']);
   assert.deepStrictEqual(
@@ -123,20 +123,15 @@ function testRefusedAdoptionIsTakenBack() {
   );
   assert.ok(explorerHeld(win), 'the kept tree is out of reach meanwhile');
 
-  // The daemon could not record it: it keeps /work/ws and says so.
-  send(win, {
-    type: 'notice',
-    text: 'That folder cannot be used as the working directory; keeping /work/ws.',
-  });
-  send(win, {
-    type: 'configData',
-    config: {work_dir: '/work/ws', recent_work_dirs: RECENTS},
-  });
-  assert.strictEqual(currentDir(win), '/work/ws', 'the refusal is taken back');
+  // The user picks the default folder back before the picked one
+  // answered: the chat follows its default again.
+  pick(win, '/work/ws');
+  answerWorkDirCheck(win, posted, '/work/ws');
+  assert.strictEqual(currentDir(win), '/work/ws', 'the pick is taken back');
   assert.deepStrictEqual(
     explorerShows(win),
     ['/work/ws'],
-    "the Explorer browses the daemon's directory again",
+    'the Explorer browses the default directory again',
   );
   assert.ok(!explorerHeld(win), 'the tree is back in reach');
   assert.deepStrictEqual(
@@ -144,7 +139,7 @@ function testRefusedAdoptionIsTakenBack() {
     ['/work/ws', '/home/u/middle'],
     'the tree never left the directory: nothing is listed again',
   );
-  // The refused folder answers late: its listing is nobody's.
+  // The abandoned folder answers late: its listing is nobody's.
   const ahead = msgs(posted, 'listDir').filter(
     m => m.path === '/home/u/middle' && !String(m.token).startsWith('workdir:'),
   );
@@ -159,43 +154,36 @@ function testRefusedAdoptionIsTakenBack() {
   assert.deepStrictEqual(
     explorerShows(win),
     ['/work/ws'],
-    'the late listing of the refused folder does not take the tree over',
+    'the late listing of the abandoned folder does not take the tree over',
   );
   assert.ok(!explorerHeld(win));
   assert.deepStrictEqual(explorerLists(posted), ['/work/ws', '/home/u/middle']);
   const sub = submitPrompt(win, posted, 'list the files');
   assert.strictEqual(
     sub.workDir,
-    undefined,
-    'the next task runs where the daemon says',
+    '/work/ws',
+    'the next task runs in the folder the header shows',
   );
 
-  // An accepted pick: the daemon's answer agrees and changes nothing.
+  // The daemon's next configuration, naming the same default and the
+  // folders recorded meanwhile, changes nothing for the chat.
   pick(win, '/home/u/newest');
-  const check2 = msgs(posted, 'listDir').filter(m =>
-    String(m.token).startsWith('workdir:'),
-  );
-  send(win, {
-    type: 'dirListing',
-    token: check2[check2.length - 1].token,
-    path: '/home/u/newest',
-    entries: [],
-  });
+  answerWorkDirCheck(win, posted, '/home/u/newest');
   send(win, {
     type: 'configData',
     config: {
-      work_dir: '/home/u/newest',
+      work_dir: '/work/ws',
       recent_work_dirs: [{path: '/home/u/newest', ts: NOW}].concat(RECENTS),
     },
   });
   assert.strictEqual(currentDir(win), '/home/u/newest');
 }
 
-// The same refusal when the picked folder answered first: the Explorer
-// had moved to it, so the refusal keeps that tree, out of reach, while
-// the daemon's directory is asked again, and shows the directory once
-// it answers.
-function testRefusedAdoptionAfterTheExplorerMovedIsTakenBack() {
+// The same change of mind when the picked folder answered first: the
+// Explorer had moved to it, so the pick back keeps that tree, out of
+// reach, while the default directory is asked again, and shows the
+// directory once it answers.
+function testPickTakenBackAfterTheExplorerMoved() {
   const {win, posted} = makePage({desktop: true});
   send(win, {
     type: 'configData',
@@ -204,7 +192,7 @@ function testRefusedAdoptionAfterTheExplorerMovedIsTakenBack() {
   showSection(win, 'meta-explorer');
   pick(win, '/home/u/middle');
   answerWorkDirCheck(win, posted, '/home/u/middle');
-  assert.strictEqual(msgs(posted, 'setWorkDir').length, 1);
+  assert.strictEqual(msgs(posted, 'pickWorkDir').length, 1);
   assert.deepStrictEqual(explorerShows(win), ['/work/ws'], 'kept meanwhile');
   answerListing(win, posted, '/home/u/middle', '', []);
   assert.deepStrictEqual(
@@ -214,32 +202,26 @@ function testRefusedAdoptionAfterTheExplorerMovedIsTakenBack() {
   );
   assert.ok(!explorerHeld(win), 'the rebuilt tree is in reach');
 
-  // The daemon could not record it: it keeps /work/ws and says so.
-  send(win, {
-    type: 'notice',
-    text: 'That folder cannot be used as the working directory; keeping /work/ws.',
-  });
-  send(win, {
-    type: 'configData',
-    config: {work_dir: '/work/ws', recent_work_dirs: RECENTS},
-  });
-  assert.strictEqual(currentDir(win), '/work/ws', 'the refusal is taken back');
+  // The user picks the default folder back.
+  pick(win, '/work/ws');
+  answerWorkDirCheck(win, posted, '/work/ws');
+  assert.strictEqual(currentDir(win), '/work/ws', 'the pick is taken back');
   assert.deepStrictEqual(
     explorerLists(posted),
     ['/work/ws', '/home/u/middle', '/work/ws'],
-    "the daemon's directory is asked again",
+    'the default directory is asked again',
   );
   assert.deepStrictEqual(
     explorerShows(win),
     ['/home/u/middle'],
-    "kept until the daemon's directory answers",
+    'kept until the default directory answers',
   );
-  assert.ok(explorerHeld(win), 'the refused folder is out of reach meanwhile');
+  assert.ok(explorerHeld(win), 'the left folder is out of reach meanwhile');
   answerListing(win, posted, '/work/ws', '', []);
   assert.deepStrictEqual(
     explorerShows(win),
     ['/work/ws'],
-    "the Explorer browses the daemon's directory again",
+    'the Explorer browses the default directory again',
   );
   assert.ok(!explorerHeld(win), 'the tree is back in reach');
   assert.deepStrictEqual(
@@ -491,12 +473,14 @@ function testRemotePickIsCheckedThenAdopted() {
     ),
     [true],
   );
-  assert.strictEqual(msgs(posted, 'setWorkDir').length, 0);
+  assert.strictEqual(msgs(posted, 'pickWorkDir').length, 0);
   assert.strictEqual(currentDir(win), '/work/ws');
 
   // Second try: the daemon lists it (with its canonical spelling), so
-  // it becomes the global working directory through setWorkDir -- the
-  // settings file is not written from here.
+  // it becomes the folder of this chat, which the daemon is told to
+  // keep with the chat's tab (pickWorkDir, answered by its token) --
+  // neither its default (setWorkDir) nor the settings file is written
+  // from here.
   pick(win, '/home/u/middle');
   listDirs = msgs(posted, 'listDir');
   assert.strictEqual(listDirs.length, 2);
@@ -507,18 +491,25 @@ function testRemotePickIsCheckedThenAdopted() {
     path: '/home/u/middle',
     entries: [],
   });
-  // api.js spreads the fields before `type`, hence the key order; the
-  // pick asks for the daemon's answer (a refusal takes it back).
-  assertJsonEqual(msgs(posted, 'setWorkDir'), [
-    {workDir: '/home/u/middle', reply: true, type: 'setWorkDir'},
+  // api.js spreads the fields before `type`, hence the key order.
+  const told = msgs(posted, 'pickWorkDir');
+  assertJsonEqual(told, [
+    {
+      tabId: win._testApi.getActiveTabId(),
+      workDir: '/home/u/middle',
+      isDefault: false,
+      ack: told[0].ack,
+      type: 'pickWorkDir',
+    },
   ]);
+  assert.ok(told[0].ack, 'the daemon answers the pick by its token');
+  assert.strictEqual(msgs(posted, 'setWorkDir').length, 0);
   assert.strictEqual(msgs(posted, 'saveConfig').length, 0);
   assert.strictEqual(currentDir(win), '/home/u/middle');
 
-  // The client re-scopes at once, without waiting for the broadcast,
-  // and the next task carries no directory of its own.
+  // The chat re-scopes at once and its next task names the folder.
   const sub = submitPrompt(win, posted, 'list the files');
-  assert.strictEqual(sub.workDir, undefined);
+  assert.strictEqual(sub.workDir, '/home/u/middle');
 
   // The reply to a superseded pick is ignored; the latest one's adopts.
   pick(win, '/home/u/older');
@@ -530,14 +521,22 @@ function testRemotePickIsCheckedThenAdopted() {
     token: listDirs[2].token,
     path: '/home/u/older',
   });
-  assert.strictEqual(msgs(posted, 'setWorkDir').length, 1);
+  assert.strictEqual(msgs(posted, 'pickWorkDir').length, 1);
+  assert.strictEqual(currentDir(win), '/home/u/middle');
   send(win, {
     type: 'dirListing',
     token: listDirs[3].token,
     path: '/home/u/newest',
   });
-  assert.strictEqual(msgs(posted, 'setWorkDir').length, 2);
+  assert.strictEqual(msgs(posted, 'pickWorkDir').length, 2);
   assert.strictEqual(currentDir(win), '/home/u/newest');
+  // A listing that names no folder is of the folder asked for.
+  pick(win, '/home/u/older');
+  listDirs = msgs(posted, 'listDir');
+  send(win, {type: 'dirListing', token: listDirs[4].token, entries: []});
+  assert.strictEqual(currentDir(win), '/home/u/older');
+  assert.strictEqual(msgs(posted, 'pickWorkDir')[2].workDir, '/home/u/older');
+  assert.strictEqual(msgs(posted, 'setWorkDir').length, 0);
 }
 
 // 2026-11-04 W3 F2: a recorded directory is picked as it is named, a
@@ -565,10 +564,19 @@ function testPickedDirectoryKeepsItsTrailingSpace() {
     root: '/home/u/project ',
     entries: [],
   });
-  const sets = msgs(posted, 'setWorkDir');
-  assert.strictEqual(sets.length, 1);
-  assert.strictEqual(sets[0].workDir, '/home/u/project ', 'adopted as named');
+  const recorded = msgs(posted, 'pickWorkDir');
+  assert.strictEqual(recorded.length, 1);
+  assert.strictEqual(
+    recorded[0].workDir,
+    '/home/u/project ',
+    'adopted as named',
+  );
   assert.strictEqual(currentDir(win), '/home/u/project ');
+  assert.strictEqual(
+    submitPrompt(win, posted, 'go').workDir,
+    '/home/u/project ',
+    'and named so to the daemon',
+  );
 }
 
 function testRemoteRootIsRefused() {
@@ -658,12 +666,19 @@ function testRemoteChooseOpensThePicker() {
   click(win, picker.querySelector('.folder-picker-item'));
   click(win, picker.querySelector('.folder-picker-select'));
   assert.ok(picker.hidden, 'the folder browser closes on a pick');
-  const sets = msgs(posted, 'setWorkDir');
-  assert.ok(sets.length >= 1);
-  assert.ok(/\/app$/.test(sets[sets.length - 1].workDir));
+  const recorded = msgs(posted, 'pickWorkDir');
+  assert.strictEqual(recorded.length, 1);
+  assert.ok(/\/app$/.test(recorded[0].workDir));
+  assert.strictEqual(msgs(posted, 'setWorkDir').length, 0);
   assert.strictEqual(msgs(posted, 'saveConfig').length, 0);
   assert.ok(/\/app$/.test(currentDir(win)));
-  assert.strictEqual(optionLabels(win)[0], currentDir(win));
+  // The picked folder is the newest of the recorded ones; the default,
+  // which nobody selected here, stays a pick away in front of them.
+  assert.deepStrictEqual(optionLabels(win), [
+    '/work/ws',
+    currentDir(win),
+    'Choose ...',
+  ]);
 }
 
 function testRemotePickerChoiceSupersedesAPendingCheck() {
@@ -693,11 +708,11 @@ function testRemotePickerChoiceSupersedesAPendingCheck() {
   click(win, picker.querySelector('.folder-picker-select'));
   assert.ok(picker.hidden);
   assert.ok(/\/new-choice$/.test(currentDir(win)));
-  assert.strictEqual(msgs(posted, 'setWorkDir').length, 1);
+  assert.strictEqual(msgs(posted, 'pickWorkDir').length, 1);
 
   send(win, {type: 'dirListing', token: held.token, path: '/home/u/older'});
   assert.strictEqual(
-    msgs(posted, 'setWorkDir').length,
+    msgs(posted, 'pickWorkDir').length,
     1,
     'the superseded reply adopts nothing',
   );
@@ -705,7 +720,8 @@ function testRemotePickerChoiceSupersedesAPendingCheck() {
 }
 
 /** Pick *dir* through the daemon round trip (drop-down -> listDir ->
- *  dirListing -> setWorkDir). */
+ *  dirListing -> the chat's folder, told to the daemon as the tab's
+ *  with pickWorkDir). */
 function pickViaDaemon(win, posted, dir) {
   const asked = msgs(posted, 'listDir').length;
   pick(win, dir);
@@ -718,19 +734,22 @@ function pickViaDaemon(win, posted, dir) {
     path: dir,
     entries: [],
   });
-  const sets = msgs(posted, 'setWorkDir');
-  assertJsonEqual(sets[sets.length - 1], {
+  const recorded = msgs(posted, 'pickWorkDir');
+  const last = recorded[recorded.length - 1];
+  assertJsonEqual(last, {
+    tabId: win._testApi.getActiveTabId(),
     workDir: dir,
-    reply: true,
-    type: 'setWorkDir',
+    isDefault: false,
+    ack: last.ack,
+    type: 'pickWorkDir',
   });
   assert.strictEqual(currentDir(win), dir, 'the verified pick is shown');
 }
 
-function testPickIsGlobal() {
+function testPickIsTheChatsOwn() {
   const {win, posted} = makePage();
 
-  // The daemon's global directory arrives untouched in configData.
+  // The daemon's default directory arrives untouched in configData.
   send(win, {
     type: 'configData',
     config: {
@@ -748,28 +767,30 @@ function testPickIsGlobal() {
   );
   const firstTab = win._testApi.getActiveTabId();
 
-  // The daemon listed the picked folder: it is the global directory
-  // now, set through setWorkDir and never the settings file.
+  // The daemon listed the picked folder: it is this chat's folder
+  // now.  Neither the daemon's default (setWorkDir) nor the settings
+  // file is written.
   pickViaDaemon(win, posted, '/elsewhere/repo');
   assert.strictEqual(msgs(posted, 'saveConfig').length, 0);
-  assert.strictEqual(msgs(posted, 'setWorkDir').length, 1);
+  assert.strictEqual(msgs(posted, 'setWorkDir').length, 0);
 
-  // The next task carries no directory: the daemon runs it in the
-  // global value.  No workspace scope travels with it either.
+  // The chat's next task names its folder.  No workspace scope
+  // travels with it.
   let sub = submitPrompt(win, posted, 'list the files');
   assert.strictEqual(sub.tabId, firstTab);
-  assert.strictEqual(sub.workDir, undefined);
+  assert.strictEqual(sub.workDir, '/elsewhere/repo');
   assert.strictEqual(sub.tabScopeWorkDir, undefined);
 
-  // Every other tab sees the same directory: it is not the tab's.
+  // Another chat is on the default still: the pick was the first
+  // chat's alone.
   win._testApi.createNewTab();
   const secondTab = win._testApi.getActiveTabId();
   assert.notStrictEqual(secondTab, firstTab);
   assert.deepStrictEqual(openTabIds(win).sort(), [firstTab, secondTab].sort());
-  assert.strictEqual(currentDir(win), '/elsewhere/repo');
+  assert.strictEqual(currentDir(win), '/work/ws');
   sub = submitPrompt(win, posted, 'third');
   assert.strictEqual(sub.tabId, secondTab);
-  assert.strictEqual(sub.workDir, undefined);
+  assert.strictEqual(sub.workDir, '/work/ws');
 
   // A running task does not block a pick: it keeps the folder it
   // started in, the next task runs in the new one.
@@ -802,22 +823,25 @@ function testPickIsGlobal() {
   assert.strictEqual(win._testApi.getActiveTabId(), firstTab);
   assert.strictEqual(
     currentDir(win),
-    '/elsewhere/other',
-    'the first tab follows the same global directory',
+    '/elsewhere/repo',
+    'the first chat kept its own folder',
   );
-  assert.ok(
-    msgs(posted, 'setWorkDir').every(m => m.tabId === undefined),
-    'no pick ever named a tab',
+  switchToChat(win, secondTab);
+  assert.strictEqual(currentDir(win), '/elsewhere/other');
+  assert.strictEqual(
+    msgs(posted, 'setWorkDir').length,
+    0,
+    'no pick ever changed the default',
   );
 }
 
-function testGlobalDirWinsOverReplayedTaskDir() {
+function testDefaultDirWinsOverReplayedTaskDir() {
   const {win, posted} = makePage();
   send(win, {type: 'configData', config: {work_dir: '/work/ws'}});
   const tabA = win._testApi.getActiveTabId();
 
   // A replay of the chat's previous task (its own work dir in `extra`)
-  // reaches the tab: the global directory still wins for the next run.
+  // reaches the tab: the default directory still wins for the next run.
   send(win, {
     type: 'task_events',
     tabId: tabA,
@@ -829,23 +853,23 @@ function testGlobalDirWinsOverReplayedTaskDir() {
   });
   assert.strictEqual(currentDir(win), '/work/ws');
   let sub = submitPrompt(win, posted, 'run it');
-  assert.strictEqual(sub.workDir, undefined);
+  assert.strictEqual(sub.workDir, '/work/ws');
 
-  // Only while the daemon reports no global directory does the
+  // Only while the daemon reports no default directory does the
   // drop-down fall back to the tab's last task directory.
   send(win, {type: 'status', running: false, tabId: tabA});
   send(win, {type: 'configData', config: {}});
   assert.strictEqual(
     currentDir(win),
     '/old/task/dir',
-    'without a global directory the tab shows its last task directory',
+    'without a default directory the tab shows its last task directory',
   );
-  // A root as the global value is no directory to run in either.
+  // A root as the default is no directory to run in either.
   send(win, {type: 'configData', config: {work_dir: '/'}});
   assert.strictEqual(
     currentDir(win),
     '/old/task/dir',
-    'a root-valued global directory falls back the same way',
+    'a root-valued default directory falls back the same way',
   );
   // A fresh tab has no last task: nothing is current.
   win._testApi.createNewTab();
@@ -853,13 +877,14 @@ function testGlobalDirWinsOverReplayedTaskDir() {
   switchToChat(win, tabA);
   assert.strictEqual(currentDir(win), '/old/task/dir');
 
-  // A pick made in another browser arrives as the daemon's broadcast
-  // and re-scopes this window too.
+  // A default saved in another browser arrives as the daemon's
+  // broadcast and moves the chats that follow the default here too.
   send(win, {type: 'workDirChanged', workDir: '/picked/elsewhere'});
   assert.strictEqual(currentDir(win), '/picked/elsewhere');
   sub = submitPrompt(win, posted, 'once more');
-  assert.strictEqual(sub.workDir, undefined);
+  assert.strictEqual(sub.workDir, '/picked/elsewhere');
   assert.strictEqual(msgs(posted, 'setWorkDir').length, 0);
+  assert.strictEqual(msgs(posted, 'pickWorkDir').length, 0);
   assert.strictEqual(msgs(posted, 'saveConfig').length, 0);
 }
 
@@ -873,10 +898,11 @@ function testRemoteWorkDirChangedRescopes() {
   const picker = byId(win, 'folder-picker');
   assert.ok(!picker.hidden);
 
-  // Another browser picked a folder: the daemon's broadcast re-scopes
-  // this client -- the drop-down follows (the folder browser this user
-  // is in staying open is audit1020_workdir_picker's).  Nothing is
-  // echoed back to the daemon (no setWorkDir loop, no saveConfig).
+  // Another browser saved a default folder: the daemon's broadcast
+  // re-scopes this client -- the drop-down of a chat that follows the
+  // default shows it (the folder browser this user is in staying open
+  // is audit1020_workdir_picker's).  Nothing is echoed back to the
+  // daemon (no setWorkDir loop, no saveConfig).
   send(win, {type: 'workDirChanged', workDir: '/picked/elsewhere'});
   assert.strictEqual(currentDir(win), '/picked/elsewhere');
   assert.strictEqual(msgs(posted, 'setWorkDir').length, 0);
@@ -890,7 +916,7 @@ function testRemoteWorkDirChangedRescopes() {
   click(win, picker.querySelector('.folder-picker-close'));
   assert.ok(picker.hidden);
   const sub = submitPrompt(win, posted, 'go');
-  assert.strictEqual(sub.workDir, undefined);
+  assert.strictEqual(sub.workDir, '/picked/elsewhere');
 }
 
 function testConfigDataRepaintsTheDropDown() {
@@ -1003,7 +1029,7 @@ const tests = [
     testRecentsListNewestFirstAfterTheCurrentOne,
   ],
   [
-    'a pick is checked by the daemon, then adopted',
+    'a pick is checked by the daemon, then is the folder of its chat',
     testRemotePickIsCheckedThenAdopted,
   ],
   ['a root is refused', testRemoteRootIsRefused],
@@ -1012,10 +1038,13 @@ const tests = [
     'a browser choice supersedes a pending check',
     testRemotePickerChoiceSupersedesAPendingCheck,
   ],
-  ['a pick is the global directory of every tab', testPickIsGlobal],
   [
-    'the global directory wins over a replayed task directory',
-    testGlobalDirWinsOverReplayedTaskDir,
+    'a pick is the folder of its chat alone; the other chats keep the default',
+    testPickIsTheChatsOwn,
+  ],
+  [
+    'the default directory wins over a replayed task directory',
+    testDefaultDirWinsOverReplayedTaskDir,
   ],
   [
     'workDirChanged from the daemon re-scopes the client',
@@ -1039,12 +1068,12 @@ const tests = [
     testPickedDirectoryKeepsItsTrailingSpace,
   ],
   [
-    'a pick the daemon refuses after its listing is taken back',
-    testRefusedAdoptionIsTakenBack,
+    'a pick taken back before its folder answered leaves the Explorer’s tree as it is',
+    testPickTakenBackBeforeTheExplorerMoved,
   ],
   [
-    'a refused pick the Explorer had moved to is taken back',
-    testRefusedAdoptionAfterTheExplorerMovedIsTakenBack,
+    'a pick taken back after the Explorer moved to it brings the default folder’s tree back',
+    testPickTakenBackAfterTheExplorerMoved,
   ],
 ];
 

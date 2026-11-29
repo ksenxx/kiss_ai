@@ -36,9 +36,10 @@ Spec
    from the broadcast ``extra`` (see ``_extra_for_replay`` in
    ``kiss/server/server.py``).  The chat page's live toggles
    stay at the user's current global settings, and the follow-up
-   ``submit`` in tab Y carries those settings to the next run.  The
-   server's per-tab model pick (``_tab_models``) is likewise never
-   rewritten by a history load.
+   ``submit`` in tab Y carries those settings to the next run.  A
+   history load never makes the loaded task's model the tab's either:
+   the model picked in the tab goes with the chat it was picked for,
+   and the tab is on the default model.
 
 The test patches the underlying ``SorcarAgent.run`` so no real LLM
 call is made — only the orchestration is exercised end-to-end.
@@ -245,13 +246,13 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
         assert second_extra.get("is_parallel") is False, second_extra
         assert second_extra.get("model") == "claude-sonnet-4-5", second_extra
 
-    def test_history_load_preserves_tab_model_pick(self) -> None:
-        """A history load must not rewrite the server's per-tab model
-        pick (``_tab_models``).
+    def test_history_load_drops_the_tabs_model_pick_and_sets_none(self) -> None:
+        """A history load leaves the tab without a model of its own.
 
-        The model picker is global UI state like the toggles: loading
-        an old task whose ``extra`` snapshot carries a different model
-        must leave the tab's current pick alone."""
+        The model picked in a tab was picked for the chat it showed (it
+        is kept on the tab's registry entry): a chat opened from the
+        history is another one, so the pick goes, and the old task's
+        own model (its ``extra`` snapshot) does not become the tab's."""
         first_tab = "tab-first-model"
         _run_and_wait(
             self.server,
@@ -266,11 +267,15 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
         first_task_id = cast(str, first_row["id"])
 
         history_tab = "tab-history-model"
+        self.server._handle_command({"type": "openTab", "tabId": history_tab})
         self.server._handle_command(
             {"type": "newChat", "tabId": history_tab},
         )
-        stale_model = "stale-test-model"
-        self.server._tab_models[history_tab] = stale_model
+        picked_model = "picked-test-model"
+        self.server._handle_command(
+            {"type": "selectModel", "tabId": history_tab, "model": picked_model},
+        )
+        assert self.server._tab_model(history_tab) == picked_model
         self.server._handle_command({
             "type": "resumeSession",
             "id": chat_id,
@@ -278,7 +283,8 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
             "tabId": history_tab,
         })
 
-        assert self.server._tab_models.get(history_tab) == stale_model
+        assert self.server.tab_registry.picks(history_tab) == ("", "")
+        assert self.server._tab_model(history_tab) == self.server._default_model
 
 
 class TestExtraForReplayUnit(unittest.TestCase):

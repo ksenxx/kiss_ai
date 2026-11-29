@@ -27,6 +27,7 @@ from kiss.agents.sorcar.persistence import (
 from kiss.core.models.model_info import MODEL_INFO, get_available_models
 from kiss.server.helpers import SUGGESTION_LIMIT as _COMPLETIONS_LIMIT
 from kiss.server.helpers import clip_autocomplete_suggestion, model_vendor
+from kiss.server.prompt_vocabulary import vocabulary_matches
 from kiss.server.tricks import (
     current_sentence_partial,
     prefix_match_tricks,
@@ -186,6 +187,19 @@ def ranked_function_calling_models() -> list[str]:
     return names
 
 
+def _accepted_suffix(query: str, text: str) -> str:
+    """Return what accepting *text* in the picker appends to *query*.
+
+    The page's ``acceptCompletion`` replaces the longest tail of the
+    input that *text* starts with, so this is *text* without that
+    tail (all of *text* when the two do not overlap).
+    """
+    overlap = min(len(query), len(text))
+    while overlap and not query.endswith(text[:overlap]):
+        overlap -= 1
+    return text[overlap:]
+
+
 def _ghost_suffix(query: str, completions: list[dict[str, str]]) -> str:
     """Return the ghost-text suffix for the top completion.
 
@@ -198,6 +212,8 @@ def _ghost_suffix(query: str, completions: list[dict[str, str]]) -> str:
     * ``trick`` — the current sentence's leading partial as computed
       by :func:`current_sentence_partial`.
     * ``identifier`` — the trailing word/dot-chain token of ``query``.
+    * ``word`` — the symbol being typed or its last word, whichever
+      the entry extends: the tail :func:`_accepted_suffix` finds.
 
     Returns an empty string when the top completion does not start
     with the expected prefix (e.g. an identifier candidate that
@@ -209,6 +225,8 @@ def _ghost_suffix(query: str, completions: list[dict[str, str]]) -> str:
     top = completions[0]
     text = top["text"]
     kind = top["type"]
+    if kind == "word":
+        return _accepted_suffix(query, text)
     if kind == "task":
         prefix = query
     elif kind == "trick":
@@ -408,6 +426,10 @@ class _AutocompleteMixin:
         * ``identifier`` — single-word / dot-chained identifiers
           harvested from the active editor and chat context by
           :meth:`_active_file_identifier_matches`, emitted verbatim.
+        * ``word`` — words and symbols of the user's task prompts and
+          of the messages the input history keeps, from
+          :func:`~kiss.server.prompt_vocabulary.vocabulary_matches`
+          (most frequent first; answered from its index in memory).
 
         Emitted texts are the raw suggestion — never a head-spliced
         whole-input replacement.  Ghost-text and accept behaviour work
@@ -444,6 +466,11 @@ class _AutocompleteMixin:
             query, snapshot_file, snapshot_content, chat_id,
         ):
             _add("identifier", ident)
+            if len(out) >= _COMPLETIONS_LIMIT:
+                return out
+
+        for word in vocabulary_matches(query, _COMPLETIONS_LIMIT):
+            _add("word", word)
             if len(out) >= _COMPLETIONS_LIMIT:
                 return out
         return out

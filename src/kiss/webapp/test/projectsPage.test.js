@@ -10,8 +10,9 @@
 //   Projects page as a tab of the chat window;
 // * "New project" shows a settings panel pre-filled with the product's
 //   settings: the name first, then the description, the default working
-//   directory with "New folder", the max budget, the check boxes, the
-//   keys, then Cancel and Save, and a pin button in the corner;
+//   directory with "New folder", the default model, the max budget, the
+//   check boxes, the keys, then Cancel and Save, and a pin button in the
+//   corner;
 // * Save sends what the user set, and what the project overrides
 //   already; the daemon's answer closes the page, as Cancel does, and
 //   takes the content window off the screen; the saved project is
@@ -25,9 +26,14 @@
 //   to show;
 // * "New folder" and "Choose ..." pick a folder through the folder
 //   dialog, which can create one;
+// * "Default model" opens the model list of the composer's picker under
+//   itself, "Same as KISS Sorcar" first; its pick travels with Save;
 // * the chat header's project drop-down puts a chat in a project, and a
-//   chat that enters a project starts in the project's default working
-//   directory, which a pick in the header then overrides.
+//   chat in a project runs in the project's default working directory
+//   unless a folder was picked for it in the header.
+//
+// chatFolderRule.test.js and chatModelRule.test.js cover what a
+// project's default folder and default model mean for its chats.
 //
 // historyProjects.test.js covers the project panels of the Chats list.
 
@@ -74,6 +80,13 @@ const KEYS = {ANTHROPIC_API_KEY: 'sk-product', GEMINI_API_KEY: ''};
 const UNCONFIRMED =
   'The server connection dropped before this save was confirmed. ' +
   'Once it is back, save again if the project is not listed as you saved it.';
+
+// This daemon's models: one picked lately, one picked often, one never.
+const MODELS = [
+  {name: 'base', inp: 1, out: 2, uses: 9, last: NOW - 60, vendor: 'anthropic'},
+  {name: 'steady', inp: 3, out: 4, uses: 4, last: 0, vendor: 'openai'},
+  {name: 'other', inp: 5, out: 6, uses: 0, last: 0, vendor: 'openai'},
+];
 
 /** A project as the daemon's `projects` event lists it. */
 function project(id, name, extra) {
@@ -145,10 +158,22 @@ function fill(win, panel, selector, value) {
   typeInto(win, panel.querySelector(selector), value);
 }
 
+/** What a browser fires at a drop-down the user picked an entry of. */
+function firePick(win, select) {
+  select.dispatchEvent(new win.Event('input', {bubbles: true}));
+  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+}
+
 /** Pick the option valued `value` in `select`, as the user does. */
 function pickOption(win, select, value) {
   select.value = value;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+  firePick(win, select);
+}
+
+/** Pick "Choose ..." in the folder drop-down `select`, as the user does. */
+function pickChoose(win, select) {
+  Array.from(select.options).find(o => o.dataset.choose).selected = true;
+  firePick(win, select);
 }
 
 /** The labels of `select`'s options. */
@@ -175,6 +200,46 @@ function boxes(panel) {
 /** Plain copy of a value made in the page's realm. */
 function plain(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+/** The "Default model" button of `panel`. */
+function modelButton(panel) {
+  return panel.querySelector('.project-model');
+}
+
+/** The text of `el` without the marks that pin a model name's direction. */
+function unmarked(el) {
+  return el.textContent.replace(/\u200e/g, '');
+}
+
+/** The lines of the open model list: group headers, and rows with prices. */
+function modelListLines(win) {
+  return Array.from(byId(win, 'model-list').children, unmarked);
+}
+
+/** The rows of the open model list. */
+function modelRows(win) {
+  return all(win, '#model-list .model-item');
+}
+
+/** What a row of the model list names: a model, or the entry for none. */
+function rowName(row) {
+  return unmarked(row.querySelector('.model-item-name') || row);
+}
+
+/** Press the row of the open model list that names `name`. */
+function pressModelRow(win, name) {
+  const row = modelRows(win).find(r => rowName(r) === name);
+  assert.ok(row, 'the list offers ' + name);
+  click(win, row);
+}
+
+/** Whether the model list is open under the button `under`. */
+function listOpenUnder(win, under) {
+  const dropdown = byId(win, 'model-dropdown');
+  return (
+    dropdown.classList.contains('open') && dropdown.parentNode === under.parentNode
+  );
 }
 
 test('the Projects row, under the refresh button, opens the Projects page in a tab; New project shows a panel pre-filled with the product\u2019s settings', () => {
@@ -220,8 +285,8 @@ test('the Projects row, under the refresh button, opens the Projects page in a t
   );
 
   // The rows, in order: the pin (set in the corner by main.css), the
-  // name, the description, the folder with "New folder", the budget,
-  // the check boxes, the keys, then Cancel and Save.
+  // name, the description, the folder with "New folder", the model,
+  // the budget, the check boxes, the keys, then Cancel and Save.
   const rows = Array.from(panel.children);
   assert.ok(rows[0].classList.contains('project-pin-btn'));
   assert.strictEqual(rows[0].getAttribute('aria-pressed'), 'false');
@@ -236,16 +301,21 @@ test('the Projects row, under the refresh button, opens the Projects page in a t
     rows[3].querySelector('.project-new-folder').textContent,
     'New folder',
   );
-  assert.ok(rows[4].textContent.startsWith('Max budget'));
+  assert.ok(rows[4].textContent.startsWith('Default model'));
+  assert.deepStrictEqual(
+    Array.from(rows[4].querySelectorAll('select, button'), el => el.className),
+    ['model-field-btn project-model'],
+  );
+  assert.ok(rows[5].textContent.startsWith('Max budget'));
   const settingsBoxes = all(win, '#settings-panel input[type="checkbox"]');
   assert.strictEqual(settingsBoxes.length, 7, 'the Settings sheet has seven');
   assert.deepStrictEqual(
-    rows.slice(5, 12).map(r => r.textContent.trim()),
+    rows.slice(6, 13).map(r => r.textContent.trim()),
     settingsBoxes.map(box => box.closest('label').textContent.trim()),
     'the check boxes of the Settings sheet, in its order',
   );
   const keyRows = rows.filter(r => r.classList.contains('config-subpanel'));
-  assert.ok(rows.indexOf(keyRows[0]) > 12, 'the keys follow the check boxes');
+  assert.ok(rows.indexOf(keyRows[0]) > 13, 'the keys follow the check boxes');
   assert.deepStrictEqual(
     Array.from(panel.querySelectorAll('input[data-key]'), i => i.dataset.key),
     all(win, '#settings-panel input[id^="cfg-key-"]').map(i =>
@@ -282,6 +352,7 @@ test('the Projects row, under the refresh button, opens the Projects page in a t
     'Choose ...',
   ]);
   assert.strictEqual(folder.selectedIndex, 0);
+  assert.strictEqual(modelButton(panel).textContent, 'Same as KISS Sorcar');
   const keyBox = panel.querySelector('input[data-key="ANTHROPIC_API_KEY"]');
   assert.strictEqual(keyBox.value, 'sk-product');
 
@@ -326,6 +397,7 @@ test('the Projects row, under the refresh button, opens the Projects page in a t
 
 test('Save sends what the user set with the pin and the daemon\u2019s answer closes the page; the saved project is listed under New project with its settings over the product\u2019s', () => {
   const {win, posted} = openPage();
+  send(win, {type: 'models', models: MODELS, selected: 'base'});
   const chatTabId = win._testApi.getActiveTabId();
   const host = openProjects(win);
   click(win, host.querySelector('.projects-new-btn'));
@@ -341,6 +413,9 @@ test('Save sends what the user set with the pin and the daemon\u2019s answer clo
   fill(win, panel, '.project-name', '  Paper ');
   fill(win, panel, '.project-description', ' The draft ');
   pickOption(win, panel.querySelector('.project-workdir'), '/work/other');
+  click(win, modelButton(panel));
+  pressModelRow(win, 'steady');
+  assert.strictEqual(modelButton(panel).textContent, 'steady');
   fill(win, panel, '.project-max-budget', '7');
   setBox(win, panel, 'use_web_browser', false);
   setBox(win, panel, 'victory_sound', false);
@@ -371,6 +446,7 @@ test('Save sends what the user set with the pin and the daemon\u2019s answer clo
       description: 'The draft',
       settings: {
         default_work_dir: '/work/other',
+        default_model: 'steady',
         max_budget: 7,
         use_web_browser: false,
         // Unlike this browser's own choice (on), so the project keeps it.
@@ -381,6 +457,7 @@ test('Save sends what the user set with the pin and the daemon\u2019s answer clo
     },
     requestId: 'project-save-1',
   });
+  assert.strictEqual(lastMsg(posted, 'selectModel'), null, 'no chat was given a model');
 
   // A broadcast that comes before the daemon's answer leaves the form
   // as it was sent.
@@ -400,6 +477,7 @@ test('Save sends what the user set with the pin and the daemon\u2019s answer clo
         isPinned: true,
         settings: {
           default_work_dir: '/work/other',
+          default_model: 'steady',
           max_budget: 7,
           use_web_browser: false,
           victory_sound: false,
@@ -423,6 +501,7 @@ test('Save sends what the user set with the pin and the daemon\u2019s answer clo
     'The draft',
   );
   assert.strictEqual(saved.querySelector('.project-workdir').value, '/work/other');
+  assert.strictEqual(modelButton(saved).textContent, 'steady');
   assert.strictEqual(saved.querySelector('.project-max-budget').value, '7');
   assert.deepStrictEqual(boxes(saved), {
     use_web_browser: false,
@@ -451,6 +530,8 @@ test('Save sends what the user set with the pin and the daemon\u2019s answer clo
   click(win, reopened.querySelector('.projects-new-btn'));
   assert.strictEqual(second.querySelector('.project-name').value, '');
   assert.strictEqual(second.querySelector('.project-max-budget').value, '99');
+  assert.strictEqual(modelButton(second).textContent, 'Same as KISS Sorcar');
+  assert.strictEqual(second.querySelector('.project-workdir').selectedIndex, 0);
   const newPin = second.querySelector('.project-pin-btn');
   assert.strictEqual(newPin.getAttribute('aria-pressed'), 'false');
 
@@ -500,6 +581,33 @@ test('in the split layout, a new project saved or cancelled closes the Projects 
   assert.ok(!body.classList.contains('content-pane-open'));
   assert.ok(!body.classList.contains('content-pane-folded'), 'nothing to fold');
 
+  // The same after the panel's folder and model were set, Cancel
+  // pressed with the model list still open: the list does not go with
+  // the page, and the composer's pill opens it again.
+  send(win, {type: 'models', models: MODELS, selected: 'base'});
+  host = openProjects(win);
+  click(win, host.querySelector('.projects-new-btn'));
+  const draft = newPanel(host);
+  pickOption(win, draft.querySelector('.project-workdir'), '/work/other');
+  click(win, modelButton(draft));
+  pressModelRow(win, 'steady');
+  click(win, modelButton(draft));
+  assert.ok(listOpenUnder(win, modelButton(draft)));
+  press(win, draft, 'project-cancel');
+  assert.strictEqual(projectsTabs(win).length, 0, 'the Projects tab closes');
+  assert.ok(!body.classList.contains('content-pane-open'), 'the pane too');
+  assert.ok(!byId(win, 'model-dropdown').classList.contains('open'));
+  click(win, byId(win, 'model-btn'));
+  assert.ok(listOpenUnder(win, byId(win, 'model-btn')));
+  assert.deepStrictEqual(modelRows(win).map(rowName), ['base', 'steady', 'other']);
+  click(win, byId(win, 'model-btn'));
+  // What was set went with the page.
+  host = openProjects(win);
+  click(win, host.querySelector('.projects-new-btn'));
+  assert.strictEqual(modelButton(newPanel(host)).textContent, 'Same as KISS Sorcar');
+  assert.strictEqual(newPanel(host).querySelector('.project-workdir').selectedIndex, 0);
+  press(win, newPanel(host), 'project-cancel');
+
   // Beside a file: the file stays open in the pane, which is folded
   // away once the daemon has answered the save.
   send(win, {
@@ -533,6 +641,107 @@ test('in the split layout, a new project saved or cancelled closes the Projects 
   assert.ok(body.classList.contains('content-pane-open'));
 });
 
+test('a panel\u2019s "Default model" opens the model list of the composer\u2019s picker under itself, "Same as KISS Sorcar" first; searching is no edit, a pick is sent with Save and dropped by Cancel, and the list stays with the page when its panel goes', () => {
+  const {win, posted} = openPage();
+  send(win, {type: 'models', models: MODELS, selected: 'base'});
+  const paper = project('p1', 'Paper', {settings: {default_model: 'steady'}});
+  const site = project('p2', 'Site');
+  send(win, {type: 'projects', projects: [paper, site]});
+  // What the composer's picker lists: its groups, and a price a row.
+  const pill = byId(win, 'model-btn');
+  click(win, pill);
+  const composerLines = modelListLines(win);
+  click(win, pill);
+  assert.deepStrictEqual(
+    composerLines.filter(line => !/\$/.test(line)),
+    ['Recently Used', 'Frequently Used', 'openai'],
+  );
+  assert.strictEqual(composerLines.length, 6);
+
+  const host = openProjects(win);
+  const paperBtn = modelButton(panelOf(host, 'p1'));
+  const sitePanel = panelOf(host, 'p2');
+  const siteBtn = modelButton(sitePanel);
+  assert.strictEqual(paperBtn.textContent, 'steady');
+  assert.strictEqual(siteBtn.textContent, 'Same as KISS Sorcar');
+
+  // The list opens under the button pressed: the composer's, after the
+  // entry for no model of the project's own, which is Site's.
+  click(win, siteBtn);
+  assert.ok(listOpenUnder(win, siteBtn));
+  assert.deepStrictEqual(
+    modelListLines(win),
+    ['Same as KISS Sorcar'].concat(composerLines),
+  );
+  const marked = () =>
+    modelRows(win)
+      .filter(r => r.classList.contains('active'))
+      .map(rowName);
+  assert.deepStrictEqual(marked(), ['Same as KISS Sorcar']);
+  // Searching hides rows, the entry for none like any other, and is no
+  // edit of the panel: the name follows another page's rename.
+  typeInto(win, byId(win, 'model-search'), 'ste');
+  assert.deepStrictEqual(modelRows(win).map(rowName), ['steady']);
+  typeInto(win, byId(win, 'model-search'), 'same');
+  assert.deepStrictEqual(modelRows(win).map(rowName), ['Same as KISS Sorcar']);
+  const renamed = Object.assign({}, site, {name: 'Site v2'});
+  send(win, {type: 'projects', projects: [paper, renamed]});
+  assert.strictEqual(sitePanel.querySelector('.project-name').value, 'Site v2');
+  assert.ok(listOpenUnder(win, siteBtn), 'a repaint leaves the list open');
+  // Escape closes the list and nothing else.
+  key(win, byId(win, 'model-search'), 'Escape');
+  assert.ok(!byId(win, 'model-dropdown').classList.contains('open'));
+  assert.strictEqual(win.document.activeElement, siteBtn);
+  assert.strictEqual(projectsTabs(win).length, 1);
+
+  // A pick closes the list, shows in the button and is sent with Save;
+  // no chat is given a model.
+  click(win, siteBtn);
+  pressModelRow(win, 'other');
+  assert.ok(!byId(win, 'model-dropdown').classList.contains('open'));
+  assert.strictEqual(siteBtn.textContent, 'other');
+  assert.strictEqual(win.document.activeElement, siteBtn);
+  click(win, siteBtn);
+  assert.deepStrictEqual(marked(), ['other']);
+  // A press elsewhere in the panel closes the list first.
+  press(win, sitePanel, 'project-save');
+  assert.ok(!byId(win, 'model-dropdown').classList.contains('open'));
+  assert.deepStrictEqual(plain(lastMsg(posted, 'saveProject').project), {
+    name: 'Site v2',
+    description: '',
+    settings: {api_keys: {}, default_model: 'other'},
+    id: 'p2',
+  });
+  assert.strictEqual(lastMsg(posted, 'selectModel'), null);
+
+  // Cancel drops a pick that was not saved; the entry for none, saved,
+  // takes the project's model away.
+  click(win, paperBtn);
+  assert.deepStrictEqual(marked(), ['steady']);
+  pressModelRow(win, 'Same as KISS Sorcar');
+  assert.strictEqual(paperBtn.textContent, 'Same as KISS Sorcar');
+  press(win, panelOf(host, 'p1'), 'project-cancel');
+  assert.strictEqual(paperBtn.textContent, 'steady');
+  click(win, paperBtn);
+  pressModelRow(win, 'Same as KISS Sorcar');
+  press(win, panelOf(host, 'p1'), 'project-save');
+  assert.deepStrictEqual(plain(lastMsg(posted, 'saveProject').project.settings), {
+    api_keys: {},
+    default_model: '',
+  });
+
+  // The list is open under Site's button when another page deletes
+  // Site: it closes and is the composer's again.
+  click(win, siteBtn);
+  assert.ok(listOpenUnder(win, siteBtn));
+  send(win, {type: 'projects', projects: [paper]});
+  assert.strictEqual(panelOf(host, 'p2'), null);
+  assert.ok(!byId(win, 'model-dropdown').classList.contains('open'));
+  click(win, pill);
+  assert.ok(listOpenUnder(win, pill));
+  assert.deepStrictEqual(modelListLines(win), composerLines);
+});
+
 test('a project\u2019s panel: the pin is stored at once, unsaved edits outlive a broadcast, Cancel drops them, a refused save says why and so does one the connection dropped under, Delete asks first', () => {
   const {win, posted} = openPage();
   const first = project('p1', 'Paper', {settings: {max_budget: 7}});
@@ -564,6 +773,18 @@ test('a project\u2019s panel: the pin is stored at once, unsaved edits outlive a
     pinned: true,
   });
   assert.strictEqual(pin.getAttribute('aria-pressed'), 'false', 'the daemon\u2019s word');
+
+  // "Choose ..." with its dialog cancelled is no edit: the panel still
+  // shows what the daemon says, here the folder another page gave the
+  // project.
+  const folder = panel.querySelector('.project-workdir');
+  pickChoose(win, folder);
+  click(win, byId(win, 'folder-picker').querySelector('.folder-picker-cancel'));
+  const moved = Object.assign({}, first, {
+    settings: {max_budget: 7, default_work_dir: '/work/other'},
+  });
+  send(win, {type: 'projects', projects: [moved, second]});
+  assert.strictEqual(folder.value, '/work/other');
 
   // An edit, then a broadcast (the pin's, and another page's rename):
   // the edit stays, the pin follows.
@@ -1051,8 +1272,7 @@ const folderDialogTest = test('New folder and Choose ... pick a panel\u2019s fol
 
   // "Choose ..." is not a value: the drop-down springs back and the
   // dialog opens at the folder selected, its New Folder row folded.
-  Array.from(folder.options).find(o => o.dataset.choose).selected = true;
-  folder.dispatchEvent(new win.Event('change', {bubbles: true}));
+  pickChoose(win, folder);
   assert.ok(!dialog.hidden);
   assert.strictEqual(folder.value, '/work/ws/drafts2');
   assert.ok(newRow.hidden);
@@ -1100,7 +1320,7 @@ const folderDialogTest = test('New folder and Choose ... pick a panel\u2019s fol
   );
 });
 
-/** The folders the page asked the daemon to check before adopting them. */
+/** The folders the page asked the daemon to check before taking them. */
 function workDirChecks(posted) {
   return ofType(posted, 'listDir').filter(m =>
     String(m.token).startsWith('workdir:'),
@@ -1120,7 +1340,7 @@ function submit(win, posted, prompt) {
   return lastMsg(posted, 'submit');
 }
 
-test('the chat header\u2019s project drop-down puts the chat in a project; the chat then starts in the project\u2019s default folder, which a pick in the header overrides', () => {
+test('the chat header\u2019s project drop-down puts the chat in a project; the chat then runs in the project\u2019s default folder, which a pick in the header overrides', () => {
   // No page script: the sidebar's row opens nothing, the rest works.
   const {win, posted, getState} = openPage([]);
   click(win, byId(win, 'projects-row'));
@@ -1152,17 +1372,15 @@ test('the chat header\u2019s project drop-down puts the chat in a project; the c
   const tabId = win._testApi.getActiveTabId();
   assert.deepStrictEqual(plain(getState().tabProjectPicks), {[tabId]: 'p1'});
   assert.strictEqual(budget.textContent, '$7.00', 'the budget of Paper');
-  // The chat starts in the project's folder: checked, then adopted, as
-  // a pick of that folder in the header is.
-  assert.strictEqual(workDirChecks(posted).pop().path, '/work/paper');
-  confirmWorkDir(win, posted);
-  assert.strictEqual(lastMsg(posted, 'setWorkDir').workDir, '/work/paper');
+  // The chat runs in the project's folder from now on: nothing is
+  // asked of the daemon, whose default folder stays as it is.
   assert.strictEqual(currentDir(win), '/work/paper');
-  // The folder picked in the header afterwards is the working
-  // directory: a repaint of the projects does not put the default back.
+  assert.deepStrictEqual(workDirChecks(posted), []);
+  // The folder picked in the header afterwards is the chat's own: a
+  // repaint of the projects does not put the project's back.
   pickWorkDir(win, '/work/other');
   confirmWorkDir(win, posted);
-  assert.strictEqual(lastMsg(posted, 'setWorkDir').workDir, '/work/other');
+  assert.strictEqual(lastMsg(posted, 'pickWorkDir').workDir, '/work/other');
   const checks = workDirChecks(posted).length;
   send(win, {type: 'projects', projects: [paper, site]});
   assert.strictEqual(workDirChecks(posted).length, checks);
@@ -1173,15 +1391,23 @@ test('the chat header\u2019s project drop-down puts the chat in a project; the c
   // to the run: the Settings sheet's is not sent over it.
   const first = submit(win, posted, 'write it');
   assert.strictEqual(first.projectId, 'p1');
+  assert.strictEqual(first.workDir, '/work/other');
   assert.ok(!('useWebTools' in first));
   send(win, {type: 'task_events', events: [], task: 'write it', tabId, chat_id: 'c9'});
   send(win, {type: 'chatProject', chatId: 'c9', projectId: 'p1'});
   assert.strictEqual(select.value, 'p1');
   assert.strictEqual(budget.textContent, '$7.00', 'the daemon\u2019s word for the chat');
 
+  // The project's folder, picked in the header, is no folder of the
+  // chat's own: the chat follows its project again.
+  send(win, {type: 'task_done', tabId});
+  pickWorkDir(win, '/work/paper');
+  confirmWorkDir(win, posted);
+  assert.strictEqual(currentDir(win), '/work/paper');
+
   // A chat the daemon has: the pick is the daemon's to store, and the
-  // chat moves to the new project's folder (Site has none: the folder
-  // stays).
+  // chat runs in the new project's folder (Site has none: the default
+  // folder of the Settings sheet).
   pickOption(win, select, 'p2');
   assert.deepStrictEqual(plain(lastMsg(posted, 'setChatProject')), {
     type: 'setChatProject',
@@ -1189,20 +1415,24 @@ test('the chat header\u2019s project drop-down puts the chat in a project; the c
     projectId: 'p2',
   });
   assert.strictEqual(select.value, 'p2');
-  assert.strictEqual(workDirChecks(posted).length, checks);
+  assert.strictEqual(currentDir(win), '/work/ws');
   assert.strictEqual(budget.textContent, '$25.00', 'Site has no budget of its own');
   send(win, {type: 'chatProject', chatId: 'c9', projectId: 'p2'});
   // Site leaves "Use web tools" to the product: the chat's next task
   // is sent with the Settings sheet's.
-  send(win, {type: 'task_done', tabId});
   const next = submit(win, posted, 'and publish it');
   assert.deepStrictEqual(
-    [next.prompt, next.useWebTools, 'projectId' in next],
-    ['and publish it', true, false],
+    [next.prompt, next.useWebTools, 'projectId' in next, next.workDir],
+    ['and publish it', true, false, '/work/ws'],
   );
-  // Another page takes the chat out of its project.
+  // Another page puts the chat back in Paper, then takes it out of its
+  // project: its folder follows.
+  send(win, {type: 'chatProject', chatId: 'c9', projectId: 'p1'});
+  assert.strictEqual(currentDir(win), '/work/paper');
   send(win, {type: 'chatProject', chatId: 'c9', projectId: ''});
   assert.strictEqual(select.value, '');
+  assert.strictEqual(currentDir(win), '/work/ws');
+  assert.strictEqual(lastMsg(posted, 'setWorkDir'), null, 'no default was written');
   // A deleted project is no pick any more.
   send(win, {type: 'chatProject', chatId: 'c9', projectId: 'p2'});
   send(win, {type: 'projects', projects: [paper]});
@@ -1212,7 +1442,7 @@ test('the chat header\u2019s project drop-down puts the chat in a project; the c
   assert.ok(wrap.hidden);
 });
 
-test('a prompt sent while the project\u2019s folder is being checked starts behind the folder; a task for another machine does not wait', () => {
+test('a prompt sent right after a project is picked goes out at once, in the project\u2019s folder; a task for another machine names neither', () => {
   const {win, posted} = openPage([]);
   const select = byId(win, 'chat-project');
   const box = byId(win, 'task-input');
@@ -1222,24 +1452,25 @@ test('a prompt sent while the project\u2019s folder is being checked starts behi
   send(win, {type: 'projects', projects: [paper, blog], chatProjects: {}});
   send(win, {type: 'machines', machines: MACHINES});
 
-  // The prompt stays in the box until Paper's folder is adopted.
+  // Nothing is checked first: the daemon looks at the folder when the
+  // task starts.
   pickOption(win, select, 'p1');
-  typeInto(win, box, 'write it');
-  click(win, byId(win, 'send-btn'));
-  assert.strictEqual(lastMsg(posted, 'submit'), null);
-  assert.strictEqual(box.value, 'write it');
-  confirmWorkDir(win, posted);
+  const sent = submit(win, posted, 'write it');
   assert.deepStrictEqual(
-    posted.map(m => m.type).filter(t => t === 'setWorkDir' || t === 'submit'),
-    ['setWorkDir', 'submit'],
+    [sent.prompt, sent.projectId, sent.workDir],
+    ['write it', 'p1', '/work/paper'],
   );
-  assert.strictEqual(lastMsg(posted, 'submit').projectId, 'p1');
   assert.strictEqual(box.value, '');
-  // Blog's folder is this machine's: a task for another one starts.
+  assert.deepStrictEqual(workDirChecks(posted), []);
+  assert.strictEqual(lastMsg(posted, 'setWorkDir'), null);
+  // Blog's folder is this machine's: a task for another one runs in
+  // that machine's folder and in no project.
   click(win, byId(win, 'new-chat-btn'));
   pickOption(win, select, 'p3');
   pickMachine(win, 'gpu-box');
-  assert.strictEqual(submit(win, posted, 'run there').machine, 'gpu-box');
+  const there = submit(win, posted, 'run there');
+  assert.strictEqual(there.machine, 'gpu-box');
+  assert.ok(!('workDir' in there) && !('projectId' in there));
 });
 
 test('a new chat\u2019s project pick outlives a reload and goes with its tab; a chat of another machine is offered no project', () => {
@@ -1269,7 +1500,9 @@ test('a new chat\u2019s project pick outlives a reload and goes with its tab; a 
   send(win, {type: 'projects', projects: [paper], chatProjects: {c1: 'p1'}});
   const select = byId(win, 'chat-project');
   assert.strictEqual(select.value, 'p1', 'the pick is back');
+  assert.strictEqual(currentDir(win), '/work/paper', 'and so is its folder');
   pickOption(win, select, '');
+  assert.strictEqual(currentDir(win), '/work/ws');
   assert.deepStrictEqual(
     plain(getState().tabProjectPicks),
     {},
@@ -1277,17 +1510,18 @@ test('a new chat\u2019s project pick outlives a reload and goes with its tab; a 
   );
   const unassigned = submit(win, posted, 'no project');
   assert.ok(!('projectId' in unassigned));
+  assert.strictEqual(unassigned.workDir, '/work/ws');
   assert.strictEqual(unassigned.useWebTools, true, 'the Settings sheet\u2019s');
 
-  // A reload does not move the working directory, whatever the pick.
+  // Nothing of it asked the daemon for a folder or moved its default.
   assert.deepStrictEqual(workDirChecks(posted), []);
+  assert.strictEqual(lastMsg(posted, 'setWorkDir'), null);
 
   // A chat of a registered machine: the projects are this daemon's.
   const remote = openPage([]);
   send(remote.win, {type: 'projects', projects: [paper], chatProjects: {}});
   send(remote.win, {type: 'machines', machines: MACHINES});
   pickOption(remote.win, byId(remote.win, 'chat-project'), 'p1');
-  confirmWorkDir(remote.win, remote.posted);
   pickMachine(remote.win, 'gpu-box');
   assert.ok(byId(remote.win, 'chat-project-wrap').hidden);
   const sent = submit(remote.win, remote.posted, 'run there');

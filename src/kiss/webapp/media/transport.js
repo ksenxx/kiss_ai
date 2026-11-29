@@ -269,7 +269,8 @@
   // update, a Git, worktree, commit, pull request or machine action, a
   // sign-in step,
   // a paid transcription or forced task update, a file or model usage
-  // count), take a piece of a dictated utterance's audio for the next
+  // count), take back the folder or the model another surface picked
+  // for the chat since, take a piece of a dictated utterance's audio for the next
   // one (the pieces must also stay ahead of the ``voiceTranscribe`` that
   // ends them), or refuse the second delivery of the change the first one
   // made (a promptlet edited or deleted, a custom model added, a skill,
@@ -293,6 +294,7 @@
     'saveMyModel',
     'saveProject',
     'selectModel',
+    'pickWorkDir',
     'recordFileUsage',
     'getTaskUpdate',
     'installSkill',

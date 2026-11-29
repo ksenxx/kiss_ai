@@ -24,6 +24,7 @@ import pytest
 
 from kiss.core import config as config_module
 from kiss.core.models.model_info import MODEL_INFO
+from kiss.core.user_config import save_config
 
 _KEY_NAMES = (
     "ANTHROPIC_API_KEY",
@@ -61,12 +62,11 @@ def test_saved_custom_endpoint_model_is_listed_as_the_custom_entry(
         "headers": "",
     }
     monkeypatch.setattr(server_module, "list_custom_models", lambda: [entry])
-    monkeypatch.setattr(server_module, "_load_last_model", lambda: "")
-    monkeypatch.setattr(server_module, "_save_last_model", lambda *_a, **_k: None, raising=False)
     monkeypatch.setenv("KISS_WORKDIR", "/tmp")
+    # The saved model is the default model (the Settings sheet's "Default model").
+    save_config({"default_model": name})
 
     server = server_module.AgentServer()
-    server._default_model = name
     events: list[dict[str, Any]] = []
     lock = threading.Lock()
 

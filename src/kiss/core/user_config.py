@@ -38,6 +38,7 @@ from kiss.core.locked import locked_call
 from kiss.core.processes import bash_version, run_process_group
 from kiss.core.utils import (
     atomic_write_text,
+    is_root_dir,
     read_bytes_waiting_for_writer,
     read_text_waiting_for_writer,
 )
@@ -167,15 +168,16 @@ DEFAULTS: dict[str, Any] = {
     # the ``codex`` CLI is logged in to (or CODEX_ACCESS_TOKEN):
     # OPENAI_API_KEY / CODEX_API_KEY are kept out of the CLI's environment.
     "codex_use_subscription": _env_flag("KISS_CODEX_USE_SUBSCRIPTION", True),
+    # The default working directory: the folder of a task whose command
+    # names none and whose chat's project sets none (the Settings
+    # sheet's "Default working directory"; :func:`startup_work_dir`
+    # stores the home directory on a first start).
     "work_dir": "",
-    # The Settings sheet's "Default working directory": the folder a
-    # chat starts in ("" = none, the working directory stays as it is).
-    # The page applies it when a chat is opened, through the same
-    # ``setWorkDir`` as a pick in the chat header, which therefore
-    # overrides it; a project's own default (``projects.settings``)
-    # comes before this one.  The daemon never applies it to a run by
-    # itself, and a ``saveConfig`` stores it without adopting it.
-    "default_work_dir": "",
+    # The default model, likewise (the Settings sheet's "Default
+    # model"): "" = not set, and the model picked last under the
+    # releases that stored one (``last_model``, no longer written)
+    # stands in, see ``persistence._load_default_model``.
+    "default_model": "",
     "last_model": "",
     # The chat header's machine drop-down pick: the registered machine a
     # new chat's tasks run on ("" = this machine), one global setting
@@ -635,6 +637,70 @@ def record_recent_work_dir(path: str, extra: dict[str, Any] | None = None) -> No
         locked_call(
             _config_lock, _save_config_locked, sanitize_config(extra or {}), False, recent
         )
+
+
+def _fold_default_work_dir_locked() -> None:
+    """Fold the retired ``default_work_dir`` into ``work_dir``; the caller holds ``_config_lock``.
+
+    Until 2026-11 the Settings sheet stored a default folder of its own
+    under ``default_work_dir`` and the page applied it to each new
+    chat; ``work_dir`` is that default now.  A stored value that is an
+    existing directory (and no file-system root) becomes ``work_dir``;
+    the key is removed either way.  One read-modify-write under
+    ``.config.lock``; a file without the key is not rewritten.
+
+    Raises:
+        OSError: ``config.json`` exists but could not be read, or a
+            lock stayed held (``TimeoutError``); nothing was written.
+    """
+    with _store_file_locks(_config_path(), _config_dir() / ".config.lock") as cfg_path:
+        existing = _read_stored_config(cfg_path, strict=True)
+        if "default_work_dir" not in existing:
+            return
+        folder = existing.pop("default_work_dir")
+        if isinstance(folder, str) and os.path.isdir(folder) and not is_root_dir(folder):
+            existing["work_dir"] = folder
+        atomic_write_text(
+            cfg_path, json.dumps(existing, indent=2), mode=0o600, follow_symlink=False
+        )
+
+
+def startup_work_dir(explicit: str | None = None) -> str:
+    """Return the working directory a starting daemon adopts.
+
+    In order: *explicit* (the ``--workdir`` option), the stored
+    ``work_dir`` (with the retired ``default_work_dir`` folded into it
+    first), ``$KISS_WORKDIR`` (the folder of the task whose command
+    started the daemon; the test suite points it at a scratch
+    directory), the user's home directory.  A file-system root is
+    passed over at each step (:func:`kiss.core.utils.is_root_dir`).
+    The home directory is what a first installation gets: it is stored
+    as ``work_dir`` and recorded in ``recent_work_dirs``, so the pages
+    show it selected.  A ``config.json`` that cannot be read or written
+    is logged and never raised: the daemon starts all the same.
+
+    Args:
+        explicit: The directory the daemon was started with, if any.
+
+    Returns:
+        The directory, or ``""`` when the home directory is a root too
+        (the caller's own fallback applies).
+    """
+    try:
+        locked_call(_config_lock, _fold_default_work_dir_locked)
+    except OSError:
+        logger.warning("Could not fold the retired default_work_dir setting", exc_info=True)
+    for folder in (explicit, load_config()["work_dir"], os.environ.get("KISS_WORKDIR")):
+        if folder and not is_root_dir(folder):
+            return str(folder)
+    home = os.path.expanduser("~")
+    if is_root_dir(home):
+        return ""
+    try:
+        record_recent_work_dir(home, {"work_dir": home})
+    except OSError:
+        logger.warning("Could not store the working directory %s", home, exc_info=True)
+    return home
 
 
 def _get_user_shell() -> str:

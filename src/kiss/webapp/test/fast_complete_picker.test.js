@@ -519,11 +519,13 @@ function testCompletionsIconsPerType() {
       {type: 'trick', text: 'fix the issue by writing'},
       {type: 'identifier', text: 'fix_my_variable'},
       {type: 'frequent', text: 'fix a frequent one'},
+      // A word or symbol of a task the user ran before.
+      {type: 'word', text: 'fixture_loader'},
     ],
     query: 'fix',
   });
   const icons = Array.from(picker(win).querySelectorAll('.ac-icon'));
-  assert.strictEqual(icons.length, 4, 'one icon column per item');
+  assert.strictEqual(icons.length, 5, 'one icon column per item');
   const drawings = icons.map(ic => ic.innerHTML.trim());
   assert.ok(
     drawings.every(d => d.length > 0),
@@ -531,14 +533,34 @@ function testCompletionsIconsPerType() {
   );
   assert.strictEqual(
     new Set(drawings).size,
-    4,
+    5,
     'each completion type has its own icon',
   );
-  const labels = pickerSections(win);
-  assert.ok(labels.includes('History'));
-  assert.ok(labels.includes('Frequent'));
-  assert.ok(labels.includes('Suggestions'));
-  assert.ok(labels.includes('From editor'));
+  assert.deepStrictEqual(pickerSections(win), [
+    'History',
+    'Frequent',
+    'Suggestions',
+    'From editor',
+    'From your tasks',
+  ]);
+}
+
+function testAcceptWordCompletesTheWordBeingTyped() {
+  const {win} = openPage();
+  const inp = setInput(win, 'rename the fixt');
+  send(win, {
+    type: 'completions',
+    completions: [
+      {type: 'identifier', text: 'fixture_factory'},
+      {type: 'word', text: 'fixture_loader'},
+    ],
+    query: 'rename the fixt',
+  });
+  // The word replaces the letters of it typed so far, like a symbol
+  // of the editor's file does, and the rest of the draft stays.
+  items(win)[1].click();
+  assert.strictEqual(inp.value, 'rename the fixture_loader ');
+  assert.strictEqual(visible(win), false, 'the popup closed');
 }
 
 function testAcceptCompletionPreservesTrailingSpace() {
@@ -669,6 +691,7 @@ const tests = [
   testCompletionsBackCompatNoQuery,
   testCompletionsMissingFieldHandled,
   testCompletionsIconsPerType,
+  testAcceptWordCompletesTheWordBeingTyped,
   testAcceptCompletionPreservesTrailingSpace,
   testEmptyCompletionsDoesNotClobberAtMentionPicker,
   testIdentifierAcceptPreservesExistingText,

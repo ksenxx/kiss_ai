@@ -320,6 +320,23 @@ class TestKeepAliveOnlyStreamStallsOut:
         else:
             assert isinstance(error, failure) and error.code == 503, f"got {error!r}"
 
+    def test_a_request_to_send_once_is_not_sent_again(
+        self, monkeypatch: pytest.MonkeyPatch, gemini_endpoint: tuple[str, GeminiScript]
+    ) -> None:
+        """While the agent has the model send each request once (``send_once``, after a
+        failed connect), the retry options are not applied: the refusal is raised."""
+        base_url, script = gemini_endpoint
+        script.refusals = 2
+        script.play(_ANSWER)
+        retry_options = {"attempts": 3, **_QUICK}
+        model = _make_model(monkeypatch, base_url, http_options={"retry_options": retry_options})
+        model.send_once = True
+
+        error, _elapsed = _run_bounded(model)
+
+        assert len(script.requests) == 1
+        assert isinstance(error, errors.ServerError) and error.code == 503, f"got {error!r}"
+
     def test_a_failed_connect_is_tried_again_as_a_refusal_is(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

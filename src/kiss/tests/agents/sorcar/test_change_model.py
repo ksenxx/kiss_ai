@@ -196,17 +196,17 @@ class TestChangeModelNoLiveModel:
         assert agent.model_name == "gpt-4o-mini"
 
     def test_does_not_persist_or_change_model_picker_default(self) -> None:
-        """Internal set_model must not change the user's picker default."""
-        from kiss.agents.sorcar.persistence import _load_last_model, _save_last_model
-
-        _save_last_model("claude-opus-4-7")
+        """Internal set_model must not change the default model."""
+        user_config.save_config({"default_model": "claude-opus-4-7"})
+        stored = user_config.CONFIG_PATH.read_bytes()
         agent, tools = _make_agent()
         set_model = _find_tool(tools, "set_model")
 
         set_model("gemini-2.5-pro")
 
         assert agent.model_name == "gemini-2.5-pro"
-        assert _load_last_model() == "claude-opus-4-7"
+        assert sorcar_persistence._load_default_model() == "claude-opus-4-7"
+        assert user_config.CONFIG_PATH.read_bytes() == stored
 
 
 class TestChangeModelLiveSwap:
@@ -474,10 +474,9 @@ class TestChangeModelLiveSwap:
         assert agent.model is original
 
     def test_does_not_persist_or_change_model_picker_default(self) -> None:
-        """Swapping a live model must not change the user's picker default."""
-        from kiss.agents.sorcar.persistence import _load_last_model, _save_last_model
-
-        _save_last_model("claude-opus-4-7")
+        """Swapping a live model must not change the default model."""
+        user_config.save_config({"default_model": "claude-opus-4-7"})
+        stored = user_config.CONFIG_PATH.read_bytes()
         agent, tools = _make_agent()
         agent = _bootstrap_live_model(agent, "model-a")
         set_model = _find_tool(tools, "set_model")
@@ -486,7 +485,8 @@ class TestChangeModelLiveSwap:
 
         assert agent.model.model_name == "model-b"
         assert agent.model_name == "model-b"
-        assert _load_last_model() == "claude-opus-4-7"
+        assert sorcar_persistence._load_default_model() == "claude-opus-4-7"
+        assert user_config.CONFIG_PATH.read_bytes() == stored
 
 
 class TestChangeModelToolSchemaCache:

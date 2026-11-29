@@ -288,7 +288,9 @@ class TestChromeBridgeToggle:
                 page.click("#settings-btn")
                 page.wait_for_selector("#settings-panel.open", state="attached")
                 assert not extension_dir().exists()
-                # Ticked by default; cleared and saved, it starts nothing.
+                # Ticked by default; cleared and saved, it starts nothing: the
+                # save installs the extension's files (the folder the popup
+                # names is there whatever the box says) and no bridge.
                 assert page.is_checked("#cfg-chrome-bridge")
                 page.uncheck("#cfg-chrome-bridge")
                 page.click("#settings-panel-close")
@@ -297,7 +299,11 @@ class TestChromeBridgeToggle:
                 page.click("#settings-btn")
                 page.wait_for_selector("#settings-panel.open", state="attached")
                 assert not page.is_checked("#cfg-chrome-bridge")
-                assert not extension_dir().exists()
+                deadline = time.monotonic() + 30
+                while not (extension_dir() / "manifest.json").exists():
+                    assert time.monotonic() < deadline, "the save installed no extension"
+                    time.sleep(0.05)
+                assert not (extension_dir() / CONFIG_FILE_NAME).exists()
                 page.check("#cfg-chrome-bridge")  # "Tick this box"
                 page.click("#settings-panel-close")  # "and close Settings"
                 deadline = time.monotonic() + 30

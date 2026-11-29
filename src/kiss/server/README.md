@@ -634,9 +634,10 @@ A chat can be in a project (the web app's Projects page; table
 `projects` of `history.db`, `chat_summaries.project_id`), and a run
 whose chat is in one reads the project's settings before
 `config.json` and the key store.  A project can override
-`default_work_dir`, `max_budget`, `use_web_browser`, `use_memory`,
-`compaction`, `chrome_bridge`, `claude_code_use_subscription` and
-`codex_use_subscription` (`projects.CONFIG_KEYS`) and any variable of
+`default_work_dir`, `default_model`, `max_budget`, `use_web_browser`,
+`use_memory`, `compaction`, `chrome_bridge`,
+`claude_code_use_subscription` and `codex_use_subscription`
+(`projects.CONFIG_KEYS`) and any variable of
 the key store (`API_KEY_ENV_VARS`); it stores only what differs from
 the product's settings (`projects.settings_overrides`), so the rest
 keeps following them.  The task runner resolves them once the run
@@ -665,11 +666,34 @@ chat with `projectId` on its first `submit` (`""` for none; a project
 that is gone leaves the chat where it is), and names none for a task
 of a registered `machine`: projects are each daemon's own.  A
 headless `run_sea()` and a library run read no project.
-`default_work_dir` is never applied by the daemon: the web page
-switches the daemon-wide working directory when a chat is opened
-(through the `setWorkDir` of a pick in the chat header; not for a
-chat of a registered machine), so a run meets it only as the working
-directory it runs in.
+The daemon resolves both working directory and model on every run
+(`TaskRunner._enter_project` and `_apply_project_defaults`): an
+explicit `workDir` or `model` on the command wins first, then any
+chat-level pick kept on the tab in `TabRegistry` (`pickedWorkDir`,
+`pickedModel`, `pickedModelMachine`, broadcast in `tabs_state` and
+cleared when the tab switches to another chat), then the chat's
+project (`default_work_dir`, `default_model`), then the Settings
+sheet's global defaults (`work_dir` and `default_model` in
+`config.json`).  At daemon start, `user_config.startup_work_dir`
+resolves `--workdir`, stored `work_dir` (first folding in and
+removing the retired `default_work_dir` key via
+`_fold_default_work_dir_locked`), `$KISS_WORKDIR`, and then the user's
+home directory (skipping file-system roots), storing the home
+directory on a first installation; when `default_model` is empty,
+`persistence._load_default_model` falls back to any legacy
+`last_model` (no longer written), then `$KISS_MODEL`, then
+`get_default_model`.  The daemon passes over a source that names a
+model it does not offer (`AgentServer._offered_models`, the list of
+the `models` reply; `_refresh_default_model`), `saveConfig` does not
+store such a `default_model` (a `notice` to the sender, the other
+fields saved), and a relative folder is refused by `pickWorkDir`,
+`setWorkDir` and `saveConfig` and passed over as a project's.  A
+folder picked in the chat header on this machine sends `pickWorkDir`
+(`tabId`, `workDir`, optional `isDefault`), which records or clears
+`pickedWorkDir` on the tab, appends the folder to `recent_work_dirs`
+and broadcasts `recentWorkDirs` without changing the global `work_dir`
+(`setWorkDir` changes the global `work_dir`, and is still what a chat
+on a registered remote machine sends with `machine`).
 
 The Projects page speaks five commands.  `getProjects` is answered to
 the asking page with `projects` (every project, oldest first, as
@@ -1242,6 +1266,14 @@ completions, the `/` popup's order) reads only this daemon's database
 row, a steering message in `steer_inputs` alone: a pasted document
 is not something the arrow keys recall, and a hundred of them made the
 list a fresh page downloads two megabytes),
+and `server/prompt_vocabulary.py` likewise reads this daemon's
+top-level `task_history` prompts and `steer_inputs`
+(`autocomplete._complete_many` emits `word` suggestions, shown under
+"From your tasks", from an in-memory sorted index of their words and
+symbols; a background thread brings the index up to date, and a
+completion request only wakes it when SQLite's `PRAGMA data_version`
+moved: the request itself never reads the history, so the words of a
+prompt are offered a moment after it is stored),
 so a prompt or a `/ask` line typed there would otherwise be forgotten;
 a `run` and a `userAnswer` are not recorded, and a refused local write
 is logged as a warning rather than failing the command).  What
@@ -1484,10 +1516,18 @@ class BestrouterSea(BaseSea):
 `on_picked_as_model(work_dir)` is the picked SEA's chance to act on
 being chosen.  `kiss.agents.sorcar.sea_commands.run_picked_hook` runs it
 on a daemon thread at two moments: when the user picks the SEA in the
-model picker (`selectModel`, with the tab's registered work directory,
-else the daemon's global one, without waiting; a pick stamped `machine`
-never reaches this handler, it is forwarded to that machine's daemon,
-`sidebar_panels.machine_models_reply`), and once per run whose model is the SEA (after the
+model picker (`selectModel`, which stores `pickedModel` and
+`pickedModelMachine` on the tab in `TabRegistry`, records `count` and
+`last_used` in `model_usage` without changing `default_model` or
+`last_model`, and runs the hook with the tab's registered work
+directory, else the daemon's global one, without waiting; a pick
+stamped `machine` records the tab pick in this daemon's registry first
+and is then forwarded to that machine's daemon via
+`sidebar_panels.machine_models_reply` so that daemon counts the pick
+and runs its own hook; `models` replies carry both `uses` and `last`;
+a `model_usage` table from before `last_used` gains the column at the
+first start, where only the row of the stored `last_model` is dated),
+and once per run whose model is the SEA (after the
 SEA overrides, with the run's effective work directory,
 waiting at most `PICKED_HOOK_TIMEOUT_SECONDS`, 15 s, before the task
 starts).  It is not a run parameter: the return value is only logged,
@@ -2101,10 +2141,15 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   `chrome_extension_dir` of the `configData` reply, so the folder of
   the daemon the sheet is for, wherever its `$KISS_HOME` is) makes the
   daemon own the bridge: `chrome_bridge.start_if_enabled()` runs at daemon
-  start and after every settings save (`takeover=True`, so its port
-  and token replace whatever the file named; a start failure is
-  logged and the first tool call retries lazily; switching the key
-  off takes effect at the next daemon start) and
+  start and after every settings save (`install_extension()` runs
+  unconditionally at every start even when `chrome_bridge` is `false`,
+  and `install.sh` also runs `install_extension()` on fresh installs
+  and updates so an updated installation whose old daemon stays
+  running still gets `$KISS_HOME/chrome_extension/`; when enabled it
+  starts the bridge with `takeover=True`, so its port and token
+  replace whatever the file named; a start failure is logged and the
+  first tool call retries lazily; switching the key off takes effect
+  at the next daemon start) and
   `ChromeBridge.shutdown()` runs when the daemon stops.
   `start_if_enabled(True)` also runs at the start of a task whose chat
   is in a project that switches "Drive my Chrome" on
@@ -6803,14 +6848,20 @@ which the daemon then never answered.
   inside a worktree never is), or that the run made none, and `getAdjacentTask`, the chat's task
   before or after the one on screen, which only the machine's history
   can answer) bring the machine's own model
-  list and default model and make a pick the machine's default (and
-  the tab's there), this daemon's default untouched, the `models`
-  reply echoing the command's `generation` so the page keeps the
-  list of a reply asked before its latest pick but ignores its
-  `selected` value (`main.js` keeps every machine's last
-  list and default in `machineModels`, re-syncs the picker whenever
-  the drop-down's machine changes, and shows a running agent's model
-  override only on the machine its task runs on), and a `submit` to a
+  list (each entry carrying `uses` and `last` from that machine's
+  `model_usage`) and default model, record the pick in that machine's
+  `model_usage` and on the local tab (`pickedModel` and
+  `pickedModelMachine` in `TabRegistry`) without changing either
+  daemon's global `default_model`, while `RemoteTabs.route` attaches
+  the tab's `pickedModel` for that machine to any forwarded `submit`
+  or `run` that names none (and resuming a different remote chat in
+  the tab clears its picks); the `models` reply echoes the command's
+  `generation`, which the page no longer sends: a pick changes no
+  default, so the `selected` of any reply is the machine's default and
+  the chat's own pick stands over it (`main.js` keeps every
+  machine's last list and default in `machineModels`, re-syncs the
+  picker whenever the drop-down's machine changes, and shows a running
+  agent's model override only on the machine its task runs on), and a `submit` to a
   registered machine carries no `useWebTools` override, so the machine
   applies its own setting; the `@` mention picker of a bound tab lists
   the machine's files, its `getFiles` (with the tab's browse folder as

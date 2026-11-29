@@ -55,11 +55,15 @@ def _by_type(events: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [e for e in events if e.get("type") == kind]
 
 
-@pytest.mark.parametrize("work_dir", [os.path.abspath(os.sep), ""])
+@pytest.mark.parametrize("work_dir", [os.path.abspath(os.sep), "", "relative-folder"])
 def test_refused_work_dir_is_reported_and_still_replies(
     server: tuple[Any, list[dict[str, Any]], str], kiss_home: Path, work_dir: str,
 ) -> None:
-    """A root (or the ``""`` dispatch blanks it to) keeps the old directory, says so, replies."""
+    """A root (or the ``""`` dispatch blanks it to) keeps the old directory, says so, replies.
+
+    So does a relative path: it would name another folder wherever
+    the daemon is started next.
+    """
     srv, events, _ = server
     before = srv.work_dir
 
@@ -90,6 +94,19 @@ def test_refusal_without_reply_only_notifies(
     srv._handle_command({"type": "setWorkDir", "workDir": "", "connId": "conn-pick"})
 
     assert [e["type"] for e in events] == ["notice"]
+
+
+def test_the_relative_folder_a_daemon_was_started_in_is_not_refused(
+    server: tuple[Any, list[dict[str, Any]], str],
+) -> None:
+    """The folder in use is adopted by no one: named again (a save of the settings), it stays."""
+    srv, events, _ = server
+    srv.work_dir = "started-here"  # as ``RemoteAccessServer`` sets the ``--workdir`` it was given
+
+    srv._handle_command({"type": "setWorkDir", "workDir": "started-here", "connId": "conn-pick"})
+
+    assert srv.work_dir == "started-here"
+    assert events == []
 
 
 def test_adopted_work_dir_replies_without_a_notice(

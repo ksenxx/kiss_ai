@@ -362,7 +362,7 @@ function testSiblingSubagentTabsKeepTheirOrderAcrossSnapshots() {
 function testPerTabComposerAndModelSurviveReconcile() {
   // Each tab keeps its own composer draft and model pick; a snapshot
   // (e.g. a rename from another client) must never clobber them.
-  const {win} = makePage(undefined);
+  const {win, posted} = makePage(undefined);
   send(win, {
     type: 'tabs_state',
     tabs: [snapshotEntry('t1', 'one'), snapshotEntry('t2', 'two')],
@@ -375,12 +375,21 @@ function testPerTabComposerAndModelSurviveReconcile() {
     ],
     selected: 'model-a',
   });
-  send(win, {
-    type: 'modelPick',
-    model: 'model-b',
-    source: 'restore',
-    tabId: 't2',
-  });
+  // The user picks model-b for t2 in the picker under its text box (a
+  // pick is the chat's alone; t1 keeps the default, model-a), then
+  // goes back to the tab that was on screen.
+  const shownFirst = activeTabId(win);
+  clickTab(win, 't2');
+  win.document.getElementById('model-btn').click();
+  const row = Array.from(
+    win.document.querySelectorAll('#model-list .model-item'),
+  ).find(r => r.textContent.includes('model-b'));
+  row.click();
+  assert.deepStrictEqual(
+    msgsOf(posted, 'selectModel').map(m => [m.tabId, m.model]),
+    [['t2', 'model-b']],
+  );
+  clickTab(win, shownFirst);
   const inp = win.document.getElementById('task-input');
   // Type a draft into the ACTIVE tab's composer.
   const active = activeTabId(win);
