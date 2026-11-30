@@ -4,10 +4,9 @@
 # add your name here
 """Gmail Agent — channel agent with Gmail API tools.
 
-Provides access to a Gmail account through Composio (see
-:mod:`._composio_google`): the user connects Gmail with a Composio
-Connect Link, and every API call goes through Composio's proxy, which
-holds the Google token.  Exposes a focused set of Gmail API tools for
+Provides access to a Gmail account: the user signs in to Google directly
+and every API call carries the token Google issued (see
+:mod:`._google_oauth`).  Exposes a focused set of Gmail API tools for
 reading, sending, labeling and trashing email.
 
 Usage::
@@ -32,12 +31,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ToolMethodBackend,
     channel_main,
 )
-from kiss.agents.third_party_agents._composio_google import (
-    ComposioHttp,
-    connected_account_id,
-)
-from kiss.agents.third_party_agents._composio_google import (
-    connection_status as composio_connection_status,
+from kiss.agents.third_party_agents._google_oauth import GoogleHttp, is_connected
+from kiss.agents.third_party_agents._google_oauth import (
+    connection_status as google_connection_status,
 )
 from kiss.agents.third_party_agents._google_workspace_utils import (
     google_auth_prompt,
@@ -48,12 +44,12 @@ _SERVICE = "gmail"
 
 
 def connection_status() -> str:
-    """Return the live Composio status of this service's account (the cron pre-flight hook).
+    """Return whether Google still accepts this service's sign-in (the cron pre-flight hook).
 
-    ``""`` when no account is connected, ``"ACTIVE"`` / ``"EXPIRED"`` /
-    ... as Composio reports it, or ``"UNKNOWN"`` when the check failed.
+    ``""`` when not connected, ``"ACTIVE"``, ``"EXPIRED"`` when Google
+    refused the stored refresh token, or ``"UNKNOWN"`` when the check failed.
     """
-    return composio_connection_status(_SERVICE)
+    return google_connection_status(_SERVICE)
 
 
 class GmailSea(ChannelSea):
@@ -63,8 +59,8 @@ class GmailSea(ChannelSea):
         """Return the one-sentence help text shown by ``/gmail help``."""
         return (
             "Channel agent for Gmail that reads, searches, sends, labels and trashes email "
-            "through a Composio-connected Google account (the user connects with a Composio "
-            "Connect Link and Composio's proxy holds the token); use "
+            "of the Google account the user signed in to directly (the token stays on this "
+            "machine); use "
             '`run_agent(agent="gmail", task=...)` or the `kiss-gmail` CLI.'
         )
 
@@ -73,7 +69,7 @@ class GmailSea(ChannelSea):
 
         Called by the kiss-web daemon when this module's path is passed as
         the API's ``sea_path``: builds a fresh agent from the
-        Composio connection recorded under ``~/.kiss`` and returns its
+        Google sign-in recorded under ``~/.kiss`` and returns its
         authentication and backend tools.
         """
         return tools + GmailAgent()._get_tools()
@@ -84,12 +80,12 @@ class GmailSea(ChannelSea):
 
 
 def _build_service() -> Any:
-    """Build a Gmail API service whose requests go through Composio's proxy.
+    """Build a Gmail API service whose requests carry the stored Google sign-in.
 
     Returns:
         Gmail API service resource.
     """
-    return build("gmail", "v1", http=ComposioHttp(_SERVICE), static_discovery=True)
+    return build("gmail", "v1", http=GoogleHttp(_SERVICE), static_discovery=True)
 
 
 def _headers(message: dict) -> dict[str, str]:  # type: ignore[type-arg]
@@ -192,12 +188,12 @@ class GmailChannelBackend(ToolMethodBackend):
         self._connection_info: str = ""
 
     def connect(self) -> bool:
-        """Connect to Gmail through the recorded Composio connection.
+        """Connect to Gmail with the stored Google sign-in.
 
         Returns:
             True on success, False on failure.
         """
-        if not connected_account_id(_SERVICE):
+        if not is_connected(_SERVICE):
             self._connection_info = "Gmail is not connected. Please authenticate first."
             return False
         self._service = _build_service()
@@ -877,8 +873,8 @@ class GmailAgent(BaseChannelAgent):
     file editing, and browser automation) with authenticated Gmail API tools for
     reading, sending, searching, labeling, and managing email.
 
-    When Gmail has no Composio connection yet, the authentication tools
-    guide the user through the Composio Connect Link.
+    When Gmail is not signed in yet, the authentication tools run the
+    Google sign-in.
 
     Example::
 
@@ -893,15 +889,15 @@ class GmailAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("Gmail Agent")
         self._backend = GmailChannelBackend()
-        if connected_account_id(_SERVICE):
+        if is_connected(_SERVICE):
             self._backend._service = _build_service()
 
     def _is_authenticated(self) -> bool:
-        """Return True if Gmail is connected through Composio."""
-        return bool(connected_account_id(_SERVICE))
+        """Return True if Gmail has a stored Google sign-in."""
+        return is_connected(_SERVICE)
 
     def _get_auth_tools(self) -> list:
-        """Return the Composio sign-in tool set for Gmail."""
+        """Return the Google sign-in tool set for Gmail."""
         return make_google_auth_tools(self, _SERVICE, "Gmail", self._backend.connect)
 
 

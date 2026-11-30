@@ -6,9 +6,9 @@
 
 Provides access to Google Calendar using plain REST calls against
 ``https://www.googleapis.com/calendar/v3`` (endpoint paths per
-https://developers.google.com/calendar/api/v3/reference).  Sign-in and
-every API call go through Composio (see :mod:`._composio_google`), which
-holds the user's Google token.
+https://developers.google.com/calendar/api/v3/reference).  The user
+signs in to Google directly and every call carries the token Google
+issued (see :mod:`._google_oauth`).
 
 The Calendar REST API has no inbound message stream, so this adapter is
 outbound-only: ``main`` passes ``make_backend=None`` to ``channel_main``
@@ -33,12 +33,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ToolMethodBackend,
     channel_main,
 )
-from kiss.agents.third_party_agents._composio_google import (
-    ComposioSession,
-    connected_account_id,
-)
-from kiss.agents.third_party_agents._composio_google import (
-    connection_status as composio_connection_status,
+from kiss.agents.third_party_agents._google_oauth import GoogleSession, is_connected
+from kiss.agents.third_party_agents._google_oauth import (
+    connection_status as google_connection_status,
 )
 from kiss.agents.third_party_agents._google_workspace_utils import (
     google_auth_prompt,
@@ -52,12 +49,12 @@ _SERVICE = "google_calendar"
 
 
 def connection_status() -> str:
-    """Return the live Composio status of this service's account (the cron pre-flight hook).
+    """Return whether Google still accepts this service's sign-in (the cron pre-flight hook).
 
-    ``""`` when no account is connected, ``"ACTIVE"`` / ``"EXPIRED"`` /
-    ... as Composio reports it, or ``"UNKNOWN"`` when the check failed.
+    ``""`` when not connected, ``"ACTIVE"``, ``"EXPIRED"`` when Google
+    refused the stored refresh token, or ``"UNKNOWN"`` when the check failed.
     """
-    return composio_connection_status(_SERVICE)
+    return google_connection_status(_SERVICE)
 
 _EVENT_FIELDS = (
     "id",
@@ -79,8 +76,8 @@ class GcalSea(ChannelSea):
         """Return the one-sentence help text shown by ``/gcal help``."""
         return (
             "Lists the signed-in user's Google Calendars and lists, searches, creates, "
-            "updates and deletes their events through the Calendar REST API (signed in via "
-            'Composio); use run_agent(agent="gcal", task="...") or the `kiss-gcal` CLI.'
+            "updates and deletes their events through the Calendar REST API (signed in to "
+            'Google directly); use run_agent(agent="gcal", task="...") or the `kiss-gcal` CLI.'
         )
 
     def tools(self, tools: list[Any]) -> list[Any]:
@@ -88,7 +85,7 @@ class GcalSea(ChannelSea):
 
         Called by the kiss-web daemon when this module's path is passed as
         the API's ``sea_path``: builds a fresh agent from the
-        Composio connection recorded under ``~/.kiss`` and returns its
+        Google sign-in recorded under ``~/.kiss`` and returns its
         authentication and backend tools.
         """
         return tools + GoogleCalendarAgent()._get_tools()
@@ -153,26 +150,26 @@ def _condense_event(event: dict[str, Any]) -> dict[str, Any]:
 class GoogleCalendarChannelBackend(ToolMethodBackend):
     """Channel backend for the Google Calendar REST API.
 
-    Talks to the Calendar v3 API through Composio's proxy, which signs
-    each request with the user's Google token.  Outbound-only: there is
-    no inbound message stream over plain REST.
+    Talks to the Calendar v3 API through a :class:`GoogleSession`, which
+    signs each request with the user's Google token.  Outbound-only:
+    there is no inbound message stream over plain REST.
     """
 
     def __init__(self) -> None:
-        self._http: Any = ComposioSession(_SERVICE)
+        self._http: Any = GoogleSession(_SERVICE)
         self._base_url: str = "https://www.googleapis.com/calendar/v3"
         self._connection_info: str = ""
 
     def connect(self) -> bool:
-        """Check that Google Calendar is connected through Composio.
+        """Check that Google Calendar has a stored Google sign-in.
 
         Returns:
-            True if a Composio connection exists.
+            True if a sign-in is stored.
         """
-        if not connected_account_id(_SERVICE):
+        if not is_connected(_SERVICE):
             self._connection_info = "Google Calendar is not connected."
             return False
-        self._connection_info = "Google Calendar connected through Composio."
+        self._connection_info = "Google Calendar connected."
         return True
 
     def _request(
@@ -484,11 +481,11 @@ class GoogleCalendarAgent(BaseChannelAgent):
         self._backend = GoogleCalendarChannelBackend()
 
     def _is_authenticated(self) -> bool:
-        """Return True if Google Calendar is connected through Composio."""
-        return bool(connected_account_id(_SERVICE))
+        """Return True if Google Calendar has a stored Google sign-in."""
+        return is_connected(_SERVICE)
 
     def _get_auth_tools(self) -> list:
-        """Return the Composio sign-in tool set for Calendar."""
+        """Return the Google sign-in tool set for Calendar."""
         return make_google_auth_tools(self, _SERVICE, "Google Calendar", self._backend.connect)
 
 

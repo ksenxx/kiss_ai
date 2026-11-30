@@ -20,14 +20,18 @@
 // * cronJobs replies render rows (running / paused badges, next / last
 //   run, tooltip with the prompt or command and the last outcome) or
 //   the empty-state hint;
-// * appsStatus replies render connected apps first, the "N of M
-//   connected" line or the failure hint, and a button per app that is
-//   not connected;
+// * appsStatus replies render a grid of logo tiles, connected apps
+//   first: a brand's glyph on its colour or a monogram, greyed out and
+//   a button for an app that is not connected; the status line is the
+//   "N of M connected" count or the failure hint, and names the tile
+//   under the pointer or with the keyboard focus;
 // * the refresh buttons re-request (apps with refresh: true, spinning
 //   until the reply);
 // * clicking an app that is not connected launches the connect task:
 //   a new internal tab that submits the prompt (drawer closed); while
 //   the app waits to be connected (at most 30 minutes) polls re-probe.
+//   A finger cannot hover: its first tap names the app and its second
+//   connects it, also on a page whose mouse can.
 
 'use strict';
 
@@ -72,9 +76,11 @@ const test = withTeardown(runTest, closeWindows);
  * the phone layout, where the task-info panel is a drawer.  `sockets`:
  * an array that boots the page on the real transport
  * (media/transport.js) over a fake WebSocket and collects its sockets.
+ * `logos` (default true): false leaves media/connectorLogos.js out, as
+ * when the browser could not fetch it.
  */
 function makePage(opts) {
-  const {desktop = true, sockets} = opts || {};
+  const {desktop = true, sockets, logos = true} = opts || {};
   let intervals;
   let tick;
   // jsdom has no ResizeObserver: record the observers so a test can
@@ -82,7 +88,9 @@ function makePage(opts) {
   const observers = [];
   const {win, posted} = makeChatPage({
     bodyClass: 'remote-chat',
-    extraScripts: ['marked.min.js'],
+    extraScripts: logos
+      ? ['marked.min.js', 'connectorLogos.js']
+      : ['marked.min.js'],
     sourceUrl: 'sidebarpanels-main.js',
     beforeScripts(win) {
       stubRaf(win);
@@ -106,6 +114,15 @@ function makePage(opts) {
   });
   trackWindow(win);
   return {win, posted, intervals, tick, observers};
+}
+
+/** WCAG 2's relative luminance of the colour *hex* (six hex digits). */
+function relativeLuminance(hex) {
+  const [r, g, b] = [0, 2, 4].map(i => {
+    const v = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
 /** deepStrictEqual across realms: jsdom objects have foreign prototypes. */
@@ -136,9 +153,61 @@ function headerButtons(win, id) {
   );
 }
 
-/** The Apps subpanel's Connect button for Slack (null once it is connected). */
+/** The Connectors grid's tile of app *name*. */
+function appTile(win, name) {
+  return win.document.querySelector(`.app-tile[data-app="${name}"]`);
+}
+
+/** The button of Slack's tile (null once Slack is connected). */
 function slackButton(win) {
-  return win.document.querySelector('.app-row[data-app="slack"] button');
+  return appTile(win, 'slack').querySelector('button');
+}
+
+/** The Connectors status line's text. */
+function appsStatus(win) {
+  return el(win, 'meta-apps-status').textContent;
+}
+
+/**
+ * Click *target* with a pointer of *pointerType* ('mouse', 'touch' for
+ * a finger, 'pen'): the pointer goes down, then the click a browser
+ * makes of it (its first, so `detail` is 1; a key's click has 0).
+ */
+function pointerClick(win, target, pointerType) {
+  target.dispatchEvent(
+    new win.PointerEvent('pointerdown', {bubbles: true, pointerType}),
+  );
+  target.dispatchEvent(new win.MouseEvent('click', {bubbles: true, detail: 1}));
+}
+
+/** Tap *target* as a finger does. */
+function tap(win, target) {
+  pointerClick(win, target, 'touch');
+}
+
+/**
+ * Move a pointer of *pointerType* (a mouse by default) over *target*:
+ * the pointer's event, then the mouse event a browser makes of it (of
+ * a finger's too, with its tap), which jsdom's `:focus-visible` goes by.
+ */
+function pointAt(win, target, pointerType = 'mouse') {
+  target.dispatchEvent(
+    new win.PointerEvent('pointerover', {bubbles: true, pointerType}),
+  );
+  target.dispatchEvent(new win.MouseEvent('mouseover', {bubbles: true}));
+}
+
+/**
+ * Move the keyboard focus to *target* as the Tab key does.  jsdom moves
+ * no focus for a key, and its `:focus-visible` goes by the last key or
+ * mouse event it saw: a Tab pressed outside the element that loses the
+ * focus makes the focus that follows a keyboard's.
+ */
+function tabTo(win, target) {
+  win.document.body.dispatchEvent(
+    new win.KeyboardEvent('keydown', {key: 'Tab', bubbles: true}),
+  );
+  target.focus();
 }
 
 function types(posted) {
@@ -221,8 +290,8 @@ const MACHINES = [
   },
 ];
 
-function appRows(win) {
-  return Array.from(win.document.querySelectorAll('#meta-apps-list .app-row'));
+function appTiles(win) {
+  return Array.from(win.document.querySelectorAll('#meta-apps-list .app-tile'));
 }
 
 // What a connection, a poll or a machine switch asks for, in order
@@ -1417,114 +1486,413 @@ async function main() {
     );
   });
 
-  await test('Connectors: connected first, status line, buttons for the rest, failure hint', () => {
+  await test('Connectors: a grid of logo tiles, connected first; the count; the failure hint', () => {
     const {win} = makePage();
     send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1790000000000});
-    assert.strictEqual(
-      el(win, 'meta-apps-status').textContent,
-      '2 of 4 connected',
-    );
-    const rows = appRows(win);
+    assert.strictEqual(appsStatus(win), '2 of 4 connected');
+    const tiles = appTiles(win);
     eq(
-      rows.map(r => r.dataset.app),
-      ['brave', 'gmail', 'matrix', 'slack'],
+      tiles.map(t => [t.dataset.app, t.className]),
+      [
+        ['brave', 'app-tile connected'],
+        ['gmail', 'app-tile connected'],
+        ['matrix', 'app-tile unknown'],
+        ['slack', 'app-tile disconnected'],
+      ],
     );
-    const main0 = rows[0].querySelector('.app-row-main');
-    assert.strictEqual(main0.tagName, 'DIV');
+    // A connected app is an image named after the app, not a button.
+    const brave = tiles[0].firstChild;
+    assert.strictEqual(tiles[0].children.length, 1);
+    assert.strictEqual(brave.tagName, 'DIV');
+    assert.strictEqual(brave.className, 'app-tile-main');
+    assert.strictEqual(brave.getAttribute('role'), 'img');
+    assert.strictEqual(brave.title, 'Brave Search: connected');
+    assert.strictEqual(brave.getAttribute('aria-label'), brave.title);
+    // The tile shows the brand's glyph on the brand's colour, no name.
+    const brand = win.ConnectorLogos.get('brave');
+    const logo = brave.querySelector('.app-logo');
     assert.strictEqual(
-      main0.querySelector('.app-state').textContent,
-      'Connected',
+      logo.style.getPropertyValue('--app-brand'),
+      '#' + brand.hex,
     );
-    assert.ok(main0.querySelector('.app-dot.connected'));
-    const matrix = rows[2].querySelector('.app-row-main');
+    const svg = logo.querySelector('svg');
+    assert.strictEqual(svg.getAttribute('viewBox'), '0 0 24 24');
+    assert.strictEqual(svg.getAttribute('aria-hidden'), 'true');
+    assert.strictEqual(svg.querySelector('path').getAttribute('d'), brand.path);
+    assert.strictEqual(brave.textContent, '');
+    // Any other app is a button that connects it.
+    const matrix = tiles[2].firstChild;
     assert.strictEqual(matrix.tagName, 'BUTTON');
-    assert.ok(matrix.querySelector('.app-dot.unknown'));
+    assert.strictEqual(matrix.type, 'button');
     assert.strictEqual(
       matrix.title,
-      'Status unknown (TimeoutError). Click to connect Matrix in a new task',
+      'Matrix: status unknown (TimeoutError). Click to connect in a new task',
     );
-    const slack = rows[3].querySelector('.app-row-main');
-    assert.ok(slack.querySelector('.app-dot.disconnected'));
+    assert.strictEqual(matrix.getAttribute('aria-label'), matrix.title);
+    const slack = tiles[3].firstChild;
+    assert.strictEqual(slack.tagName, 'BUTTON');
+    assert.ok(!slack.hasAttribute('role'));
     assert.strictEqual(
-      slack.querySelector('.app-state').textContent,
-      'Connect',
+      slack.title,
+      'Slack: not connected. Click to connect in a new task',
     );
-    assert.strictEqual(slack.title, 'Click to connect Slack in a new task');
+    assert.strictEqual(slack.getAttribute('aria-label'), slack.title);
 
     send(win, {type: 'appsStatus', apps: 'bogus', checkedAt: 0});
-    assert.strictEqual(appRows(win).length, 0);
+    assert.strictEqual(appTiles(win).length, 0);
     assert.strictEqual(
-      el(win, 'meta-apps-status').textContent,
+      appsStatus(win),
       'Could not check the connectors. Press refresh to try again.',
     );
   });
 
-  await test('Connectors: a Connect row is disabled while its task runs; a second click launches nothing', () => {
-    // Audit 2026-10-18: the row stayed an enabled "Connect" after the
-    // click, so a second click (or one on the row the next probe
+  await test('Connectors: an app without a brand logo is a monogram of its label', () => {
+    const {win} = makePage();
+    const labels = ['Email', 'IRC', 'Phone Control', 'WeCom', 'A2A', 'X', '?!'];
+    send(win, {
+      type: 'appsStatus',
+      apps: labels.map((label, i) => ({
+        name: 'app' + i,
+        label,
+        authenticated: i % 2 === 0,
+        error: '',
+      })),
+      checkedAt: 1,
+    });
+    const logos = labels.map((_, i) =>
+      appTile(win, 'app' + i).querySelector('.app-logo'),
+    );
+    eq(
+      logos.map(logo => logo.textContent),
+      ['Em', 'IR', 'PC', 'WC', 'A2', 'X', '?!'],
+    );
+    for (const logo of logos) {
+      assert.strictEqual(logo.className, 'app-logo app-monogram');
+      assert.strictEqual(logo.children.length, 0, 'text, not a drawing');
+      assert.strictEqual(logo.style.getPropertyValue('--app-brand'), '');
+    }
+    // The tile still says the whole name.
+    assert.strictEqual(
+      appTile(win, 'app2').firstChild.title,
+      'Phone Control: connected',
+    );
+    // A page that could not load the logos shows every app that way.
+    const bare = makePage({logos: false}).win;
+    send(bare, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    eq(
+      appTiles(bare).map(t => t.textContent),
+      ['BS', 'Gm', 'Ma', 'Sl'],
+    );
+  });
+
+  await test('Connectors: a glyph is white on its brand colour, dark on a colour too light for white', () => {
+    const {win} = makePage();
+    const every = Array.from(win.ConnectorLogos.keys());
+    const names = every.filter(name => win.ConnectorLogos.get(name).hex);
+    send(win, {
+      type: 'appsStatus',
+      apps: every.map(name => ({
+        name,
+        label: name,
+        authenticated: true,
+        error: '',
+      })),
+      checkedAt: 1,
+    });
+    const darkGlyph = name =>
+      appTile(win, name)
+        .querySelector('.app-logo')
+        .classList.contains('light-brand');
+    // Whatever the choice, the glyph has WCAG 2's 3:1 for a graphic
+    // against the fill: white is 1.05 / (L + 0.05), black (L + 0.05) / 0.05.
+    for (const name of names) {
+      const fill = relativeLuminance(win.ConnectorLogos.get(name).hex) + 0.05;
+      const contrast = darkGlyph(name) ? fill / 0.05 : 1.05 / fill;
+      assert.ok(contrast >= 3, `${name}: the glyph has ${contrast} to 1`);
+    }
+    // White wherever it reads (Google Chat's green: 3.06 to 1) ...
+    const white = ['github', 'notion', 'slack', 'discord', 'googlechat'];
+    eq(white.filter(darkGlyph), []);
+    // ... dark from there on (Telegram's blue: white would have 2.77).
+    const dark = ['telegram', 'line', 'whatsapp', 'imessage', 'synology'];
+    eq(dark.filter(darkGlyph), dark);
+    // A service that is no brand's has a pictogram and no colour: its
+    // tile is drawn like a monogram's.
+    const plain = every.filter(name => !names.includes(name));
+    eq(plain, ['email', 'irc', 'phone', 'sms', 'webhook']);
+    for (const name of plain) {
+      const logo = appTile(win, name).querySelector('.app-logo');
+      assert.strictEqual(logo.className, 'app-logo app-pictogram');
+      assert.strictEqual(logo.style.getPropertyValue('--app-brand'), '');
+      assert.strictEqual(
+        logo.querySelector('svg path').getAttribute('d'),
+        win.ConnectorLogos.get(name).path,
+      );
+    }
+  });
+
+  await test('Connectors: the status line names the tile under the pointer or with the focus, then counts again', () => {
+    const {win, posted} = makePage();
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    const line = el(win, 'meta-apps-status');
+    const list = el(win, 'meta-apps-list');
+    const leave = () =>
+      list.dispatchEvent(
+        new win.PointerEvent('pointerleave', {pointerType: 'mouse'}),
+      );
+    const SLACK = 'Slack: not connected. Click to connect in a new task';
+    // The pointer on a tile, on its glyph too, names the tile ...
+    pointAt(win, appTile(win, 'gmail').querySelector('path'));
+    assert.strictEqual(line.textContent, 'Gmail: connected');
+    assert.ok(line.classList.contains('names-tile'));
+    // A screen reader reads the tile's label, not the line's copy of it.
+    assert.strictEqual(line.getAttribute('aria-live'), 'off');
+    pointAt(win, appTile(win, 'gmail'));
+    assert.strictEqual(line.textContent, 'Gmail: connected');
+    pointAt(win, slackButton(win));
+    assert.strictEqual(line.textContent, SLACK);
+    pointAt(win, appTile(win, 'matrix'));
+    assert.strictEqual(
+      line.textContent,
+      'Matrix: status unknown (TimeoutError). Click to connect in a new task',
+    );
+    // ... and beside the tiles, or off the grid, the line counts.
+    pointAt(win, list);
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    assert.ok(!line.classList.contains('names-tile'));
+    assert.strictEqual(line.getAttribute('aria-live'), 'polite');
+    pointAt(win, slackButton(win));
+    leave();
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    leave();
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    // A tile that a click gave the focus is not named for it: the
+    // pointer that clicked names it, until it leaves.
+    pointAt(win, slackButton(win));
+    slackButton(win).focus();
+    leave();
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    // The keyboard's focus names its tile, for as long as it is there ...
+    tabTo(win, appTile(win, 'matrix').querySelector('button'));
+    assert.ok(line.textContent.startsWith('Matrix: status unknown'));
+    assert.ok(line.classList.contains('names-tile'));
+    assert.strictEqual(line.getAttribute('aria-live'), 'off');
+    tabTo(win, slackButton(win));
+    assert.strictEqual(line.textContent, SLACK);
+    // ... a connected app's too: its logo is all the tile shows of it,
+    // so the Tab key stops there, and its click connects nothing.
+    const gmail = appTile(win, 'gmail').firstChild;
+    assert.strictEqual(gmail.tabIndex, 0);
+    tabTo(win, gmail);
+    assert.strictEqual(line.textContent, 'Gmail: connected');
+    gmail.click();
+    assert.strictEqual(ofType(posted, 'submit').length, 0);
+    win.document.activeElement.blur();
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    // ... and the pointer's tile comes before it.
+    tabTo(win, slackButton(win));
+    pointAt(win, appTile(win, 'gmail'));
+    assert.strictEqual(line.textContent, 'Gmail: connected');
+    win.document.activeElement.blur();
+    // A mouse points with its position: a button of it or a finger
+    // going down elsewhere (which ends a tap's pointing, below) changes
+    // nothing, and no more does a finger leaving the grid.
+    pointAt(win, slackButton(win));
+    for (const pointerType of ['mouse', 'touch']) {
+      el(win, 'task-input').dispatchEvent(
+        new win.PointerEvent('pointerdown', {bubbles: true, pointerType}),
+      );
+      assert.strictEqual(line.textContent, SLACK);
+    }
+    list.dispatchEvent(
+      new win.PointerEvent('pointerleave', {pointerType: 'touch'}),
+    );
+    assert.strictEqual(line.textContent, SLACK);
+    // A poll's reply that changes no tile builds none: the tile under
+    // the pointer stays, and stays named.
+    const slack = appTile(win, 'slack');
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 2});
+    assert.strictEqual(appTile(win, 'slack'), slack);
+    assert.strictEqual(line.textContent, SLACK);
+    // A reply that went wrong is the line's summary, in the error
+    // colour: the line says it once it names no tile.
+    send(win, {
+      type: 'appsStatus',
+      apps: APPS,
+      checkedAt: 3,
+      error: 'no answer',
+    });
+    assert.strictEqual(appTile(win, 'slack'), slack);
+    assert.strictEqual(line.textContent, SLACK);
+    assert.ok(!line.classList.contains('is-error'));
+    leave();
+    assert.strictEqual(line.textContent, 'no answer');
+    assert.ok(line.classList.contains('is-error'));
+    assert.ok(!line.classList.contains('names-tile'));
+    // A reply that changes a tile builds the grid: none is pointed at.
+    pointAt(win, slackButton(win));
+    send(win, {type: 'appsStatus', apps: APPS.slice(0, 3), checkedAt: 4});
+    assert.ok(appTile(win, 'slack'));
+    assert.notStrictEqual(appTile(win, 'slack'), slack);
+    assert.strictEqual(line.textContent, '1 of 3 connected');
+    assert.ok(!line.classList.contains('is-error'));
+  });
+
+  await test("Connectors: a finger's first tap names an app and its second connects it, on a page with a mouse too", () => {
+    // Review 2026-11-29: the two taps were asked of a page whose
+    // primary pointer cannot hover (a phone's), so a finger on the
+    // screen of a laptop connected an app it had seen the logo of and
+    // no more.  This page is the desktop's: its mouse hovers.
+    const {win, posted} = makePage();
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    const line = el(win, 'meta-apps-status');
+    const pointed = () =>
+      appTiles(win)
+        .filter(t => t.classList.contains('is-tapped'))
+        .map(t => t.dataset.app);
+    const submits = () => ofType(posted, 'submit').length;
+    const matrix = appTile(win, 'matrix').querySelector('button');
+    const SLACK_TAPPED = 'Slack is not connected. Tap again to connect.';
+    // A finger's pointer events and the mouse events a browser makes
+    // of a tap point at nothing: the tap's click does.
+    pointAt(win, slackButton(win), 'touch');
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    tap(win, slackButton(win));
+    assert.strictEqual(submits(), 0, 'a first tap launches no task');
+    assert.strictEqual(line.textContent, SLACK_TAPPED);
+    eq(pointed(), ['slack']);
+    // A tap on another tile moves the selection there ...
+    tap(win, matrix);
+    assert.strictEqual(
+      line.textContent,
+      'Matrix: status unknown (TimeoutError). Tap again to connect.',
+    );
+    eq(pointed(), ['matrix']);
+    // ... a connected app's tile is named too, and taps on it do no more ...
+    tap(win, appTile(win, 'gmail').firstChild);
+    tap(win, appTile(win, 'gmail').firstChild);
+    assert.strictEqual(line.textContent, 'Gmail: connected');
+    eq(pointed(), ['gmail']);
+    // ... and a tap beside the tiles, or elsewhere on the page, ends it.
+    tap(win, el(win, 'meta-apps-list'));
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    eq(pointed(), []);
+    tap(win, el(win, 'meta-apps-list'));
+    tap(win, slackButton(win));
+    tap(win, el(win, 'task-input'));
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    eq(pointed(), []);
+    tap(win, matrix);
+    tap(win, slackButton(win));
+    assert.strictEqual(submits(), 0, 'two taps on two tiles launch no task');
+    // The mouse over the tapped tile takes the pointing over (the ring
+    // goes).  A tap there is a first one all the same: the status line
+    // named the app for the mouse, and the finger's user may not have
+    // read it.
+    pointAt(win, slackButton(win));
+    eq(pointed(), []);
+    assert.strictEqual(
+      line.textContent,
+      'Slack: not connected. Click to connect in a new task',
+    );
+    tap(win, slackButton(win));
+    assert.strictEqual(submits(), 0, 'a first tap on the tile under the mouse');
+    assert.strictEqual(line.textContent, SLACK_TAPPED);
+    eq(pointed(), ['slack']);
+    // A pen taps like a finger: on another tile it points there.
+    pointerClick(win, matrix, 'pen');
+    assert.strictEqual(submits(), 0);
+    eq(pointed(), ['matrix']);
+    // The second tap on the same tile connects its app.
+    tap(win, slackButton(win));
+    tap(win, slackButton(win));
+    assert.strictEqual(submits(), 1);
+    assert.ok(slackButton(win).disabled);
+    assert.strictEqual(line.textContent, 'A task is connecting Slack');
+    tap(win, slackButton(win));
+    assert.strictEqual(submits(), 1);
+    // The mouse points by being over a tile, so its first click
+    // connects, after a finger was down on the page too ...
+    pointAt(win, matrix);
+    eq(pointed(), []);
+    pointerClick(win, matrix, 'mouse');
+    assert.strictEqual(submits(), 2);
+    // ... and so does a key's click on the tile with the focus (a
+    // click no pointer made).
+    const other = makePage();
+    send(other.win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    tap(other.win, el(other.win, 'task-input'));
+    slackButton(other.win).click();
+    assert.strictEqual(ofType(other.posted, 'submit').length, 1);
+  });
+
+  await test('Connectors: a tile is disabled while its task runs; a second click launches nothing', () => {
+    // Audit 2026-10-18: the app stayed an enabled "Connect" after the
+    // click, so a second click (or one on the tile the next probe
     // repainted) opened a second connect chat for the same app.
     const {win, posted} = makePage();
     send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    const connecting = name =>
+      appTile(win, name).classList.contains('connecting');
+    assert.ok(!connecting('slack'));
     slackButton(win).click();
     assert.strictEqual(
       ofType(posted, 'submit').length,
       1,
       'the first click opens the connect chat',
     );
-    assert.ok(slackButton(win).disabled, 'the row is disabled while the task runs');
-    assert.strictEqual(
-      slackButton(win).querySelector('.app-state').textContent,
-      'Connecting\u2026',
+    assert.ok(
+      slackButton(win).disabled,
+      'the tile is disabled while the task runs',
     );
+    assert.ok(connecting('slack'));
     assert.strictEqual(slackButton(win).title, 'A task is connecting Slack');
-    // A scripted activation of the disabled row (a `click()` is a
-    // no-op on it) launches nothing either.
-    slackButton(win).dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
+    assert.strictEqual(
+      slackButton(win).getAttribute('aria-label'),
+      'A task is connecting Slack',
+    );
+    // A scripted activation of the disabled tile (a `click()` is a
+    // no-op on it), or a click that lands on its cell, launches
+    // nothing either.
+    slackButton(win).dispatchEvent(
+      new win.MouseEvent('click', {bubbles: true}),
+    );
+    appTile(win, 'slack').click();
     assert.strictEqual(
       ofType(posted, 'submit').length,
       1,
       'REGRESSION: a second click launched another task',
     );
-    // The next probe repaints the row still waiting ...
+    // The next probe repaints the tile still waiting ...
     send(win, {type: 'appsStatus', apps: APPS, checkedAt: 2});
     assert.ok(slackButton(win).disabled);
-    assert.strictEqual(
-      slackButton(win).querySelector('.app-state').textContent,
-      'Connecting\u2026',
-    );
+    assert.ok(connecting('slack'));
     slackButton(win).click();
     assert.strictEqual(ofType(posted, 'submit').length, 1);
-    // ... and the other apps' rows are untouched.
-    const matrix = win.document.querySelector(
-      '.app-row[data-app="matrix"] button',
-    );
-    assert.ok(!matrix.disabled);
-    assert.strictEqual(
-      matrix.querySelector('.app-state').textContent,
-      'Connect',
-    );
-    // Slack found connected ends the wait: its row is the plain state.
+    // ... and the other apps' tiles are untouched.
+    assert.ok(!appTile(win, 'matrix').querySelector('button').disabled);
+    assert.ok(!connecting('matrix'));
+    // Slack found connected ends the wait: its tile is the plain logo.
     const connected = APPS.map(a =>
       a.name === 'slack' ? Object.assign({}, a, {authenticated: true}) : a,
     );
     send(win, {type: 'appsStatus', apps: connected, checkedAt: 3});
     assert.strictEqual(slackButton(win), null, 'a connected app has no button');
-    assert.strictEqual(
-      win.document.querySelector('.app-row[data-app="slack"] .app-state')
-        .textContent,
-      'Connected',
-    );
-    // Disconnected again later (a revoked token): Connect works again.
+    assert.strictEqual(appTile(win, 'slack').className, 'app-tile connected');
+    appTile(win, 'slack').firstChild.click();
+    assert.strictEqual(ofType(posted, 'submit').length, 1);
+    // Disconnected again later (a revoked token): connecting works again.
     send(win, {type: 'appsStatus', apps: APPS, checkedAt: 4});
     assert.ok(!slackButton(win).disabled);
+    assert.ok(!connecting('slack'));
     slackButton(win).click();
     assert.strictEqual(ofType(posted, 'submit').length, 2);
   });
 
-  await test('Connectors: a Connect click while the daemon is away launches nothing and Connect works after the reconnect', () => {
+  await test('Connectors: a click while the daemon is away launches nothing and connecting works after the reconnect', () => {
     // Review 2026-10-18: the click marked the app as connecting although
     // sendMessage holds prompts back while the daemon is away, so no
-    // task existed and the row stayed "Connecting…" until the 30 min
+    // task existed and the app stayed "Connecting…" until the 30 min
     // wait lapsed; it also left the prompt in a new chat's composer.
     const {win, posted} = makePage();
     send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
@@ -1538,11 +1906,15 @@ async function main() {
     );
     assert.ok(
       !slackButton(win).disabled,
-      'REGRESSION: the row says Connecting without a task',
+      'REGRESSION: the tile says it is connecting without a task',
     );
     assert.strictEqual(
-      slackButton(win).querySelector('.app-state').textContent,
-      'Connect',
+      appTile(win, 'slack').className,
+      'app-tile disconnected',
+    );
+    assert.strictEqual(
+      slackButton(win).title,
+      'Slack: not connected. Click to connect in a new task',
     );
     assert.strictEqual(
       win._testApi.getActiveTabId(),
@@ -1554,7 +1926,7 @@ async function main() {
       '',
       'the composer is untouched',
     );
-    // The reconnect's probe repaints the row enabled, and Connect works.
+    // The reconnect's probe leaves the tile enabled, and a click connects.
     send(win, {type: 'daemonStatus', connected: true});
     send(win, {type: 'appsStatus', apps: APPS, checkedAt: 2});
     assert.ok(!slackButton(win).disabled);
@@ -2027,7 +2399,7 @@ async function main() {
       [firstTab],
     );
     posted.length = 0;
-    win.document.querySelector('.app-row[data-app="slack"] button').click();
+    slackButton(win).click();
     const submit = posted.find(m => m.type === 'submit');
     assert.ok(submit, 'a submit must be posted');
     assert.ok(
@@ -2037,6 +2409,23 @@ async function main() {
       submit.prompt,
     );
     assert.match(submit.prompt, /OAuth consent or device-code flow/);
+    // The page opens in the user's own browser; in their Chrome the
+    // agent completes it, so the user enters only a password or code.
+    assert.match(submit.prompt, /open the sign-in page in my own browser/);
+    assert.match(submit.prompt, /complete it yourself with use_my_chrome/);
+    assert.match(submit.prompt, /never ask me to click what you can click/);
+    // The codes not to type are the user's; the device code a tool
+    // hands out is the agent's to enter (review 2026-11-29: "never
+    // type a code" contradicted the tool's "enter the code").
+    assert.match(
+      submit.prompt,
+      /Never type my password or a code that only I receive \(by SMS, by email, from an authenticator\)/,
+    );
+    assert.match(
+      submit.prompt,
+      /A device code that an authentication tool gives you for the sign-in page is not mine: enter it yourself/,
+    );
+    assert.doesNotMatch(submit.prompt, /Browser tab/);
     assert.match(submit.prompt, /Never ask for my password in chat/);
     assert.match(submit.prompt, /Never retry a failed sign-in in a loop/);
     assert.match(submit.prompt, /solve or bypass a CAPTCHA/);
@@ -2090,7 +2479,7 @@ async function main() {
 
     // A connect task that never completes stops forcing re-probes
     // after 30 minutes.
-    win.document.querySelector('.app-row[data-app="matrix"] button').click();
+    appTile(win, 'matrix').querySelector('button').click();
     const realNow = win.Date.now;
     win.Date.now = () => realNow() + 31 * 60000;
     posted.length = 0;
@@ -2620,7 +3009,7 @@ async function main() {
     const {win, posted} = pageShowingThisMachine();
     eq(jobNames(win), ['Home job']);
     assert.strictEqual(el(win, 'meta-machines-list').children.length, 3);
-    assert.strictEqual(appRows(win).length, APPS.length);
+    assert.strictEqual(appTiles(win).length, APPS.length);
     assert.strictEqual(skillRows(win).length, SKILLS.length);
     assert.strictEqual(recommendationRows(win).length, FIVE_TASKS.length);
     const from = posted.length;
@@ -2630,7 +3019,7 @@ async function main() {
     // can be clicked or focused: they are not gpu-box's.
     eq(jobNames(win), ['Home job']);
     assert.strictEqual(el(win, 'meta-machines-list').children.length, 3);
-    assert.strictEqual(appRows(win).length, APPS.length);
+    assert.strictEqual(appTiles(win).length, APPS.length);
     assert.strictEqual(skillRows(win).length, SKILLS.length);
     assert.strictEqual(recommendationRows(win).length, FIVE_TASKS.length);
     assert.ok(el(win, 'meta-spend-graph').querySelector('.spend-total'));
@@ -2712,7 +3101,7 @@ async function main() {
       apps: APPS.slice(0, 2),
       checkedAt: 2,
     });
-    assert.strictEqual(appRows(win).length, 2);
+    assert.strictEqual(appTiles(win).length, 2);
     assert.ok(!held(win, 'apps'));
     send(win, {type: 'skills', skills: SKILLS, error: ''});
     assert.ok(held(win, 'skills'), "this daemon's skills are not gpu-box's");
@@ -2940,7 +3329,7 @@ async function main() {
     });
     const firstTab = win._testApi.getActiveTabId();
     let from = posted.length;
-    win.document.querySelector('.app-row[data-app="slack"] button').click();
+    slackButton(win).click();
     const submit = posted.slice(from).find(m => m.type === 'submit');
     assert.strictEqual(
       submit.machine,
@@ -3174,7 +3563,7 @@ async function main() {
     el(win, 'task-input').dispatchEvent(
       new win.Event('input', {bubbles: true}),
     );
-    win.document.querySelector('.app-row[data-app="slack"] button').click();
+    slackButton(win).click();
     // The connect chat (on gpu-box) is shown: its polls re-probe gpu-box.
     const connectTab = win._testApi.getActiveTabId();
     let from = posted.length;

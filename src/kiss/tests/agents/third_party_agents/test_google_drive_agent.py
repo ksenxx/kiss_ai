@@ -5,8 +5,8 @@
 """End-to-end tests for the Google Drive channel agent.
 
 Runs a REAL local HTTP server (``recording_http.RecordingServer``) emulating
-the Google Drive v3 REST API, reached through a real local Composio API
-emulator (``composio_test_utils``) whose proxy injects the bearer token
+the Google Drive v3 REST API, called with the access token of a real
+sign-in at the local stand-in for Google of ``google_test_utils``
 — no mocks or patches.  The Drive server asserts the
 ``Authorization: Bearer`` header on every call, serves both file
 metadata and file content (``alt=media`` and ``/export``), and records
@@ -24,13 +24,15 @@ from typing import Any, cast
 
 import pytest
 
+from kiss.agents.third_party_agents._google_oauth import service_dir
 from kiss.agents.third_party_agents.gdrive.gdrive_sea import (
     _SERVICE,
     GoogleDriveChannelBackend,
 )
-from kiss.tests.agents.third_party_agents.composio_test_utils import (
+from kiss.tests.agents.third_party_agents.google_test_utils import (
     TOKEN,
-    connect,
+    read_json,
+    sign_in,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
@@ -151,9 +153,9 @@ def drive_server():
 
 
 @pytest.fixture()
-def backend(drive_server, composio):
+def backend(drive_server, google):
     """A connected backend pointed at the emulated Drive server."""
-    connect(composio, _SERVICE)
+    sign_in(google, _SERVICE)
     b = GoogleDriveChannelBackend()
     b._base_url = drive_server.base_url
     b._upload_base_url = drive_server.base_url + "/upload"
@@ -275,7 +277,7 @@ def test_download_google_doc_exports(backend, tmp_path) -> None:
 
 
 def test_upload_file_multipart(backend, tmp_path) -> None:
-    """gdrive_upload_file sends an RFC 2387 multipart body as the proxy's binary body."""
+    """gdrive_upload_file sends an RFC 2387 multipart body: metadata part, then media part."""
     b, server = backend
     source = tmp_path / "report.txt"
     source.write_bytes(b"report body bytes")
@@ -449,10 +451,11 @@ def _call_every_tool(b: GoogleDriveChannelBackend, tmp_path: Path) -> list[str]:
     ]
 
 
-def test_wrong_token_returns_ok_false(backend, composio, tmp_path) -> None:
+def test_wrong_token_returns_ok_false(backend, tmp_path) -> None:
     """A 401 from the server yields ok:false JSON from every tool — no exception."""
     b, _ = backend
-    composio.token = "wrong-token"
+    record = service_dir(_SERVICE) / "oauth.json"
+    record.write_text(json.dumps({**read_json(record), "access_token": "wrong-token"}))
     for result_str in _call_every_tool(b, tmp_path):
         result = json.loads(result_str)
         assert result["ok"] is False

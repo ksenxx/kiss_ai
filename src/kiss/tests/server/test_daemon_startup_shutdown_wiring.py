@@ -410,11 +410,17 @@ class TestBrowserTabHandoffRegistration(_DaemonHarness):
             opener.__self__,  # type: ignore[attr-defined]
             self.server._agent_server.browser_tabs,
         )
+        self.assertEqual(
+            browser_handoff._browser_tab_waits,
+            self.server._agent_server.browser_tabs.waits_for_user,
+            "and must say when the tab of a page it opened no longer waits",
+        )
         await self._stop()
         self.assertIsNone(
             browser_handoff._browser_tab_opener,
             "a stopped daemon's tab has no surfaces: hand-offs must fall back",
         )
+        self.assertIsNone(browser_handoff._browser_tab_waits)
 
     async def test_failed_setup_leaves_no_opener_behind(self) -> None:
         """A setup that fails after registering rolls the registration back too."""
@@ -433,6 +439,7 @@ class TestBrowserTabHandoffRegistration(_DaemonHarness):
         self._stopped = True
         self.assertIsNone(self.server._ws_server)
         self.assertIsNone(browser_handoff._browser_tab_opener)
+        self.assertIsNone(browser_handoff._browser_tab_waits)
 
 
 if __name__ == "__main__":  # pragma: no cover — manual runs

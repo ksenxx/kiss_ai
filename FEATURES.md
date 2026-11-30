@@ -349,9 +349,9 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 
 ### Browser and Chrome bridge
 
-- **Chrome bridge**: `chrome_bridge.py` and the unpacked MV3 extension in `~/.kiss/chrome_extension/` (written by `install.sh` and at every daemon start, 11-28) let the agent drive the user's own Chrome over a loopback WebSocket with a mutual challenge-response; `/devtools` replaces the browser-devtools skill.
+- **Chrome bridge**: `chrome_bridge.py` and the unpacked MV3 extension in `~/kiss_chrome_extension/` (written by `install.sh` and at every daemon start, 11-28; a folder of the user's home directory instead of the hidden `~/.kiss/chrome_extension/`, 11-29) let the agent drive the user's own Chrome over a loopback WebSocket with a mutual challenge-response; `/devtools` replaces the browser-devtools skill.
 - **Web stealth**: Recognises AWS WAF, Stack Overflow and Reddit blocks, presses the PerimeterX hold bar, waits 45 s on Anubis and falls back to Crossref when Semantic Scholar shows a puzzle.
-- **Browser lifecycle and streaming**: Falls back to bundled Chromium when the default browser cannot start, relaunches after the Playwright driver dies, disables WebAuthn in unattended runs and streams frames with per-viewer flow control (`frame_flow.py`). Details in section 17.
+- **Browser lifecycle and streaming**: Falls back to bundled Chromium when the default browser cannot start, relaunches after the Playwright driver dies, disables WebAuthn in unattended runs and in every launch of the streamed Browser tab's browser **CHANGED** (11-29; before, that browser kept it on a desktop, and Duo's "Use Touch ID" dialog in its own window, which no viewer of the tab sees, took every click from the page) and streams frames with per-viewer flow control (`frame_flow.py`). Details in section 17.
 - **Commits**: `c0052aac5b` `5aa0c9fcef` `84cbbcf8af` `4aa120f8ff` `2d93669920` `a591b37674` `7f8afb0320` `fef15c3be8`
 
 ### Voice
@@ -1655,7 +1655,7 @@ Every tool call passes through two stages in order:
     2. The least recently used beyond 8 open.
 - **Remote OAuth sign-in**:
   - `connect_mcp_server(name, url, transport)` and `finish_mcp_server_connect(name)` run the OAuth sign-in of a remote server (Notion, Linear, Asana, Zoom or any URL):
-    - The sign-in page opens in the Browser tab on every surface, else in the default browser.
+    - The sign-in page opens in the user's own browser (section 17) **CHANGED** (11-29; the Browser tab came first before): in their Chrome, and in the Browser tab (11-30), the agent clicks Allow itself, and `opened_in` may be `my_chrome`.
     - The server's tools load in the next task.
   - Credentials are kept per server name and URL under `~/.kiss/mcp_auth/` with mode 0600 **CHANGED**.
 
@@ -3257,12 +3257,14 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
     - When the browser cannot start, Playwright's bundled Chromium is used instead (11-03) **NEW**.
     - Streams each page as a `browser__*` tab (1280×800, JPEG quality 60, at most 15 frames/s, 90 s open timeout).
     - Relays clicks, keys and viewport changes (`browserOpen`, `browserClose`, `browserNavigate`, `browserInput`, `browserViewport`).
+    - Streams a page at the pixel density of the screen that looks at it (11-29) **NEW**: `browserViewport` carries `scale` (the viewer's `window.devicePixelRatio`), and the page of a browser nobody looks at (headless, or headed on Xvfb) is drawn that many times larger, at most 3 times and at most the pixels of a 4K screen (`_frame_scale`, `_fit`), so a frame has one pixel per device pixel. Before, a 1280×720 frame was stretched over the 2×2 device pixels of a HiDPI screen and looked grainy. The page's layout, the frame's `width`/`height` and pointer positions stay in CSS pixels; a frame at scale 2 is about 2.7 times the bytes. An agent that drives such a page attaches through `cdp_relay.py`, which keeps its pointer positions and screenshots in CSS pixels.
     - A screencast start or stop that Chrome refuses (it refuses `Page` commands while a navigation swaps the page's renderer) is tried again after 50 ms, then at doubling intervals up to 2 s, while the page is open (11-27) **CHANGED**; before, a tab shown at that moment stayed blank until it was resized.
     - On Linux, a browser nobody can see (headless, or headed on Xvfb) drops a link to a desktop application (`slack://`) without asking (11-27) **NEW**; see "Display and fingerprint" in section 17.
   - Per-viewer flow control (`frame_flow.py`, 10-31) keeps at most 2 frames unacknowledged per viewer (`browserFrameAck`, 5 s grace) and holds only the newest meanwhile, so a slow link shows a late page instead of losing the tab **NEW**.
   - Agents receive the service as `live_browser`:
     - `show_browser()` moves the agent's headless session into such a tab.
-    - Third-party sign-in pages open there through `browser_handoff.set_browser_tab_opener` (section 17).
+    - Third-party sign-in pages open there only as the last resort, when the daemon is watched from another device alone (section 17) **CHANGED** (11-29; it was the first choice before).
+    - The agent that asks for such a page with `go_to_url` is put on that very tab (`take_for_agent(url)`, once per hand-off) instead of loading a copy in its own browser (section 17) **NEW** (11-30).
   - For a chat bound to a registered machine the page, or the shell, opens on that machine (section 15).
 - **Terminal tab** **NEW** (10-05):
   - `terminal_tab.py` runs the user's shell in one pty per tab on the daemon's machine, chosen in fallback order:
@@ -3881,9 +3883,9 @@ The left sidebar, a drawer on a phone:
       - A found item that is already added reads "Added" and has no **+**.
       - Every added extension, every added plugin and every deletable user/project skill has a trash button that opens an inline **Delete** / **Cancel** confirmation in the row.
       - Refresh reloads all three lists.
-  - **Connectors** **CHANGED** (11-20; titled **Apps** before):
-    - **Shows**: Messaging and third-party apps with "N of M connected" (section 19).
-    - **Actions**: Connect opens a new chat and sends the sign-in task at once; refresh checks the sign-in state again.
+  - **Connectors** **CHANGED** (11-20; titled **Apps** before), **CHANGED** (11-29; a list of rows before):
+    - **Shows**: A grid of logo tiles, one per messaging or third-party app, under "N of M connected" (section 19). Connected apps come first, each in its brand's colour; an app that is not connected is greyed out, one whose state could not be checked carries a warning dot, and one a task is connecting pulses. 30 apps show their Simple Icons glyph (`media/connectorLogos.js`), the five services that are no brand's (Email, IRC, Phone Control, SMS, Webhook) a Material Design pictogram, the other seven the initials of their name. The status line names the tile under the pointer or with the keyboard focus; the Tab key stops at every tile, a connected one too.
+    - **Actions**: A click on a greyed tile opens a new chat and sends the sign-in task at once (a finger or a pen cannot hover, so its first tap names the tile and its second connects it, also on a laptop that has a mouse and a touch screen); refresh checks the sign-in state again.
   - **Spend**:
     - **Shows**: An all-time total, a heatmap with one cell per day (at least 98 days, weeks as columns) and one bar per model.
     - **Actions**: Arrows page through earlier weeks; refresh reloads the figures.
@@ -4045,7 +4047,7 @@ The left sidebar, a drawer on a phone:
   - "headless", the default, is a headed Chromium on a private Xvfb display (`1920x1080x24`, one per process) on Linux machines with Xvfb, and real headless elsewhere.
   - A real-headless launch passes Chrome's own `--user-agent` switch without the `HeadlessChrome` token **CHANGED** (10-27; before, an in-page rewrite of `navigator.userAgent` that Cloudflare detected).
   - `AutomationControlled` is disabled in every launch and WebAuthn in unattended ones **CHANGED** (10-01), because a passkey request there opens a native dialog that nobody sees and that swallows every click.
-  - An unattended launch on Linux finds a stand-in `xdg-settings` (`~/.kiss/browser-shims/`) first on its `PATH` **NEW** (11-27). It answers "yes" when Chrome asks whether Chrome is a URL scheme's handler and passes every other call to the machine's own `xdg-settings`, so Chrome drops a desktop application's link (`slack://`, which Slack's sign-in page opens by itself) instead of asking "Open xdg-open?" in a native dialog that nobody sees and that takes every click and key from the page. The Browser tab's browser gets the same stand-in. macOS and Windows are not covered.
+  - An unattended launch on Linux finds a stand-in `xdg-settings` (`~/.kiss/browser-shims/`) first on its `PATH` **NEW** (11-27). It answers "yes" when Chrome asks whether Chrome is a URL scheme's handler and passes every other call to the machine's own `xdg-settings`, so Chrome drops a desktop application's link (`slack://`, which Slack's sign-in page opens by itself) instead of asking "Open xdg-open?" in a native dialog that nobody sees and that takes every click and key from the page. The Browser tab's browser gets the same stand-in, on a Linux desktop too **CHANGED** (11-29). macOS and Windows are not covered.
   - The viewport is 1280×900.
 - **Human-like input**:
   - The pointer glides along a Bézier curve to a random point 35 to 65% into the element, pauses 40 to 160 ms and holds the button 45 to 140 ms.
@@ -4092,7 +4094,12 @@ The left sidebar, a drawer on a phone:
     - A lost attachment is an error rather than a silent return to the tool's own Chromium.
   - `use_my_chrome`:
     - Reaches the everyday Chrome (default profile, Gmail, SSO, passkeys) through the Chrome bridge (`chrome_bridge.py`, 756 lines): a loopback WebSocket server on an ephemeral port that the "KISS Sorcar Bridge" extension (Manifest V3) dials, every 3 s while Chrome is awake and from a 30 s alarm.
-    - The extension's files are installed into `~/.kiss/chrome_extension/` (both by `install.sh` on fresh installs and updates, and unconditionally at every daemon start by `chrome_bridge.start_if_enabled` even when `chrome_bridge` is unticked; **CHANGED** 11-28), the folder to pick once under chrome://extensions → Developer mode → Load unpacked, beside `bridge-config.json` (mode 600: the live port and a per-start token, re-read on every connect).
+    - The extension's files are installed into `~/kiss_chrome_extension/` (both by `install.sh` on fresh installs and updates, and unconditionally at every daemon start by `chrome_bridge.start_if_enabled` even when `chrome_bridge` is unticked; **CHANGED** 11-28), the folder to pick once under chrome://extensions → Developer mode → Load unpacked, beside `bridge-config.json` (mode 600: the live port and a per-start token, re-read on every connect).
+    - The folder's place **CHANGED** (11-29):
+      - It sits directly in the user's home directory, named after the KISS home directory without its leading dot (`~/s10s_chrome_extension/` for a brand whose home is `~/.s10s/`), because the folder dialog of "Load unpacked" shows no hidden folder such as `~/.kiss/`.
+      - A `$KISS_HOME` that is not directly in the home directory keeps the folder inside it, `$KISS_HOME/chrome_extension/`.
+      - Until then the folder was `~/.kiss/chrome_extension/` everywhere. An install turns that folder into a symbolic link to the new one, after copying every file the new one lacks (the `bridge-config.json` of a daemon still running, the workers of other builds, anything else put there, subfolders included, a link as a link; only the bridge's own lock and staging files are left behind), so a Chrome that loaded the extension from the old path keeps running it, also after Chrome restarts.
+      - Where the link cannot be made (Windows without the privilege) a warning is logged and the extension has to be loaded from the new folder.
     - Ten actions: `list_tabs`, `open_tab`, `navigate`, `activate_tab`, `close_tab`, `snapshot` (the visible interactive elements, numbered), `click` and `type_text` by snapshot uid, `evaluate`, `screenshot`.
     - The handshake is a mutual SHA-256 challenge-response, so the token never crosses the wire and a peer that does not know it (a web page, a process that occupies the port) can neither drive the browser nor pose as the daemon; the mode of `bridge-config.json` keeps the token from other OS users, not from the user's own processes.
     - Execution and queueing:
@@ -4107,6 +4114,7 @@ The left sidebar, a drawer on a phone:
   - Under the daemon the page moves into the streamed Browser tab (section 14) on every surface together with its URL, cookies and the origin's `localStorage`; the user clicks and types there while the agent keeps driving the same page over a second CDP connection.
   - Out of a Chrome reached with `attach_to_chrome` only the URL moves: that Chrome's cookies and `localStorage` stay in it.
   - `show_browser(visible=False)` carries the session back and closes the tab; a page still shown when the task ends stays open.
+  - A tab the agent took over from a sign-in hand-off (below) is the exception **NEW** (11-30): nothing is carried into it or out of it. `show_browser(visible=False)` closes that tab, opens its page nowhere, and the agent goes on headless in its own session as it was before the take-over. The tab is also closed when the task ends or the agent leaves it another way (`close_browser()`, `attach_to_chrome`, the next take-over), because no agent can take it a second time; another tab the agent went on to from it (`tab:N`) stays open.
   - That browser has its own persistent profile, `~/.kiss/browser-tab-profile`.
   - Without a daemon the agent's profile reopens in a visible window.
 
@@ -4118,18 +4126,28 @@ The left sidebar, a drawer on a phone:
   - Notes and a `Websites visited: N/10` counter are kept in `<scratch dir>/information.md` **CHANGED** (10-25; `./tmp/information-{id}.md` before).
   - A real-time question must be looked up with tools and may stop at one authoritative site.
   - When Google blocks the search, the agent opens it in the browser and asks the user to pass the bot check, then turns to other search engines.
-- **Sign-in hand-off** (`src/kiss/core/browser_handoff.py`, 505 lines):
-  - `open_for_user(url)` puts a sign-in page where the user can act on it, trying in fallback order and returning `"browser_tab"`, `"default_browser"` or `""`:
-    1. The Browser tab on every surface first.
-    2. Then the machine's default browser.
-    3. Else nothing.
-  - `browser_handoff_note` turns the answer into the instruction the agent reads.
+- **Sign-in hand-off** (`src/kiss/core/browser_handoff.py`) **CHANGED** (11-29; the Browser tab came first before, and the user completed every page):
+  - `open_for_user(url)` puts a sign-in page in the user's own browser, where they are signed in already, trying in fallback order and returning `"my_chrome"`, `"default_browser"`, `"browser_tab"` or `""`:
+    1. The user's Chrome, through the bridge extension, when one is connected (`my_chrome.open_here`); the page's tab id is kept for the agent (`my_chrome_tab`).
+    2. Then the default browser.
+    3. When the daemon is watched from another device alone (a phone or a laptop on the web app, no daemon of its own): a plain web page is opened nowhere, so the agent gives the user its link in the chat and the page opens in the browser the user is looking from; a page whose sign-in ends on `http://localhost:PORT` of the daemon's machine, and a local file (a QR code), go to the streamed Browser tab, which is on that machine.
+    4. Else nothing.
+  - The browser is the one of the machine the user sits at. For a chat bound to a registered machine the task's daemon asks the daemon that shows the chat to open the page and to run the `use_my_chrome` calls, and a sign-in's redirect to `http://localhost:PORT` is forwarded back to the task's machine (`src/kiss/server/user_browser.py`: `UserBrowser` on the task's daemon, `StreamHost` on the user's; frames `userBrowserOpen`, `userChromeCall`, `userBrowserLoopback`; every wait bounded; only http(s) pages, and only GETs to a port named in a page that connection was asked to open in the last 30 minutes; the listener that forwards gives its port up to a sign-in started on the user's own machine).
+  - A launch that is still running is never started a second time, however long it takes, and a Stop that lands while its outcome goes on record does not leave it pending: one page opens once.
+  - `browser_handoff_note` turns the answer into the instruction the agent reads. In the user's Chrome the agent works the page itself with `use_my_chrome` (it picks the account, presses Continue / Allow / Authorize, creates a key in a developer portal and reads it back) and asks the user only for a secret of theirs (a password, a passkey, a one-time or 2FA code, a CAPTCHA), which the user enters on the page, and before a step that costs money. In the default browser it tells the user what to press.
+  - In the Browser tab the agent works the page itself as well, in front of the user, with its own browser tools **CHANGED** (11-30; the user completed the page there before):
+    - `BrowserTabService` remembers the tab it opened for the user under the page's URL, and the agent's `go_to_url` of that exact URL takes the tab over (`take_for_agent`, once; never a tab a surface opened). No tab is added, the page is not loaded again, and the answer starts with a `Note:` line that says so.
+    - The rule the agent reads there is `WORK_THE_BROWSER_TAB_YOURSELF`, the twin of the Chrome rule (`WORK_THE_PAGE_YOURSELF`): the same sentences about the account, the secret and the money, `show_browser(visible=False)` to close the tab when the page confirms, and "start the sign-in again" when `go_to_url` did not land on the tab. Both rules tell the agent to decline an offer to trust or remember the browser or device.
+    - No session travels around a take-over: nothing of the agent's headless session is written into the Browser tab's browser (no cookie added or deleted, no `localStorage`), nothing is read back when the tab is left, and the agent's own session (URL, cookies, `localStorage`) is kept aside and restored when its headless browser starts again. A sign-in therefore gives the agent's browser none of the sessions of the Browser tab's profile (it keeps the ones it had), and the user's sessions in that profile are not touched.
+    - The 120 s reopen guard answers for a page in the Browser tab only while a tab of it still waits for the user: it asks the service (`BrowserTabService.waits_for_user`, registered beside the opener by `set_browser_tab_opener`). A sign-in that is started again after its tab was taken or closed therefore opens a fresh page.
+    - Tests: `test_web_use_tool_live_browser.py` (take-over, leave, the three session cases, Stop and a failed connect), `test_browser_tab_service.py` (`take_for_agent`), `test_muse_connect_flows.py` (a Nextcloud sign-in completed by the agent's tools in the real service's tab).
+  - A channel agent holds `use_my_chrome` only while its service is not signed in (`BaseChannelAgent`, section 19).
   - Only `http`, `https` and `file` URLs are opened, a URL opened in the last 120 s is not opened again, and the default-browser step is skipped in a headless environment (`KISS_HEADLESS`, a container, Linux without a display).
   - Callers (section 19):
     - `portal_handoff`, which opens the page and returns that note, in 12 third-party agent SEAs.
     - The device-code and Nextcloud sign-ins of `_device_auth.py`.
     - The WhatsApp and Signal QR pages.
-    - The Composio Google link.
+    - The Google sign-in of `_google_oauth.py`: the consent page, and the console page that creates the OAuth client.
     - MCP OAuth.
 - **Recorded use**:
   - 13,092 `go_to_url`, 818 `screenshot`, 894 `click`, 322 `get_page_content` and 68 `show_browser` calls are recorded in the task database.
@@ -4193,7 +4211,7 @@ The left sidebar, a drawer on a phone:
 ### Agent catalogue and layout
 
 - **Package layout** (`src/kiss/agents/third_party_agents/`):
-  - Holds **44 agents**, one folder each (`<name>/<name>_sea.py`; 33,726 lines in all), plus `muse_auth/` (8 files, 4,751 lines), `auth_status.py`, `govee.py` (Govee lights CLI, not one of the 44) and shared helpers (`_channel_agent_utils.py` 2,155 lines, `_channel_cli.py`, `_kiss_web_launcher.py`, `_backend_utils.py`, `_device_auth.py`, `_oauth_apps.py`, `_composio_google.py`, `_google_workspace_utils.py`, `_overleaf_realtime.py`).
+  - Holds **44 agents**, one folder each (`<name>/<name>_sea.py`; 33,726 lines in all), plus `muse_auth/` (8 files, 4,751 lines), `auth_status.py`, `govee.py` (Govee lights CLI, not one of the 44) and shared helpers (`_channel_agent_utils.py` 2,155 lines, `_channel_cli.py`, `_kiss_web_launcher.py`, `_backend_utils.py`, `_device_auth.py`, `_oauth_apps.py`, `_google_oauth.py`, `_google_workspace_utils.py`, `_overleaf_realtime.py`).
   - The agents define 151 sign-in tools and 365 API tools between them; an agent always offers its sign-in tools and adds its API tools once it is authenticated.
   - Entry points and configuration:
     - Each has a console script (`kiss-<name>`; `kiss-gchat` for googlechat, `kiss-ha` for homeassistant).
@@ -4244,7 +4262,7 @@ The left sidebar, a drawer on a phone:
 
 - **Sign-in**:
   - The Connectors subpanel (titled Apps until 11-20) lists the auth state of the 42 channels as connected, not connected or unknown (`auth_status.py` in a subprocess: 8 workers, 20 s for all probes together, 45 s for the subprocess, result cached 30 s), and a click on an unconnected app starts a "Connect my <app>" task; the same probe feeds `/recommendations` (section 9).
-  - Every sign-in page is handed to the user in the Browser tab or the default browser (section 17).
+  - Every sign-in page opens in the user's own browser, and in their Chrome the agent completes it and asks only for a password or a code (section 17) **CHANGED** (11-29). A finish tool that finds the approval still missing tells the agent to finish the page itself where it can (`_device_auth.consent_pending`).
   - Flows in `_device_auth.py` and QR pairing:
     - Device code: GitHub, Teams, Twitch, Matrix.
     - PKCE on `http://localhost:53682/callback`: Slack, Discord.
@@ -4257,11 +4275,12 @@ The left sidebar, a drawer on a phone:
     - Five agents probe a pasted credential with one direct request before storing it (`probe_credential`; Nextcloud keeps an older probe of its own).
     - `enroll_credential` writes the config file and the vault entry under one lock and restores the previous file when the store fails **NEW**.
   - Google agents and Gmail:
-    - The six Google agents (gmail, gcal, gdocs, gdrive, gsheets, googlechat) go through Composio Connect Links and `tools.proxy`, so no Google token reaches the process (project keys `ak_…`; consumer `ck_…` keys are rejected).
-    - Their auth checks and cron's pre-flight (section 20) ask Composio for the live connection state through `connection_status()` **NEW**.
+    - The six Google agents (gmail, gcal, gdocs, gdrive, gsheets, googlechat) sign in to Google directly and call Google's hosts themselves, with no broker (`_google_oauth.py`): authorization code with PKCE on the loopback redirect, one "Desktop app" OAuth client of the user's own for all six (`authenticate_<service>(client_id=..., client_secret=...)`, or `KISS_GOOGLE_CLIENT_ID` and `KISS_GOOGLE_CLIENT_SECRET`, or the `credentials.json` an earlier version signed in with, which is taken over when no other client is configured), and per service its own scopes and token pair, kept in the Muse vault or, with Muse auth off, in a 0600 `oauth.json` **CHANGED**.
+    - `clear_<service>_auth` forgets one service locally and revokes nothing at Google, where one revocation cancels the grant of all six.
+    - Their auth checks and cron's pre-flight (section 20) learn from `connection_status()` whether Google still accepts the stored sign-in (`ACTIVE`, `EXPIRED` or `UNKNOWN`) **NEW**.
     - Gmail exposes 13 tools with no permanent delete, and `reply_to_message(draft_only=True)` and `create_draft(thread_id=...)` leave reply drafts inside the thread **NEW**.
 - **Muse auth**:
-  - A credential-isolation daemon (`muse_auth/`, protocol v8) holding real tokens in a vault under `~/.kiss/muse_auth/` and handing surrogate tokens to 18 connectors (17 SEAs plus Govee) under a host allow-list and a read/write policy (reads allowed, writes need a grant of scope `once`, `session`, `perpetual` or `ttl`).
+  - A credential-isolation daemon (`muse_auth/`, protocol v9) holding real tokens in a vault under `~/.kiss/muse_auth/` and handing surrogate tokens to 24 connectors (23 SEAs plus Govee) under a host allow-list and a read/write policy (reads allowed, writes need a grant of scope `once`, `session`, `perpetual` or `ttl`).
   - It is the default on Linux only, because it identifies its peers with `SO_PEERCRED`; `KISS_MUSE_AUTH=0` opts out and `KISS_MUSE_AUTH=1` forces it.
   - CLI verbs `status, import, grant, revoke, audit, clear, daemon, stop, export`; daemon spawn serialised behind `spawn.lock`; Microsoft Teams requires it.
   - **CHANGED** since 09-30:
@@ -4403,7 +4422,7 @@ The left sidebar, a drawer on a phone:
     5. `[5/5]`:
        - Refresh `~/.kiss/MODEL_INFO.json`.
        - Run the executables of `~/.kiss/post-install.d/` in name order with `KISS_HOME` and `KISS_APP_DIR` set (a failing hook is a warning) **NEW**.
-       - Set or keep the remote-access password, install the Chrome extension files into `~/.kiss/chrome_extension/` (`chrome_bridge.install_extension`, **NEW** 11-28), install into other brand homes and start the daemon.
+       - Set or keep the remote-access password, install the Chrome extension files into `~/kiss_chrome_extension/` (`chrome_bridge.install_extension`, **NEW** 11-28; the folder is described in section 17), install into other brand homes and start the daemon.
   - **Process safety**:
     - Started from inside the daemon's own systemd service (its Terminal tab, the Update button, a task's shell), the script first moves itself into a transient scope with `systemd-run --user --scope`, so stopping `kiss-web.service` cannot kill the installer **NEW**.
     - A non-interactive run re-executes in a new session (`setsid`).

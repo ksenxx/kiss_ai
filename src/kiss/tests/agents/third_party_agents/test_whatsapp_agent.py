@@ -578,7 +578,10 @@ class TestAgentAndAuthTools:
         _config.save({"repo_dir": str(tmp_path / "nowhere")})
         agent = WhatsAppAgent()
         assert agent._is_authenticated() is False
-        assert [t.__name__ for t in agent._get_tools()] == EXPECTED_AUTH_TOOLS["WhatsAppAgent"]
+        assert [t.__name__ for t in agent._get_tools()] == [
+            *EXPECTED_AUTH_TOOLS["WhatsAppAgent"],
+            "use_my_chrome",
+        ]
 
     def test_paired_agent_exposes_backend_tools(self, tmp_path: Path) -> None:
         _make_db(tmp_path)

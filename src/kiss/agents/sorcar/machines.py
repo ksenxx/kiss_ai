@@ -110,7 +110,7 @@ from kiss.core.processes import (
     waitid_exited,
 )
 from kiss.core.tool_interrupt import call_without_injection
-from kiss.core.utils import atomic_write_text
+from kiss.core.utils import atomic_write_text, read_bytes_waiting_for_writer
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +125,13 @@ LOCAL_MACHINE = "__local__"
 """``getHistory``'s ``machine`` value asking for the daemon's own rows only."""
 REQUEST_TIMEOUT = 8.0
 """Seconds one remote request may take before the machine counts as down."""
+DAEMON_ID = secrets.token_hex(8)
+"""This process, as its streams name it to the daemons they dial.
+
+The ``userBrowser`` field of a stream's ``auth`` frame: the daemon at
+the other end may then ask this one to open a sign-in page in the
+browser of this machine (:mod:`kiss.server.user_browser`).
+"""
 DIAL_GRACE = 5.0
 """Seconds past its handshake's deadline a link's dial may take to report.
 
@@ -323,9 +330,15 @@ def local_machine_name() -> str:
 
 
 def load_machines() -> list[Machine]:
-    """Return the registered machines in registration order ([] when none)."""
+    """Return the registered machines in registration order ([] when none).
+
+    A read that meets :func:`save_machines` swapping the file in waits
+    for it (:func:`~kiss.core.utils.read_bytes_waiting_for_writer`):
+    Windows denies the ``open`` for that moment, and the registry must
+    not read as empty then.
+    """
     try:
-        raw = json.loads(machines_file().read_text(encoding="utf-8"))
+        raw = json.loads(read_bytes_waiting_for_writer(machines_file()).decode("utf-8"))
     except (OSError, ValueError):
         return []
     listed = raw.get("machines") if isinstance(raw, dict) else None
@@ -1498,6 +1511,8 @@ class MachineLink:
         # transcript, a picture) the daemon sends in pieces, see
         # ``local_endpoint.frame_parts``.
         auth = {"type": "auth", "link": not stream, "parts": True, "password": machine.password}
+        if stream:
+            auth["userBrowser"] = DAEMON_ID
         deadline = time.monotonic() + timeout
         # No proxy for the local end of an ssh forward: the client's
         # default sends 127.0.0.1 to ``$https_proxy`` unless

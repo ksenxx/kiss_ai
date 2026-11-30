@@ -54,7 +54,15 @@ from kiss.agents.sorcar.mcp_servers import (
 )
 from kiss.core import tool_interrupt
 from kiss.core.brand import PRODUCT_NAME
-from kiss.core.browser_handoff import BROWSER_TAB, open_for_user
+from kiss.core.browser_handoff import (
+    BROWSER_TAB,
+    MY_CHROME,
+    WORK_THE_BROWSER_TAB_YOURSELF,
+    WORK_THE_PAGE_YOURSELF,
+    my_chrome_page,
+    open_for_user,
+    release_loopback_port,
+)
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
 
@@ -409,6 +417,8 @@ class _RedirectServer(HTTPServer):
         # timeout, which a connection that keeps sending header bytes
         # never trips, and the flow cannot finish while it is served.
         self.accepted: socket.socket | None = None
+        # The daemon's listener for a sign-in of another machine gives way.
+        release_loopback_port(MCP_REDIRECT_PORT)
         super().__init__(("127.0.0.1", MCP_REDIRECT_PORT), _RedirectHandler)
 
     def process_request(self, request: Any, client_address: Any) -> None:
@@ -771,34 +781,50 @@ def _session_answer(session: MCPLoginSession) -> dict[str, Any]:
             "error": "still contacting the server or opening the sign-in page; retry",
         }
     session.url_shown = True
-    if session.opened_in == BROWSER_TAB:
-        step_one = (
-            "The sign-in page is already open in the Browser tab that every KISS "
-            "surface has just switched to, so the user is looking at it: do NOT ask "
-            "them to open a URL. 1) Call ask_user_question() telling the user to sign "
-            "in and click Allow in that Browser tab and reply here when done; only if "
-            f"they cannot see the page, give them {session.auth_url} to open themselves."
+    finish = (
+        f"2) Call finish_mcp_server_connect({name!r}); if it returns 'pending', "
+        "wait a few seconds and call it again."
+    )
+    yourself = (
+        f"Sign in to MCP server {name!r} yourself; the user is needed only "
+        f"for a secret. The sign-in page {session.auth_url} is open in"
+    )
+    work = f"Steps: 1) Work the page until the server confirms the access. {finish}"
+    another_device = (
+        "If the user approved on ANOTHER device, "
+        f"their browser ends on an unreachable {MCP_REDIRECT_URI}?... "
+        "page: ask them to paste that URL and deliver it here with Bash: "
+        "curl -s '<pasted URL>' (quoted)."
+    )
+    if session.opened_in == MY_CHROME:
+        instructions = (
+            f"{yourself} {my_chrome_page(session.auth_url)}, where the user is "
+            f"normally signed in already. {WORK_THE_PAGE_YOURSELF} {work} If that "
+            "Chrome runs on another machine than this one, its tab may end on "
+            f"a {MCP_REDIRECT_URI}?... page that does not load: read the tab's "
+            "complete URL with use_my_chrome('list_tabs') and deliver it here "
+            "with Bash: curl -s '<that URL>' (quoted)."
+        )
+    elif session.opened_in == BROWSER_TAB:
+        instructions = (
+            f"{yourself} the Browser tab that every KISS surface has just switched "
+            f"to, so the user sees it. {WORK_THE_BROWSER_TAB_YOURSELF} {work} "
+            f"{another_device}"
         )
     else:
-        step_one = (
-            "1) Call ask_user_question() with this URL for the user to open in their "
-            f"OWN browser if no window appeared: {session.auth_url}"
+        instructions = (
+            f"The USER signs in and clicks Allow for MCP server {name!r}; you only "
+            "tell them what to do. Do NOT open the page in your built-in browser and "
+            "never ask for passwords or 2FA codes. 1) Call ask_user_question() with "
+            "this URL for the user to open in their OWN browser if no window "
+            f"appeared: {session.auth_url} {finish} {another_device}"
         )
     return {
         "ok": True,
         "status": "consent_required",
         "verification_uri": session.auth_url,
         "opened_in": session.opened_in,
-        "instructions": (
-            f"The USER signs in and clicks Allow for MCP server {name!r}; you only "
-            "tell them what to do. Do NOT open the page in your built-in browser and "
-            f"never ask for passwords or 2FA codes. {step_one} 2) Call "
-            f"finish_mcp_server_connect({name!r}); if it returns 'pending', wait a "
-            "few seconds and call it again. If the user approved on ANOTHER device, "
-            f"their browser ends on an unreachable {MCP_REDIRECT_URI}?... "
-            "page: ask them to paste that URL and deliver it here with Bash: "
-            "curl -s '<pasted URL>' (quoted)."
-        ),
+        "instructions": instructions,
     }
 
 
@@ -816,10 +842,15 @@ def make_mcp_auth_tools(work_dir: str) -> list[Any]:
         """Sign in to a remote MCP server (Notion, Linear, Asana, Zoom, or any URL).
 
         Configures the server in $KISS_HOME/mcp.json when it is new, then
-        starts the OAuth sign-in and opens its page for the user (the
-        Browser tab on every KISS surface, else their default browser;
-        see 'opened_in'): follow the returned 'instructions' so the user
-        signs in and clicks Allow.  Finish with finish_mcp_server_connect().
+        starts the OAuth sign-in and opens its page in the user's own
+        browser (their Chrome through the extension, else their default
+        browser, else the Browser tab on every KISS surface; see
+        'opened_in').  Follow the returned 'instructions': in the user's
+        Chrome (with use_my_chrome) and in the Browser tab (go_to_url of
+        the returned URL puts you on that tab) you complete the page
+        yourself and ask the user only for a password or code; elsewhere
+        the user signs in and clicks Allow.  Finish with
+        finish_mcp_server_connect().
 
         Args:
             name: Server name: a configured one, or notion, linear,

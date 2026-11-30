@@ -46,6 +46,7 @@ from pathlib import Path
 
 import pytest
 
+import kiss
 from kiss.tests.scripts.test_install_update_lock import (
     STUB_CLOUDFLARED,
     STUB_CURL,
@@ -186,7 +187,9 @@ class BrandHomesAndVscodeNoticeTest(unittest.TestCase):
         (self.tmp / "release2").touch()
         # The interpreter running the tests (the project's venv, with the
         # ``websockets`` install.sh's active-tasks probe imports), not a
-        # ``python3`` found on PATH.
+        # ``python3`` found on PATH.  PYTHONPATH: it imports the ``kiss``
+        # these tests run, which a git worktree's shared environment does
+        # not name.
         python = sys.executable
         # No DISPLAY and no systemctl: a remote Linux box whose daemon is a
         # detached process; the webapp step prints the tunnel URL instead
@@ -195,6 +198,7 @@ class BrandHomesAndVscodeNoticeTest(unittest.TestCase):
         self.env = {
             "PATH": f"{self.stubs}:{tools}",
             "HOME": str(self.home),
+            "PYTHONPATH": str(Path(kiss.__file__).parents[1]),
             "KISS_TEST_MARK_DIR": str(self.marks),
             "KISS_TEST_RELEASE": str(self.tmp / "release"),
             "KISS_TEST_RELEASE2": str(self.tmp / "release2"),
@@ -267,6 +271,8 @@ class BrandHomesAndVscodeNoticeTest(unittest.TestCase):
         # A directory with a hook that is not executable is not a brand home.
         (self.home / ".notabrand" / "post-install.d").mkdir(parents=True)
         (self.home / ".notabrand" / "post-install.d" / "hook").write_text(HOOK)
+        # Where an install from before 2026-11-29 left the Chrome extension.
+        (brandy / "chrome_extension").mkdir()
         self._write_service_unit(brandx)
         # The brand daemon's URL file, so the webapp step reads the brand
         # home's tunnel rather than waiting on ~/.kiss/remote-url.json.
@@ -296,11 +302,20 @@ class BrandHomesAndVscodeNoticeTest(unittest.TestCase):
             '"remote_password": "pw-.kiss"', (self.home / ".kiss" / "config.json").read_text()
         )
         # Every home has its Chrome extension folder once the install is
-        # over, whichever daemon is restarted and whatever its settings say.
+        # over, whichever daemon is restarted and whatever its settings say:
+        # a folder of the home directory named after the home (Chrome's
+        # "Load unpacked" dialog shows no hidden folder).
         for home in (brandx, brandy, self.home / ".kiss"):
-            manifest = json.loads((home / "chrome_extension" / "manifest.json").read_text())
-            worker = home / "chrome_extension" / manifest["background"]["service_worker"]
+            folder = self.home / f"{home.name[1:]}_chrome_extension"
+            manifest = json.loads((folder / "manifest.json").read_text())
+            worker = folder / manifest["background"]["service_worker"]
             self.assertTrue(worker.is_file(), worker)
+        # The earlier install's folder leads there (Chrome may have loaded
+        # the extension from it); a home that had none gets none.
+        self.assertEqual(
+            Path(os.readlink(brandy / "chrome_extension")), self.home / "brandy_chrome_extension"
+        )
+        self.assertFalse((brandx / "chrome_extension").exists())
         self.assertEqual(
             sorted(self._marks("hooks")),
             sorted([

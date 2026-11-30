@@ -47,7 +47,7 @@ from types import SimpleNamespace
 from typing import Any, TypeGuard
 from urllib.parse import urlparse
 
-from kiss.agents.sorcar import web_stealth
+from kiss.agents.sorcar import my_chrome, web_stealth
 from kiss.agents.sorcar.useful_tools import resolve_tool_path
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
@@ -93,6 +93,14 @@ _LIVE_PAGE_TIMEOUT = 15.0
 # this tool followed just before (it maps the popup's target id to a tab
 # id only once its own client has attached to the page).
 _LIVE_TAB_LOOKUP_SECS = 3.0
+
+# First line of ``go_to_url``'s answer when it took over the Browser tab
+# the daemon had opened the page in for the user
+# (``WebUseTool._take_handoff_tab``): how the agent tells that tab from a
+# copy of the page loaded in its own browser.
+_HANDOFF_NOTE = (
+    "Note: you are on the page in the Browser tab that the user sees; it was not loaded again."
+)
 
 # Deadline, on this side of the driver, for the round trips to a
 # Browser-tab page that have no usable one of their own: the liveness
@@ -194,11 +202,6 @@ _URL_TEXT_MAX = 300
 _EVAL_RESULT_MAX_CHARS = 20000
 _WAIT_FOR_MAX_SECS = 120.0
 _SCROLL_MAX_STEPS = 50
-
-# How long use_my_chrome waits for the extension when the bridge has no
-# connection yet: the extension's service worker retries every 3 s while
-# awake, so a bridge this call just started is usually found within this.
-_BRIDGE_CONNECT_WAIT_SECS = 5.0
 
 
 def _abort_route(route: Any) -> None:
@@ -1155,68 +1158,6 @@ def _is_browser_ui(page: Any) -> bool:
     return str(page.url).startswith(("chrome://", "devtools://", "chrome-extension://"))
 
 
-# use_my_chrome's actions and the arguments each one needs, in the order
-# they are checked.
-_BRIDGE_ACTIONS: dict[str, tuple[str, ...]] = {
-    "list_tabs": (),
-    "open_tab": ("url",),
-    "navigate": ("tab_id", "url"),
-    "activate_tab": ("tab_id",),
-    "close_tab": ("tab_id",),
-    "evaluate": ("tab_id", "script"),
-    "screenshot": ("tab_id",),
-    "snapshot": ("tab_id",),
-    "click": ("tab_id", "uid"),
-    "type_text": ("tab_id", "uid", "text"),
-}
-
-# Each use_my_chrome argument: its name in the extension's protocol, and
-# what the error asks for when it is missing.
-_BRIDGE_ARGS: dict[str, tuple[str, str]] = {
-    "tab_id": ("tabId", "tab_id (from list_tabs or open_tab)"),
-    "url": ("url", "a url"),
-    "script": ("script", "a script"),
-    "uid": ("uid", "a uid (from a snapshot)"),
-    "text": ("text", "text"),
-}
-
-
-def _format_bridge_result(action: str, result: Any) -> str:
-    """Render a use_my_chrome action result for the agent.
-
-    Args:
-        action: The bridge action that produced *result*.
-        result: The extension's decoded JSON result.
-
-    Returns:
-        Human/agent-readable one-block text: one line per tab for
-        list_tabs, a confirmation for tab actions, the JSON for evaluate.
-    """
-    if action == "list_tabs":
-        tabs = result if isinstance(result, list) else []
-        if not tabs:
-            return "The user's Chrome reports no open tabs."
-        lines = [
-            f"id={t.get('id')} {'[active] ' if t.get('active') else ''}"
-            f"{t.get('title', '')} — {t.get('url', '')}"
-            for t in tabs[:50]
-        ]
-        if len(tabs) > 50:
-            lines.append(f"… and {len(tabs) - 50} more tabs")
-        return "\n".join(lines)
-    if action in ("open_tab", "navigate", "activate_tab") and isinstance(result, dict):
-        return (
-            f"Done: tab id={result.get('id')} — {result.get('title', '')} — {result.get('url', '')}"
-        )
-    if action == "close_tab":
-        return "Tab closed."
-    if result is None:
-        return "undefined"
-    if isinstance(result, (dict, list)):
-        return json.dumps(result, indent=1)
-    return str(result)
-
-
 def _rmtree_logged(path: str) -> None:
     """Remove *path* recursively, logging a WARNING if it survives.
 
@@ -1535,6 +1476,11 @@ class WebUseTool:
     the cookies of the headless session are carried into it (and back).
     Without a daemon, :meth:`show_browser` reopens the profile in a
     visible window instead.
+
+    A page the daemon itself opened in a Browser tab for the user (a
+    connector's sign-in page) is taken over by :meth:`go_to_url` of the
+    same URL: the tool drives that very tab, and nothing is carried into
+    it or out of it (:meth:`_take_handoff_tab`).
     """
 
     _DEFAULT_USER_DATA_DIR = "__kiss_default_browser_profile__"
@@ -1575,6 +1521,14 @@ class WebUseTool:
         # The session of a show_browser() that could not open its browser,
         # until a browser of this tool launches and takes it.
         self._stranded_session: _Session | None = None
+        # The id of the tab taken over from a hand-off to the user
+        # (_take_handoff_tab), while the tool is in the Browser tab's
+        # browser by way of it: no session is carried into or out of that
+        # browser, and the tab is closed when the tool leaves it.
+        self._handoff: str | None = None
+        # This tool's own session as it was when its browser was closed
+        # for such a tab, until that browser launches again and takes it.
+        self._parked_session: _Session | None = None
         # A throwaway profile (sub-agents): the directory is created by the
         # first launch, not here, so a tool that never opens a page leaves
         # nothing behind when its process dies without ``close()``.
@@ -1963,7 +1917,7 @@ class WebUseTool:
         # (their CDP sessions die with it; no detach needed).
         self._page_records = {}
 
-    def _attach_live(self) -> None:
+    def _attach_live(self, handoff: Any = None) -> None:
         """Open a tab in the Browser tab's browser and adopt its page over CDP.
 
         The daemon's service creates the tab (so every surface shows it)
@@ -1979,12 +1933,16 @@ class WebUseTool:
         is dropped with it.  The tab is taken inside that clean-up: once
         ``open_for_agent`` has returned, the service's own clean-up no
         longer runs.
+
+        Args:
+            handoff: The tab to adopt instead of a new one, with the same
+                guarantees: the one :meth:`_take_handoff_tab` took.
         """
         playwright = self._ensure_playwright()
         tab = page = None
         crashed = self._live_tab_id()
         try:
-            tab = self._live_browser.open_for_agent()
+            tab = handoff or self._live_browser.open_for_agent()
             if crashed is not None:
                 self._live_browser.close(crashed)  # a no-op for a tab that is gone
             if not self._live_connected(tab.cdp_url):
@@ -2010,6 +1968,94 @@ class WebUseTool:
             if page is not None and self._page is page:
                 self._page = self._live_tab = self._live_target = None
             raise
+
+    def _take_handoff_tab(self, url: str) -> bool:
+        """Move onto the Browser tab the daemon opened *url* in for the user, if one waits.
+
+        A sign-in page a connector hands to the user is opened by the
+        daemon in a tab that every surface shows
+        (:func:`kiss.core.browser_handoff.open_for_user`).  The agent that
+        asks for that URL works that very page, in front of the user,
+        not a copy of it: the tab is taken from the daemon's service
+        (once) and adopted as the live tab, with the page as it stands
+        (it is not loaded again: it may have gone on to an account
+        chooser).
+
+        Such a tab is never part of a session carry.  Nothing of this
+        tool's session goes into the Browser tab's browser (no cookie is
+        added or deleted there, no localStorage written) and nothing is
+        read back when the tab is left, so a sign-in gives this tool's
+        browser none of the user's web sessions.  The browser the tool
+        is in is closed for the tab, and what the tool comes back to is
+        kept for its own browser, whose next launch takes it
+        (:meth:`_ensure_browser`):
+
+        * its own browser: the session as it is now, or the one that
+          still waits for that browser where a Stop cut its return
+          short (:meth:`_resume_parked_session`);
+        * a live tab of its own: that tab is closed, and what its
+          ordinary leave carries is read now, never from the hand-off
+          tab later (:meth:`_resume_stranded_session`; a tab that is
+          gone carries nothing, as at its leave);
+        * another tab taken over this way: closed, nothing kept.
+
+        A live tool that is on the tab already (the agent switched to
+        it with ``tab:N``) stays on it.  The tab it left that way stays
+        open and carries nothing, like one that is gone: whatever is
+        read now may hold what the sign-in has set already.  A tab that
+        cannot be adopted (a failed connect, a Stop) is closed, as
+        :meth:`_attach_live` closes one it opened; the next call goes on
+        in the tool's own browser.  So does the hand-off end in every
+        other way: the tab is closed when the tool leaves it, at the end
+        of the task too (:meth:`_close_browser_only`), because no agent
+        can take it again.
+
+        Args:
+            url: The URL ``go_to_url`` was asked for.
+
+        Returns:
+            True when the tool is now on that tab; False when no tab
+            waits for *url* (``go_to_url`` then navigates as ever).
+        """
+        if self._live_browser is None:
+            return False
+        tab = None
+        try:
+            tab = self._live_browser.take_for_agent(url)
+            if tab is None:
+                return False
+            if not self._handoff:
+                alive = self._is_alive()
+                on_tab = alive and self._live and self._live_tab_id() == tab.tab_id
+                if alive and not on_tab:
+                    if self._live:
+                        self._stranded_session = self._capture_session()
+                    else:
+                        # Kept as the page is dropped: this browser is not
+                        # used again, whatever a Stop leaves of its close.
+                        # A session that still waits for it (a Stop cut its
+                        # return short) is the one to keep, not what this
+                        # browser holds of it.
+                        session = self._parked_session or self._capture_session()
+                        self._page, self._parked_session = None, session
+                elif self._live:
+                    self._restore_session(None)
+                if on_tab:
+                    self._handoff = tab.tab_id
+                    return True
+            self._close_browser_only()
+            self._live, self._handoff = True, tab.tab_id
+            self._attach_live(tab)
+        except BaseException:
+            # Also the task runner's Stop: nobody else would close the tab.
+            if tab is not None:
+                self._live_browser.close(tab.tab_id)
+                if self._live and not self._is_alive():
+                    # The live tab the tool was on went for this one: the
+                    # next call goes on in its own browser (_ensure_browser).
+                    self._handoff = tab.tab_id
+            raise
+        return True
 
     def _live_connected(self, cdp_url: str) -> bool:
         """Whether the CDP connection to the Browser tab's browser is still usable.
@@ -2134,7 +2180,10 @@ class WebUseTool:
 
         In the Browser tab (``_live``) only this client is detached; the
         daemon's browser is the user's and stays up, its tab closed
-        unless *keep_live_tab*.
+        unless *keep_live_tab*.  A tab taken over from a hand-off
+        (``_handoff``) goes with the hand-off: it is closed whatever
+        *keep_live_tab* says, and another tab the agent went on to from
+        it (``tab:N``, a popup) is not the hand-off's and stays open.
 
         A failed graceful close (wedged driver connection, cross-thread
         greenlet error) is logged at WARNING and followed by
@@ -2181,6 +2230,12 @@ class WebUseTool:
                 return
             self._on_browser_lost()
             return
+        if self._handoff:
+            # No agent can take the tab again, so nobody would close it
+            # later.  The daemon's service closes it: that needs no driver
+            # and finds the tab wherever the agent went on from it.
+            self._live_browser.close(self._handoff)
+            keep_live_tab = True
         if _driver_is_dead(self._playwright):
             self._discard_dead_driver(close_live_tab=not keep_live_tab)
             return
@@ -2354,6 +2409,11 @@ class WebUseTool:
         dead page that would otherwise fail every subsequent call.
         """
         if self._is_alive():
+            if not self._live:
+                # What a hand-off kept for this browser, where a Stop cut
+                # short the launch that was to take it.
+                self._resume_parked_session()
+                self._resume_stranded_session()
             return
         if _driver_is_dead(self._playwright):
             # Before anything consults the dead driver's local state
@@ -2361,8 +2421,18 @@ class WebUseTool:
             # reads as connected): drop it, a fresh one starts below.  The
             # Browser tab it drove is closed, ``_attach_live`` opens a new
             # one rather than leaving the old one adrift in front of the
-            # user.
-            self._discard_dead_driver(close_live_tab=True)
+            # user.  On a hand-off the tab to close is the taken one,
+            # which the branch below closes: the tab the tool is on may
+            # be another one by now, the user's own.
+            self._discard_dead_driver(close_live_tab=not self._handoff)
+        if self._handoff:
+            # The page the tool was on by way of a hand-off is gone (the
+            # user closed the tab, it crashed, it could not be adopted, or
+            # it was a popup that closed): the hand-off ends and no other
+            # tab is opened for its page.  Browsing goes on in this tool's
+            # own browser, launched below.
+            self._close_browser_only()
+            self._live, self._handoff = False, None
         if self._live:
             # The user closed the tab (or it crashed, or the browser exited):
             # open a new one.
@@ -2479,6 +2549,9 @@ class WebUseTool:
                 self._close_browser_only()
                 _install_chromium()
                 self._launch_browser(launcher, kwargs)
+            # The tool's own session first: what a live tab of its own
+            # carried was read after it.
+            self._resume_parked_session()
             self._resume_stranded_session()
         except Exception:  # pragma: no cover — Playwright init failure
             # Only the half-launched browser goes; the driver, the atexit
@@ -3825,7 +3898,10 @@ class WebUseTool:
     def go_to_url(self, url: str) -> str:
         """Navigate the browser to a URL and return the page accessibility tree.
         Use when you need to open a new page or switch pages. Special values: "tab:list"
-        returns a list of open tabs; "tab:N" switches to tab N (0-based).
+        returns a list of open tabs; "tab:N" switches to tab N (0-based). A page that was
+        just opened for the user in the Browser tab (a connector's sign-in page) is taken
+        over, not loaded again: you then drive that tab, in front of the user, and the
+        answer starts with a "Note:" line that says so.
 
         Args:
             url: Full URL to open, or "tab:list" for tab list, or "tab:N" to switch to tab N.
@@ -3833,6 +3909,17 @@ class WebUseTool:
         Returns:
             On success: page title, URL, and accessibility tree with [N] IDs. For "tab:list":
             list of open tabs with indices. On error: "Error navigating to <url>: <message>"."""
+        try:
+            if self._take_handoff_tab(url):
+                self._wait_for_stable()
+                return f"{_HANDOFF_NOTE}\n\n{self._settled_tree()}"
+        except Exception as e:
+            logger.warning("Could not take over the Browser tab of %s", url, exc_info=True)
+            return f"Error navigating to {url}: {e}"
+        return self._open_url(url)
+
+    def _open_url(self, url: str) -> str:
+        """:meth:`go_to_url` in the browser the tool is in: no hand-off tab is taken over."""
         err = self._try_ensure_browser(f"navigating to {url}")
         if err is not None:
             return err
@@ -4644,9 +4731,10 @@ class WebUseTool:
             # exclusive: leave the Browser tab first (its tab belongs to
             # the daemon's browser; closing it here would be wrong, and
             # a leftover _live flag would route the NEXT teardown into
-            # _detach_live's page.close() on the user's tab).
-            self._detach_live(close_tab=False)
-            self._live = False
+            # _detach_live's page.close() on the user's tab).  Only a tab
+            # taken over from a hand-off is closed, as wherever it is left.
+            self._close_browser_only(keep_live_tab=True)
+            self._live, self._handoff = False, None
         self._close_browser_only()
         try:
             playwright = self._ensure_playwright()
@@ -4682,8 +4770,9 @@ class WebUseTool:
         self._context = pages[-1].context
         self._attached_url = cdp_url
         # The user's Chrome took over: a session stranded by a failed
-        # show_browser() is not brought back after it.
-        self._stranded_session = None
+        # show_browser(), or kept for the end of a hand-off, is not
+        # brought back after it.
+        self._stranded_session = self._parked_session = None
         try:
             self._adopt_page(pages[-1])
             return self._get_ax_tree()
@@ -4702,136 +4791,25 @@ class WebUseTool:
         text: str = "",
         timeout: int = 30,
     ) -> str:
-        """Drive the user's everyday Chrome through the bridge Chrome extension.
+        # The docstring is my_chrome.use_my_chrome's (assigned below the
+        # method): one tool, whichever agent holds it.  A screenshot goes
+        # to the scratch dir, so that it leaves nothing in the work tree.
+        shot_dir = self._scratch_dir or str(kiss_tmp_dir())
+        return my_chrome.run_action(action, tab_id, url, script, uid, text, timeout, shot_dir)
 
-        This is the way into the browser the user is actually logged into
-        (their default-profile Chrome with Gmail, SSO, passkeys): Chrome
-        since v136 ignores --remote-debugging-port on the default profile,
-        so attach_to_chrome cannot reach it, but the bridge extension can.
-        The user loads the extension once (chrome://extensions → Developer
-        mode → Load unpacked → the directory named in this tool's error
-        while no extension is connected); this tool then talks to it
-        over a token-gated loopback WebSocket.  The daemon
-        serves that socket from start-up when the "Drive my Chrome"
-        setting is on; otherwise the first call starts it and may wait a
-        few seconds for the extension to find it.
-
-        Actions:
-            "list_tabs": every tab as "id=<id> [active] <title> — <url>".
-            "open_tab": open url in a new tab, wait for load, return its id.
-            "navigate": point tab_id at url, wait for load.
-            "activate_tab": bring tab_id to the front.
-            "close_tab": close tab_id.
-            "evaluate": run script in tab_id's page and return the result
-                (must be JSON-serializable; return a string when in doubt).
-                Uses the page's main world where the site's CSP allows it,
-                so page variables and fetch() with the site's session work.
-            "screenshot": capture tab_id's viewport; returns the path of
-                the saved PNG (in the scratch dir).
-            "snapshot": list the visible interactive elements of tab_id's
-                page as a compact numbered list, e.g.
-                '[3] <button> "Save"'. The numbers (uids) are the handles
-                for click and type_text; every snapshot re-assigns them,
-                so re-snapshot after the page changes.
-            "click": click element uid in tab_id (from a snapshot).
-                Scrolls it into view and dispatches the full pointer/mouse
-                event sequence so React and other frameworks see a real
-                click.
-            "type_text": replace the value of the input/textarea/
-                contenteditable element uid in tab_id with text,
-                dispatching the input/change events frameworks listen for.
-
-        The normal rhythm is: snapshot, click/type_text by uid, snapshot
-        again. Use evaluate for anything the snapshot cannot express.
-
-        Args:
-            action: One of the actions listed above.
-            tab_id: Target tab id from list_tabs/open_tab (not needed for
-                list_tabs/open_tab).
-            url: Target URL for open_tab/navigate.
-            script: JavaScript for evaluate.
-            uid: Element number from snapshot, for click/type_text.
-            text: Replacement value for type_text (empty clears the field).
-            timeout: Seconds to wait for the extension's answer (1 to 120); a
-                late answer is waited for up to 10 s longer.
-
-        Returns:
-            The action result, or "Error ..." explaining what to do (e.g.
-            how to install the extension when none is connected).
-
-        WARNING: this acts with the full authority of the user's logged-in
-        sessions.  Only use it when the user asked for it, and prefer
-        reading over acting."""
-        from kiss.agents.sorcar import chrome_bridge  # deferred: websockets import cost
-
-        needed = _BRIDGE_ACTIONS.get(action)
-        if needed is None:
-            return f"Error: unknown action '{action}'. Use one of: {', '.join(_BRIDGE_ACTIONS)}."
-        given: dict[str, Any] = {
-            "tab_id": tab_id,
-            "url": url,
-            "script": script,
-            "uid": uid,
-            "text": text,
-        }
-        args: dict[str, Any] = {}
-        for name in needed:
-            wire_name, wanted = _BRIDGE_ARGS[name]
-            # An empty text is a value (it clears the field); the rest must be given.
-            if not given[name] and name != "text":
-                return f"Error: action '{action}' needs {wanted}."
-            args[wire_name] = given[name]
-        try:
-            bridge = chrome_bridge.ChromeBridge.instance()
-        except chrome_bridge.ChromeBridgeError as e:
-            return f"Error starting the Chrome bridge: {e}"
-        if not bridge.extension_connected:
-            # Started by this very call (daemon setting off, or a CLI run):
-            # the extension finds the new config on its next retry.
-            bridge.wait_for_extension(_BRIDGE_CONNECT_WAIT_SECS)
-        # Bounded like wait_for (the agent's timeout must not park the task
-        # for hours), and never under a second: a deadline already past
-        # would drop the extension's connection while the user's Chrome
-        # still runs the action.
-        wait_secs = min(max(float(timeout), 1.0), _WAIT_FOR_MAX_SECS)
-        try:
-            result = bridge.call(action, args, timeout=wait_secs)
-        except chrome_bridge.ChromeBridgeError as e:
-            return f"Error using my Chrome: {e}"
-        if action == "screenshot":
-            return self._save_bridge_shot(result)
-        return _format_bridge_result(action, result)
-
-    def _save_bridge_shot(self, data_url: Any) -> str:
-        """Decode a screenshot data URL from the bridge into a file and return its path."""
-        import base64
-
-        if not isinstance(data_url, str) or not data_url.startswith("data:image/png;base64,"):
-            return (
-                "Error: the extension returned an unexpected screenshot payload: "
-                f"{str(data_url)[:120]}"
-            )
-        try:
-            png = base64.b64decode(data_url.split(",", 1)[1], validate=True)
-        except Exception as e:  # noqa: BLE001 - a buggy/compromised extension must not crash the tool
-            return f"Error: the extension returned an undecodable screenshot payload: {e}"
-        # ns: no same-second collisions.  In the scratch dir, so that it
-        # leaves nothing in the work tree.
-        out = Path(self._scratch_dir or kiss_tmp_dir(), f"chrome-shot-{time.time_ns()}.png")
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(png)
-        return f"Screenshot saved to {out.as_posix()} ({out.stat().st_size} bytes)."
+    use_my_chrome.__doc__ = my_chrome.use_my_chrome.__doc__
 
     def close(self) -> str:
         """Close the browser and release resources. Call when done with the session or before exit.
 
         A page shown in the Browser tab stays open there for the user;
-        only this tool's connection to it is dropped.
+        only this tool's connection to it is dropped.  A tab taken over
+        from a sign-in hand-off is closed: no agent can take it again.
 
         Returns:
             "Browser closed." (always, even if nothing was open)."""
         self._close_browser_only(keep_live_tab=True)
-        self._stranded_session = None
+        self._stranded_session = self._parked_session = None
         if self._playwright:
             _stop_playwright(self._playwright)
         self._playwright = None
@@ -4852,8 +4830,12 @@ class WebUseTool:
 
         Returns:
             "Browser closed. It will relaunch automatically on the next web tool call."."""
+        # What a take-over kept is this tool's own session from before it
+        # (_take_handoff_tab): the browser that relaunches gets it back.
+        handoff = self._handoff
         self._close_browser_only()
-        self._stranded_session = None
+        if not handoff:
+            self._stranded_session = None
         return "Browser closed. It will relaunch automatically on the next web tool call."
 
     def show_browser(self, visible: bool = True) -> str:
@@ -4873,6 +4855,12 @@ class WebUseTool:
         visible=False when the human part is done: the tab closes and
         browsing continues headless with the cookies carried back.
 
+        A Browser tab you were put on by go_to_url (a sign-in page that
+        was opened for the user) is the exception: visible=False closes
+        that tab and carries nothing. Its page is not opened again
+        anywhere, no cookie of it reaches your headless browser, and you
+        continue headless where you were before you took the tab over.
+
         Args:
             visible: True to show the page to the user, False to return to
                 headless browsing.
@@ -4880,7 +4868,8 @@ class WebUseTool:
         Returns:
             The accessibility tree of the reopened page, or
             "Browser is now visible in the Browser tab."/"Browser is now
-            headless." when no page was open, or
+            headless." when no page was open or the tab you left was one
+            go_to_url put you on, or
             "Error <doing something>: <message>" on failure."""
         state = "visible" if visible else "headless"
         alive = self._is_alive()
@@ -4892,11 +4881,24 @@ class WebUseTool:
         if already and alive:
             return f"Browser is already {state}."
         # With no browser to capture from, the session an earlier failed
-        # switch left behind is still the one to carry.
-        session = self._capture_session() if alive else self._stranded_session
-        self._stranded_session = None
+        # switch left behind is still the one to carry.  A tab taken over
+        # from a hand-off (_take_handoff_tab) is part of no carry: nothing
+        # is read from it, and what that take-over kept goes into this
+        # tool's own browser alone, when it launches (_ensure_browser).
+        handoff = self._handoff
+        session = None
+        if not handoff:
+            if alive and not self._live:
+                # What a hand-off kept for this browser still waits for it
+                # where a Stop cut its return short: it goes back first, so
+                # that the switch carries this browser with it.
+                self._resume_parked_session()
+                self._resume_stranded_session()
+            session = self._capture_session() if alive else self._stranded_session
+            self._stranded_session = None
         self._close_browser_only()
         self._live = visible and self._live_browser is not None
+        self._handoff = None
         self._headless = not visible or self._live
         err = self._try_ensure_browser(f"making the browser {state}")
         if err is not None:
@@ -4907,11 +4909,13 @@ class WebUseTool:
             # browser the session was captured from is closed: the session
             # waits for the headless one the next tool call launches.
             self._live, self._headless = False, True
-            self._stranded_session = session
+            if not handoff:
+                self._stranded_session = session
             return err
-        self._restore_session(session)
+        if not handoff:
+            self._restore_session(session)
         if session is not None and session.url:
-            return self.go_to_url(session.url)
+            return self._open_url(session.url)
         if self._live:
             return "Browser is now visible in the Browser tab."
         return f"Browser is now {state}."
@@ -4934,6 +4938,37 @@ class WebUseTool:
                 self._goto(session.url)
             except Exception:  # noqa: BLE001 - unreachable right now
                 logger.debug("Could not reopen the page of a failed switch", exc_info=True)
+
+    def _resume_parked_session(self) -> None:
+        """Bring this tool's own session back into its browser, launched again after a hand-off.
+
+        The browser was closed for the tab :meth:`_take_handoff_tab` took;
+        the one just launched on the same profile gets back what lived in
+        memory only (session cookies), the page's ``localStorage`` and the
+        page itself.  None of it counts as carried in from another
+        browser: the record of what the last switch carried stays as it
+        was before the take-over, so the next ordinary switch reconciles
+        exactly what it would have without the hand-off.  A page that
+        cannot be reopened is logged.  A Stop on the way leaves the
+        session kept, and the next call brings it back, again in full
+        (:meth:`_ensure_browser`, and :meth:`show_browser` before it
+        reads this browser).
+        """
+        session = self._parked_session
+        if session is None:
+            return
+        carried = self._carried_cookies, self._carried_storage
+        try:
+            self._carried_cookies, self._carried_storage = [], ("", set())
+            self._restore_session(session)
+            if session.url:
+                try:
+                    self._goto(session.url)
+                except Exception:  # noqa: BLE001 - the page may be gone by now
+                    logger.debug("Could not reopen the page left for a hand-off", exc_info=True)
+            self._parked_session = None
+        finally:
+            self._carried_cookies, self._carried_storage = carried
 
     def _capture_session(self) -> _Session:
         """Return what to carry into the browser that takes over the session.

@@ -539,7 +539,7 @@ def test_authenticate_verifies_saves_and_clears(overleaf_server) -> None:
     assert "cleared" in tools["clear_overleaf_auth"]()
     assert not _config.path.exists()
     assert agent._is_authenticated() is False
-    assert len(overleaf_mod.OverleafSea().tools([])) == 3
+    assert len(overleaf_mod.OverleafSea().tools([])) == 4  # the auth trio and use_my_chrome
 
 
 def test_authenticate_and_use_localhost_host(overleaf_server) -> None:

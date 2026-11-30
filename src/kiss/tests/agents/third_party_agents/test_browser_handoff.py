@@ -4,18 +4,21 @@
 # add your name here
 """End-to-end tests for the authentication hand-off to the user.
 
-Every connector's sign-in ends on a page only the user may complete.
-The agents open that page in the Browser tab streamed to every KISS
-surface when the kiss-web daemon has registered its opener, else in
-the user's default browser when the process has one, and word the
-agent's instructions accordingly (no URL to open when the user already
-sees the page).  These tests run the real code paths with a scripted
+Every connector's sign-in ends on a page of the service.  The agents
+open that page in the user's own browser: where the kiss-web daemon
+reaches it (its user-browser opener: the user's Chrome through the
+extension, which the agent then drives itself), else in the default
+browser of the machine, and only when there is none in the Browser tab
+streamed to every KISS surface; and they word the agent's instructions
+accordingly (the agent completes a page it can drive and asks the user
+only for a secret; no URL to open when the user already sees the page).
+These tests run the real code paths with a scripted
 browser installed through ``$BROWSER`` (the ``webbrowser`` convention)
-that records every URL it is asked to open, and with a recording
-Browser-tab opener registered through the daemon's real registration
-API, so nothing is mocked: the launcher really forks the browser
-process, the consent sessions really start, the Composio Connect Link
-really comes from a local Composio API emulator.  The daemon's own
+that records every URL it is asked to open, and with recording
+user-browser and Browser-tab openers registered through the daemon's
+real registration API, so nothing is mocked: the launcher really forks the browser
+process, the consent sessions really start, Google's consent page
+really comes from a local stand-in for Google.  The daemon's own
 opener (a real streamed browser) is exercised in
 ``tests/server/test_browser_tab_service.py`` and, for a Stop landing
 as a page is claimed, here.
@@ -31,12 +34,14 @@ Not covered here, and why:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import os
 import sys
 import threading
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -59,15 +64,19 @@ from kiss.core import browser_handoff as _browser_handoff
 from kiss.core.browser_handoff import (
     BROWSER_TAB,
     DEFAULT_BROWSER,
+    MY_CHROME,
     NOT_OPENED,
     _launch_commands,
     browser_handoff_note,
+    my_chrome_page,
+    my_chrome_tab,
     open_for_user,
     open_in_default_browser,
     portal_handoff,
     set_browser_tab_opener,
+    set_user_browser_opener,
 )
-from kiss.core.tool_interrupt import inject_async_exception
+from kiss.core.tool_interrupt import call_without_injection, inject_async_exception
 from kiss.server.browser_tab import BrowserTabService
 from kiss.tests.agents.third_party_agents.conftest import FAKE_SIGNAL_LINK_CLI
 from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, wait_until
@@ -131,20 +140,26 @@ class _BrowserTab:
     """Recording stand-in for the daemon's Browser-tab opener.
 
     Registered through :func:`set_browser_tab_opener` exactly as the
-    kiss-web daemon registers ``BrowserTabService.open_for_user``; it
-    records every URL and answers as told (``result`` may be an
-    exception instance to raise).
+    kiss-web daemon registers ``BrowserTabService.open_for_user`` and
+    ``waits_for_user``; it records every URL and answers as told
+    (``result`` may be an exception instance to raise; ``gone`` holds
+    the pages whose tab was closed or taken over by an agent).
     """
 
     def __init__(self) -> None:
         self.urls: list[str] = []
         self.result: bool | Exception = True
+        self.gone: set[str] = set()
 
     def __call__(self, url: str) -> bool:
         self.urls.append(url)
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
+
+    def waits(self, url: str) -> bool:
+        """Whether the tab of *url* still waits for the user."""
+        return url not in self.gone
 
 
 def _forget_recent_pages() -> None:
@@ -163,11 +178,41 @@ def fresh_reopen_guard() -> None:
 def browser_tab() -> Any:
     """Register a recording Browser-tab opener for the test's duration."""
     tab = _BrowserTab()
-    set_browser_tab_opener(tab)
+    set_browser_tab_opener(tab, tab.waits)
     try:
         yield tab
     finally:
         set_browser_tab_opener(None)
+
+
+class _UserBrowser:
+    """Recording stand-in for the daemon's user-browser opener.
+
+    Registered through :func:`set_user_browser_opener` exactly as the
+    kiss-web daemon registers its own; it records every URL and answers
+    as told (``result`` may be an exception instance to raise).
+    """
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+        self.result: tuple[str, int] | Exception = (MY_CHROME, 41)
+
+    def __call__(self, url: str) -> tuple[str, int]:
+        self.urls.append(url)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+@pytest.fixture()
+def my_chrome() -> Any:
+    """Register a recording user-browser opener (the user's Chrome, tab 41) for the test."""
+    chrome = _UserBrowser()
+    set_user_browser_opener(chrome)
+    try:
+        yield chrome
+    finally:
+        set_user_browser_opener(None)
 
 
 def _launches(home: Path, count: int) -> list[list[str]]:
@@ -351,20 +396,55 @@ def test_default_command_without_browser_env(monkeypatch: pytest.MonkeyPatch) ->
 
 
 # --------------------------------------------------------------------------
-# open_for_user: Browser tab first, default browser second
+# open_for_user: the user's own browser first, the Browser tab last
 # --------------------------------------------------------------------------
 
 
-def test_open_for_user_prefers_the_browser_tab(fake_browser: Path, browser_tab: Any) -> None:
-    """With the daemon's opener registered the page goes to the Browser tab only."""
-    url = _unique_url("tab")
-    assert open_for_user(url) == BROWSER_TAB
-    assert browser_tab.urls == [url]
-    assert _opened(fake_browser) == []
-    # The reopen guard covers the Browser tab too: a second check within
-    # the window reports the tab without opening another one.
-    assert open_for_user(url) == BROWSER_TAB
-    assert browser_tab.urls == [url]
+def test_open_for_user_prefers_the_users_chrome(
+    fake_browser: Path, browser_tab: Any, my_chrome: Any
+) -> None:
+    """The daemon's user-browser opener comes first, and its tab id is kept for the agent."""
+    url = _unique_url("chrome")
+    assert my_chrome_tab(url) == 0  # nothing on record yet
+    assert my_chrome_page(url) == (
+        "the user's own Chrome (find its tab id with use_my_chrome('list_tabs'))"
+    )
+    assert open_for_user(url) == MY_CHROME
+    assert my_chrome.urls == [url] and my_chrome_tab(url) == 41
+    assert my_chrome_page(url) == "the user's own Chrome (tab id 41)"
+    assert _opened(fake_browser) == [] and browser_tab.urls == []
+    # The reopen guard: a second check reports the same tab, opening nothing.
+    assert open_for_user(url) == MY_CHROME
+    assert my_chrome.urls == [url] and my_chrome_tab(url) == 41
+    # The opener answers the surface: the default browser of the user's
+    # machine, or the Browser tab it showed the page in itself.
+    for surface in (DEFAULT_BROWSER, BROWSER_TAB):
+        my_chrome.result = (surface, 0)
+        other = _unique_url(surface)
+        assert open_for_user(other) == surface and my_chrome_tab(other) == 0
+    assert _opened(fake_browser) == [] and browser_tab.urls == []
+    # An opener with no way of its own, or one that crashes, leaves the
+    # page to this machine's default browser.
+    my_chrome.result = (NOT_OPENED, 0)
+    passed_on = _unique_url("passed-on")
+    assert open_for_user(passed_on) == DEFAULT_BROWSER
+    my_chrome.result = RuntimeError("the extension went away")
+    crashed = _unique_url("crashed")
+    assert open_for_user(crashed) == DEFAULT_BROWSER
+    assert _launches(fake_browser, 2) == [[passed_on], [crashed]]
+    assert browser_tab.urls == []
+
+
+def test_open_for_user_prefers_the_default_browser(fake_browser: Path, browser_tab: Any) -> None:
+    """A machine with a browser of its own shows the page there, not in the Browser tab."""
+    url = _unique_url("default")
+    assert open_for_user(url) == DEFAULT_BROWSER
+    assert _launches(fake_browser, 1) == [[url]]
+    assert browser_tab.urls == []
+    # The reopen guard: a second check within the window reports the
+    # browser without opening another window, there or in the tab.
+    assert open_for_user(url) == DEFAULT_BROWSER
+    assert _opened(fake_browser) == [[url]] and browser_tab.urls == []
 
 
 def test_open_for_user_browser_tab_ignores_headless(
@@ -375,24 +455,26 @@ def test_open_for_user_browser_tab_ignores_headless(
     url = _unique_url("tab-headless")
     assert open_for_user(url) == BROWSER_TAB
     assert browser_tab.urls == [url]
+    # The reopen guard covers the Browser tab too: a second check within
+    # the window reports the tab without opening another one.
+    assert open_for_user(url) == BROWSER_TAB
+    assert browser_tab.urls == [url]
 
 
-def test_open_for_user_falls_back_when_the_tab_fails(fake_browser: Path, browser_tab: Any) -> None:
-    """A refused or crashing tab opener hands the page to the default browser."""
-    browser_tab.result = False
-    url = _unique_url("tab-refused")
-    assert open_for_user(url) == DEFAULT_BROWSER
-    browser_tab.result = RuntimeError("no browser binary")
-    other = _unique_url("tab-crashed")
-    assert open_for_user(other) == DEFAULT_BROWSER
-    assert browser_tab.urls == [url, other]
-    assert _launches(fake_browser, 2) == [[url], [other]]
-    # Both fail: nothing is open, and the claim is released so the next
-    # attempt for the same page tries the tab again instead of assuming
-    # a page that never appeared.
-    browser_tab.result = False
+def test_open_for_user_falls_back_to_the_browser_tab(fake_browser: Path, browser_tab: Any) -> None:
+    """A default browser that cannot show the page leaves it to the Browser tab."""
     (fake_browser / "refuse").touch()
-    third = _unique_url("tab-and-browser-refused")
+    url = _unique_url("browser-refused")
+    assert open_for_user(url) == BROWSER_TAB
+    assert browser_tab.urls == [url] and _launches(fake_browser, 1) == [[url]]
+    # Both fail (a refusing, then a crashing tab opener): nothing is open,
+    # and the claim is released so the next attempt for the same page
+    # tries again instead of assuming a page that never appeared.
+    browser_tab.result = False
+    other = _unique_url("tab-refused")
+    assert open_for_user(other) == NOT_OPENED
+    browser_tab.result = RuntimeError("no browser binary")
+    third = _unique_url("tab-crashed")
     assert open_for_user(third) == NOT_OPENED
     browser_tab.result = True
     assert open_for_user(third) == BROWSER_TAB
@@ -501,8 +583,10 @@ def test_stop_reaches_a_caller_waiting_for_another_callers_launch() -> None:
     ``_SETTLE_TIMEOUT``, where an injected Stop is not raised: it stopped only once the
     other task's opener had returned."""
     entered, gate, stopped = threading.Event(), threading.Event(), threading.Event()
+    launched: list[str] = []
 
     def held_launch(url: str) -> bool:
+        launched.append(url)
         entered.set()
         return gate.wait(60)
 
@@ -527,32 +611,58 @@ def test_stop_reaches_a_caller_waiting_for_another_callers_launch() -> None:
         owner.join(15)
         waiter.join(15)
     assert not owner.is_alive() and not waiter.is_alive()
+    # The stopped waiter gave up a claim that was not its own: the launch is on record.
+    assert open_for_user(url) == BROWSER_TAB and launched == [url]
 
 
-def _stop_this_thread(code: object, offset: int, retval: object) -> None:
-    """``sys.monitoring`` PY_RETURN callback: the runner's Stop, injected into the caller."""
-    inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+class _StopOnce:
+    """``sys.monitoring`` callback: the runner's Stop, injected once into the arming thread."""
+
+    def __init__(self) -> None:
+        self.thread: int | None = threading.get_ident()
+
+    def __call__(self, *event: object) -> None:
+        if threading.get_ident() == self.thread:
+            self.thread = None
+            inject_async_exception(threading.get_ident(), KeyboardInterrupt)
 
 
 @contextlib.contextmanager
-def _stop_as_the_claim_returns() -> Iterator[None]:
-    """Inject a Stop into the calling thread as its ``_claim`` returns.
+def _monitored(
+    function: Callable[..., object], event: int, callback: Callable[..., None]
+) -> Iterator[None]:
+    """Run *callback* at every *event* of *function*, on the thread the event happens on.
 
-    A ``sys.monitoring`` hook on the real ``_claim`` (nothing is replaced):
-    the Stop lands once the page is on record and before the caller holds
-    the claim's result.
+    A ``sys.monitoring`` hook on the real function (nothing is replaced).
+
+    Args:
+        function: The function, as Python runs it (no wrapper).
+        event: ``sys.monitoring.events.PY_START`` or ``PY_RETURN``.
+        callback: Called with the event's arguments.
     """
-    monitoring, claim = sys.monitoring, _browser_handoff._claim.__code__
+    monitoring = sys.monitoring
     tool = next(i for i in range(6) if monitoring.get_tool(i) is None)
-    monitoring.use_tool_id(tool, "kiss.tests stop as a hand-off is claimed")
-    monitoring.register_callback(tool, monitoring.events.PY_RETURN, _stop_this_thread)
-    monitoring.set_local_events(tool, claim, monitoring.events.PY_RETURN)
+    monitoring.use_tool_id(tool, "kiss.tests hook into a hand-off")
+    monitoring.register_callback(tool, event, callback)
+    monitoring.set_local_events(tool, function.__code__, event)
     try:
         yield
     finally:
-        monitoring.set_local_events(tool, claim, 0)
-        monitoring.register_callback(tool, monitoring.events.PY_RETURN, None)
+        monitoring.set_local_events(tool, function.__code__, 0)
+        monitoring.register_callback(tool, event, None)
         monitoring.free_tool_id(tool)
+
+
+def _stop_at(
+    function: Callable[..., object], event: int
+) -> contextlib.AbstractContextManager[None]:
+    """Inject a Stop into the calling thread the next time it starts or returns from *function*."""
+    return _monitored(function, event, _StopOnce())
+
+
+def _stop_as_the_claim_returns() -> contextlib.AbstractContextManager[None]:
+    """A Stop as ``_claim`` returns: the page is on record, the caller has no result yet."""
+    return _stop_at(_browser_handoff._claim, sys.monitoring.events.PY_RETURN)
 
 
 @pytest.mark.skipif(
@@ -592,29 +702,200 @@ def test_stop_as_the_claim_returns_leaves_no_pending_claim(
         web_stealth.stop_virtual_display()
 
 
+@pytest.mark.parametrize("stop", ["settling", "releasing", "set-before"])
+def test_a_stop_as_the_outcome_goes_on_record_leaves_no_pending_claim(
+    my_chrome: Any, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """Review 2026-11-29: a Stop landing while ``_open_on`` settled or released its claim
+    escaped that cleanup.  The claim stayed pending for good: every later attempt waited out
+    ``_SETTLE_TIMEOUT`` for a launch nobody ran and reported nothing opened, with the page
+    open.  The outcome goes on record all the same, whether the Stop is injected during that
+    step or was set just before it, and the Stop is raised once it is."""
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    monkeypatch.setattr(_browser_handoff, "_SETTLE_TIMEOUT", 2.0)  # a pending claim fails fast
+    url = _unique_url(f"stop-{stop}")
+    opens = stop != "releasing"
+    if not opens:
+        my_chrome.result = (NOT_OPENED, 0)
+    during = {
+        "settling": inspect.unwrap(_browser_handoff._settle),
+        "releasing": inspect.unwrap(_browser_handoff._release),
+        "set-before": call_without_injection,
+    }[stop]
+    with _stop_at(during, sys.monitoring.events.PY_START), pytest.raises(KeyboardInterrupt):
+        open_for_user(url)
+    assert my_chrome_tab(url) == (41 if opens else 0)
+    my_chrome.result = (MY_CHROME, 41)
+    started = time.monotonic()
+    assert open_for_user(url) == MY_CHROME
+    assert time.monotonic() - started < 1.0, "the attempt waited for a launch nobody runs"
+    # A page that opened is not opened again; one that did not is opened by the next attempt.
+    assert my_chrome.urls == ([url] if opens else [url, url])
+
+
+class _ReopenBetweenTheRecords:
+    """``sys.monitoring`` PY_START callback on ``call_without_injection``.
+
+    As the arming thread starts its second one (the record of its launch
+    taken once more after a Stop), another thread opens *url* again, and
+    is waited for until its launch is in flight.
+    """
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.thread = threading.get_ident()
+        self.calls = 0
+        self.reopener = threading.Thread(
+            target=open_in_default_browser, args=(url,), kwargs={"once": False}
+        )
+
+    def __call__(self, code: object, offset: int) -> None:
+        if threading.get_ident() != self.thread:
+            return
+        self.calls += 1
+        if self.calls == 2:
+            self.reopener.start()
+            assert wait_until(
+                lambda: not _browser_handoff._recent[self.url].settled, timeout=10.0
+            ), "the page was not claimed again"
+
+
+def test_a_record_taken_again_after_a_stop_leaves_a_newer_launch_alone(
+    fake_browser: Path, my_chrome: Any
+) -> None:
+    """The step that puts a launch on record is taken once more when a Stop is raised over it.
+
+    Between the two, another caller may have asked for the page again.
+    Its launch in flight is not put on record as the earlier one's: the
+    tab of the earlier launch is no longer handed out as the page's.
+    """
+    url = _unique_url("stop-reopen")
+    (fake_browser / "linger").touch()  # the default browser's launch stays in flight
+    reopen = _ReopenBetweenTheRecords(url)
+    start = sys.monitoring.events.PY_START
+    with (
+        _stop_at(inspect.unwrap(_browser_handoff._settle), start),
+        _monitored(call_without_injection, start, reopen),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        open_for_user(url)
+    assert my_chrome_tab(url) == 0, "the newer launch went on record as the earlier one's"
+    reopen.reopener.join(15)
+    assert open_for_user(url) == DEFAULT_BROWSER and my_chrome.urls == [url]
+
+
 def test_handoff_notes_match_where_the_page_went() -> None:
-    """Browser tab: no URL to hand out; otherwise the URL goes via ask_user_question()."""
+    """The user's Chrome and the Browser tab: the agent works the page.
+
+    Otherwise the URL goes via ask_user_question().
+    """
     url = "https://portal.test/apps"
+    chrome = browser_handoff_note(url, MY_CHROME)
+    assert chrome.startswith(f"{url} is now open in the user's own Chrome")
+    assert "Work the page YOURSELF with use_my_chrome" in chrome
+    # The user is asked for a secret only, and types it into the page.
+    assert "a password, a passkey, a one-time or 2FA code" in chrome
+    assert "enter it in that Chrome tab themselves" in chrome
+    assert "Never ask the user to tell you such a secret and never type one" in chrome
+    assert "Ask before a step that costs money" in chrome
+    assert "close that tab with close_tab (never a tab you did not open)" in chrome
+    assert "go_to_url" not in chrome and "show_browser" not in chrome
+    # The Browser tab: the same rule, with the agent's browser tools.  Its go_to_url
+    # of that URL takes the tab over; show_browser(visible=False) closes it.
     tab = browser_handoff_note(url, BROWSER_TAB)
-    assert tab.startswith(url) and "Browser tab" in tab
-    assert "do NOT ask them to open a URL" in tab and "already looking at it" in tab
+    assert tab.startswith(
+        f"{url} is now open in the Browser tab that every KISS surface has just "
+        "switched to, so the user sees it. Work the page YOURSELF with your browser "
+        "tools (go_to_url with that exact URL puts you on that tab without loading "
+        "the page again"
+    )
+    assert "then get_page_content, click and type_text)" in tab
+    assert "enter it in the Browser tab themselves and to reply when done" in tab
+    assert "call show_browser(visible=False), which closes that tab" in tab
+    assert "Without browser tools, ask the user to complete the page in the Browser tab" in tab
+    # The way out when the tab is gone is the sign-in again, never show_browser().
+    assert (
+        "start the sign-in again with the tool that gave you the URL; it opens a "
+        "fresh page there"
+    ) in tab
+    assert "show_browser()" not in tab and "use_my_chrome" not in tab
+    assert tab.endswith(
+        "Never give the user the URL to open unless they say they cannot see the page."
+    )
+    # What both rules share, word for word: the secret, the money, the remembered device.
+    for shared in (
+        "pick the account or workspace the user named (ask which one only when the "
+        "page offers several and none was named), press Continue / Allow / Authorize",
+        "The user is needed only when the page asks for a secret of theirs (a "
+        "password, a passkey, a one-time or 2FA code, a CAPTCHA)",
+        "Never ask the user to tell you such a secret and never type one, and never "
+        "ask them to do on the page what you can do",
+        "Ask before a step that costs money or changes their account beyond this "
+        "connection.",
+        "Decline an offer to trust or remember this browser or device for later "
+        "sign-ins unless the user said otherwise, and say in your answer that you "
+        'did; a plain "stay signed in" is fine to accept.',
+    ):
+        assert shared in chrome and shared in tab, shared
     opened = browser_handoff_note(url, DEFAULT_BROWSER)
     assert opened.startswith(url) and "default browser" in opened
+    assert "which you cannot operate" in opened and "use_my_chrome" not in opened
     assert "ask_user_question()" in opened and "if no browser window appeared" in opened
     closed = browser_handoff_note(url, NOT_OPENED)
     assert url in closed and "OWN browser" in closed and "ask_user_question()" in closed
     assert "No browser could be opened" in closed
+    # Where the user completes the page, nobody is told to work it or to take it over.
+    for theirs in (opened, closed):
+        assert "YOURSELF" not in theirs and "go_to_url" not in theirs
 
 
-def test_portal_handoff_opens_and_describes(fake_browser: Path, browser_tab: Any) -> None:
+def test_a_page_whose_browser_tab_is_gone_is_opened_again(
+    fake_browser: Path, browser_tab: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reopen guard answers for a page in the Browser tab only while its tab waits.
+
+    The daemon's service is asked: once that tab is closed or an agent
+    took it over, a sign-in that is started again opens a fresh page,
+    instead of being answered with a tab nobody can take any more.  A
+    page on another surface is not the service's to answer for.
+    """
+    url = _unique_url("default")
+    browser_tab.gone.add(url)
+    assert open_for_user(url) == DEFAULT_BROWSER
+    assert open_for_user(url) == DEFAULT_BROWSER and _launches(fake_browser, 1) == [[url]]
+
+    monkeypatch.setenv("KISS_HEADLESS", "1")  # a machine without a browser of its own
+    url = _unique_url("tab")
+    assert open_for_user(url) == BROWSER_TAB and open_for_user(url) == BROWSER_TAB
+    assert browser_tab.urls == [url]  # the guard: one tab for one page
+    browser_tab.gone.add(url)
+    assert open_for_user(url) == BROWSER_TAB and browser_tab.urls == [url, url]
+
+
+def test_portal_handoff_opens_and_describes(
+    fake_browser: Path, browser_tab: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """portal_handoff() opens the portal where it can and returns the matching note."""
     url = _unique_url("portal")
-    assert "is now open in the Browser tab" in portal_handoff(url)
-    assert browser_tab.urls == [url] and _opened(fake_browser) == []
-    set_browser_tab_opener(None)
-    url = _unique_url("portal")
     assert portal_handoff(url).startswith(f"{url} has just been opened")
-    assert _launches(fake_browser, 1) == [[url]]
+    assert _launches(fake_browser, 1) == [[url]] and browser_tab.urls == []
+    monkeypatch.setenv("KISS_HEADLESS", "1")  # a machine without a browser of its own
+    url = _unique_url("portal")
+    note = portal_handoff(url)
+    assert "is now open in the Browser tab" in note
+    assert browser_tab.urls == [url] and len(_opened(fake_browser)) == 1
+    # There, and in the user's Chrome, the agent creates the credential and reads it back.
+    assert "read it back from the page yourself: the user does not copy it for you" in note
+    chrome = _UserBrowser()
+    set_user_browser_opener(chrome)
+    try:
+        url = _unique_url("portal")
+        note = portal_handoff(url)
+    finally:
+        set_user_browser_opener(None)
+    assert note.startswith(f"{url} is now open in the user's own Chrome (tab id 41)")
+    assert "read it back from the page yourself: the user does not copy it for you" in note
+    assert chrome.urls == [url] and len(browser_tab.urls) == 1
 
 
 # --------------------------------------------------------------------------
@@ -630,30 +911,91 @@ def _session(uri: str, code: str = "", prefilled: bool = False) -> ConsentSessio
     return session
 
 
-def test_consent_required_opens_verification_page_in_the_browser_tab(
-    fake_browser: Path, browser_tab: Any
+def test_consent_required_in_the_users_chrome_is_completed_by_the_agent(
+    fake_browser: Path, browser_tab: Any, my_chrome: Any
 ) -> None:
-    """Under the daemon the page opens in the Browser tab and no URL is handed out."""
+    """In the user's Chrome the agent works the page itself; the user gives only a secret."""
+    uri = _unique_url("device-chrome")
+    answer = consent_required("demo", "Demo", _session(uri, "WDJB-MJHT"))
+    assert answer["opened_in"] == "my_chrome" and answer["browser_opened"] is True
+    assert my_chrome.urls == [uri] and _opened(fake_browser) == [] and browser_tab.urls == []
+    text = answer["instructions"]
+    assert text.startswith("Connect Demo yourself; the user is needed only for a secret.")
+    assert f"The sign-in page {uri} is open in the user's own Chrome (tab id 41)" in text
+    assert "Work the page YOURSELF with use_my_chrome" in text
+    assert "Never ask the user to tell you such a secret and never type one" in text
+    # The device code is KISS's own, not a secret of the user: the agent enters it,
+    # and the text says so (review 2026-11-29: it said "never type a code" beside
+    # "enter the code", two orders that cannot both be followed).
+    assert "a password or code" not in text
+    assert (
+        "(when the page asks for a code, enter WDJB-MJHT yourself: Demo issued it to "
+        "this program for this sign-in, it is no secret of the user)"
+    ) in text
+    assert "finish_demo_auth()" in text and "Nothing has to be pasted back." in text
+    # Nobody is told to open a URL, and no paste-back is asked of the user.
+    assert "OWN browser" not in text and "ask them to paste" not in text
+    prefilled = consent_instructions("demo", "Demo", _session(uri, "CODE-1", True), MY_CHROME)
+    assert "(the code the page shows must be CODE-1)" in prefilled
+    plain = consent_instructions("demo", "Demo", _session(uri), MY_CHROME)
+    assert "confirms the access; the page is valid for about 10 minutes" in plain
+    # A loopback redirect that did not reach this machine: the agent reads
+    # the callback URL off the tab instead of asking the user to paste it.
+    session = _session(uri)
+    session.loopback = True  # type: ignore[attr-defined]  # as LoopbackPkceSession has it
+    looped = consent_instructions("demo", "Demo", session, MY_CHROME)
+    assert "read the tab's complete URL with use_my_chrome('list_tabs')" in looped
+    assert "curl -s '<that URL>'" in looped and "ask them to paste" not in looped
+    assert "ask them to paste that complete URL back" in consent_instructions(
+        "demo", "Demo", session, DEFAULT_BROWSER
+    )
+
+
+def test_consent_required_opens_verification_page_in_the_browser_tab(
+    fake_browser: Path, browser_tab: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a machine without a browser the page opens in the Browser tab; the agent works it."""
+    monkeypatch.setenv("KISS_HEADLESS", "1")
     uri = _unique_url("device-tab")
     answer = consent_required("demo", "Demo", _session(uri, "WDJB-MJHT"))
     assert answer["opened_in"] == "browser_tab" and answer["browser_opened"] is True
     assert browser_tab.urls == [uri] and _opened(fake_browser) == []
     text = answer["instructions"]
-    assert "already open in the Browser tab" in text
-    assert "do NOT ask them to open a URL" in text and "OWN browser" not in text
-    assert "sign in to Demo in the Browser tab that just opened" in text
-    assert "enter the code WDJB-MJHT" in text and "finish_demo_auth()" in text
-    # The URL stays available, but only for a user who cannot see the tab.
-    assert f"cannot see the page, give them {uri}" in text
+    assert text.startswith(
+        f"Connect Demo yourself; the user is needed only for a secret. The sign-in page {uri} "
+        "is open in the Browser tab that every KISS surface has just switched to, so the "
+        "user sees it. Work the page YOURSELF with your browser tools (go_to_url with "
+        "that exact URL puts you on that tab"
+    )
+    # The agent is no longer forbidden its own browser tools, nor told to relay the page.
+    assert "built-in browser" not in text and "OWN browser" not in text
+    assert "the USER signs in" not in text and "use_my_chrome" not in text
+    # The device code is the program's: the agent enters it, as in the user's Chrome.
+    assert (
+        "(when the page asks for a code, enter WDJB-MJHT yourself: Demo issued it to "
+        "this program for this sign-in, it is no secret of the user)"
+    ) in text
+    assert "call show_browser(visible=False), which closes that tab" in text
+    assert "finish_demo_auth()" in text and "Nothing has to be pasted back." in text
+    # The URL is for a user who cannot see the tab, and for nobody else.
+    assert "Never give the user the URL to open unless they say they cannot see the page." in text
     prefilled = consent_instructions("demo", "Demo", _session(uri, "CODE-1", True), BROWSER_TAB)
-    assert "confirm the code shown is CODE-1" in prefilled
+    assert "(the code the page shows must be CODE-1)" in prefilled
+    # A user who was given the URL and approved elsewhere pastes the callback back.
+    session = _session(uri)
+    session.loopback = True  # type: ignore[attr-defined]  # as LoopbackPkceSession has it
+    looped = consent_instructions("demo", "Demo", session, BROWSER_TAB)
+    assert "ask them to paste that complete URL back" in looped and "list_tabs" not in looped
 
 
-def test_consent_required_opens_verification_page_and_keeps_code(fake_browser: Path) -> None:
-    """Without the daemon the page opens in the browser; URL and code are still returned."""
+def test_consent_required_opens_verification_page_and_keeps_code(
+    fake_browser: Path, browser_tab: Any
+) -> None:
+    """The page opens in the default browser, daemon or not; URL and code are still returned."""
     uri = _unique_url("device")
     answer = consent_required("demo", "Demo", _session(uri, "WDJB-MJHT"))
     assert answer["opened_in"] == "default_browser" and answer["browser_opened"] is True
+    assert browser_tab.urls == []
     assert answer["verification_uri"] == uri and answer["user_code"] == "WDJB-MJHT"
     text = answer["instructions"]
     assert "has just been opened in the user's default browser" in text
@@ -678,31 +1020,35 @@ def test_consent_required_headless_still_hands_off(monkeypatch: pytest.MonkeyPat
 
 
 def test_signal_link_opens_black_on_white_qr_page(
-    isolated_kiss_home: Path, fake_browser: Path, tmp_path: Path, browser_tab: Any
+    isolated_kiss_home: Path,
+    fake_browser: Path,
+    tmp_path: Path,
+    browser_tab: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Signal opens its QR page (a file:// URL it wrote) in the Browser tab, else the browser."""
+    """Signal opens its QR page (a file:// URL it wrote) in the browser, else the Browser tab."""
     cli = tmp_path / "signal-cli"
     install_cli_script(cli, FAKE_SIGNAL_LINK_CLI)
     tools = auth_tools(SignalAgent())
     try:
         started = json.loads(tools["authenticate_signal"](signal_cli_path=str(cli)))
         assert started["status"] == "consent_required"
+        assert started["opened_in"] == "default_browser" and started["browser_opened"] is True
+        page = Path(started["qr_page"])
+        assert _launches(fake_browser, 1) == [[page.as_uri()]] and browser_tab.urls == []
+        assert f"The QR page {page} has just been opened" in started["instructions"]
+        assert started["qr_text"] in started["instructions"]
+        ConsentSession.cancel_active("signal")
+        monkeypatch.setenv("KISS_HEADLESS", "1")  # a machine without a browser of its own
+        _forget_recent_pages()  # the same QR file is opened again, elsewhere
+        started = json.loads(tools["authenticate_signal"](signal_cli_path=str(cli)))
         assert started["opened_in"] == "browser_tab" and started["browser_opened"] is True
         page = Path(started["qr_page"])
-        assert browser_tab.urls == [page.as_uri()] and _opened(fake_browser) == []
+        assert browser_tab.urls == [page.as_uri()] and len(_opened(fake_browser)) == 1
         text = started["instructions"]
         assert "scan the QR code shown in the Browser tab" in text
         assert "do NOT ask them to open a URL or a file" in text
         assert started["qr_text"] in text and "finish_signal_auth()" in text
-        ConsentSession.cancel_active("signal")
-        set_browser_tab_opener(None)
-        _forget_recent_pages()  # the same QR file is opened again, elsewhere
-        started = json.loads(tools["authenticate_signal"](signal_cli_path=str(cli)))
-        assert started["opened_in"] == "default_browser" and started["browser_opened"] is True
-        page = Path(started["qr_page"])
-        assert _launches(fake_browser, 1) == [[page.as_uri()]]
-        assert f"The QR page {page} has just been opened" in started["instructions"]
-        assert started["qr_text"] in started["instructions"]
     finally:
         ConsentSession.cancel_active("signal")
 
@@ -710,25 +1056,25 @@ def test_signal_link_opens_black_on_white_qr_page(
 def test_whatsapp_qr_handoff_all_outcomes(
     fake_browser: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, browser_tab: Any
 ) -> None:
-    """The WhatsApp QR page goes to the Browser tab, else the browser, else show_browser()."""
+    """The WhatsApp QR page goes to the browser, else the Browser tab, else show_browser()."""
     page = tmp_path / "qr.html"
-    page.write_text("<html></html>")
-    tab = _qr_handoff(page)
-    assert tab["opened_in"] == "browser_tab" and tab["browser_opened"] is True
-    assert browser_tab.urls == [page.as_uri()] and _opened(fake_browser) == []
-    assert "already open in the Browser tab" in tab["message"]
-    assert "do NOT ask them to open a URL or a file" in tab["message"]
-    assert "wait_for_whatsapp_pairing()" in tab["message"]
-    set_browser_tab_opener(None)
-    page = tmp_path / "qr2.html"
     page.write_text("<html></html>")
     opened = _qr_handoff(page)
     assert opened["opened_in"] == "default_browser" and opened["browser_opened"] is True
     assert opened["qr_page"] == str(page)
     assert "has just been opened" in opened["message"]
     assert "wait_for_whatsapp_pairing()" in opened["message"]
-    assert _launches(fake_browser, 1) == [[page.as_uri()]]
-    monkeypatch.setenv("KISS_HEADLESS", "1")
+    assert _launches(fake_browser, 1) == [[page.as_uri()]] and browser_tab.urls == []
+    monkeypatch.setenv("KISS_HEADLESS", "1")  # a machine without a browser of its own
+    page = tmp_path / "qr2.html"
+    page.write_text("<html></html>")
+    tab = _qr_handoff(page)
+    assert tab["opened_in"] == "browser_tab" and tab["browser_opened"] is True
+    assert browser_tab.urls == [page.as_uri()] and len(_opened(fake_browser)) == 1
+    assert "already open in the Browser tab" in tab["message"]
+    assert "do NOT ask them to open a URL or a file" in tab["message"]
+    assert "wait_for_whatsapp_pairing()" in tab["message"]
+    set_browser_tab_opener(None)
     page = tmp_path / "qr3.html"
     page.write_text("<html></html>")
     closed = _qr_handoff(page)
@@ -737,14 +1083,40 @@ def test_whatsapp_qr_handoff_all_outcomes(
 
 
 # --------------------------------------------------------------------------
-# Google sign-in through a Composio Connect Link
+# Google sign-in (authorization code with PKCE and a loopback redirect)
 # --------------------------------------------------------------------------
 
 
-def test_google_connect_link_opens_in_the_browser_tab(
-    isolated_kiss_home: Path, fake_browser: Path, composio: Any, browser_tab: Any
+def test_google_sign_in_in_the_users_chrome_is_completed_by_the_agent(
+    isolated_kiss_home: Path, fake_browser: Path, google: Any, browser_tab: Any, my_chrome: Any
 ) -> None:
-    """Under the daemon the Connect Link opens in the Browser tab; no URL is handed out."""
+    """In the user's Chrome the agent works Google's page; the user gives only a secret."""
+    started = json.loads(auth_tools(GoogleCalendarAgent())["authenticate_google_calendar"]())
+    assert started["status"] == "consent_required" and started["opened_in"] == "my_chrome"
+    uri = started["verification_uri"]
+    assert my_chrome.urls == [uri] and _opened(fake_browser) == [] and browser_tab.urls == []
+    text = started["instructions"]
+    assert text.startswith(
+        "Connect Google Calendar yourself; the user is needed only for a secret."
+    )
+    assert f"The sign-in page {uri} is open in the user's own Chrome (tab id 41)" in text
+    assert "Work the page YOURSELF with use_my_chrome" in text
+    assert "finish_google_calendar_auth()" in text and "OWN browser" not in text
+    # Google redirects to this machine's loopback listener: from a Chrome on
+    # another machine the agent reads the callback URL off the tab itself.
+    assert "read the tab's complete URL with use_my_chrome('list_tabs')" in text
+    assert "ask them to paste" not in text
+
+
+def test_google_sign_in_opens_in_the_browser_tab(
+    isolated_kiss_home: Path,
+    fake_browser: Path,
+    google: Any,
+    browser_tab: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a browser of its own the consent page opens in the Browser tab: the agent's."""
+    monkeypatch.setenv("KISS_HEADLESS", "1")
     tools = auth_tools(GoogleCalendarAgent())
     started = json.loads(tools["authenticate_google_calendar"]())
     assert started["status"] == "consent_required"
@@ -752,35 +1124,51 @@ def test_google_connect_link_opens_in_the_browser_tab(
     uri = started["verification_uri"]
     assert browser_tab.urls == [uri] and _opened(fake_browser) == []
     text = started["instructions"]
-    assert "already open in the Browser tab" in text and "do NOT ask them to open a URL" in text
-    assert "OWN browser" not in text and f"cannot see the page, give them {uri}" in text
+    assert text.startswith(
+        "Connect Google Calendar yourself; the user is needed only for a secret. The "
+        f"sign-in page {uri} is open in the Browser tab that every KISS surface has "
+        "just switched to, so the user sees it. Work the page YOURSELF with your "
+        "browser tools (go_to_url with that exact URL puts you on that tab"
+    )
+    assert "OWN browser" not in text and "built-in browser" not in text
+    assert "call show_browser(visible=False), which closes that tab" in text
     assert "finish_google_calendar_auth()" in text
+    # The tool's own description says the same of both surfaces the agent drives.
+    doc = tools["authenticate_google_calendar"].__doc__
+    assert "in\nthe user's Chrome and in the Browser tab you pick the account" in doc
 
 
-def test_google_connect_link_opens_in_default_browser(
-    isolated_kiss_home: Path, fake_browser: Path, composio: Any
+def test_google_sign_in_opens_in_default_browser(
+    isolated_kiss_home: Path, fake_browser: Path, google: Any
 ) -> None:
-    """authenticate_google_calendar() opens the Connect Link and returns at once."""
+    """authenticate_google_calendar() opens Google's consent page and returns at once."""
     tools = auth_tools(GoogleCalendarAgent())
     started = json.loads(tools["authenticate_google_calendar"]())
     assert started["status"] == "consent_required" and started["browser_opened"] is True
     assert started["opened_in"] == "default_browser"
     uri = started["verification_uri"]
-    assert uri.startswith("https://connect.composio.dev/link/")
+    assert uri.startswith(f"{google.base_url}/o/oauth2/v2/auth?")
     assert _launches(fake_browser, 1) == [[uri]]
-    assert uri in started["instructions"] and "OWN browser" in started["instructions"]
-    assert "finish_google_calendar_auth()" in started["instructions"]
+    text = started["instructions"]
+    assert "has just been opened in the user's default browser" in text
+    assert uri in text and "OWN browser" in text
+    assert "finish_google_calendar_auth()" in text
 
 
-def test_google_connect_link_headless_is_handed_over(
-    isolated_kiss_home: Path, monkeypatch: pytest.MonkeyPatch, composio: Any
+def test_google_sign_in_headless_is_handed_over(
+    isolated_kiss_home: Path, monkeypatch: pytest.MonkeyPatch, google: Any
 ) -> None:
     """Headless: nothing is launched and the link is handed to the user."""
     monkeypatch.setenv("KISS_HEADLESS", "1")
     started = json.loads(auth_tools(GoogleCalendarAgent())["authenticate_google_calendar"]())
     assert started["status"] == "consent_required" and started["browser_opened"] is False
     assert started["opened_in"] == ""
-    assert started["verification_uri"] in started["instructions"]
+    text = started["instructions"]
+    assert "No browser could be opened from this machine" in text
+    assert started["verification_uri"] in text
+    # A user who approves on another device ends on a localhost page: the
+    # callback URL is pasted back and replayed on this machine.
+    assert "ask them to paste that complete URL back" in text and "curl -s" in text
 
 
 # --------------------------------------------------------------------------
@@ -798,6 +1186,13 @@ def test_token_agents_open_their_developer_portals(
     # Slack signs in through the KISS app now: no portal, no paste-back.
     assert "Not authenticated with Slack" in check and "authenticate_slack()" in check
     assert "api.slack.com/apps" not in check
+    # The sign-in tool's own description: the agent presses Allow on both surfaces it drives.
+    doc = " ".join(auth_tools(slack)["authenticate_slack"].__doc__.split())
+    assert (
+        "in the user's Chrome and in the Browser tab you pick the workspace and press Allow "
+        "yourself (go_to_url of the returned URL puts you on that Browser tab), elsewhere the "
+        "user does"
+    ) in doc
 
     brave = BraveSearchAgent()
     brave._backend._api_key = ""
@@ -823,7 +1218,12 @@ def test_device_flow_prerequisite_portals_open(
     from kiss.agents.third_party_agents.twitch.twitch_sea import TwitchAgent
 
     twitch = auth_tools(TwitchAgent())["authenticate_twitch"]("")
-    assert twitch.startswith("client_id cannot be empty.")
+    # Who registers the app and reads its ID is the hand-off's to say, as for every portal.
+    assert twitch.startswith(
+        "client_id cannot be empty. You need the Client ID of an app registered once at "
+        "https://dev.twitch.tv/console/apps (client type Public, any redirect URL). "
+    )
+    assert "The user registers" not in twitch and "hands you" not in twitch
     assert "https://dev.twitch.tv/console/apps has just been opened" in twitch
     assert len(_launches(fake_browser, 1)) == 1
 
@@ -835,3 +1235,126 @@ def test_prompts_describe_the_browser_tab_hand_off() -> None:
     for agent in (SlackAgent, DiscordAgent, GitHubAgent, SignalAgent, GoogleCalendarAgent):
         prompt = agent.channel_system_prompt
         assert "'opened_in'" in prompt and "'browser_tab'" in prompt, agent.__name__
+    # A device flow's short code is the program's and the agent enters it; the codes
+    # the user is asked for are their own (review 2026-11-29).
+    for agent in (SlackAgent, DiscordAgent, GitHubAgent):
+        prompt = agent.channel_system_prompt
+        assert "enter the short code when the page asks for one (it is this program's" in prompt
+        assert "a password, a passkey or a one-time code of theirs" in prompt
+        # The agent completes the page on both surfaces it drives; its own browser is
+        # off limits only where the user completes it.
+        assert "In the user's Chrome and in the Browser tab YOU complete the sign-in." in prompt
+        assert (
+            "call go_to_url with the exact verification URL, which puts you on that "
+            "tab without loading the page again"
+        ) in prompt
+        assert (
+            "On the other surfaces ('default_browser' or empty) the USER completes the "
+            "sign-in"
+        ) in prompt
+        assert (
+            "Do NOT open the URL or any sign-in page in your built-in browser on those "
+            "two surfaces"
+        ) in prompt
+    # What a connector adds about its own approval page gives the page to nobody: the
+    # steps beside it say who completes it (final review 2026-11-30).
+    from kiss.agents.third_party_agents.msteams.msteams_sea import MSTeamsAgent
+
+    added = {
+        DiscordAgent: "so the approval page also asks for the server and the channel KISS may "
+        "post into (the user's choice: ask them which ones unless they named them).",
+        GitHubAgent: "so no app has to be registered and its page only asks to sign in and "
+        "to Authorize;",
+        MSTeamsAgent: "so no app has to be registered and its page only asks for a work or "
+        "school account and for Accept;",
+    }
+    for connector, sentence in added.items():
+        prompt = connector.channel_system_prompt
+        assert sentence in prompt, connector.__name__
+        assert "the user only signs in" not in prompt, connector.__name__
+        assert "the user also picks" not in prompt, connector.__name__
+
+
+def test_the_sign_in_tools_name_both_surfaces_the_agent_completes_the_page_on(
+    isolated_kiss_home: Path,
+) -> None:
+    """What an agent reads before it starts or finishes a Connect-style sign-in names the
+    two places where it completes the page itself: the user's Chrome and the Browser tab.
+    The answer of a connector that is not signed in says so too (it used to say that the
+    user signs in and approves, on every surface)."""
+    from kiss.agents.third_party_agents.github.github_sea import GitHubAgent
+    from kiss.agents.third_party_agents.matrix.matrix_sea import MatrixAgent
+    from kiss.agents.third_party_agents.msteams.msteams_sea import MSTeamsAgent
+    from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import NextcloudTalkAgent
+    from kiss.agents.third_party_agents.twitch.twitch_sea import TwitchAgent
+
+    agents = {
+        "discord": DiscordAgent,
+        "github": GitHubAgent,
+        "matrix": MatrixAgent,
+        "msteams": MSTeamsAgent,
+        "nextcloud": NextcloudTalkAgent,
+        "slack": SlackAgent,
+        "twitch": TwitchAgent,
+    }
+    for service, agent_cls in agents.items():
+        tools = auth_tools(agent_cls())
+        finish = " ".join(tools[f"finish_{service}_auth"].__doc__.split())
+        assert (
+            "(by you in the user's Chrome or in the Browser tab, else when the user reports it)"
+        ) in finish, service
+        check = tools[f"check_{service}_auth"]()
+        assert check.startswith(("Not authenticated with ", "Not configured for ")), service
+        assert (
+            "follow its 'instructions', which say who completes the page: you, when it "
+            "opened in the user's own Chrome or in the Browser tab, else the user "
+            "(ask_user_question)"
+        ) in check, service
+        for theirs in ("for the user (", "the user signs", "they enter", "for them"):
+            assert theirs not in check, (service, theirs)
+        if service == "slack":
+            continue  # its start tool has a wording of its own, asserted with its check tool
+        start = " ".join(tools[f"authenticate_{service}"].__doc__.split())
+        assert (
+            "you, when it opened in the user's own Chrome or in the Browser tab, else the "
+            "user (ask_user_question)"
+        ) in start, service
+
+
+# --------------------------------------------------------------------------
+# The daemon's other answers: a link handed over, a loopback port given up
+# --------------------------------------------------------------------------
+
+
+def test_an_opener_that_hands_the_link_over_ends_the_search(
+    fake_browser: Path, browser_tab: Any, my_chrome: Any
+) -> None:
+    """``HAND_OVER``: the user opens the link themselves; nothing opens here or is recorded."""
+    my_chrome.result = (_browser_handoff.HAND_OVER, 0)
+    url = _unique_url("hand-over")
+    assert open_for_user(url) == NOT_OPENED and my_chrome_tab(url) == 0
+    # Nothing is on record: the next check asks the opener again.
+    assert open_for_user(url) == NOT_OPENED
+    assert my_chrome.urls == [url, url]
+    assert _opened(fake_browser) == [] and browser_tab.urls == []
+
+
+def _stuck_releaser(port: int) -> None:
+    """A daemon's releaser that fails."""
+    raise RuntimeError(f"port {port} is stuck")
+
+
+def test_a_listener_asks_the_daemon_to_give_up_its_loopback_port(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The registered releaser gets the port; none, or one that fails, is no error."""
+    released: list[int] = []
+    _browser_handoff.set_loopback_port_releaser(released.append)
+    try:
+        _browser_handoff.release_loopback_port(8123)
+        _browser_handoff.set_loopback_port_releaser(_stuck_releaser)
+        _browser_handoff.release_loopback_port(8124)
+    finally:
+        _browser_handoff.set_loopback_port_releaser(None)
+    _browser_handoff.release_loopback_port(8125)  # no daemon: nobody to ask
+    assert released == [8123] and "port 8124 is stuck" in caplog.text

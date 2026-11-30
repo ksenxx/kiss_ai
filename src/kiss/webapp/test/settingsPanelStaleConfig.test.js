@@ -196,16 +196,23 @@ function testClosedPanelIsStillRepainted() {
   console.log('  ok - a closed panel is still repainted by configData');
 }
 
-// The "Drive my Chrome" label names the folder to load in Chrome.  It is
-// the answering daemon's own ($KISS_HOME may be anywhere, and the sheet
-// may show a registered machine's settings); a daemon older than the
-// field has the product's usual folder, not the one the reply before it
-// named.
+// The "Drive my Chrome" label names the folder to load in Chrome: the
+// product's usual one, in the home directory, until a reply names the
+// answering daemon's own ($KISS_HOME may be anywhere, and the sheet may
+// show a registered machine's settings).  A daemon older than the field
+// keeps the extension where every install had it then, inside its state
+// directory: that folder is shown for it, not the one the reply before
+// it named.
 function testTheExtensionFolderIsTheAnsweringDaemons() {
-  const {win} = makePage({placeholders: {HOME_DIR: '.kiss'}});
+  const {win} = makePage({
+    placeholders: {
+      HOME_DIR: '.kiss',
+      CHROME_EXTENSION_DIR: 'kiss_chrome_extension',
+    },
+  });
   const shown = () =>
     win.document.getElementById('cfg-chrome-extension-dir').textContent;
-  assert.strictEqual(shown(), '~/.kiss/chrome_extension');
+  assert.strictEqual(shown(), '~/kiss_chrome_extension');
   send(win, {
     type: 'configData',
     config: {...STORED, chrome_extension_dir: '/srv/home/chrome_extension'},

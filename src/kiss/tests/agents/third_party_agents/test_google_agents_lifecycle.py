@@ -2,28 +2,29 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Sign-in lifecycle shared by the Composio-backed Google channel agents.
+"""Sign-in lifecycle shared by the Google channel agents that speak plain REST.
 
 Calendar, Docs, Drive and Sheets wire ``make_google_auth_tools`` the
 same way; one parametrised test per lifecycle step pins each agent's
-wiring (display name, auth tool names, backend tool names) against a
-real local Composio API emulator (``composio_test_utils``) -- no mocks
-or patches.  The per-agent test modules cover the REST tools behind the
-unlocked backend; ``test_base_channel_agent.py`` covers every agent
-module's SEA ``tools()`` and CLI usage line.
+wiring (display name, auth tool names, backend tool names) against the
+local stand-in for Google of ``google_test_utils`` (the ``google``
+fixture) -- no mocks or patches.  The per-agent test modules cover the
+REST tools behind the unlocked backend; ``test_base_channel_agent.py``
+covers every agent module's SEA ``tools()`` and CLI usage line.
 
 The service ids and tool names in ``_AGENTS`` are literals, deliberately
 not read from the implementation modules, so a wrong ``_SERVICE`` in one
 agent fails here instead of being used to generate its own expectation.
 
 State is isolated per test: ``isolated_kiss_home`` points ``KISS_HOME`` at a
-fresh temporary directory, so a connection recorded by one test never
+fresh temporary directory, so a sign-in stored by one test never
 leaks into the next.
 """
 
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 
 import pytest
@@ -32,13 +33,14 @@ import kiss.agents.third_party_agents.gcal.gcal_sea as gcal_mod
 import kiss.agents.third_party_agents.gdocs.gdocs_sea as gdocs_mod
 import kiss.agents.third_party_agents.gdrive.gdrive_sea as gdrive_mod
 import kiss.agents.third_party_agents.gsheets.gsheets_sea as gsheets_mod
-from kiss.tests.agents.third_party_agents.composio_test_utils import FakeComposioServer, connect
+from kiss.agents.third_party_agents._google_oauth import is_connected
+from kiss.tests.agents.third_party_agents.google_test_utils import GoogleServer, approve, sign_in
 from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
 
 
 @dataclass(frozen=True)
 class _GoogleAgent:
-    """One Composio-backed Google agent and the names its wiring must expose."""
+    """One Google agent and the names its wiring must expose."""
 
     agent: type
     backend: type
@@ -155,28 +157,27 @@ _IDS = [a.service for a in _AGENTS]
 def test_check_auth_unauthenticated_explains_setup(
     spec: _GoogleAgent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """check_*_auth names the authenticate tool and the missing Composio key."""
-    monkeypatch.delenv("COMPOSIO_API_KEY", raising=False)
+    """check_*_auth names the authenticate tool and the missing OAuth client."""
+    monkeypatch.delenv("KISS_GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("KISS_GOOGLE_CLIENT_SECRET", raising=False)
     msg = tools_by_name(spec.agent())[f"check_{spec.service}_auth"]()
     assert f"Not authenticated with {spec.label}" in msg
     assert f"authenticate_{spec.service}" in msg
-    assert "No Composio API key" in msg
+    assert "No Google OAuth client is configured yet" in msg
 
 
 @pytest.mark.parametrize("spec", _AGENTS, ids=_IDS)
-def test_connect_link_flow_authenticates_agent(
-    spec: _GoogleAgent, composio: FakeComposioServer
-) -> None:
+def test_sign_in_flow_authenticates_agent(spec: _GoogleAgent, google: GoogleServer) -> None:
     """authenticate -> user approves -> finish unlocks the backend tools."""
     agent = spec.agent()
     assert agent.name == f"{spec.label} Agent"
     tools = tools_by_name(agent)
     started = json.loads(tools[f"authenticate_{spec.service}"]())
     assert started["status"] == "consent_required"
-    composio.accounts[started["verification_uri"].rsplit("/", 1)[1]] = "ACTIVE"
+    approve(google, started)
     assert json.loads(tools[f"finish_{spec.service}_auth"]())["ok"] is True
-    assert agent._is_authenticated() is True
-    assert agent._backend.connection_info == f"{spec.label} connected through Composio."
+    assert agent._is_authenticated() is True and is_connected(spec.service)
+    assert agent._backend.connection_info == f"{spec.label} connected."
     names = set(tools_by_name(agent))
     assert set(spec.auth_tools) <= names
     assert spec.backend_tools <= names
@@ -188,34 +189,40 @@ def test_connect_link_flow_authenticates_agent(
 
 @pytest.mark.parametrize("spec", _AGENTS, ids=_IDS)
 def test_clear_auth_removes_connection_and_relocks_tools(
-    spec: _GoogleAgent, composio: FakeComposioServer
+    spec: _GoogleAgent, google: GoogleServer
 ) -> None:
-    """clear_*_auth deletes the Composio connection and re-locks the backend tools."""
-    account = connect(composio, spec.service)
+    """clear_*_auth forgets the stored sign-in and re-locks the backend tools."""
+    sign_in(google, spec.service)
     agent = spec.agent()
+    assert agent._is_authenticated() is True
+    cron_preflight = sys.modules[spec.agent.__module__].connection_status
+    assert cron_preflight() == "ACTIVE"
+    sent = len(google.requests)
     result = tools_by_name(agent)[f"clear_{spec.service}_auth"]()
-    assert "cleared" in result.lower()
-    assert composio.deleted == [account]
-    assert agent._is_authenticated() is False
+    assert result.startswith(f"{spec.label} connection cleared on this machine.")
+    # The sign-in is forgotten here; nothing is revoked at Google.
+    assert not is_connected(spec.service) and len(google.requests) == sent
+    assert agent._is_authenticated() is False and cron_preflight() == ""
     # The full ordered list, not the de-duplicated keys: a tool listed
-    # twice would hide behind the mapping.
-    assert [t.__name__ for t in agent._get_tools()] == spec.auth_tools
+    # twice would hide behind the mapping.  A channel that is not signed
+    # in holds use_my_chrome, with which it completes the sign-in page.
+    assert [t.__name__ for t in agent._get_tools()] == [*spec.auth_tools, "use_my_chrome"]
 
 
 @pytest.mark.parametrize("spec", _AGENTS, ids=_IDS)
 def test_backend_connect_without_connection_fails(spec: _GoogleAgent) -> None:
-    """connect() fails cleanly when no Composio connection is recorded."""
+    """connect() fails cleanly when no sign-in is stored."""
     backend = spec.backend()
     assert backend.connect() is False
     assert "not connected" in backend.connection_info
 
 
 @pytest.mark.parametrize("spec", _AGENTS, ids=_IDS)
-def test_backend_connect_with_composio_connection_succeeds(
-    spec: _GoogleAgent, composio: FakeComposioServer
+def test_backend_connect_with_a_stored_sign_in_succeeds(
+    spec: _GoogleAgent, google: GoogleServer
 ) -> None:
-    """connect() succeeds once a Composio connection is recorded."""
-    connect(composio, spec.service)
+    """connect() succeeds once a sign-in is stored."""
+    sign_in(google, spec.service)
     backend = spec.backend()
     assert backend.connect() is True
-    assert backend.connection_info == f"{spec.label} connected through Composio."
+    assert backend.connection_info == f"{spec.label} connected."

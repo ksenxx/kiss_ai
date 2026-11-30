@@ -9,6 +9,10 @@ stream) and :class:`kiss.server.remote_views.RemoteViewStream` (a
 machine's terminals and browser pages).  A subclass keeps its own
 bookkeeping and decodes the relayed frames (:meth:`_relay_frame`); its
 owner is told when the stream ends (``owner.dropped(stream, lost)``).
+
+A frame by which the machine's daemon asks for this machine's browser
+(a sign-in page of a task that runs there) is not relayed: the stream's
+:class:`~kiss.server.user_browser.StreamHost` serves it.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from websockets.sync.client import ClientConnection
 
 from kiss.agents.sorcar import local_endpoint
 from kiss.agents.sorcar.machines import REQUEST_TIMEOUT, Machine, MachineError, link_for
+from kiss.server.user_browser import StreamHost
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +65,7 @@ class MachineStream:
         self.retired = False
         self._owner = owner
         self._closed = False
+        self._host = StreamHost(self.send)
         self._ws: ClientConnection = link_for(machine).open_connection()
         self._thread = threading.Thread(target=self._relay, name=name, daemon=True)
         try:
@@ -119,6 +125,9 @@ class MachineStream:
     def _relay(self) -> None:
         """Hand every decoded frame to :meth:`_relay_frame`; tell the owner when the stream ends.
 
+        Except a frame the stream's host takes: the machine's daemon
+        asking for this machine's browser, which no page is to see.
+
         The socket goes with the relay, whatever ended it: a stream
         reported lost because a frame's delivery raised must not keep
         its socket (and the machine's resources for it) open.
@@ -134,7 +143,11 @@ class MachineStream:
                     whole = joiner.feed(json.loads(text), text)
                 except ValueError:
                     continue
-                if whole is not None and isinstance(whole[0], dict):
+                if (
+                    whole is not None
+                    and isinstance(whole[0], dict)
+                    and not self._host.handle(whole[0])
+                ):
                     self._relay_frame(whole[0], whole[1])
         except (ConnectionClosed, OSError) as exc:
             if not self._closed:
@@ -145,7 +158,10 @@ class MachineStream:
         finally:
             lost = not self._closed
             self._close_socket()
-            self._owner.dropped(self, lost=lost)
+            try:
+                self._host.close()
+            finally:
+                self._owner.dropped(self, lost=lost)
 
     def _relay_frame(self, msg: dict[str, Any], text: str) -> None:
         """Deliver one decoded frame (*text* is its wire form) to this daemon's clients."""

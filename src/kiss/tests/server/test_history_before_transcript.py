@@ -33,7 +33,7 @@ from unittest import IsolatedAsyncioTestCase
 
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import persistence
-from kiss.server.sorcar import HISTORY_FIRST_WAIT
+from kiss.server import sorcar
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
@@ -86,6 +86,13 @@ class TestHistoryBeforeTranscript(IsolatedAsyncioTestCase):
         raise AssertionError("no transcript for the shown tab")
 
     async def test_the_rows_land_before_the_shown_tabs_transcript(self) -> None:
+        # The handler's bound is a second past the fan-out's, and that second
+        # is all a machine has for the rest of the reply.  Beside 48 other
+        # test processes one ``mkdir`` of it took longer (Windows full run of
+        # 2026-11-30) and the transcript went first, as it then should.  With
+        # a long bound it is the reply alone that lets the transcript go.
+        self.addCleanup(setattr, sorcar, "HISTORY_FIRST_WAIT", sorcar.HISTORY_FIRST_WAIT)
+        sorcar.HISTORY_FIRST_WAIT = 30.0
         task_id, chat_id = persistence._add_task("the chat on screen")
         persistence._queue_chat_event(
             {"type": "tool_result", "content": "x" * 10_000, "is_error": False,
@@ -110,7 +117,7 @@ class TestHistoryBeforeTranscript(IsolatedAsyncioTestCase):
         # bound, not the handler's: the page is what held the transcript.
         waited = time.monotonic() - started
         self.assertGreaterEqual(waited, mach.HISTORY_FANOUT_WAIT)
-        self.assertLess(waited, HISTORY_FIRST_WAIT + mach.HISTORY_FANOUT_WAIT)
+        self.assertLess(waited, sorcar.HISTORY_FIRST_WAIT)
 
     async def test_a_page_that_asked_for_no_rows_gets_its_transcript_at_once(self) -> None:
         task_id, chat_id = persistence._add_task("a chat opened from a phone")

@@ -670,7 +670,7 @@ def _first_line(text: str) -> str:
     return ""
 
 
-# Words of a prompt that name a Composio-backed connector, with the SEA
+# Words of a prompt that name a Google connector, with the SEA
 # (``kiss.agents.third_party_agents.<sea>.<sea>_sea``) whose
 # ``connection_status()`` is checked before the run, and its label.
 # Each must start a word of the prompt ("orgcalc" names no calendar).
@@ -689,7 +689,7 @@ CONNECTOR_WORDS: dict[str, tuple[str, str]] = {
 }
 
 #: ``connection_status()`` values that let a run proceed: a live
-#: account, or a status the SEA could not determine (Composio down).
+#: account, or a status the SEA could not determine (Google unreachable).
 CONNECTOR_OK_STATUSES = ("ACTIVE", "UNKNOWN")
 
 #: A prompt that (re)connects a connector is the fix, not a victim, of a

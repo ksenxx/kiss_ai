@@ -551,6 +551,25 @@ def test_the_button_is_as_tall_as_the_search_box(
 _FIRST_ITEM_TOP_JS = """sub => [...sub.children]
   .find(child => child.getClientRects().length > 0).getBoundingClientRect().top"""
 
+# Notes the moves of the mouse pointer as the page sees them: when, on the
+# page's clock, and on which row of the menu ("" for none).
+_WATCH_MOVES_JS = """() => {
+  window.seenMoves = [];
+  document.addEventListener('pointermove', e => {
+    const row = e.target.closest('.fg-row');
+    window.seenMoves.push({at: performance.now(), row: row ? row.dataset.fg : ''});
+  }, true);
+}"""
+
+# The ms from the pointer's first move on the row *key* to its first move
+# elsewhere, among the moves noted since the last call; null without both.
+_TIME_ON_ROW_JS = """key => {
+  const moves = window.seenMoves.splice(0);
+  const on = moves.findIndex(move => move.row === key);
+  const off = moves.findIndex((move, i) => on >= 0 && i > on && move.row !== key);
+  return off < 0 ? null : moves[off].at - moves[on].at;
+}"""
+
 
 def test_a_row_opens_its_submenu_beside_the_menu_by_hover_and_by_click(
     harness: _ServerHarness, windows: _Windows,
@@ -587,20 +606,26 @@ def test_a_row_opens_its_submenu_beside_the_menu_by_hover_and_by_click(
 
     # A hand crosses a row in well under 100 ms.  On a loaded machine the
     # two moves of the test can be further apart, which is a rest on the
-    # row and not a crossing: such an attempt is made again.
+    # row and not a crossing: such an attempt is made again.  The time
+    # is the page's, between the two moves as it sees them: its clock
+    # runs the row's wait.  The test's own clock also counts the way of
+    # both moves to the browser and back: beside the other processes of
+    # a full run it read 100 ms and more in seven attempts of ten, the
+    # page's in three.
+    page.evaluate(_WATCH_MOVES_JS)
     crossed = _box(page, ROW("favorites"))
     slow = 0
     while True:
         page.hover(ROW("status"))
         expect(page.locator(SUBMENU("status"))).to_be_visible()
         target = _box(page, SUBMENU("status") + " > .fg-option >> nth=2")
-        started = time.monotonic()
         page.mouse.move(crossed["right"] - 20, (crossed["top"] + crossed["bottom"]) / 2)
         page.mouse.move(target["left"] + 20, (target["top"] + target["bottom"]) / 2)
-        if time.monotonic() - started < 0.1:
+        on_row = page.evaluate(_TIME_ON_ROW_JS, "favorites")
+        if on_row is not None and on_row < 100:
             break
         slow += 1
-        assert slow < 5, "five crossings of a row took 100 ms or more each"
+        assert slow < 20, "twenty crossings of a row took 100 ms or more each"
     _after_page_timers(page, 400)
     assert _open_submenus(page) == ["status"]
 

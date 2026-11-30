@@ -573,6 +573,13 @@ def _slow_exec_env(root: str, seconds: float) -> dict[str, str]:
     links of 1600 path components each to a directory without
     ``sleep``, a millisecond or so per failed ``execve``, and is
     repeated until the search lasts *seconds*.
+
+    A lookup is timed on this thread's CPU clock: on a machine with
+    more runnable processes than cores the wall clock also counts the
+    time the thread waited for a core, the entries came out several
+    times too few and the child's search then ended in under a second
+    (Linux full run of 2026-11-30).  The search needs *seconds* of CPU
+    time, so it lasts at least that long whatever the load.
     """
     os.mkdir(os.path.join(root, "d"))
     hop = "d/../" * 800
@@ -582,7 +589,7 @@ def _slow_exec_env(root: str, seconds: float) -> dict[str, str]:
         target = f"{hop}s{link}"
     slow = os.path.join(root, "s29")
     lookup = partial(os.path.exists, os.path.join(slow, "sleep"))
-    per_lookup = min(timeit.repeat(lookup, number=5, repeat=5)) / 5
+    per_lookup = min(timeit.repeat(lookup, number=5, repeat=5, timer=time.thread_time)) / 5
     real = os.path.dirname(shutil.which("sleep") or "")
     return {"PATH": os.pathsep.join([slow] * int(seconds / per_lookup) + [real])}
 

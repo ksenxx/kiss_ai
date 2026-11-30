@@ -310,8 +310,13 @@ class TestRealAgentRuns:
     def test_task_option_success_exits_zero(self, tmp_path: Path) -> None:
         # Observable --work-dir verification: the task (which contains
         # literal {braces} that must survive prompt handling) makes the
-        # agent write a file, asserted to appear in the --work-dir
-        # directory — proving the flag actually reached agent.run.
+        # agent write a file by a relative path, which the Write tool
+        # resolves against the agent's work dir; the CLI itself runs in
+        # tmp_path, so the file appearing in the --work-dir directory
+        # proves the flag actually reached agent.run.  The task spells
+        # the path out: asked for a file "in the current working
+        # directory", the stand-in model chose an absolute path of its
+        # own in 2 runs of 32, once the task's scratch folder.
         work = tmp_path / "work"
         work.mkdir()
         proc = _run_cli(
@@ -323,8 +328,8 @@ class TestRealAgentRuns:
                 "--work-dir",
                 str(work),
                 "-t",
-                "Use the Write tool to create a file named proof.txt in the"
-                " current working directory with exact content {ok}. Then"
+                "Call the Write tool with file_path proof.txt (that relative"
+                " path, with nothing in front of it) and content {ok}. Then"
                 " immediately call the finish tool with success=true,"
                 " is_continue=false, and summary_in_html '<p>done</p>'."
                 " Do nothing else.",
@@ -351,8 +356,8 @@ class TestRealAgentRuns:
         env["KISS_WORKDIR"] = str(work)
         task_file = tmp_path / "task.txt"
         task_file.write_text(
-            "Use the Write tool to create a file named marker.txt in the"
-            " current working directory with exact content {no}. Then"
+            "Call the Write tool with file_path marker.txt (that relative"
+            " path, with nothing in front of it) and content {no}. Then"
             " immediately call the finish tool with success=false,"
             " is_continue=false, and summary_in_html '<p>cannot</p>'."
             " Do nothing else.\n"

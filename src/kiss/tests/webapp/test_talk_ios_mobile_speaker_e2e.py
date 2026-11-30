@@ -54,6 +54,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -65,6 +66,9 @@ WEBAPP_DIR = PROJECT_ROOT / "src" / "kiss" / "webapp"
 JSDOM_PKG = WEBAPP_DIR / "node_modules" / "jsdom" / "package.json"
 
 SAMPLE_RATE = 44100
+# Held by the one process that uses the speakers and the microphone.  At a
+# fixed place: the suite gives every pytest process a temp folder of its own.
+AUDIO_LOCK = Path("/tmp/kiss-test-real-audio.lock")
 
 TALK_TEXT = (
     "Alright, I looked into it. "
@@ -268,6 +272,53 @@ def play_data_url_aloud(data_url: str) -> None:
         subprocess.run(["afplay", str(clip)], check=True, timeout=120)
 
 
+# What records, in a process of its own: CoreAudio has left the stop of a
+# recording stream (``Pa_StopStream``) waiting for good, in native code
+# that no timeout of the suite reaches, and the pytest process with it.
+# It records from "recording" until its input ends, saves what it heard
+# to the file it was given and says "saved" before it stops its stream.
+# One that takes ``RECORDER_SECONDS`` over a step is killed (``_said``,
+# ``record_while``); nothing here makes CoreAudio wait like that when
+# asked to, so no test takes those branches.
+_RECORDER = """
+import sys
+
+import numpy as np
+import sounddevice as sd
+
+chunks = []
+
+
+def on_audio(indata, _frames, _time, _status):
+    chunks.append(indata.copy())
+
+
+with sd.InputStream(samplerate=int(sys.argv[2]), channels=1, callback=on_audio):
+    print("recording", flush=True)
+    sys.stdin.read()
+    np.save(sys.argv[1], np.concatenate(chunks)[:, 0])
+    print("saved", flush=True)
+"""
+# How long the recorder may take over each of its steps: to start
+# recording, to save what it heard, and to stop.
+RECORDER_SECONDS = 30.0
+
+
+def _said(recorder: subprocess.Popen[str]) -> str:
+    """The next line *recorder* prints, "" from one that prints none in ``RECORDER_SECONDS``.
+
+    That one is killed, and its output ends with it.
+    """
+    assert recorder.stdout is not None
+    patience = threading.Timer(RECORDER_SECONDS, recorder.kill)
+    patience.start()
+    try:
+        line: str = recorder.stdout.readline()
+        return line
+    finally:
+        patience.cancel()
+
+
 def record_while(action) -> np.ndarray:
     """Record the default microphone while *action*() runs.
 
@@ -275,20 +326,30 @@ def record_while(action) -> np.ndarray:
     lead-in before the action (usable as the noise floor) and ~0.4s
     of tail.
     """
-    import sounddevice as sd
-
-    chunks: list[np.ndarray] = []
-
-    def on_audio(indata, _frames, _time, _status) -> None:
-        chunks.append(indata.copy())
-
-    with sd.InputStream(
-        samplerate=SAMPLE_RATE, channels=1, callback=on_audio
-    ):
-        time.sleep(0.4)
-        action()
-        time.sleep(0.4)
-    return np.concatenate(chunks)[:, 0]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        saved = Path(tmpdir) / "recording.npy"
+        with subprocess.Popen(
+            [sys.executable, "-c", _RECORDER, str(saved), str(SAMPLE_RATE)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as recorder:
+            assert recorder.stdin is not None
+            try:
+                assert _said(recorder) == "recording\n", "the microphone did not start"
+                time.sleep(0.4)
+                action()
+                time.sleep(0.4)
+                recorder.stdin.close()
+                assert _said(recorder) == "saved\n", "the recording was not saved"
+                recording: np.ndarray = np.load(saved)
+                return recording
+            finally:
+                recorder.stdin.close()
+                try:
+                    recorder.wait(timeout=RECORDER_SECONDS)
+                except subprocess.TimeoutExpired:
+                    recorder.kill()
 
 
 def frame_rms(audio: np.ndarray) -> np.ndarray:
@@ -340,6 +401,18 @@ class TestTalkIosMobileSpeakerE2E(unittest.TestCase):
             raise unittest.SkipTest(
                 f"the output is muted or its volume is zero ({volume.strip()})"
             )
+        # One class at a time on this machine.  A parallel runner gives
+        # the two tests of this class to two processes, each of which
+        # calibrates: a second recorder heard the first's clip in its
+        # own calibration, which then skipped, and one that opened and
+        # closed its stream while the first recorded left the first's
+        # stop waiting (``_RECORDER``) in one pair of eight.  The lock
+        # goes with its process, however that ends.
+        import fcntl
+
+        lock = AUDIO_LOCK.open("w")
+        cls.addClassCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
         recording = record_while(
             lambda: subprocess.run(
                 ["say", "calibration check one two three"],

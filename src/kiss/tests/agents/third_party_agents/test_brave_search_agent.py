@@ -217,7 +217,7 @@ def test_authenticate_persists_config_and_exposes_tools() -> None:
     assert "cleared" in cleared.lower()
     assert not _config.path.exists()
     assert agent._is_authenticated() is False
-    assert len(agent._get_tools()) == 3
+    assert len(agent._get_tools()) == 4  # the auth trio and use_my_chrome
 
 
 def test_authenticate_persistence_failure_returns_ok_false() -> None:
@@ -241,7 +241,7 @@ def test_authenticate_persistence_failure_returns_ok_false() -> None:
         assert "could not save config" in result["error"]
         assert agent._is_authenticated() is False
         assert agent._backend._api_key == ""
-        assert len(agent._get_tools()) == 3  # backend tools stay locked
+        assert len(agent._get_tools()) == 4  # with use_my_chrome; backend tools stay locked
     finally:
         config_dir.unlink()
 

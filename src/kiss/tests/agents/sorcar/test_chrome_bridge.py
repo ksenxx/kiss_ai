@@ -34,6 +34,7 @@ import queue
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -51,7 +52,7 @@ from websockets.frames import Frame, Opcode
 from websockets.sync.client import connect
 from websockets.uri import parse_uri
 
-from kiss.agents.sorcar import chrome_bridge
+from kiss.agents.sorcar import chrome_bridge, my_chrome
 from kiss.agents.sorcar.chrome_bridge import (
     CONFIG_FILE_NAME,
     ChromeBridge,
@@ -60,11 +61,12 @@ from kiss.agents.sorcar.chrome_bridge import (
     extension_version,
     start_if_enabled,
 )
-from kiss.agents.sorcar.web_use_tool import WebUseTool, _format_bridge_result
+from kiss.agents.sorcar.my_chrome import format_result
+from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.user_config import load_config, save_config
-from kiss.tests.conftest import IS_WINDOWS
+from kiss.tests.conftest import IS_WINDOWS, posix_only
 from kiss.tests.lock_injection import inject
 
 _TINY_PNG_B64 = (
@@ -834,6 +836,246 @@ def test_install_neither_replaces_nor_removes_a_worker_file_chrome_may_read() ->
             other.unlink(missing_ok=True)
 
 
+# -- the extension's folder in the user's home directory -------------------
+# A state directory directly in the home directory needs a home of its own:
+# these run the product in processes whose home is a temporary folder.
+
+_INSTALL = "from kiss.agents.sorcar import chrome_bridge as b; print(b.install_extension())"
+_LAZY_START = """
+from kiss.agents.sorcar.chrome_bridge import ChromeBridge, ChromeBridgeError
+try:
+    ChromeBridge.instance()
+except ChromeBridgeError as e:
+    print(e)
+"""
+# What an install from before the move left in <state directory>/chrome_extension.
+_EARLIER = {
+    "manifest.json": '{"version": "1.2.3.4"}\n',
+    "background.js": "// the worker of an install from before workers were named\n",
+    "background-1.2.3.4.js": "// the worker of another build\n",
+    ".bridge-config.json.lock": "",
+}
+# What is no file of the extension's, a picture in a subfolder that is no text among it.
+_NOTE, _PICTURE = b"my notes\n", b"\x89PNG\r\n\x1a\n\xff\x00"
+# The staging file of a write of the config that was killed.
+_STAGED = ".bridge-config.json-0123456789abcdef0123456789abcdef"
+
+
+def _at_home(
+    home: Path, state: Path, script: str = _INSTALL, processes: int = 1
+) -> tuple[str, str]:
+    """Run *script* in *processes* processes at once whose home directory is *home*.
+
+    Args:
+        home: Their home directory, a temporary folder: never this user's.
+        state: Their state directory (``KISS_HOME``).
+        script: What each runs: by default it installs the extension and prints its folder.
+        processes: How many (a daemon may start while ``install.sh`` installs).
+
+    Returns:
+        What the last of them printed and what all of them logged.
+    """
+    env = os.environ | {"HOME": str(home), "USERPROFILE": str(home), "KISS_HOME": str(state)}
+    running = [
+        subprocess.Popen(
+            [sys.executable, "-c", script],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(processes)
+    ]
+    printed, logged = "", ""
+    for process in running:
+        printed, errors = process.communicate(timeout=120)
+        assert process.returncode == 0, errors
+        logged += errors
+    return printed.strip(), logged
+
+
+def _folder(path: Path, files: dict[str, str]) -> None:
+    """Make the folder *path* holding *files*."""
+    path.mkdir(parents=True)
+    for name, text in files.items():
+        (path / name).write_text(text)
+
+
+def _stamps(*folders: Path) -> list[tuple[str, int, int]]:
+    """Every entry of *folders* with its inode and the time it was written, links not followed."""
+    entries = [entry for folder in folders for entry in folder.iterdir()]
+    return sorted((str(e), os.lstat(e).st_ino, os.lstat(e).st_mtime_ns) for e in entries)
+
+
+def test_the_extension_folder_is_in_the_home_directory_named_after_the_state_directory(
+    tmp_path: Path,
+) -> None:
+    """Chrome's "Load unpacked" dialog shows no hidden folder: the folder is not in one."""
+    home, apart = tmp_path / "home", tmp_path / "opt" / "sorcar"
+    home.mkdir()
+    assert _at_home(home, home / ".kiss")[0] == str(home / "kiss_chrome_extension")
+    # A brand's, beside it: each daemon publishes its bridge in a folder of its own.
+    assert _at_home(home, home / ".s10s")[0] == str(home / "s10s_chrome_extension")
+    # A first install makes nothing else in the home directory, not even the state directory.
+    assert sorted(os.listdir(home)) == ["kiss_chrome_extension", "s10s_chrome_extension"]
+    # A state directory that is elsewhere keeps the folder: its files stay together.
+    assert _at_home(home, apart)[0] == str(apart / "chrome_extension")
+    assert os.listdir(apart) == ["chrome_extension"] and len(os.listdir(home)) == 2
+
+
+@posix_only("creating a symlink needs no privilege")
+@pytest.mark.parametrize(
+    "left",
+    ["folder", "bridge", "newer-bridge", "link-elsewhere", "dangling-link", "killed", "undeleted"],
+)
+def test_the_folder_of_an_earlier_install_becomes_a_link_to_the_one_in_the_home_directory(
+    left: str, tmp_path: Path
+) -> None:
+    """Chrome reads the extension from the path it loaded it from: the path leads to the new folder.
+
+    Whatever an earlier install, or an install that was killed half-way,
+    left at the old path, three installs at once (a daemon may start
+    while ``install.sh`` runs) leave a link to the new folder there and,
+    in the new folder, what Chrome may still ask for: the workers of
+    other builds and the ``bridge-config.json`` of a daemon still
+    running, readable by the user alone, unless a bridge is published in
+    the new folder already.  This build's manifest is the one installed,
+    and a further install changes nothing.
+
+    Review 2026-11-29: only the ``.js`` and ``.json`` files of the old
+    folder itself were carried over, and whatever else it held was
+    deleted with it.  Every file the new folder lacks is carried, byte
+    for byte, those of subfolders too; only the lock and staging files
+    of the bridge's own writes are left behind.  A second round found a
+    folder linked from elsewhere dropped with what it led to: a link is
+    carried as a link, an empty folder as a folder, and what is in the
+    new folder under a name stays.  A pipe cannot be copied.
+    """
+    home = tmp_path / "home"
+    state, new = home / ".kiss", home / "kiss_chrome_extension"
+    old, aside = state / "chrome_extension", state / ".chrome_extension.old"
+    state.mkdir(parents=True)
+    daemon, newer = b'{"port": 1, "token": "old"}', b'{"port": 2, "token": "new"}'
+    carried: dict[str, bytes] = {}
+    if left == "link-elsewhere":
+        _folder(tmp_path / "elsewhere", _EARLIER)
+        old.symlink_to(tmp_path / "elsewhere")
+    elif left == "dangling-link":
+        old.symlink_to(tmp_path / "nowhere")
+    elif left in ("killed", "undeleted"):  # between the old folder's rename and the link's, after
+        _folder(aside, _EARLIER)
+        (old if left == "undeleted" else state / ".chrome_extension.link").symlink_to(new)
+    else:
+        _folder(old, _EARLIER)
+        (old / "icons").mkdir()
+        (old / "icons" / "icon.png").write_bytes(_PICTURE)
+        (old / "notes.txt").write_bytes(_NOTE)
+        (old / _STAGED).write_text('{"port": 1, "tok')
+        (tmp_path / "shared").mkdir()
+        (tmp_path / "shared" / "icon.png").write_bytes(_PICTURE)
+        (old / "shared").symlink_to(tmp_path / "shared", target_is_directory=True)
+        (old / "gone").symlink_to("nowhere")
+        (old / "empty").mkdir()
+        os.mkfifo(old / "pipe")
+        carried = {name: text.encode() for name, text in _EARLIER.items() if name.endswith(".js")}
+        carried |= {"icons/icon.png": _PICTURE, "notes.txt": _NOTE}
+        if left != "folder":
+            (old / CONFIG_FILE_NAME).write_bytes(daemon)
+            carried[CONFIG_FILE_NAME] = daemon
+        if left == "newer-bridge":  # nothing of the new folder is replaced
+            mine_already = b"the new folder's\n"
+            there = {CONFIG_FILE_NAME: newer, "notes.txt": mine_already, "gone": mine_already}
+            carried |= there
+            _folder(new, {name: content.decode() for name, content in there.items()})
+    folder, logged = _at_home(home, state, processes=3)
+    assert folder == str(new) and "could not" not in logged, logged
+    assert old.is_symlink() and Path(os.readlink(old)) == new
+    assert sorted(os.listdir(state)) == [".chrome_extension.lock", "chrome_extension"]
+    mine = chrome_bridge.bundled_extension()
+    assert {name: (new / name).read_bytes() for name in mine} == mine
+    others = {
+        file.relative_to(new).as_posix(): file.read_bytes()
+        for file in new.rglob("*")
+        if file.is_file() and file.name not in mine
+    }
+    assert others == carried
+    if carried:  # the old path held a folder
+        assert (new / "shared").is_symlink()
+        assert (old / "shared" / "icon.png").read_bytes() == _PICTURE
+        assert (new / "gone").is_symlink() == (left != "newer-bridge")
+        assert (new / "empty").is_dir() and not os.path.lexists(new / "pipe")
+    assert left != "bridge" or (new / CONFIG_FILE_NAME).stat().st_mode & 0o777 == 0o600
+    stamps = _stamps(state, new)
+    _at_home(home, state)
+    assert _stamps(state, new) == stamps
+
+
+@pytest.mark.parametrize("cause", ["no-link", "unlistable"])
+def test_an_old_folder_that_cannot_become_a_link_stays_and_the_new_one_is_installed(
+    cause: str, tmp_path: Path
+) -> None:
+    """Where no link can be made the install goes on, and a warning says what is left to do.
+
+    A folder in the way of the name the link is made under stands for an
+    operating system that refuses the link (Windows without the
+    privilege): either fails before anything of the old folder changed.
+    So does an old folder with a subfolder that cannot be listed: what
+    is in it could not be carried over, and the folder is not deleted
+    over it.
+    """
+    home = tmp_path / "home"
+    old, new = home / ".kiss" / "chrome_extension", home / "kiss_chrome_extension"
+    _folder(old, _EARLIER)
+    locked = old / "locked"
+    if cause == "no-link":
+        _folder(old.with_name(".chrome_extension.link"), {"in the way": ""})
+    elif os.name == "nt" or os.geteuid() == 0:
+        pytest.skip("every folder can be listed by this user")
+    else:
+        _folder(locked, {"note": "mine"})
+        locked.chmod(0)
+    try:
+        folder, logged = _at_home(home, home / ".kiss")
+    finally:
+        if locked.exists():
+            locked.chmod(0o700)
+    assert folder == str(new)
+    assert f"{old} could not be made a link to the Chrome extension's folder {new}" in logged
+    assert "has to load it from the new one" in logged
+    mine = chrome_bridge.bundled_extension()
+    assert {file.name: file.read_bytes() for file in new.iterdir()} == mine
+    assert {file.name: file.read_text() for file in old.iterdir() if file.is_file()} == _EARLIER
+    assert not old.is_symlink() and (cause == "no-link" or (locked / "note").read_text() == "mine")
+
+
+@posix_only("creating a symlink needs no privilege")
+def test_a_lazy_start_defers_to_the_bridge_a_daemon_published_in_the_old_folder(
+    tmp_path: Path,
+) -> None:
+    """A daemon from before the move publishes in the old folder: a start beside it finds it.
+
+    The start that defers installs nothing of its own, so what Chrome
+    loads through the link is still that daemon's: its manifest, its
+    workers and its bridge.
+    """
+    home = tmp_path / "home"
+    old, new = home / ".kiss" / "chrome_extension", home / "kiss_chrome_extension"
+    daemon = ChromeBridge(write_config=False)  # serves; published below, where that daemon did
+    daemon.start()
+    try:
+        earlier = _EARLIER | {
+            CONFIG_FILE_NAME: json.dumps({"port": daemon.port, "token": daemon.token})
+        }
+        _folder(old, earlier)
+        refusal, _ = _at_home(home, home / ".kiss", _LAZY_START)
+        assert f"already serves the Chrome bridge on port {daemon.port}" in refusal
+    finally:
+        daemon.stop()
+    assert Path(os.readlink(old)) == new
+    # The lock file is the new folder's own, made for the look at the bridge.
+    assert {file.name: file.read_text() for file in new.iterdir()} == earlier
+
+
 @pytest.mark.parametrize("at", ["publication", "registration"])
 def test_a_stop_during_the_lazy_start_leaves_no_orphan_bridge(at: str) -> None:
     """A Stop landing in ``instance()``'s start strands no server: the next start succeeds.
@@ -1281,26 +1523,28 @@ def test_tool_screenshot_saves_png_in_the_scratch_dir(tmp_path: Path) -> None:
         # Neither left anything in the work tree.
         assert list(work_dir.iterdir()) == [] and len(list(scratch.iterdir())) == 1
         # A malformed payload is an error string, not a crash.
-        assert "unexpected screenshot payload" in tool._save_bridge_shot("not-a-data-url")
+        assert "unexpected screenshot payload" in my_chrome.save_shot(
+            "not-a-data-url", str(scratch)
+        )
     finally:
         peer.close()
 
 
-# -- _format_bridge_result branches ----------------------------------------
+# -- my_chrome.format_result branches ---------------------------------------
 
 
 def test_format_empty_and_truncated_tab_list() -> None:
-    assert _format_bridge_result("list_tabs", []) == "The user's Chrome reports no open tabs."
+    assert format_result("list_tabs", []) == "The user's Chrome reports no open tabs."
     many = [
         {"id": i, "title": f"t{i}", "url": f"https://x/{i}", "active": False}
         for i in range(55)
     ]
-    out = _format_bridge_result("list_tabs", many)
+    out = format_result("list_tabs", many)
     assert "id=49" in out and "id=50" not in out
     assert "and 5 more tabs" in out
 
 
 def test_format_scalars() -> None:
-    assert _format_bridge_result("evaluate", None) == "undefined"
-    assert _format_bridge_result("evaluate", "plain") == "plain"
-    assert _format_bridge_result("evaluate", [1, 2]) == "[\n 1,\n 2\n]"
+    assert format_result("evaluate", None) == "undefined"
+    assert format_result("evaluate", "plain") == "plain"
+    assert format_result("evaluate", [1, 2]) == "[\n 1,\n 2\n]"

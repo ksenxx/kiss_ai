@@ -5,9 +5,9 @@
 """End-to-end tests for the Google Calendar channel agent.
 
 Runs a REAL local HTTP server (stdlib ``ThreadedHTTPServer``) emulating
-the Google Calendar v3 REST API, reached through a real local Composio
-API emulator (``composio_test_utils``) whose proxy injects the bearer
-token — no mocks or patches.  The Calendar server asserts the
+the Google Calendar v3 REST API, called with the access token of a real
+sign-in at the local stand-in for Google of ``google_test_utils`` — no
+mocks or patches.  The Calendar server asserts the
 ``Authorization: Bearer`` header on every call, returns canned JSON,
 and records every request for verification.
 
@@ -22,13 +22,15 @@ from typing import Any
 
 import pytest
 
+from kiss.agents.third_party_agents._google_oauth import service_dir
 from kiss.agents.third_party_agents.gcal.gcal_sea import (
     _SERVICE,
     GoogleCalendarChannelBackend,
 )
-from kiss.tests.agents.third_party_agents.composio_test_utils import (
+from kiss.tests.agents.third_party_agents.google_test_utils import (
     TOKEN,
-    connect,
+    read_json,
+    sign_in,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
@@ -121,11 +123,11 @@ def gcal_server():
 
 
 @pytest.fixture()
-def backend(gcal_server, composio):
+def backend(gcal_server, google):
     """A connected backend pointed at the emulated Calendar server."""
     server = gcal_server
     base_url = server.base_url
-    connect(composio, _SERVICE)
+    sign_in(google, _SERVICE)
     b = GoogleCalendarChannelBackend()
     b._base_url = base_url
     return b, server
@@ -338,10 +340,11 @@ def _call_every_tool(b: GoogleCalendarChannelBackend) -> list[str]:
     ]
 
 
-def test_wrong_token_returns_ok_false(backend, composio) -> None:
+def test_wrong_token_returns_ok_false(backend) -> None:
     """A 401 from the server yields ok:false JSON from every tool — no exception."""
     b, _ = backend
-    composio.token = "wrong-token"
+    record = service_dir(_SERVICE) / "oauth.json"
+    record.write_text(json.dumps({**read_json(record), "access_token": "wrong-token"}))
     for result_str in _call_every_tool(b):
         result = json.loads(result_str)
         assert result["ok"] is False

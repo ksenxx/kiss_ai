@@ -4,8 +4,9 @@
 # add your name here
 """Google Sheets Agent — channel agent for the Google Sheets REST API.
 
-Provides access to Google Sheets; sign-in and every API call go through
-Composio (see :mod:`._composio_google`), which holds the Google token.
+Provides access to Google Sheets; the user signs in to Google directly
+and every call carries the token Google issued (see
+:mod:`._google_oauth`).
 Spreadsheets are read and edited through plain ``requests`` calls
 against ``https://sheets.googleapis.com/v4`` and listed through the
 Drive v3 ``files`` endpoint.
@@ -33,12 +34,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ToolMethodBackend,
     channel_main,
 )
-from kiss.agents.third_party_agents._composio_google import (
-    ComposioSession,
-    connected_account_id,
-)
-from kiss.agents.third_party_agents._composio_google import (
-    connection_status as composio_connection_status,
+from kiss.agents.third_party_agents._google_oauth import GoogleSession, is_connected
+from kiss.agents.third_party_agents._google_oauth import (
+    connection_status as google_connection_status,
 )
 from kiss.agents.third_party_agents._google_workspace_utils import (
     google_auth_prompt,
@@ -50,12 +48,12 @@ _TIMEOUT = 30
 
 
 def connection_status() -> str:
-    """Return the live Composio status of this service's account (the cron pre-flight hook).
+    """Return whether Google still accepts this service's sign-in (the cron pre-flight hook).
 
-    ``""`` when no account is connected, ``"ACTIVE"`` / ``"EXPIRED"`` /
-    ... as Composio reports it, or ``"UNKNOWN"`` when the check failed.
+    ``""`` when not connected, ``"ACTIVE"``, ``"EXPIRED"`` when Google
+    refused the stored refresh token, or ``"UNKNOWN"`` when the check failed.
     """
-    return composio_connection_status(_SERVICE)
+    return google_connection_status(_SERVICE)
 
 
 class GsheetsSea(ChannelSea):
@@ -64,8 +62,9 @@ class GsheetsSea(ChannelSea):
     def description(self) -> str:
         """Return the one-sentence help text shown by ``/gsheets help``."""
         return (
-            "Google Sheets agent (signed in through Composio) that creates and lists spreadsheets, "
-            "adds sheets, and reads, updates, appends, clears and batch-updates cell ranges; use "
+            "Google Sheets agent (signed in to Google directly) that creates and lists "
+            "spreadsheets, adds sheets, and reads, updates, appends, clears and batch-updates "
+            "cell ranges; use "
             'run_agent(agent="gsheets", task="...") or the `kiss-gsheets -t \'<task>\'` CLI '
             "(outbound-only, no message polling)."
         )
@@ -75,7 +74,7 @@ class GsheetsSea(ChannelSea):
 
         Called by the kiss-web daemon when this module's path is passed as
         the API's ``sea_path``: builds a fresh agent from the
-        Composio connection recorded under ``~/.kiss`` and returns its
+        Google sign-in recorded under ``~/.kiss`` and returns its
         authentication and backend tools.
         """
         return tools + GoogleSheetsAgent()._get_tools()
@@ -144,28 +143,28 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
     """Channel backend for the Google Sheets REST API.
 
     Talks to ``sheets.googleapis.com`` (and Drive v3 for listing) through
-    Composio's proxy, which signs each request with the user's Google
-    token.  Outbound-only: there is no inbound message stream, so
+    a :class:`GoogleSession`, which signs each request with the user's
+    Google token.  Outbound-only: there is no inbound message stream, so
     :meth:`poll_messages` always returns no messages.
     """
 
     def __init__(self) -> None:
-        self._http: Any = ComposioSession(_SERVICE)
+        self._http: Any = GoogleSession(_SERVICE)
         self._base_url: str = "https://sheets.googleapis.com/v4"
         self._drive_base_url: str = "https://www.googleapis.com/drive/v3"
         self._request_lock = threading.Lock()
         self._connection_info: str = ""
 
     def connect(self) -> bool:
-        """Check that Google Sheets is connected through Composio.
+        """Check that Google Sheets has a stored Google sign-in.
 
         Returns:
-            True if a Composio connection exists.
+            True if a sign-in is stored.
         """
-        if not connected_account_id(_SERVICE):
+        if not is_connected(_SERVICE):
             self._connection_info = "Google Sheets is not connected. Please authenticate first."
             return False
-        self._connection_info = "Google Sheets connected through Composio."
+        self._connection_info = "Google Sheets connected."
         return True
 
     def _request(
@@ -580,11 +579,11 @@ class GoogleSheetsAgent(BaseChannelAgent):
         self._backend = GoogleSheetsChannelBackend()
 
     def _is_authenticated(self) -> bool:
-        """Return True if Google Sheets is connected through Composio."""
-        return bool(connected_account_id(_SERVICE))
+        """Return True if Google Sheets has a stored Google sign-in."""
+        return is_connected(_SERVICE)
 
     def _get_auth_tools(self) -> list:
-        """Return the Composio sign-in tool set for Google Sheets."""
+        """Return the Google sign-in tool set for Google Sheets."""
         return make_google_auth_tools(self, _SERVICE, "Google Sheets", self._backend.connect)
 
 

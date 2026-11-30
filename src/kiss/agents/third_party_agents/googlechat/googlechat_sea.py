@@ -4,12 +4,13 @@
 # add your name here
 """Google Chat Agent — channel agent with Google Chat API tools.
 
-Provides access to Google Chat as the user, through Composio (see
-:mod:`._composio_google`), or as a Chat bot with a service account
-stored at ``$KISS_HOME/third_party_agents/googlechat/service_account.json``.
-Composio has no managed Google Chat app, so user sign-in needs a custom
-Composio auth config whose ID is set in
-``KISS_COMPOSIO_AUTH_CONFIG_GOOGLECHAT``.
+Provides access to Google Chat as the user, who signs in to Google
+directly (see :mod:`._google_oauth`), or as a Chat bot with a service
+account stored at
+``$KISS_HOME/third_party_agents/googlechat/service_account.json``.
+Google serves the Chat API to Google Workspace accounts only, and its
+calls that create, update or delete only to a Cloud project in which a
+Chat app is configured.
 
 Usage::
 
@@ -31,12 +32,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     channel_main,
     write_private_file,
 )
-from kiss.agents.third_party_agents._composio_google import (
-    ComposioHttp,
-    connected_account_id,
-)
-from kiss.agents.third_party_agents._composio_google import (
-    connection_status as composio_connection_status,
+from kiss.agents.third_party_agents._google_oauth import GoogleHttp, is_connected
+from kiss.agents.third_party_agents._google_oauth import (
+    connection_status as google_connection_status,
 )
 from kiss.agents.third_party_agents._google_workspace_utils import (
     google_auth_prompt,
@@ -52,15 +50,18 @@ def connection_status() -> str:
 
     A stored service-account key (``service_account.json``, the Chat-bot
     path) that parses wins, as it does in ``_load_service``: ``"ACTIVE"``
-    without a network call.  Otherwise the live Composio status: ``""``
-    when no account is connected, ``"ACTIVE"`` / ``"EXPIRED"`` / ... as
-    Composio reports it, or ``"UNKNOWN"`` when the check failed.
+    without a network call.  Otherwise the status of the user's Google
+    sign-in: ``""`` when not connected, ``"ACTIVE"``, ``"EXPIRED"`` when
+    Google refused the stored refresh token, or ``"UNKNOWN"`` when the
+    check failed.
     """
     if _service_account_credentials(_service_account_path()) is not None:
         return "ACTIVE"
-    return composio_connection_status(_SERVICE)
+    return google_connection_status(_SERVICE)
 
 
+# Scopes of the service-account (Chat bot) credentials; the user sign-in
+# asks for the ones in ``_google_oauth.SCOPES``.
 _SCOPES = [
     "https://www.googleapis.com/auth/chat.messages",
     "https://www.googleapis.com/auth/chat.spaces",
@@ -75,7 +76,7 @@ class GooglechatSea(ChannelSea):
         """Return the one-sentence help text shown by ``/googlechat help``."""
         return (
             "Lists, gets and creates Google Chat spaces, lists their members, and reads, posts, "
-            "edits and deletes messages as the signed-in user (via Composio) or as a Chat bot "
+            "edits and deletes messages as the user signed in to Google or as a Chat bot "
             'with a service account; use `run_agent(agent="googlechat", task="...")` or the '
             "`kiss-gchat -t '...'` CLI."
         )
@@ -131,10 +132,10 @@ def _service_account_credentials(sa_file: Path) -> Any:
 
 
 def _load_service(sa_path: str = "") -> Any:
-    """Load a Google Chat API service from a service account or Composio.
+    """Load a Google Chat API service from a service account or the user's sign-in.
 
     A service account (Chat bot) wins when its JSON file exists;
-    otherwise the recorded Composio connection is used.
+    otherwise the stored Google sign-in is used.
 
     Args:
         sa_path: Path to a service account JSON file. If empty, the
@@ -153,9 +154,9 @@ def _load_service(sa_path: str = "") -> Any:
         except Exception:
             pass
 
-    if sa_path or not connected_account_id(_SERVICE):
+    if sa_path or not is_connected(_SERVICE):
         return None
-    return build("chat", "v1", http=ComposioHttp(_SERVICE), static_discovery=True)
+    return build("chat", "v1", http=GoogleHttp(_SERVICE), static_discovery=True)
 
 
 class GoogleChatChannelBackend(ToolMethodBackend):
@@ -474,12 +475,14 @@ class GoogleChatAgent(BaseChannelAgent):
     """
 
     channel_system_prompt = google_auth_prompt(_SERVICE, "Google Chat") + (
-        " Composio has no managed Google Chat app: user sign-in needs a custom "
-        "Composio auth config (created with the user's own Google OAuth client "
-        "at https://dashboard.composio.dev) whose ID is set in the "
-        "KISS_COMPOSIO_AUTH_CONFIG_GOOGLECHAT environment variable. To act as a "
-        "Chat bot instead, call authenticate_googlechat_service_account() with "
-        "the path of the bot's service account JSON key."
+        " Google serves the Chat API to Google Workspace accounts only (a personal "
+        "Gmail account is refused). Reading needs nothing more; a call that creates, "
+        "updates or deletes (sending a message is one) also needs a Chat app "
+        "configured in the project of the OAuth client: give the app a name, an "
+        "avatar URL and a description at "
+        "https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat. "
+        "To act as a Chat bot instead, call authenticate_googlechat_service_account() "
+        "with the path of the bot's service account JSON key."
     )
 
     def __init__(self) -> None:
@@ -490,8 +493,8 @@ class GoogleChatAgent(BaseChannelAgent):
             self._backend._service = service
 
     def _is_authenticated(self) -> bool:
-        """Return True if a service account is loaded or a Composio connection is set up."""
-        return self._backend._service is not None or bool(connected_account_id(_SERVICE))
+        """Return True if a service account is loaded or a Google sign-in is stored."""
+        return self._backend._service is not None or is_connected(_SERVICE)
 
     def _forget_service_account(self) -> None:
         """Drop the loaded Chat service and delete the stored service-account key."""
@@ -499,7 +502,7 @@ class GoogleChatAgent(BaseChannelAgent):
         _service_account_path().unlink(missing_ok=True)
 
     def _get_auth_tools(self) -> list:
-        """Return the Composio sign-in tools plus the service-account tool."""
+        """Return the Google sign-in tools plus the service-account tool."""
         agent = self
 
         def authenticate_googlechat_service_account(service_account_json_path: str = "") -> str:
@@ -531,7 +534,12 @@ class GoogleChatAgent(BaseChannelAgent):
 
         return [
             *make_google_auth_tools(
-                self, _SERVICE, "Google Chat", self._backend.connect, self._forget_service_account
+                self,
+                _SERVICE,
+                "Google Chat",
+                self._backend.connect,
+                self._forget_service_account,
+                connection_status,
             ),
             authenticate_googlechat_service_account,
         ]

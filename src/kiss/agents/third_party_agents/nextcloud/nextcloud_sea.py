@@ -38,9 +38,11 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     save_json_config,
 )
 from kiss.agents.third_party_agents._device_auth import (
+    FOLLOW_ITS_INSTRUCTIONS,
     ConsentSession,
     NextcloudLoginSession,
     connect_prompt,
+    consent_pending,
     consent_required,
 )
 from kiss.core.config import kiss_home
@@ -708,8 +710,8 @@ class NextcloudTalkAgent(BaseChannelAgent):
                 return (
                     "Not authenticated with Nextcloud Talk. Call "
                     "authenticate_nextcloud(url=...) with the server URL (e.g. "
-                    "'https://cloud.example.com'): it opens a sign-in page for the "
-                    "user (follow its 'instructions') to log in and grant access, "
+                    "'https://cloud.example.com'): it opens a sign-in page where the "
+                    f"access is granted; {FOLLOW_ITS_INSTRUCTIONS}; "
                     "then finish_nextcloud_auth() stores the app password the "
                     "server issued. Never ask for the user's password; only if the "
                     "server lacks Login Flow v2 may the user hand you an app "
@@ -733,8 +735,10 @@ class NextcloudTalkAgent(BaseChannelAgent):
 
             With only ``url`` this starts Nextcloud's Login Flow v2 and
             returns a ``consent_required`` answer carrying the sign-in
-            URL and ``instructions`` on how to hand the page to the user
-            (ask_user_question); they log in and click "Grant access"; then
+            URL and ``instructions`` saying who completes the page (log
+            in, click "Grant access"): you, when it opened in the user's
+            own Chrome or in the Browser tab, else the user
+            (ask_user_question); then
             call finish_nextcloud_auth().  No password is ever typed into
             the agent.  Passing ``username`` and ``password`` (an app
             password) instead stores those credentials directly.
@@ -775,8 +779,9 @@ class NextcloudTalkAgent(BaseChannelAgent):
         def finish_nextcloud_auth() -> str:
             """Complete a browser sign-in started by authenticate_nextcloud().
 
-            Call after the user reports that they granted access in their
-            browser; the app password Nextcloud issued is validated and
+            Call once access is granted on the page (by you in the user's
+            Chrome or in the Browser tab, else when the user reports it);
+            the app password Nextcloud issued is validated and
             stored (Muse vault when enabled).
 
             Returns:
@@ -785,14 +790,7 @@ class NextcloudTalkAgent(BaseChannelAgent):
             """
             session, status = ConsentSession.finish("nextcloud")
             if status == "pending":
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "status": "pending",
-                        "error": "The user has not granted access yet; ask them to "
-                        "finish the sign-in, then call this tool again.",
-                    }
-                )
+                return json.dumps(consent_pending())
             if not isinstance(session, NextcloudLoginSession) or session.result is None:
                 return json.dumps({"ok": False, "error": f"Nextcloud sign-in failed: {status}"})
             # Login Flow v2 answers with the server's canonical URL, which

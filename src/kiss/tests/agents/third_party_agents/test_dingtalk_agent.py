@@ -110,7 +110,7 @@ def test_authenticate_persists_and_clear_removes() -> None:
     assert "cleared" in tools["clear_dingtalk_auth"]().lower()
     assert not path.exists()
     assert agent._is_authenticated() is False
-    assert {t.__name__ for t in agent._get_tools()} == _AUTH_TRIO
+    assert {t.__name__ for t in agent._get_tools()} == _AUTH_TRIO | {"use_my_chrome"}
 
 
 def test_authenticate_rejects_empty_url_and_bad_port() -> None:

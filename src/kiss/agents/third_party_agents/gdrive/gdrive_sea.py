@@ -6,10 +6,9 @@
 
 Provides access to Google Drive using plain REST calls against
 ``https://www.googleapis.com/drive/v3`` (endpoint paths per
-https://developers.google.com/drive/api/reference/rest/v3).  Sign-in and
-every API call go through Composio (see :mod:`._composio_google`), which
-holds the user's Google token; multipart uploads travel as the proxy's
-binary body.
+https://developers.google.com/drive/api/reference/rest/v3).  The user
+signs in to Google directly and every call carries the token Google
+issued (see :mod:`._google_oauth`).
 
 The Drive REST API has no inbound message stream, so this adapter is
 outbound-only: ``main`` passes ``make_backend=None`` to ``channel_main``
@@ -39,12 +38,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ToolMethodBackend,
     channel_main,
 )
-from kiss.agents.third_party_agents._composio_google import (
-    ComposioSession,
-    connected_account_id,
-)
-from kiss.agents.third_party_agents._composio_google import (
-    connection_status as composio_connection_status,
+from kiss.agents.third_party_agents._google_oauth import GoogleSession, is_connected
+from kiss.agents.third_party_agents._google_oauth import (
+    connection_status as google_connection_status,
 )
 from kiss.agents.third_party_agents._google_workspace_utils import (
     google_auth_prompt,
@@ -58,12 +54,12 @@ _SERVICE = "google_drive"
 
 
 def connection_status() -> str:
-    """Return the live Composio status of this service's account (the cron pre-flight hook).
+    """Return whether Google still accepts this service's sign-in (the cron pre-flight hook).
 
-    ``""`` when no account is connected, ``"ACTIVE"`` / ``"EXPIRED"`` /
-    ... as Composio reports it, or ``"UNKNOWN"`` when the check failed.
+    ``""`` when not connected, ``"ACTIVE"``, ``"EXPIRED"`` when Google
+    refused the stored refresh token, or ``"UNKNOWN"`` when the check failed.
     """
-    return composio_connection_status(_SERVICE)
+    return google_connection_status(_SERVICE)
 
 _FILE_FIELDS = "id,name,mimeType,size,modifiedTime,webViewLink,parents"
 _MULTIPART_UPLOAD_LIMIT = 5 * 1024 * 1024
@@ -79,7 +75,7 @@ class GdriveSea(ChannelSea):
         """Return the one-sentence help text shown by ``/gdrive help``."""
         return (
             "Lists, searches, reads, uploads, moves and shares files in the user's Google Drive "
-            "through the Drive v3 REST API with sign-in and calls proxied by Composio; use it with "
+            "through the Drive v3 REST API with a direct Google sign-in; use it with "
             '`run_agent(agent="gdrive", task="Find my spreadsheets modified this week")` or the '
             "`kiss-gdrive -t '<task>'` CLI (outbound-only, no --channel poll mode)."
         )
@@ -89,7 +85,7 @@ class GdriveSea(ChannelSea):
 
         Called by the kiss-web daemon when this module's path is passed as
         the API's ``sea_path``: builds a fresh agent from the
-        Composio connection recorded under ``~/.kiss`` and returns its
+        Google sign-in recorded under ``~/.kiss`` and returns its
         authentication and backend tools.
         """
         return tools + GoogleDriveAgent()._get_tools()
@@ -136,27 +132,27 @@ def _http_error(resp: requests.Response) -> str:
 class GoogleDriveChannelBackend(ToolMethodBackend):
     """Channel backend for the Google Drive REST API.
 
-    Talks to the Drive v3 API through Composio's proxy, which signs
-    each request with the user's Google token.  Outbound-only: there is
-    no inbound message stream over plain REST.
+    Talks to the Drive v3 API through a :class:`GoogleSession`, which
+    signs each request with the user's Google token.  Outbound-only:
+    there is no inbound message stream over plain REST.
     """
 
     def __init__(self) -> None:
-        self._http: Any = ComposioSession(_SERVICE)
+        self._http: Any = GoogleSession(_SERVICE)
         self._base_url: str = "https://www.googleapis.com/drive/v3"
         self._upload_base_url: str = "https://www.googleapis.com/upload/drive/v3"
         self._connection_info: str = ""
 
     def connect(self) -> bool:
-        """Check that Google Drive is connected through Composio.
+        """Check that Google Drive has a stored Google sign-in.
 
         Returns:
-            True if a Composio connection exists.
+            True if a sign-in is stored.
         """
-        if not connected_account_id(_SERVICE):
+        if not is_connected(_SERVICE):
             self._connection_info = "Google Drive is not connected."
             return False
-        self._connection_info = "Google Drive connected through Composio."
+        self._connection_info = "Google Drive connected."
         return True
 
     def _request(
@@ -417,8 +413,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             if folder_id:
                 metadata["parents"] = [folder_id]
             # Drive requires an RFC 2387 multipart/related body (JSON
-            # metadata part first, then the media part); the proxy carries
-            # it as a binary body.
+            # metadata part first, then the media part).
             boundary = uuid.uuid4().hex
             body = (
                 (
@@ -561,11 +556,11 @@ class GoogleDriveAgent(BaseChannelAgent):
         self._backend = GoogleDriveChannelBackend()
 
     def _is_authenticated(self) -> bool:
-        """Return True if Google Drive is connected through Composio."""
-        return bool(connected_account_id(_SERVICE))
+        """Return True if Google Drive has a stored Google sign-in."""
+        return is_connected(_SERVICE)
 
     def _get_auth_tools(self) -> list:
-        """Return the Composio sign-in tool set for Google Drive."""
+        """Return the Google sign-in tool set for Google Drive."""
         return make_google_auth_tools(self, _SERVICE, "Google Drive", self._backend.connect)
 
 

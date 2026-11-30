@@ -31,13 +31,14 @@ from kiss.core.brand import (
     DEFAULT_BRAND,
     HOME_DIR,
     PRODUCT_NAME,
+    chrome_extension_dir_name,
     load_brand,
     render_brand,
 )
 from kiss.server import web_server
 
 _PLACEHOLDER = re.compile(
-    r"\{\{(PRODUCT_NAME|SHORT_NAME|TAGLINE|IDENTITY|HOME_DIR|VERSION"
+    r"\{\{(PRODUCT_NAME|SHORT_NAME|TAGLINE|IDENTITY|HOME_DIR|CHROME_EXTENSION_DIR|VERSION"
     r"|BRAND_JSON|BRAND_STYLE_HREF)\}\}",
 )
 # Stock-brand strings that must reach the prompt only through the brand's
@@ -103,10 +104,20 @@ def test_render_brand_fills_known_tokens_only() -> None:
         f"{BRAND['identity']} {BRAND['product_name']}/{BRAND['short_name']} "
         f"{BRAND['tagline']} ~/{BRAND['home_dir']}/x v{__version__} {{{{VERSION_SUFFIX}}}}"
     )
-    custom = dict(DEFAULT_BRAND, product_name="Seamless Loop", identity="You are Seamless Loop.")
+    custom = dict(
+        DEFAULT_BRAND,
+        product_name="Seamless Loop",
+        identity="You are Seamless Loop.",
+        home_dir=".s10s",
+    )
     assert render_brand("{{IDENTITY}} {{PRODUCT_NAME}} {{VERSION}}", custom) == (
         f"You are Seamless Loop. Seamless Loop {__version__}"
     )
+    # The Chrome extension's folder in the home directory is named after the
+    # brand's state directory, without the dot that would hide it.
+    folder = "~/{{CHROME_EXTENSION_DIR}} beside ~/{{HOME_DIR}}"
+    assert render_brand(folder, DEFAULT_BRAND) == "~/kiss_chrome_extension beside ~/.kiss"
+    assert render_brand(folder, custom) == "~/s10s_chrome_extension beside ~/.s10s"
 
 
 def test_prompt_files_carry_placeholder_and_prompts_are_rendered() -> None:
@@ -156,6 +167,8 @@ def test_remote_webapp_page_is_branded() -> None:
         "homeDir": HOME_DIR,
     }
     assert f"Refresh the model catalog in ~/{HOME_DIR}/MODEL_INFO.json" in page
+    # The Settings help names the folder to load in Chrome.
+    assert f">~/{chrome_extension_dir_name(HOME_DIR)}</span>. It is listed there as" in page
     assert not _PLACEHOLDER.search(page)
     # brand.css is part of the offline app shell the service worker precaches.
     shell = web_server._app_shell_urls(web_server._brand_css_asset_names())
@@ -179,6 +192,9 @@ def test_tips_and_brand_css_assets_are_branded() -> None:
     rendered = tips.read_tips()
     assert rendered and all("{{" not in tip for tip in rendered)
     assert any(PRODUCT_NAME in tip for tip in rendered)
+    # The folder a tip tells the user to load in Chrome is the brand's, not one user's.
+    folder = f"select the folder ~/{chrome_extension_dir_name(HOME_DIR)}. It is listed"
+    assert any(folder in tip for tip in rendered)
     names = web_server._brand_css_asset_names()
     shell = web_server._app_shell_urls(names)
     for name in names:

@@ -10,7 +10,12 @@ resolving the machine's default browser from real ``.desktop`` files and
 a real browser through :class:`AgentServer`, the error paths
 (unreachable URL, a "browser" that exits at once), wheel/paste input,
 what a finger's drag would scroll, hiding a viewer, a viewer
-disconnecting, and shutdown with pages still open.
+disconnecting, shutdown with pages still open, the tab of a page handed
+to the user and its take-over by an agent, and the scale of the
+picture: frames with the pixels of the viewer's screen, from a browser
+nobody can look at (headed on Xvfb, headless) and from one on a
+desktop.  The DevTools endpoint an agent drives such a page through
+has a module of its own, ``test_cdp_relay``.
 
 The macOS (``NSWorkspace``) and Windows (registry) probes cannot run on
 a Linux CI host; they are exercised only through their shared helpers.
@@ -22,31 +27,48 @@ import asyncio
 import base64
 import concurrent.futures
 import contextlib
+import functools
 import gc
 import http.server
+import io
 import json
 import os
 import shutil
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import threading
 import time
 import urllib.request
-from collections.abc import Callable, Coroutine
+import weakref
+from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import Image, ImageChops, ImageStat
+from playwright.sync_api import sync_playwright
 
 from kiss.agents.sorcar import web_stealth
 from kiss.core import default_browser as db
+from kiss.core.browser_handoff import (
+    BROWSER_TAB,
+    is_headless_environment,
+    open_for_user,
+    set_browser_tab_opener,
+)
+from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
 from kiss.server.browser_tab import (
     _ATTACH_TIMEOUT,
+    _CAST_RETRY_MAX,
     _CLOSE_TIMEOUT,
     _INTERRUPT_PROBE_TIMEOUT,
+    _VIEW_RESTORES,
     BrowserTabService,
+    _dispatch,
+    _is_picture_of,
     _key_params,
     _mouse_params,
     home_url,
@@ -56,6 +78,7 @@ from kiss.server.browser_tab import (
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.frame_picture import picture
 from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.two_client_harness import TwoClientHarness
 
@@ -172,6 +195,30 @@ def test_key_and_mouse_translation() -> None:
     wheel = _mouse_params({"action": "mouseWheel", "x": 1, "y": 2, "deltaY": 120})
     assert wheel["deltaX"] == 0.0 and wheel["deltaY"] == 120.0 and wheel["button"] == "none"
     assert "deltaX" not in _mouse_params({})
+    # A page drawn enlarged takes the position in the pixels of its picture,
+    # the distance a wheel scrolls in CSS pixels as ever.
+    wheel = _mouse_params({"action": "mouseWheel", "x": 1, "y": 2, "deltaY": 120}, 2.5)
+    assert (wheel["x"], wheel["y"], wheel["deltaY"]) == (2.5, 5.0, 120.0)
+
+
+def _jpeg(width: int, height: int, **how: Any) -> str:
+    """A JPEG picture of *width* x *height* pixels, in base64 as a screencast frame carries it."""
+    encoded = io.BytesIO()
+    Image.new("RGB", (width, height), "white").save(encoded, "JPEG", **how)
+    return base64.b64encode(encoded.getvalue()).decode()
+
+
+def test_a_picture_is_told_from_one_of_another_view() -> None:
+    # A view of 948x1644, and its picture as Chrome scales it down for a smaller viewer.
+    assert _is_picture_of(_jpeg(948, 1644), (948, 1644))
+    assert _is_picture_of(_jpeg(474, 822, progressive=True), (948, 1644))
+    assert _is_picture_of(_jpeg(547, 949), (948, 1644))
+    # Pictures of the view before, which Chrome sent as that view's and as one of 554x735
+    # (Chrome 158 on a Mac, 30 Nov 2026).
+    assert not _is_picture_of(_jpeg(948, 1394), (948, 1644))
+    assert not _is_picture_of(_jpeg(495, 735), (554, 735))
+    # A picture that tells its size after its first 3 kB is taken for the view's.
+    assert _is_picture_of(_jpeg(948, 1394, comment=b"c" * 5000), (948, 1644))
 
 
 # Playwright's message for a Chrome whose update left no framework to load
@@ -410,6 +457,28 @@ _SCROLL_BOX_JS = (
 )
 
 
+# A page to look at closely: a pattern as fine as the pixels of a screen
+# with two of them per CSS pixel (lines half a CSS pixel wide, in the
+# 200x100 CSS px at its top left), a field to type in, a button that
+# records where it is clicked, a box scrolled 60px sideways and enough
+# height to scroll.
+_SHARP_PAGE = (
+    "<!doctype html><html><head><title>Sharp</title></head>"
+    "<body style='margin:0;height:5000px'>"
+    "<div style='position:absolute;left:0;top:0;width:200px;height:100px;"
+    "background:repeating-linear-gradient(90deg,#000 0 0.5px,#fff 0.5px 1px)'></div>"
+    "<input id='field' style='position:absolute;left:300px;top:120px;width:160px;height:30px'>"
+    "<button id='target' style='position:absolute;left:300px;top:200px;width:200px;height:60px'>"
+    "Press</button>"
+    + _strip("sideways", 300, 60)
+    + "<script>window.hits = []; window.touches = [];"
+    "document.getElementById('target').onclick = e => hits.push([e.clientX, e.clientY]);"
+    "addEventListener('touchstart', e => touches.push("
+    "[Math.round(e.touches[0].clientX), Math.round(e.touches[0].clientY)]));"
+    "</script></body></html>"
+)
+
+
 def _wide(name: str, root: str, body: str) -> str:
     """A document 3000px wide titled *name*; *root* and *body* style its two outer elements."""
     return (
@@ -419,8 +488,14 @@ def _wide(name: str, root: str, body: str) -> str:
 
 
 _DOCUMENTS = {
+    "/sharp": _SHARP_PAGE,
     "/strip": _BOX_PAGE,
     "/still": _BOX_PAGE,
+    # Black all over, where the pages above are white: told from them by its picture.
+    "/dark": "<!doctype html><title>Dark</title><body style='margin:0;background:#000'></body>",
+    # Black too, and not painted before its stylesheet came, which the server holds back.
+    "/late": "<!doctype html><link rel=stylesheet href=/held.css><title>Late</title>"
+    "<body style='margin:0;background:#000'></body>",
     # Reads right to left, as its body says; the body always shows a scrollbar.
     "/rtl": _wide("rtl", "", "direction:rtl;overflow-y:scroll"),
     # Its body forbids sideways scrolling; so does the root of the next one.
@@ -526,13 +601,21 @@ _SCROLLERS_PAGE = (
 )
 
 
+# Set to let the server answer for the stylesheet of the page "/late".
+_STYLE_SENT = threading.Event()
+
+
 class _Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         body = (
             b"<html><head><title>Tall</title></head><body style='margin:0'>"
             b"<input id='q' autofocus><div style='height:5000px'></div></body></html>"
         )
-        if self.path == "/security-key":
+        kind = "text/html"
+        if self.path == "/held.css":
+            _STYLE_SENT.wait(60)
+            body, kind = b"", "text/css"
+        elif self.path == "/security-key":
             body = _SECURITY_KEY_PAGE
         elif self.path == "/app-link":
             body = _APP_LINK_PAGE
@@ -542,7 +625,7 @@ class _Page(http.server.BaseHTTPRequestHandler):
             other = self.headers["Host"].replace("127.0.0.1", "localhost")
             body = _SCROLLERS_PAGE.format(other=other).encode()
         self.send_response(200)
-        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1054,8 +1137,8 @@ def test_headless_environment_runs_a_headed_browser_on_xvfb(
     assert web_stealth.virtual_display() is not None, "the browser runs on the shared Xvfb"
 
 
-def _click_other_options(server: AgentServer, tab_id: str) -> None:
-    """Click the (100..300, 100..150) button through the streamed tab's input path."""
+def _click(server: AgentServer, tab_id: str, x: float, y: float) -> None:
+    """Click (*x*, *y*) of the page, in CSS pixels, through the streamed tab's input path."""
     for action in ("mousePressed", "mouseReleased"):
         server._handle_command(
             {
@@ -1064,8 +1147,8 @@ def _click_other_options(server: AgentServer, tab_id: str) -> None:
                 "event": {
                     "kind": "mouse",
                     "action": action,
-                    "x": 200,
-                    "y": 125,
+                    "x": x,
+                    "y": y,
                     "button": "left",
                     "buttons": 1 if action == "mousePressed" else 0,
                     "clickCount": 1,
@@ -1074,10 +1157,36 @@ def _click_other_options(server: AgentServer, tab_id: str) -> None:
         )
 
 
+def _run_the_browser(monkeypatch: pytest.MonkeyPatch, desktop: bool) -> None:
+    """Have the tab's browser run on a machine without a desktop, or on a *desktop*.
+
+    Without one it runs headed on the shared Xvfb.  On a desktop it gets
+    a window of its own on the desktop's window server, which the shared
+    Xvfb stands in for.
+    """
+    web_stealth.stop_virtual_display()
+    monkeypatch.setenv("KISS_HEADLESS", "0" if desktop else "1")
+    if desktop:
+        display = web_stealth.virtual_display()
+        assert display is not None
+        monkeypatch.setenv("DISPLAY", display)
+
+
+_ON_XVFB_AND_ON_A_DESKTOP = pytest.mark.parametrize(
+    "desktop", [False, True], ids=["xvfb", "desktop"]
+)
+
+
+def _click_other_options(server: AgentServer, tab_id: str) -> None:
+    """Click the (100..300, 100..150) button through the streamed tab's input path."""
+    _click(server, tab_id, 200, 125)
+
+
 @pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
 @pytest.mark.skipif(shutil.which("Xvfb") is None, reason="Xvfb not installed")
+@_ON_XVFB_AND_ON_A_DESKTOP
 def test_security_key_prompt_does_not_wedge_the_streamed_tab(
-    daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str
+    daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, desktop: bool
 ) -> None:
     """A page asking for a security key stays clickable in the Browser tab.
 
@@ -1085,14 +1194,19 @@ def test_security_key_prompt_does_not_wedge_the_streamed_tab(
     "Use your security key" dialog.  On an Xvfb display nobody sees it,
     the screencast does not carry it, and it swallows every click on the
     page underneath, so Duo's "Other options" button could not be
-    pressed.  An unattended browser therefore exposes no WebAuthn API:
-    the page skips the request and the click lands.
+    pressed.  On a desktop the dialog comes up in the browser's own
+    window, which whoever uses the tab does not watch either: Duo's
+    "Use Touch ID" wedged a sign-in on a Mac that way (29 Nov 2026).
+    The tab's browser therefore exposes no WebAuthn API, wherever it
+    runs: the page skips the request and the click lands.
     """
     server, printer = daemon
     service = server.browser_tabs
-    monkeypatch.setenv("KISS_HEADLESS", "1")
-    web_stealth.stop_virtual_display()
-    assert service.open_for_user(page_server + "security-key") is True
+    _run_the_browser(monkeypatch, desktop)
+    # By name: Chrome refuses a security-key request from an IP address
+    # at once ("This is an invalid domain") and raises no dialog for it.
+    site = page_server.replace("127.0.0.1", "localhost")
+    assert service.open_for_user(site + "security-key") is True
     tab_id = _events(printer, "openBrowserTab")[0]["tab_id"]
     _wait(lambda: _events(printer, "browserState", tab_id=tab_id, title="Login"), "state")
     assert web_stealth.virtual_display() is not None, "the browser runs headed on Xvfb"
@@ -1158,22 +1272,23 @@ def _assert_app_link_page_stays_clickable(
 
 @pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
 @pytest.mark.skipif(shutil.which("Xvfb") is None, reason="Xvfb not installed")
+@_ON_XVFB_AND_ON_A_DESKTOP
 def test_a_link_to_a_desktop_app_does_not_wedge_the_streamed_tab(
-    daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, tmp_path: Path
+    daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, tmp_path: Path, desktop: bool
 ) -> None:
     """A page that opens a desktop app's link stays clickable in the Browser tab.
 
     Slack's sign-in page opens ``slack://`` once its visitor is signed
     in.  Chrome asks first ("Open xdg-open?"), in a native dialog tied
     to the tab: the screencast does not carry it, nobody sees it on an
-    Xvfb display, and until it is answered Chrome gives the page no
-    click and no key, there and on every same-site page after it.
-    Slack's "Allow" button could not be pressed that way.  An unattended
-    browser therefore drops such a link without asking.
+    Xvfb display or watches the browser's own window on a desktop, and
+    until it is answered Chrome gives the page no click and no key,
+    there and on every same-site page after it.  Slack's "Allow" button
+    could not be pressed that way.  The tab's browser therefore drops
+    such a link without asking, wherever it runs.
     """
     server, printer = daemon
-    monkeypatch.setenv("KISS_HEADLESS", "1")
-    web_stealth.stop_virtual_display()
+    _run_the_browser(monkeypatch, desktop)
     asked = _machine_xdg_settings(monkeypatch, tmp_path)
     assert server.browser_tabs.open_for_user(page_server) is True
     tab_id = _events(printer, "openBrowserTab")[0]["tab_id"]
@@ -1214,17 +1329,13 @@ def test_a_tab_shown_while_its_page_navigates_still_gets_frames(
         _wait(lambda: service._pages[tab_id].page.url == "about:blank", "the blank page")
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
-def test_without_xvfb_the_tab_falls_back_to_masked_headless(
-    daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, tmp_path: Path
-) -> None:
-    """No Xvfb binary: real headless mode, with the HeadlessChrome UA token masked."""
-    server, printer = daemon
-    service = server.browser_tabs
-    monkeypatch.setenv("KISS_HEADLESS", "1")
+def _hide_xvfb(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Leave the daemon no Xvfb to start: its browser then runs headless.
+
+    A PATH with every current executable except Xvfb, so browser
+    discovery (KISS_BROWSER, installed browsers) keeps working.
+    """
     web_stealth.stop_virtual_display()
-    # A PATH with every current executable except Xvfb, so browser
-    # discovery (KISS_BROWSER, installed browsers) keeps working.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for entry in os.environ["PATH"].split(os.pathsep):
@@ -1233,6 +1344,17 @@ def test_without_xvfb_the_tab_falls_back_to_masked_headless(
                 (bin_dir / exe.name).symlink_to(exe)
     monkeypatch.setenv("PATH", str(bin_dir))
     assert shutil.which("Xvfb") is None
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_without_xvfb_the_tab_falls_back_to_masked_headless(
+    daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, tmp_path: Path
+) -> None:
+    """No Xvfb binary: real headless mode, with the HeadlessChrome UA token masked."""
+    server, printer = daemon
+    service = server.browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    _hide_xvfb(monkeypatch, tmp_path)
     asked = _machine_xdg_settings(monkeypatch, tmp_path)
     assert service.open_for_user(page_server) is True
     tab_id = _events(printer, "openBrowserTab")[0]["tab_id"]
@@ -1274,6 +1396,172 @@ def test_open_for_user_focuses_every_surface_and_reports_failures(
     # After shutdown nothing can be opened, and the failure is reported, not raised.
     service.shutdown()
     assert service.open_for_user(page_server) is False
+
+
+def _handed_over(service: BrowserTabService, printer: MemoryPrinter, url: str) -> str:
+    """Hand *url* to the user in a new tab (KISS_HEADLESS set by the caller); the tab's id."""
+    assert service.open_for_user(url) is True
+    return str(_events(printer, "openBrowserTab", focus=True)[-1]["tab_id"])
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_an_agent_takes_the_tab_of_a_hand_off_once_and_by_its_exact_url(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tab a page was handed to the user in is an agent's to take: once, by that exact URL.
+
+    Never a tab a surface opened itself.  The take announces nothing
+    (every surface shows the tab already) and names the endpoint an
+    agent's own tab is driven through.
+    """
+    server, printer = daemon
+    service = server.browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    url = page_server + "sign-in?state=1"
+    # Nothing was handed over: no browser is launched to find that out.
+    assert service.take_for_agent(url) is None
+    assert service._context is None
+
+    tab_id = _handed_over(service, printer, url)
+    own = page_server + "own"
+    server._handle_command({"type": "browserOpen", "url": own, "connId": "c1"})
+    _wait(lambda: _events(printer, "browserState", url=own), "the tab a surface opened")
+    assert service.take_for_agent(own) is None and service.take_for_agent("") is None
+    assert service.take_for_agent(page_server) is None  # not the URL that was handed over
+
+    opened = len(_events(printer, "openBrowserTab"))
+    tab = service.take_for_agent(url)
+    assert tab is not None
+    assert (tab.tab_id, tab.target_id) == (tab_id, service._pages[tab_id].target_id)
+    assert service.take_for_agent(url) is None  # handed out once
+    assert len(_events(printer, "openBrowserTab")) == opened
+    assert not _events(printer, "closeBrowserTab")
+    assert _evaluate(service, tab_id, "location.href") == url
+    relay = service._relay  # a browser nobody sits at is driven through the relay
+    assert relay is not None and tab.cdp_url == relay.url == service.open_for_agent().cdp_url
+
+    # A page handed over twice: the tab every surface switched to last goes first,
+    # and the page waits for the user as long as one of its tabs does.
+    twice = page_server + "sign-in?state=2"
+    older, newer = (_handed_over(service, printer, twice) for _ in range(2))
+    first = service.take_for_agent(twice)
+    assert service.waits_for_user(twice)
+    second = service.take_for_agent(twice)
+    assert first is not None and second is not None
+    assert (first.tab_id, second.tab_id) == (newer, older)
+    assert not service.waits_for_user(twice)
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_hand_off_tab_that_is_closing_is_not_taken(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tab on its way out is nobody's to take, nor is anything left to take once it is gone."""
+    server, printer = daemon
+    service = server.browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    tab_id = _handed_over(service, printer, page_server)
+
+    # A page that closed by itself is gone before the service has dropped its tab.
+    gone = page_server + "?gone"
+    page = service._pages[_handed_over(service, printer, gone)].page
+    loop = service._loop
+    assert loop is not None
+    with Pause(BrowserTabService._on_page_closed.__code__, lambda local: True) as dropping:
+        asyncio.run_coroutine_threadsafe(page.close(), loop)
+        assert dropping.paused.wait(10)
+        assert service.take_for_agent(gone) is None and not service.waits_for_user(gone)
+
+    # The service's loop is held between its decision to close and the close itself.
+    with Pause(_dispatch.__code__, lambda local: True) as closing:
+        service.close(tab_id)
+        assert closing.paused.wait(10)
+        assert service.take_for_agent(page_server) is None
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+    assert service.take_for_agent(page_server) is None
+
+
+def _stop_entering_thread_once(fired: threading.Event, _locals: dict[str, Any]) -> bool:
+    """Pause matcher: on the first entry, deliver a Stop to the entering thread."""
+    if not fired.is_set():
+        fired.set()
+        inject_async_exception(threading.get_ident(), ToolCallInterrupted)
+    return False
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_stop_while_a_hand_off_tab_is_taken_closes_the_tab(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Stop landing as the tab is handed out closes it: taken already, it would be nobody's."""
+    server, printer = daemon
+    service = server.browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    tab_id = _handed_over(service, printer, page_server)
+    fired = threading.Event()
+
+    with (
+        Pause(
+            BrowserTabService._agent_endpoint.__code__,
+            functools.partial(_stop_entering_thread_once, fired),
+        ),
+        pytest.raises(ToolCallInterrupted),
+    ):
+        service.take_for_agent(page_server)
+
+    assert fired.is_set()
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+    assert service.take_for_agent(page_server) is None
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_sign_in_started_again_opens_a_fresh_tab_once_none_waits_for_it(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hand-off repeated at once opens the page again when no tab of it waits any more.
+
+    The service is registered as the daemon registers it.  While a tab
+    of the page waits, the reopen guard of ``kiss.core.browser_handoff``
+    answers with it (no further tab).  A tab an agent took over, or one
+    that was closed (here by the Stop that lands in its take), no longer
+    counts: the sign-in that is started again gets a fresh tab, which
+    the agent can take.
+    """
+    service = daemon[0].browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    url = page_server + "sign-in?again=1"
+    set_browser_tab_opener(service.open_for_user, service.waits_for_user)
+    try:
+        assert open_for_user(url) == BROWSER_TAB and open_for_user(url) == BROWSER_TAB
+        (first,) = service._pages
+        taken = service.take_for_agent(url)
+        assert taken is not None and taken.tab_id == first
+
+        assert open_for_user(url) == BROWSER_TAB
+        (second,) = set(service._pages) - {first}
+        # Handed over once more by another caller of the service: two tabs of the page wait.
+        assert service.open_for_user(url) is True
+        (third,) = set(service._pages) - {first, second}
+        service.close(second)
+        _wait(lambda: second not in service._pages, "the tab closed")
+        assert open_for_user(url) == BROWSER_TAB and set(service._pages) == {first, third}
+
+        fired = threading.Event()
+        with (
+            Pause(
+                BrowserTabService._agent_endpoint.__code__,
+                functools.partial(_stop_entering_thread_once, fired),
+            ),
+            pytest.raises(ToolCallInterrupted),
+        ):
+            service.take_for_agent(url)
+        _wait(lambda: third not in service._pages, "the tab closed")
+        assert open_for_user(url) == BROWSER_TAB
+        (fourth,) = set(service._pages) - {first}
+        again = service.take_for_agent(url)
+        assert again is not None and again.tab_id == fourth
+    finally:
+        set_browser_tab_opener(None)
 
 
 def _task_on(loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
@@ -1614,25 +1902,78 @@ def test_an_interrupt_the_browser_does_not_answer_settles_and_closes_the_tab(
 
 
 def test_shutdown_settles_an_outstanding_submission(daemon: Any) -> None:
-    """Closing the private loop cancels outstanding futures and runs their finalizers."""
+    """Closing the private loop cancels outstanding futures and runs their finalizers.
+
+    The request waits on an event nothing else refers to, and an event
+    loop refers to its tasks weakly: a garbage collection while it
+    waits must not take the request, whose future would then never end
+    (seen on Windows, where a collection fell before the shutdown).
+    """
     server, _printer = daemon
     service = server.browser_tabs
-    entered = threading.Event()
+    waiting = threading.Event()
     finalized = threading.Event()
 
     async def pending_operation() -> None:
-        entered.set()
+        # Run by the loop after this step, which ends at the wait below.
+        asyncio.get_running_loop().call_soon(waiting.set)
         try:
             await asyncio.Event().wait()
         finally:
             finalized.set()
 
     future = service._run_threadsafe(pending_operation)
-    assert entered.wait(10)
+    assert waiting.wait(10)
+    gc.collect()
+    assert not finalized.is_set(), "a garbage collection took the waiting request"
     service.shutdown()
     assert future.done(), "shutdown abandoned the submitted future"
     assert future.cancelled()
     assert finalized.is_set(), "the pending operation's finalizer never ran"
+
+
+@pytest.mark.parametrize("holds_the_loop", [False, True], ids=["past the drain", "past the join"])
+def test_a_request_its_loop_did_not_end_is_let_go_with_the_loop(
+    daemon: Any, holds_the_loop: bool
+) -> None:
+    """A request still cleaning up when its loop closes is not kept for good.
+
+    Its task can never end on a closed loop, so what held it while it
+    ran lets it go when the loop's thread ends (reviews 2026-11-30: a
+    registry that only a finished task left kept it, its frames and
+    the loop; one the shutdown emptied kept it when the shutdown had
+    given up on a thread that ended later).  The cleanup either only
+    outlasts the shutdown's wait for the requests, or holds the loop's
+    thread itself until the shutdown has stopped waiting for it.
+    """
+    server, _printer = daemon
+    service = server.browser_tabs
+    waiting = threading.Event()
+    release = threading.Event()
+    requests: list[weakref.ref[asyncio.Task[Any]]] = []
+
+    async def outlasts_the_shutdown() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        requests.append(weakref.ref(task))
+        asyncio.get_running_loop().call_soon(waiting.set)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            if holds_the_loop:
+                release.wait(60)
+            await asyncio.sleep(60)
+
+    service._run_threadsafe(outlasts_the_shutdown)
+    assert waiting.wait(10)
+    thread = service._thread
+    service.shutdown()
+    assert thread.is_alive() is holds_the_loop
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive()
+    gc.collect()
+    assert requests[0]() is None, "the closed loop's request is still held"
 
 
 def _registering_popup(local: dict[str, Any]) -> bool:
@@ -1752,3 +2093,584 @@ def test_a_popup_that_arrives_while_a_tab_is_being_opened_is_announced_as_a_popu
     assert [
         (e["popup"], e["focus"]) for e in _events(printer, "openBrowserTab", tab_id=asked["tab_id"])
     ] == [(False, False), (False, True)]
+
+
+# ---------------------------------------------------------------------------
+# Sharpness: a frame has the pixels of its viewer's screen
+# ---------------------------------------------------------------------------
+
+
+class _Viewer:
+    """A surface that shows a tab: it reports its viewport and acknowledges its frames."""
+
+    def __init__(
+        self, server: AgentServer, printer: MemoryPrinter, tab_id: str, conn_id: str
+    ) -> None:
+        self._server = server
+        self._printer = printer
+        self._tab_id = tab_id
+        self._conn_id = conn_id
+        self._acked = 0
+        self._reported_at = 0
+
+    def _send(self, kind: str, **fields: Any) -> None:
+        self._server._handle_command(
+            {"type": kind, "tab_id": self._tab_id, "connId": self._conn_id, **fields}
+        )
+
+    def frames(self) -> list[dict[str, Any]]:
+        """Every frame the surface got so far, acknowledged."""
+        frames = _events(self._printer, "browserFrame", tab_id=self._tab_id, connId=self._conn_id)
+        for _ in frames[self._acked :]:
+            self._send("browserFrameAck")
+        self._acked = len(frames)
+        return frames
+
+    def show(self, width: int, height: int, **more: Any) -> None:
+        """Report that the surface shows the tab *width* x *height* CSS px large (*more*: scale)."""
+        self._reported_at = len(self.frames())
+        self._send("browserViewport", width=width, height=height, visible=True, **more)
+
+    def hide(self) -> None:
+        """Report that the surface no longer shows the tab."""
+        self._send("browserViewport", visible=False)
+
+    def _frame_since_report(
+        self, pixels: tuple[int, int], page: tuple[int, int]
+    ) -> dict[str, Any] | None:
+        for frame in reversed(self.frames()[self._reported_at :]):
+            if picture(frame).size == pixels and (frame["width"], frame["height"]) == page:
+                return frame
+        return None
+
+    def frame(self, pixels: tuple[int, int], page: tuple[int, int]) -> dict[str, Any]:
+        """Wait for a frame sent since the last report: *pixels* large, of a page of *page* CSS px.
+
+        The newest such frame so far.  What it shows is waited for by
+        asking again: the first frame of a page Chrome draws at a new
+        scale is the page as it was painted before, stretched, and the
+        first of a new document may be blank.
+        """
+        found: dict[str, Any] = _wait(
+            lambda: self._frame_since_report(pixels, page),
+            f"a frame of {pixels} pixels showing a page of {page} CSS px",
+            timeout=60,
+        )
+        return found
+
+
+def _open_sharp(server: AgentServer, printer: MemoryPrinter, page_server: str) -> str:
+    """Open the page to look at closely in the daemon's first tab; the tab's id."""
+    server._handle_command({"type": "browserOpen", "url": page_server + "sharp", "connId": "c1"})
+    tab_id: str = _wait(lambda: _events(printer, "openBrowserTab"), "the tab", timeout=60)[0][
+        "tab_id"
+    ]
+    _wait(lambda: _events(printer, "browserState", tab_id=tab_id, title="Sharp"), "the page")
+    return tab_id
+
+
+def _page_metrics(service: BrowserTabService, tab_id: str) -> list[float]:
+    """The page's layout viewport in CSS pixels and the device pixels it counts per CSS pixel."""
+    metrics: list[float] = _evaluate(
+        service, tab_id, "[innerWidth, innerHeight, devicePixelRatio]"
+    )
+    return metrics
+
+
+def _hairline_contrast(frame: dict[str, Any], zoom: int) -> float:
+    """How far apart neighbouring pixels of the page's hairlines are in *frame*, from 0 to 255.
+
+    The hairlines are half a CSS pixel wide, black and white in turn.
+    Painted with *zoom* = 2 pixels per CSS pixel each is one pixel
+    wide; painted with one they run into grey.
+    """
+    lines = picture(frame).convert("L").crop((0, 0, 200 * zoom, 100 * zoom))
+    apart = ImageChops.difference(lines, ImageChops.offset(lines, 1, 0))
+    contrast: float = ImageStat.Stat(apart).mean[0]
+    return contrast
+
+
+def _shows_its_page(frame: dict[str, Any]) -> bool:
+    """Whether *frame*'s picture has the proportions of the page it came as, to a pixel."""
+    wide, high = picture(frame).size
+    width, height = frame["width"], frame["height"]
+    return bool(abs(wide * height - high * width) <= width + height)
+
+
+def _lightness(frame: dict[str, Any], at: tuple[int, int]) -> int:
+    """How light the pixel of *frame*'s picture at *at* is, from 0 (black) to 255 (white)."""
+    light = picture(frame).convert("L").getpixel(at)
+    assert isinstance(light, int)
+    return light
+
+
+@pytest.fixture(params=["on Xvfb", "headless"])
+def unattended(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The daemon's browser where nobody can look at it: headed on Xvfb, then headless."""
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    if request.param == "headless":
+        _hide_xvfb(monkeypatch, tmp_path)
+    elif shutil.which("Xvfb") is None:
+        pytest.skip("Xvfb not installed")
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_page_is_streamed_at_the_scale_of_its_viewers_screen(
+    daemon: Any, page_server: str, unattended: None
+) -> None:
+    """A frame has the pixels of the viewer's screen; the page keeps its CSS size and its input.
+
+    A viewer reports the device pixels its screen has per CSS pixel
+    with its size (``browserViewport``'s ``scale``).  A frame of one
+    pixel per CSS pixel is stretched over 2x2 device pixels on a HiDPI
+    screen and looks grainy there; the page is now painted at the
+    viewer's scale.
+    """
+    server, printer = daemon
+    service = server.browser_tabs
+    tab_id = _open_sharp(server, printer, page_server)
+    viewer = _Viewer(server, printer, tab_id, "c1")
+
+    # No scale (an older page): one pixel per CSS pixel as before, the hairlines a grey.
+    viewer.show(500, 400)
+    assert _hairline_contrast(viewer.frame((500, 400), (500, 400)), 1) < 20
+    assert _page_metrics(service, tab_id) == [500, 400, 1]
+
+    # Two device pixels per CSS pixel: twice the pixels each way, each
+    # hairline one of them, and the layout the viewer's CSS size.
+    viewer.show(500, 400, scale=2)
+    _wait(
+        lambda: _hairline_contrast(viewer.frame((1000, 800), (500, 400)), 2) > 100,
+        "a frame that resolves the hairlines",
+    )
+    assert _page_metrics(service, tab_id) == [500, 400, 2]
+
+    # Input lands where it does at scale 1: a click on the button
+    # (300..500 x 200..260), a key in the field a click focused, a
+    # finger on the box scrolled sideways and under it, a wheel turn.
+    _click(server, tab_id, 400, 230)
+    _wait(lambda: _evaluate(service, tab_id, "hits.length") == 1, "the click")
+    assert _evaluate(service, tab_id, "hits") == [[400, 230]]
+    _click(server, tab_id, 380, 135)
+    for action in ("down", "up"):
+        key = {"kind": "key", "action": action, "key": "a", "code": "KeyA", "keyCode": 65}
+        server._handle_command({"type": "browserInput", "tab_id": tab_id, "event": key})
+    _wait(
+        lambda: _evaluate(service, tab_id, "document.getElementById('field').value") == "a",
+        "the key",
+    )
+    for y, scrolls_left in ((310, True), (360, False)):
+        finger = {"kind": "touch", "id": f"finger-{y}", "x": 100, "y": y}
+        server._handle_command({"type": "browserInput", "tab_id": tab_id, "event": finger})
+        told = _wait(lambda: _events(printer, "browserTouch", id=finger["id"]), "the answer")
+        assert told[0]["scrollsLeft"] is scrolls_left
+    wheel = {"kind": "mouse", "action": "mouseWheel", "x": 400, "y": 230, "deltaY": 120}
+    server._handle_command({"type": "browserInput", "tab_id": tab_id, "event": wheel})
+    _wait(lambda: _evaluate(service, tab_id, "scrollY") == 120, "the wheel")
+
+    # On another site, which another process of the browser draws, the
+    # page is as large.
+    other = page_server.replace("127.0.0.1", "localhost") + "sharp"
+    go = {"type": "browserNavigate", "tab_id": tab_id, "action": "go"}
+    server._handle_command({**go, "url": other})
+    _wait(lambda: _events(printer, "browserState", tab_id=tab_id, url=other), "the other site")
+    viewer.show(500, 400, scale=2)
+    _wait(
+        lambda: _hairline_contrast(viewer.frame((1000, 800), (500, 400)), 2) > 100,
+        "a frame of the other site that resolves the hairlines",
+    )
+    assert _page_metrics(service, tab_id) == [500, 400, 2]
+
+    # Three pixels per CSS pixel at most, whatever a screen claims.  The
+    # picture is taller than the 1920x1080 display the browser may be on,
+    # and whole: its last corner shows the page.
+    viewer.show(500, 400, scale=7)
+    _wait(
+        lambda: _lightness(viewer.frame((1500, 1200), (500, 400)), (1400, 1190)) > 200,
+        "the page in the last corner of the picture",
+    )
+    assert _page_metrics(service, tab_id) == [500, 400, 3]
+
+    # Nor more pixels than a 4K screen has: a larger picture is streamed
+    # at the scale that fits, a viewer of that size at 1 as it always was.
+    viewer.show(3000, 2000, scale=2)
+    _wait(
+        lambda: _lightness(viewer.frame((3527, 2351), (3000, 2000)), (3400, 2340)) > 200,
+        "the page in the last corner of the fitted picture",
+    )
+    assert _page_metrics(service, tab_id)[2] == pytest.approx(1.17576, abs=1e-5)
+    viewer.show(3840, 2160, scale=2)
+    viewer.frame((3840, 2160), (3840, 2160))
+    assert _page_metrics(service, tab_id) == [3840, 2160, 1]
+
+    # A scale that is no number of at least 1 counts as 1.
+    for nonsense in ("wide", None, 0, -2, 0.5, float("nan"), float("inf"), 10**400, [2]):
+        viewer.show(500, 400, scale=nonsense)
+        viewer.frame((500, 400), (500, 400))
+    assert _page_metrics(service, tab_id) == [500, 400, 1]
+    # And the page stays so on the next site: no scale it once had comes back.
+    server._handle_command({**go, "url": page_server + "strip"})
+    _wait(
+        lambda: _events(printer, "browserState", tab_id=tab_id, url=page_server + "strip"),
+        "the first site",
+    )
+    assert _page_metrics(service, tab_id) == [500, 400, 1]
+
+    # A fraction (a display set to 125%): whole pixels, rounded down.
+    viewer.show(501, 401, scale=1.25)
+    viewer.frame((626, 501), (501, 401))
+    assert _page_metrics(service, tab_id) == [501, 401, 1.25]
+
+    # A window the page opens is a tab of its own, streamed at the scale
+    # its viewer reports; the page that opened it stays as it is.
+    _evaluate(service, tab_id, f"void window.open('{page_server}sharp')")
+    popup_id = _wait(lambda: _events(printer, "openBrowserTab", popup=True), "the popup")[0][
+        "tab_id"
+    ]
+    popup = _Viewer(server, printer, popup_id, "c1")
+    popup.show(400, 300, scale=2)
+    popup.frame((800, 600), (400, 300))
+    assert _page_metrics(service, popup_id) == [400, 300, 2]
+    assert _page_metrics(service, tab_id) == [501, 401, 1.25]
+
+    # Each frame is a picture of the page it came as.  The first one Chrome
+    # casts of a view that just got its size may be a picture of the view
+    # before: 458x400 pixels as the view of 500x400 on Xvfb, 500x313 headless.
+    misshapen = [
+        (picture(frame).size, (frame["width"], frame["height"]))
+        for frame in viewer.frames() + popup.frames()
+        if not _shows_its_page(frame)
+    ]
+    assert not misshapen
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_two_viewers_of_a_page_get_the_size_and_the_scale_reported_last(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One page has one size and one scale: those of the viewer whose report came last.
+
+    The rule the size always followed now covers the scale too.  Both
+    viewers get the same frames, and a frame is never larger than the
+    largest viewer's screen in either dimension.
+    """
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    server, printer = daemon
+    service = server.browser_tabs
+    tab_id = _open_sharp(server, printer, page_server)
+    retina = _Viewer(server, printer, tab_id, "c1")
+    plain = _Viewer(server, printer, tab_id, "c2")
+    retina.show(500, 400, scale=2)
+    retina.frame((1000, 800), (500, 400))
+
+    plain.show(800, 600)
+    for viewer in (plain, retina):
+        viewer.frame((800, 600), (800, 600))
+    assert _page_metrics(service, tab_id) == [800, 600, 1]
+
+    retina.show(500, 400, scale=2)
+    for viewer in (retina, plain):
+        viewer.frame((1000, 800), (500, 400))
+
+    # The viewer that is left sees the page as it is (nobody reported
+    # since), in no more pixels than its own 800x600.
+    retina.hide()
+    plain.frame((750, 600), (500, 400))
+    assert _page_metrics(service, tab_id) == [500, 400, 2]
+
+
+def _quiet(viewer: _Viewer) -> int:
+    """Wait until *viewer* got no frame for half a second; how many it has then."""
+    seen = -1
+    while seen != len(viewer.frames()):
+        seen = len(viewer.frames())
+        time.sleep(0.5)
+    return seen
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_new_document_is_cast_from_its_first_picture(
+    daemon: Any, page_server: str, unattended: None
+) -> None:
+    """A viewer that reports nothing new gets the picture of the page its tab went to.
+
+    Neither page repaints by itself.  Google Chrome 158, headless on a
+    Mac, cast no frame of the second after most such navigations (30
+    Nov 2026), and the tab went on showing the first: the screencast is
+    started over for a new document.  Not for a navigation within the
+    document, which brings an address and no picture.
+    """
+    server, printer = daemon
+    service = server.browser_tabs
+    tab_id = _open_sharp(server, printer, page_server)
+    viewer = _Viewer(server, printer, tab_id, "c1")
+    viewer.show(500, 400)
+    # White near its last corner, where the page it goes to is black.
+    _wait(lambda: _lightness(viewer.frame((500, 400), (500, 400)), (450, 380)) > 200, "the page")
+
+    go = {"type": "browserNavigate", "tab_id": tab_id, "action": "go"}
+    server._handle_command({**go, "url": page_server + "dark"})
+    _wait(
+        lambda: _lightness(viewer.frame((500, 400), (500, 400)), (450, 380)) < 50,
+        "the picture of the new page",
+    )
+
+    seen = _quiet(viewer)
+    _evaluate(service, tab_id, "history.pushState({}, '', '#there')")
+    there = page_server + "dark#there"
+    _wait(lambda: _events(printer, "browserState", tab_id=tab_id, url=there), "the address")
+    assert _quiet(viewer) == seen
+
+
+def _casts_started(service: BrowserTabService, tab_id: str) -> list[dict[str, Any]]:
+    """The screencasts of the tab's page that start from now on, as Chrome reports them.
+
+    Chrome says whether the page is visible each time one starts: the
+    list grows by that report.
+    """
+    cdp = service._pages[tab_id].cdp
+    assert cdp is not None and service._loop is not None
+    started: list[dict[str, Any]] = []
+    # Playwright keeps a note on a listener, which a list's method cannot take.
+    service._loop.call_soon_threadsafe(
+        cdp.on, "Page.screencastVisibilityChanged", lambda report: started.append(report)
+    )
+    return started
+
+
+def _stall(loop: asyncio.AbstractEventLoop, done: threading.Event) -> None:
+    """Hold up each turn of *loop* for 50 ms until *done* is set: its input comes in batches."""
+    if not done.is_set():
+        time.sleep(0.05)
+        loop.call_soon(_stall, loop, done)
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_screencast_that_casts_no_frame_is_started_over(
+    daemon: Any, page_server: str, unattended: None
+) -> None:
+    """A tab shown before its page paints gets the page's picture, and one screencast from then on.
+
+    Chrome casts the first frame of a screencast once the page has
+    something to show.  Google Chrome 158, headless on a Mac, cast none
+    at all for one screencast in ten that was started while a new
+    document had yet to paint, right after the page was given its
+    viewer's size (30 Nov 2026), and the tab stayed blank.  A
+    screencast is started over for as long as it casts nothing, and
+    left alone from its first frame on.
+    """
+    server, printer = daemon
+    service = server.browser_tabs
+    _STYLE_SENT.clear()
+    late = page_server + "late"
+    server._handle_command({"type": "browserOpen", "url": late, "connId": "c1"})
+    tab_id = _wait(lambda: _events(printer, "openBrowserTab"), "the tab", timeout=60)[0]["tab_id"]
+    _wait(lambda: _events(printer, "browserState", tab_id=tab_id, url=late), "the page")
+    started = _casts_started(service, tab_id)
+    viewer = _Viewer(server, printer, tab_id, "c1")
+    viewer.show(500, 400)
+    _wait(lambda: len(started) >= 3, "the screencast to be started over twice")
+    assert not viewer.frames()
+
+    _STYLE_SENT.set()
+    _wait(
+        lambda: _lightness(viewer.frame((500, 400), (500, 400)), (450, 380)) < 50,
+        "the picture of the page",
+    )
+    # One started over as the frame came has cast its own by then.
+    time.sleep(0.5)
+    seen = len(started)
+    time.sleep(_CAST_RETRY_MAX + 0.5)
+    assert len(started) == seen
+
+    # A frame may be handled before the command that started its
+    # screencast returns: a busy loop reads Chrome's answer and the frame
+    # in one go.  That screencast has cast its frame as well.
+    loop = service._loop
+    assert loop is not None
+    busy = threading.Event()
+    loop.call_soon_threadsafe(_stall, loop, busy)
+    try:
+        viewer.show(501, 401)
+        viewer.frame((501, 401), (501, 401))
+        seen = len(started)
+        time.sleep(2 * _CAST_RETRY_MAX)
+        assert len(started) == seen
+    finally:
+        busy.set()
+
+
+def _lose_view(service: BrowserTabService, viewer: _Viewer, tab_id: str, scale: int) -> None:
+    """Resize the tab's view through DevTools, as Chrome's window does when it is laid out.
+
+    To 400x300, once the frames of the view as it was have all come.
+    Chrome does not always cast a frame for that, so *viewer* reports
+    once more what it shows, 500x400 CSS px at *scale*: the page's fit
+    is the same, and the screencast starts over with a frame of the
+    view as it is.
+    """
+    _quiet(viewer)
+    cdp = service._pages[tab_id].cdp
+    assert cdp is not None and service._loop is not None
+    resized = cdp.send("Emulation.setVisibleSize", {"width": 400, "height": 300})
+    asyncio.run_coroutine_threadsafe(resized, service._loop).result(10)
+    viewer.show(500, 400, scale=scale)
+
+
+def _pages_shown(viewer: _Viewer) -> set[tuple[int, int]]:
+    """The CSS sizes of the pages in the frames *viewer* got since its last report."""
+    return {(frame["width"], frame["height"]) for frame in viewer.frames()[viewer._reported_at :]}
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_view_that_lost_its_size_is_given_it_again(
+    daemon: Any, page_server: str, unattended: None
+) -> None:
+    """A page is streamed at the size it was fitted to, whatever took that size from its view.
+
+    Google Chrome's headless window gives the view the room its toolbar
+    leaves when it is laid out, after the fit (Chrome 158 on a Mac, 30
+    Nov 2026: the frames were 87 pixels short, and at scale 2 half as
+    large as asked).  The service gives the view its size again when a
+    frame shows another, and does not send that frame on, where a press
+    would land beside what it shows.  ``_VIEW_RESTORES`` times at most
+    for one fit: a view that goes on losing its size is left as it is,
+    until the next fit, and its frames are sent on.
+    """
+    server, printer = daemon
+    service = server.browser_tabs
+    tab_id = _open_sharp(server, printer, page_server)
+    viewer = _Viewer(server, printer, tab_id, "c1")
+
+    # A page that was never enlarged has Playwright's override alone.
+    viewer.show(500, 400)
+    viewer.frame((500, 400), (500, 400))
+    _lose_view(service, viewer, tab_id, scale=1)
+    viewer.frame((500, 400), (500, 400))
+    assert _pages_shown(viewer) == {(500, 400)}
+
+    viewer.show(500, 400, scale=2)
+    viewer.frame((1000, 800), (500, 400))
+    _lose_view(service, viewer, tab_id, scale=2)
+    viewer.frame((1000, 800), (500, 400))
+    assert _pages_shown(viewer) == {(500, 400)}
+
+    # Twice as many losses as it takes: a late frame of the view as it
+    # was counts as one more.
+    for _ in range(2 * _VIEW_RESTORES):
+        _lose_view(service, viewer, tab_id, scale=2)
+        _wait(lambda: viewer.frames()[viewer._reported_at :], "a frame of the view as it is")
+    viewer.frame((400, 300), (400, 300))
+    seen = _quiet(viewer)
+    newest = viewer.frames()[seen - 1]
+    assert (newest["width"], newest["height"]) == (400, 300)
+
+
+def _shown_enlarged(
+    server: AgentServer, printer: MemoryPrinter, page_server: str, name: str, title: str
+) -> tuple[Any, _Viewer]:
+    """An agent's tab on the test page *name*, shown 500x600 CSS px at scale 2; and its viewer."""
+    tab = server.browser_tabs.open_for_agent()
+    server._handle_command({
+        "type": "browserNavigate", "tab_id": tab.tab_id, "action": "go", "url": page_server + name,
+    })
+    _wait(lambda: _events(printer, "browserState", tab_id=tab.tab_id, title=title), "the page")
+    viewer = _Viewer(server, printer, tab.tab_id, "c1")
+    viewer.show(500, 600, scale=2)
+    viewer.frame((1000, 1200), (500, 600))
+    return tab, viewer
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_daemon_that_stops_as_a_page_changes_its_zoom_stops_all_the_same(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A change of a page's zoom that the shutdown overtakes goes on without the agents' endpoint.
+
+    The viewer's report is held at the screencast's stop until the
+    shutdown is in line behind it: the shutdown then takes the relay
+    while the stop is answered, and the page is fitted with none.
+    """
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    server, printer = daemon
+    service = server.browser_tabs
+    _, viewer = _shown_enlarged(server, printer, page_server, "sharp", "Sharp")
+    stopping = threading.Thread(target=service.shutdown)
+    with Pause(BrowserTabService._sync_cast.__code__, lambda local: True) as changing:
+        viewer.show(500, 600, scale=3)
+        assert changing.paused.wait(30), "the report never reached the screencast"
+        stopping.start()
+        _wait(lambda: service._loop is None, "the shutdown to begin")
+        time.sleep(0.5)  # its teardown is in line on the service's loop by now
+    stopping.join(60)
+    assert not stopping.is_alive()
+    assert service._relay is None
+
+
+@pytest.fixture
+def desktop(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A desktop for the daemon's browser: an X display of its own, as a user's session has."""
+    if shutil.which("Xvfb") is None:
+        pytest.skip("Xvfb not installed")
+    monkeypatch.delenv("KISS_HEADLESS", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    read_fd, write_fd = os.pipe()
+    with subprocess.Popen(
+        ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1920x1080x24", "-ac"],
+        pass_fds=(write_fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ) as xvfb:
+        os.close(write_fd)
+        try:
+            with os.fdopen(read_fd) as display:
+                monkeypatch.setenv("DISPLAY", ":" + display.readline().strip())
+            yield
+        finally:
+            xvfb.terminate()
+            xvfb.wait(timeout=10)
+
+
+@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def test_a_browser_on_a_desktop_is_streamed_in_the_pixels_its_display_gives_it(
+    desktop: None, daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A browser the user can look at is left as its display draws it.
+
+    On a HiDPI display it paints two pixels per CSS pixel itself.  A
+    viewer whose screen has that many gets them all (they used to be
+    scaled down to one per CSS pixel for every viewer); the page is
+    never drawn larger than its display draws it (it counts one device
+    pixel per CSS pixel, as Playwright has it do), and an agent attaches
+    to the browser's own endpoint.
+    """
+    if is_headless_environment():
+        pytest.skip("this host counts as headless even with a display (a container)")
+    with sync_playwright() as playwright:
+        chromium = playwright.chromium.executable_path
+    # A display of two device pixels per CSS pixel, as the browser sees it.
+    hidpi = f'#!/bin/sh\nexec "{chromium}" --force-device-scale-factor=2 "$@"\n'
+    monkeypatch.setenv("KISS_BROWSER", str(_fake_binary(tmp_path, "chromium", hidpi)))
+    server, printer = daemon
+    service = server.browser_tabs
+    tab_id = _open_sharp(server, printer, page_server)
+    viewer = _Viewer(server, printer, tab_id, "c1")
+
+    viewer.show(500, 400, scale=2)
+    _wait(
+        lambda: _hairline_contrast(viewer.frame((1000, 800), (500, 400)), 2) > 100,
+        "a frame that resolves the hairlines",
+    )
+    assert _page_metrics(service, tab_id) == [500, 400, 1]
+    _click(server, tab_id, 400, 230)
+    _wait(lambda: _evaluate(service, tab_id, "hits.length") == 1, "the click")
+    assert _evaluate(service, tab_id, "hits") == [[400, 230]]
+
+    viewer.show(500, 400, scale=3)
+    viewer.frame((1000, 800), (500, 400))
+    assert _page_metrics(service, tab_id) == [500, 400, 1]
+    viewer.show(500, 400)
+    viewer.frame((500, 400), (500, 400))
+
+    port = (service._profile_dir / "DevToolsActivePort").read_text().split()[0]
+    assert service.open_for_agent().cdp_url.startswith(f"ws://127.0.0.1:{port}/devtools/browser/")

@@ -51,7 +51,7 @@ DEFAULT_BRAND: dict[str, str] = {
 }
 
 _PLACEHOLDER_RE = re.compile(
-    r"\{\{(PRODUCT_NAME|SHORT_NAME|TAGLINE|IDENTITY|HOME_DIR|VERSION)\}\}"
+    r"\{\{(PRODUCT_NAME|SHORT_NAME|TAGLINE|IDENTITY|HOME_DIR|CHROME_EXTENSION_DIR|VERSION)\}\}"
 )
 
 
@@ -90,17 +90,42 @@ HOME_DIR = BRAND["home_dir"]
 """Name of the state directory under ``$HOME`` (``~/.kiss`` for stock KISS)."""
 
 
+def chrome_extension_dir_name(home_dir: str) -> str:
+    """Return the name of the Chrome extension's folder in the user's home directory.
+
+    The user picks that folder in Chrome's "Load unpacked" dialog, which
+    shows no hidden folder, so the name is the state directory's without
+    its leading dots, followed by ``_chrome_extension``:
+    ``kiss_chrome_extension`` for ``.kiss``, ``s10s_chrome_extension``
+    for ``.s10s``.  Two brands never share a folder: each daemon
+    publishes its own bridge in its own.
+
+    Args:
+        home_dir: The state directory's name (a brand's ``home_dir``, or
+            the last component of ``$KISS_HOME``).
+
+    Returns:
+        The folder's name.
+    """
+    return f"{home_dir.lstrip('.')}_chrome_extension"
+
+
 def render_brand(text: str, brand: dict[str, str] = BRAND) -> str:
     """Fill the brand placeholders in *text*.
 
     Recognised tokens: ``{{PRODUCT_NAME}}``, ``{{SHORT_NAME}}``,
     ``{{TAGLINE}}``, ``{{IDENTITY}}``, ``{{HOME_DIR}}`` (the state
     directory name, so ``~/{{HOME_DIR}}/history.db`` names the brand's
-    own file) and ``{{VERSION}}`` (the package version from
+    own file), ``{{CHROME_EXTENSION_DIR}}`` (the name
+    :func:`chrome_extension_dir_name` gives the brand's ``home_dir``, so
+    ``~/{{CHROME_EXTENSION_DIR}}`` names the folder the Chrome extension
+    is installed into) and ``{{VERSION}}`` (the package version from
     ``kiss.core._version``, the same for every brand).  Used on the
     prompt files (``SYSTEM.md``, ``SYSTEM_LITE.md``) whose identity
     sentence is brand-specific.  Unknown ``{{...}}`` tokens are left
     untouched so other templating in the same file is unaffected.
     """
     values = {**brand, "version": __version__}
+    if "home_dir" in brand:  # a caller's partial brand fills only the tokens it holds
+        values["chrome_extension_dir"] = chrome_extension_dir_name(brand["home_dir"])
     return _PLACEHOLDER_RE.sub(lambda m: values[m.group(1).lower()], text)

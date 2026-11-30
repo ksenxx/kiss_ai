@@ -356,7 +356,8 @@ def test_cli_status_grant_import_audit(muse_env: Path, capsys: pytest.CaptureFix
     assert not vault_has_credentials("notion")
     assert muse_cli.main(["stop"]) == 0
 
-    # Import failures: Google services (now Composio), missing files / keys.
+    # Import failures: Google services (no importer: they sign in through
+    # their own tools), missing files / keys.
     assert muse_cli.main(["import", "google_docs"]) == 1
     assert muse_cli.main(["import", "github"]) == 1
     github_dir = muse_env / "third_party_agents" / "github"

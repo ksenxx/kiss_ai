@@ -27,6 +27,7 @@ const PAGE_SCRIPTS = [
   'terminalTab.js',
   'pdfView.js',
   'projects.js',
+  'connectorLogos.js',
   'mobileSwipe.js',
   'appWindow.js',
   'main.js',

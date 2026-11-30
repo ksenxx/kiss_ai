@@ -6,14 +6,8 @@
 
 Each HTTP emulator answers requests on one handler thread per connection,
 so two requests that touch the same state must not see each other
-half-way.  ``Pause`` (a ``sys.settrace`` hook, nothing replaced) and the
-Composio emulator's own status-poll hold put the second request inside
-the first one's window for sure.
-
-A second interleaving of the Composio fix, two concurrent DELETEs of one
-connected account, has no hook to hold the first DELETE between its
-lookup and its delete; it is covered by the same lock and not
-reproduced here.
+half-way.  ``Pause`` (a ``sys.settrace`` hook, nothing replaced) puts the
+second request inside the first one's window for sure.
 
 The IRC listener helper is served by the test thread itself; its
 failure report for a client that hangs up early is pinned last.
@@ -31,11 +25,6 @@ from typing import Any
 import pytest
 import requests
 
-from kiss.tests.agents.third_party_agents.composio_test_utils import (
-    API,
-    API_KEY,
-    FakeComposioServer,
-)
 from kiss.tests.agents.third_party_agents.irc_test_utils import IRCServer, read_lines
 from kiss.tests.agents.third_party_agents.recording_http import recording_server
 from kiss.tests.agents.third_party_agents.test_muse_connect_flows import (
@@ -43,38 +32,6 @@ from kiss.tests.agents.third_party_agents.test_muse_connect_flows import (
     _AuthServer,
 )
 from kiss.tests.server.pause import Pause
-
-_HELD_KEY = "held-composio-key"
-
-
-def test_composio_status_poll_held_across_a_delete_answers_404(
-    composio: FakeComposioServer,
-) -> None:
-    """A status poll that waits while its account is deleted answers 404.
-
-    The poll used to find the account, wait, then index the accounts
-    table again: the ``KeyError`` killed the handler and the client saw
-    the connection drop with no answer.
-    """
-    composio.api_keys.add(_HELD_KEY)
-    composio.accounts["ca_gone"] = "ACTIVE"
-    held, release = composio.hold_status_polls(_HELD_KEY)
-    url = f"{composio.base_url}{API}/connected_accounts/ca_gone"
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        try:
-            poll = pool.submit(requests.get, url, headers={"x-api-key": _HELD_KEY}, timeout=30)
-            assert held.wait(10), "the status poll never reached its hold"
-            deleted = requests.delete(url, headers={"x-api-key": API_KEY}, timeout=10)
-            assert deleted.status_code == 200
-        finally:
-            release.set()
-        answer = poll.result(timeout=30)
-    assert answer.status_code == 404
-    assert answer.json()["error"]["message"] == "connected account not found"
-    again = requests.delete(url, headers={"x-api-key": API_KEY}, timeout=10)
-    assert again.status_code == 404
-    assert composio.deleted == ["ca_gone"]
-    assert "ca_gone" not in composio.accounts
 
 
 def _any_call(frame_locals: dict[str, Any]) -> bool:

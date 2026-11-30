@@ -7,7 +7,8 @@
 For each of the agents in :data:`ALL_CHANNEL_AGENTS`:
 
 1. A fresh agent in an empty KISS home is unauthenticated and its tool
-   list is exactly its auth tools (backend tools stay locked); the
+   list is exactly its auth tools and ``use_my_chrome``, with which it
+   completes the sign-in page itself (backend tools stay locked); the
    module's SEA ``tools()`` appends exactly those tools to the run's
    toolset.
 2. The cron gateway (``gateway_command``) schedules a poll tick only for
@@ -26,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from kiss.agents.sorcar.cron_agent import _channel_cli_name, gateway_command
+from kiss.agents.sorcar.my_chrome import use_my_chrome
 from kiss.agents.sorcar.sea_commands import load_sea
 from kiss.tests.agents.third_party_agents.channel_agent_registry import (
     AGENT_IDS,
@@ -75,12 +77,13 @@ def _tool_names(tools: list) -> list[str]:
 def test_fresh_agent_exposes_only_auth_tools(
     class_name: str, module_path: str, isolated_kiss_home: object
 ) -> None:
-    """An agent in an empty KISS home is unauthenticated and offers only its auth tools."""
+    """An agent in an empty KISS home is unauthenticated and offers only its sign-in tools."""
     agent = get_agent_class(class_name, module_path)()
     assert agent._is_authenticated() is False
     auth_tools = agent._get_auth_tools()
     assert auth_tools and all(callable(t) for t in auth_tools)
-    assert _tool_names(agent._get_tools()) == _tool_names(auth_tools)
+    assert _tool_names(agent._get_tools()) == [*_tool_names(auth_tools), "use_my_chrome"]
+    assert agent._get_tools()[-1] is use_my_chrome  # the tool test_my_chrome.py drives
     assert _tool_names(auth_tools) == EXPECTED_AUTH_TOOLS[class_name]
 
 
@@ -93,7 +96,7 @@ def _marker_tool() -> str:
 def test_sea_tools_append_auth_tools(
     class_name: str, module_path: str, isolated_kiss_home: object
 ) -> None:
-    """The module's SEA ``tools()`` keeps the run's tools and appends exactly the auth tools.
+    """The module's SEA ``tools()`` keeps the run's tools and appends exactly the sign-in tools.
 
     This is the boundary the daemon uses (``sea_path`` dispatch), so it
     also covers the SEAs ``available_channels()`` hides (A2A, OAI).
@@ -101,10 +104,11 @@ def test_sea_tools_append_auth_tools(
     module = importlib.import_module(module_path)
     assert module.__file__
     sea = load_sea(Path(module.__file__))
-    assert _tool_names(sea.tools([])) == EXPECTED_AUTH_TOOLS[class_name]
+    sign_in_tools = [*EXPECTED_AUTH_TOOLS[class_name], "use_my_chrome"]
+    assert _tool_names(sea.tools([])) == sign_in_tools
     tools = sea.tools([_marker_tool])
     assert tools[0] is _marker_tool
-    assert _tool_names(tools[1:]) == EXPECTED_AUTH_TOOLS[class_name]
+    assert _tool_names(tools[1:]) == sign_in_tools
 
 
 @pytest.mark.parametrize("class_name,module_path", ALL_CHANNEL_AGENTS, ids=AGENT_IDS)

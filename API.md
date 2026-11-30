@@ -624,6 +624,14 @@
   - `cmd`: The ``signinCancel`` command (unused).
   - `ctx`: The transport context of the current call; supplies the ``conn_id``, so another window's sign-in hears it was ended.
 
+- **user_browser_answer** — Take another daemon's answer to a request for the browser of its machine. This daemon asked the daemon that shows a task's chat tab to open a sign-in page there, or to run a ``use_my_chrome`` action in the Chrome there (:class:`~kiss.server.user_browser.UserBrowser`); the answer wakes the task thread that waits for it.<br/>`async user_browser_answer(cmd: dict[str, Any], ctx: ApiContext) -> None`
+  - `cmd`: The ``userBrowserOpened`` command (``requestId``, ``surface``, ``chromeTab``) or a ``userChromeResult`` (``requestId``, ``data``, ``more``); one that answers no waiting request is dropped.
+  - `ctx`: The transport context of the current call.
+
+- **user_browser_loopback** — Answer a GET that a sign-in's redirect made on another daemon's machine. The sign-in page this daemon asked that daemon to open ended with the browser redirected to a loopback port, which that daemon listens on in this one's stead.  The GET is made against this machine's own loopback and its answer returned as a ``userBrowserLoopbackReply`` (``requestId``, ``status``, ``contentType``, ``body`` in base64) to the requester only; :meth:`~kiss.server.user_browser.UserBrowser.serve_loopback` says for which ports.  The listener may take seconds, and each connection's commands are dispatched one at a time, so the reply is produced by a background task.<br/>`async user_browser_loopback(cmd: dict[str, Any], ctx: ApiContext) -> None`
+  - `cmd`: The ``userBrowserLoopback`` command (``requestId``, ``port``, ``target``).
+  - `ctx`: The transport context of the current call.
+
 - **update_when_idle** — Arm (or cancel) an update that runs once no task is running. Services the "Update when idle" action of the update toast: the daemon polls its agent registry and launches ``install.sh`` the first time no task is in flight.  The ``update_available`` state is rebroadcast with ``pendingIdle`` so every chat window's toast reflects the armed state.<br/>`async update_when_idle(cmd: dict[str, Any], ctx: ApiContext) -> None`
   - `cmd`: The ``updateWhenIdle`` command; ``cancel: true`` disarms a pending idle update instead of arming one.
   - `ctx`: The transport context of the current call (unused — the resulting rebroadcast must reach every window).

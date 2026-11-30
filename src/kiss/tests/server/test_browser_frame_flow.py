@@ -26,6 +26,10 @@ frames continuously.  Checked on the wire:
 6. A client that never acknowledged and stops showing the tab while a
    grace release is scheduled for it leaves nothing behind: once the
    grace has run out the page accounts for its current viewers only.
+7. A client on a screen of two device pixels per CSS pixel (its
+   viewport's ``scale``) gets frames of four times the pixels, and is
+   held to the same window of frames: the larger the frame, the fewer
+   a link carries, never the more that wait on it.
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ from typing import Any
 
 from kiss.agents.sorcar import web_stealth
 from kiss.server.frame_flow import ACK_GRACE, MAX_IN_FLIGHT
+from kiss.tests.server.frame_picture import picture
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 _PLAYWRIGHT_CACHE = Path.home() / ".cache" / "ms-playwright"
@@ -106,10 +111,12 @@ class BrowserFrameFlowTest(TwoClientHarness):
         return len(client.of_type("browserFrame", tab_id=tab_id))
 
     @staticmethod
-    def _show(client: Client, tab_id: str, visible: bool = True, width: int = 400) -> None:
+    def _show(
+        client: Client, tab_id: str, visible: bool = True, width: int = 400, **more: Any
+    ) -> None:
         client.send({
             "type": "browserViewport", "tab_id": tab_id,
-            "width": width, "height": 300, "visible": visible,
+            "width": width, "height": 300, "visible": visible, **more,
         })
 
     def _ack_all(self, client: Client, tab_id: str, seconds: float) -> int:
@@ -191,3 +198,14 @@ class BrowserFrameFlowTest(TwoClientHarness):
         self.assertEqual(set(rec.flow._in_flight), set(rec.viewers))
         self.assertEqual(set(rec.flow._held) - set(rec.viewers), set())
         self.assertEqual(self._frames(c, tab_id), MAX_IN_FLIGHT)
+
+        # 7. d's screen has two device pixels per CSS pixel: its frames
+        #    have four times the pixels, and its window is the same.
+        d = self.open_client("d")
+        self._show(d, tab_id, scale=2)
+        self.wait_for(lambda: self._frames(d, tab_id) == MAX_IN_FLIGHT, what="d: its window")
+        self.assertEqual(self._settled(d, tab_id, 1.0), MAX_IN_FLIGHT, "a silent client is held")
+        self.assertGreater(self._ack_all(d, tab_id, 1.0), MAX_IN_FLIGHT + 3, "d streams")
+        newest = d.of_type("browserFrame", tab_id=tab_id)[-1]
+        self.assertEqual(picture(newest).size, (800, 600))
+        self.assertEqual((newest["width"], newest["height"]), (400, 300))

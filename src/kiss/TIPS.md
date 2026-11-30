@@ -8,16 +8,16 @@ If the Update button in settings fails, run the full installation command again.
 curl -fsSL https://raw.githubusercontent.com/ksenxx/kiss_ai/main/scripts/install.sh | bash
 ```
 
-If you have `Claude Code` or `Codex` subscription and if they are already authenticated, you will see `cc/*` or `codex/*` models in the model picker.  You can use them to get started quickly without API keys, but API keys with the `bestrouter` model are highly recommended for serious work. 
+If you have `Claude Code` or `Codex` subscription and if they are already authenticated, you will see `cc/*` or `codex/*` models in the model picker.  You can use them to get started quickly without API keys, but API keys with the `bestrouter` model are highly recommended for serious work. For simplicity, you should get an `openrouter` API key and select `orbestrouter` in the model picker. 
 
-For enterprise and team support, please contact [kisssorcar@gmail.com]. 
+For **enterprise and team support**, please contact [kisssorcar@gmail.com]. 
 
 # Tip
 
 ## For the best experience, install the {{PRODUCT_NAME}} Chrome Extension
 
 ```
-Chrome on the computer that runs KISS Sorcar, open chrome://extensions, turn on Developer mode, click "Load unpacked" and select the folder /Users/ksen/.kiss/chrome_extension. It is listed there as "KISS Sorcar Bridge". Leave Developer mode on: without it Chrome switches the extension off.
+In Chrome on the computer that runs KISS Sorcar, open chrome://extensions, turn on Developer mode, click "Load unpacked" and select the folder ~/{{CHROME_EXTENSION_DIR}}. It is listed there as "KISS Sorcar Bridge". Leave Developer mode on: without it Chrome switches the extension off.
 
 ```
 
@@ -40,7 +40,7 @@ to learn about what the command does.
 
 # Tip
 
-You can ask a question about the current task or the last task by prefixing the question with the command /ask
+You can ask a question about the current task or the last task by prefixing the question with the command **`/ask`**
 
 ```
 /ask what is your status? 
@@ -84,7 +84,7 @@ quickly answer questions about the repository.
 
 # Tip
 
-## Novel Features: set_model and Steering-on-the-Fly
+## set_model and Steering-on-the-Fly
 
 You can **instantaneously inject a user message** into a running agent and make the agent take the message into account in the rest of its execution.
 

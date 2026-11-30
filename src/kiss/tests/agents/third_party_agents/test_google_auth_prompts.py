@@ -6,12 +6,12 @@
 
 Each ``channel_system_prompt`` is appended verbatim to every task
 dispatched to its channel agent, so its wording directly steers the
-subagent's sign-in behaviour.  These tests pin the Composio Connect
-Link contract shared by the Gmail, Google Drive, Google Chat, Google
-Calendar, Google Docs, and Google Sheets prompts: check first, then
-authenticate, the user opens the link in their OWN browser, then
-finish; the agent never drives the Google sign-in page itself or asks
-for the user's password.
+subagent's sign-in behaviour.  These tests pin the sign-in contract
+shared by the Gmail, Google Drive, Google Chat, Google Calendar, Google
+Docs, and Google Sheets prompts: check first, then authenticate (an
+OAuth client is the prerequisite), the consent page is completed in the
+user's OWN browser, then finish; the agent never opens the page in its
+built-in browser or asks for the user's password.
 """
 
 from __future__ import annotations
@@ -39,21 +39,22 @@ _CASES = [
 
 
 @pytest.mark.parametrize("agent_cls,service,label", _CASES, ids=[c[1] for c in _CASES])
-def test_prompt_describes_connect_link_hand_off(
+def test_prompt_describes_sign_in_hand_off(
     agent_cls: type[BaseChannelAgent], service: str, label: str
 ) -> None:
     """Every Google auth prompt carries the check -> authenticate -> finish hand-off."""
     prompt = agent_cls.channel_system_prompt
     assert f"## {label} Authentication" in prompt
-    assert "Composio" in prompt
+    assert "OAuth client of type 'Desktop app'" in prompt
     check = prompt.index(f"check_{service}_auth()")
     authenticate = prompt.index(f"authenticate_{service}(")
     finish = prompt.index(f"finish_{service}_auth()")
     assert check < authenticate < finish
-    assert "Connect Link" in prompt
+    assert "'client_required'" in prompt
+    assert f"authenticate_{service}(client_id='...', client_secret='...')" in prompt
     assert "ask_user_question()" in prompt
     assert "OWN browser" in prompt
-    assert "Never open the link in your built-in browser" in prompt
+    assert "Do NOT open the URL or any sign-in page in your built-in browser" in prompt
     assert "password or 2FA code" in prompt
     assert "'pending'" in prompt
 
@@ -69,8 +70,11 @@ def test_prompt_references_only_real_tools(agent_cls: type[BaseChannelAgent], la
     assert not missing, f"{label} prompt names unknown tools: {sorted(missing)}"
 
 
-def test_googlechat_prompt_covers_auth_config_and_service_account() -> None:
-    """Google Chat needs a custom auth config, and keeps its Chat bot option."""
+def test_googlechat_prompt_covers_chat_app_setup_and_service_account() -> None:
+    """Google Chat names its Workspace and Chat-app requirements and keeps its bot option."""
     prompt = GoogleChatAgent.channel_system_prompt
-    assert "KISS_COMPOSIO_AUTH_CONFIG_GOOGLECHAT" in prompt
+    assert "Google Workspace accounts only" in prompt
+    # Google asks for a Chat app only for the calls that write.
+    assert "Reading needs nothing more; a call that creates, updates or deletes" in prompt
+    assert "https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat" in prompt
     assert "authenticate_googlechat_service_account()" in prompt

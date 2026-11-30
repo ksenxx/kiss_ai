@@ -64,10 +64,10 @@ main {
 
 .node { outline: none; }
 .node.absent { visibility: hidden; }
-.pop {
-  transform-box: fill-box; transform-origin: center;
-  transition: transform .45s cubic-bezier(.3, 1.5, .6, 1);
-}
+/* A point grows about its own place, the origin of its node, not about the centre of the box
+   around its disc and its name ("fill-box"): Chromium on Windows makes the box of a name drawn
+   at a few thousandths of its size hundreds of pixels wide, and the point started far off. */
+.pop { transform-origin: 0 0; transition: transform .45s cubic-bezier(.3, 1.5, .6, 1); }
 .node.absent .pop { transform: scale(0); }
 .disc { fill: var(--off-soft); stroke: var(--off); stroke-width: 2; transition: fill .4s, stroke .4s; }
 .name {

@@ -462,6 +462,16 @@ def test_search_ends_at_one_deadline_with_what_it_has_by_then(
     assert everything[1:] == [["acme", "slow", "late"]]
 
 
+def test_a_search_with_less_than_a_clock_tick_left_asks_no_server(registry: Registry) -> None:
+    # Windows ends the wait of a socket or of a lock at a tick of its clock, up to one tick
+    # (1/64 s) before the time asked for: what a marketplace that timed out then leaves of a
+    # search's time went to a request for the next one, which nothing answers in it.
+    registry.replies[MARKET.format("acme/market")] = json_reply({"plugins": [plugin("a", "./a")]})
+    with pytest.raises(RegistryError, match="it took too long to answer"):
+        search("plugin", "", seconds=0.015)
+    assert registry.paths == []
+
+
 def tree(folder: Path) -> dict[str, bytes]:
     """The files under *folder*: path relative to it -> content."""
     return {

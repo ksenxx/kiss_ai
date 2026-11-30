@@ -28,6 +28,7 @@ from unittest import IsolatedAsyncioTestCase
 
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import persistence as th
+from kiss.core.utils import unlink_waiting_for_holders
 from kiss.server import sidebar_panels
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
@@ -61,6 +62,16 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
             (time.time() + 100.0, ID_SHARED),
         )
         db.commit()
+
+        # A reply here waits for the machine's page as long as its fetch
+        # takes.  The fan-out's own bound is two seconds, after which a
+        # machine contributes the page it last answered with: beside 48
+        # other test processes one commit of the remote daemon, or one
+        # ``mkdir`` of this one, took longer (Windows full run of
+        # 2026-11-30), and the reply showed the rows from before the write
+        # under test.  The bound has tests of its own (test_machines.py).
+        self.addCleanup(setattr, mach, "HISTORY_FANOUT_WAIT", mach.HISTORY_FANOUT_WAIT)
+        mach.HISTORY_FANOUT_WAIT = 2 * mach.REQUEST_TIMEOUT
 
         self.addCleanup(mach.save_machines, [])
         self.remote = await asyncio.to_thread(
@@ -105,7 +116,9 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
         status = self.remote.home / "history-db-redirect.status"
         expected = target or self.remote.home / "history.db"
         if target is None:
-            control.unlink(missing_ok=True)
+            # The daemon's watch opens the file twenty times a second, and
+            # Windows deletes no file that another process has open.
+            unlink_waiting_for_holders(control)
         else:
             control.write_text(str(target))
         for _ in range(200):

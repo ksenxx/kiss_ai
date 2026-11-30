@@ -24,12 +24,19 @@ from typing import Any
 import pytest
 
 import kiss.agents.third_party_agents.slack.slack_sea as slack_agent_mod
-from kiss.tests.agents.third_party_agents.composio_test_utils import (
-    FakeComposioServer,
-    start_fake_composio,
+from kiss.agents.third_party_agents._device_auth import ConsentSession
+from kiss.agents.third_party_agents._google_oauth import SCOPES
+from kiss.tests.agents.third_party_agents.google_test_utils import (
+    CLIENT_ID,
+    CLIENT_SECRET,
+    GoogleServer,
 )
 from kiss.tests.agents.third_party_agents.muse_test_utils import setup_muse_env, teardown_muse_env
-from kiss.tests.agents.third_party_agents.recording_http import RecordingServer, serve_recording
+from kiss.tests.agents.third_party_agents.recording_http import (
+    RecordingServer,
+    serve_recording,
+    serving,
+)
 from kiss.tests.agents.third_party_agents.slack_invalid_auth import InvalidAuthHandler
 from kiss.tests.conftest import install_cli_script
 
@@ -171,9 +178,24 @@ def invalid_auth_server() -> Iterator[RecordingServer]:
 
 
 @pytest.fixture
-def composio(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeComposioServer]:
-    """Run the local Composio API emulator and point the Composio SDK at it."""
-    yield from start_fake_composio(monkeypatch)
+def google(
+    isolated_kiss_home: Path, loopback_redirect_port: int, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[GoogleServer]:
+    """Run the local stand-in for Google and point the Google agents' sign-in at it.
+
+    The OAuth client it knows is configured through the environment, and
+    the sign-in's redirect listener runs on a port of the test's own.  A
+    sign-in the test left pending is cancelled afterwards.
+    """
+    with serving(GoogleServer()) as server:
+        monkeypatch.setenv("GOOGLE_OAUTH_BASE", server.base_url)
+        monkeypatch.setenv("KISS_GOOGLE_CLIENT_ID", CLIENT_ID)
+        monkeypatch.setenv("KISS_GOOGLE_CLIENT_SECRET", CLIENT_SECRET)
+        try:
+            yield server
+        finally:
+            for service in SCOPES:
+                ConsentSession.cancel_active(service)
 
 
 @pytest.fixture

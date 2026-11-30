@@ -17,11 +17,29 @@ no more than two frames are in flight to it at a time
 its own pace instead of a backlog that stalls the link's keepalive
 and drops the connection.
 
+A viewer reports the CSS size it shows the page at and the device
+pixels its screen has per CSS pixel (``browserViewport`` {width, height,
+scale}).  The page takes that size as its viewport and is streamed at
+that scale, so a frame has one pixel per pixel of the viewer's screen:
+a frame of one pixel per CSS pixel, stretched over the 2x2 device pixels
+of a HiDPI screen, looked soft and grainy.  A browser nobody can look
+at (headless, or headed on a virtual display) draws the page enlarged
+for this, see ``BrowserTabService._fit``; a browser on a real desktop
+is drawn by its display, and is streamed at up to the viewer's scale.
+
 The browser is this daemon's machine's.  A ``browserOpen`` stamped
 ``machine`` (the chat is bound to a registered machine) goes to that
 machine's daemon instead, through :mod:`kiss.server.remote_views`,
 which shows the page here as the tab ``browser__N@machine`` and
 forwards the tab-addressed commands by that id.
+
+An agent drives a page of this browser through a tab of its own
+(:meth:`BrowserTabService.open_for_agent`).  A page opened for the
+user (:meth:`BrowserTabService.open_for_user`: a connector's sign-in
+page) is remembered under its URL while its tab is open, and the agent
+that asks for that URL is given that very tab, once
+(:meth:`BrowserTabService.take_for_agent`): it completes the page in
+front of the user instead of loading a copy of it elsewhere.
 
 Playwright is asyncio-based, so the service owns a private event loop
 thread; the public methods are thread-safe and may be called from the
@@ -37,6 +55,8 @@ show the tab):
   was away)
 - ``browserState``    {tab_id, url, title, canGoBack, canGoForward}
 - ``browserFrame``    {tab_id, data (base64 JPEG), width, height} -
+  ``width`` and ``height`` are the page's size in CSS pixels, whatever
+  the scale of the picture (pointer positions are sent in them);
   answered by the client with ``browserFrameAck`` {tab_id}
 - ``browserTouch``    {tab_id, id, scrollsLeft} - the answer to a
   ``browserInput`` event {kind: "touch", id, x, y} (a finger went
@@ -50,16 +70,19 @@ show the tab):
 from __future__ import annotations
 
 import asyncio
+import base64
 import concurrent.futures
+import contextlib
 import functools
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -77,10 +100,18 @@ from kiss.core.config import kiss_home
 from kiss.core.default_browser import ResolvedBrowser, resolve_browser
 from kiss.core.locked import locked_call
 from kiss.core.tool_interrupt import call_without_injection
+from kiss.server.cdp_relay import CdpRelay
 from kiss.server.frame_flow import FrameFlow
 
 if TYPE_CHECKING:
-    from playwright.async_api import BrowserContext, CDPSession, Frame, Page, Playwright
+    from playwright.async_api import (
+        BrowserContext,
+        CDPSession,
+        Frame,
+        Page,
+        Playwright,
+        ViewportSize,
+    )
 
     from kiss.server.json_printer import JsonPrinter
 
@@ -90,15 +121,41 @@ _T = TypeVar("_T")
 TAB_ID_PREFIX = "browser__"
 _FALLBACK_HOME = "https://www.google.com"
 _DEFAULT_VIEWPORT = (1280, 800)
+# Unchanged by the viewer's scale.  On a dense text page shown 1280x720
+# on a screen of two device pixels per CSS pixel, a frame at scale 1 is
+# 186 KB and 18.0 dB (PSNR against the page as that screen would draw
+# it), and 18.2 dB at quality 90 for 355 KB: the stretch is what blurs,
+# not the encoding.  At scale 2 quality 60 gives 27.0 dB for 497 KB, and
+# quality 80 another 1.4 dB for 696 KB, a difference nobody sees once a
+# frame pixel is a device pixel.
 _JPEG_QUALITY = 60
 _MIN_FRAME_INTERVAL = 1 / 15
+# The most device pixels per CSS pixel a page is streamed at (a phone's
+# screen has 3), and the most pixels a frame gets through the scale: a
+# viewer larger than this at scale 1 (4K) is streamed as it always was.
+_MAX_SCALE = 3.0
+_MAX_FRAME_PIXELS = 3840 * 2160
+# How long a change of a page's zoom waits for the browser to answer the
+# viewers' pointer events under way: see ``_remapped``.
+_ANSWER_TIMEOUT = 1.0
 # How soon a screencast change that Chrome refused is tried again, and
 # the longest pause between two tries (it doubles): see ``_sync_cast``.
 _CAST_RETRY_MIN = 0.05
 _CAST_RETRY_MAX = 2.0
+# How long Chrome gets to cast the first frame of a screencast before
+# the screencast is started over, twice as long each time up to
+# ``_CAST_RETRY_MAX``: see ``_watch_cast``.
+_FIRST_FRAME_TIMEOUT = 0.5
+# How many times a page whose frames show a view of another size than
+# the one it was fitted to is given that size again, for each fit: see
+# ``_on_frame``.
+_VIEW_RESTORES = 3
+# How many frames in a row whose picture is not of the view they report
+# are kept from the viewers: see ``_on_frame``.
+_STALE_PICTURES = 3
 _OPEN_TIMEOUT = 90.0
 _CALL_TIMEOUT = 30.0
-# How long attaching a CDP session to a new page gets (_register): two
+# How long attaching a CDP session to a new page gets (_register): three
 # round trips to a browser that has just created the page.  A browser
 # that stops answering would otherwise hold every waiter on the
 # attachment for good: the open, a second registration of the page and
@@ -226,6 +283,13 @@ _SCHEME_RE = re.compile(r"(?:(?:blob|view-source):)?[a-z][a-z0-9+.-]*://", re.IG
 _PLAYWRIGHT_API_PREFIX_RE = re.compile(r"^[A-Z]\w+\.\w+: ")
 
 
+def _set_event() -> asyncio.Event:
+    """An event that is set."""
+    event = asyncio.Event()
+    event.set()
+    return event
+
+
 @dataclass
 class _PageRecord:
     """One browser page and the clients currently looking at it."""
@@ -238,7 +302,31 @@ class _PageRecord:
     # Set once the CDP session is attached (or attaching failed): a
     # second registration of the same page waits for it.
     attached: asyncio.Event = field(default_factory=asyncio.Event)
-    viewers: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Per viewer, the CSS size it shows the page at and the scale it is
+    # streamed at (_frame_scale); ``shown`` is the last one reported,
+    # which the page takes (_fit).
+    viewers: dict[str, tuple[int, int, float]] = field(default_factory=dict)
+    shown: tuple[int, int, float] = (*_DEFAULT_VIEWPORT, 1.0)
+    # How many times its CSS size the page is drawn (_fit): a pointer's
+    # position is in CSS pixels times this.
+    zoom: float = 1.0
+    # The CSS size and the zoom the service's own device metrics override
+    # last gave the page; None while the page has only Playwright's.
+    metrics: tuple[int, int, float] | None = None
+    # What the page was fitted to before and what it is fitted to now
+    # (_fit), each as (the picture's size in pixels, the page's CSS
+    # size): the CSS size of the page in a frame of that many pixels.
+    fits: list[tuple[tuple[int, int], tuple[int, int]]] = field(
+        default_factory=lambda: [(_DEFAULT_VIEWPORT, _DEFAULT_VIEWPORT)]
+    )
+    # Set by a frame of a view that has neither size (_on_frame) until
+    # the view is given its size again (_fit), and how many times that
+    # was since the page's fit last changed.
+    astray: bool = False
+    strays: int = 0
+    # How many frames in a row had a picture of another view than the
+    # one they report (_on_frame).
+    stale: int = 0
     # Per viewer, the frames in flight and the one held back (see
     # frame_flow); set by _reserve, which creates the record.
     flow: FrameFlow[dict[str, Any]] = field(init=False)
@@ -246,6 +334,23 @@ class _PageRecord:
     # ``_sync_cast`` changes that, one command at a time.
     casting: bool = False
     cast_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Whether the screencast started last has yet to cast a frame that
+    # was sent on, and the timer that starts it over unless it does
+    # (_watch_cast): None once one came, and while the page is not cast.
+    frameless: bool = False
+    frame_watch: asyncio.TimerHandle | None = None
+    # Held while the page's size or zoom changes (_fit) and while an
+    # agent's screenshot of it is taken (_take_screenshot).
+    drawing: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # A pointer event is sent multiplied by the zoom, and must meet that
+    # zoom (_remapped): ``steady`` is cleared while the page is drawn at
+    # another, and ``idle`` while the browser has not answered a
+    # viewer's pointer event (``pointing`` counts them).  A viewer's
+    # events wait ``in_turn`` for the ones before them to be sent.
+    steady: asyncio.Event = field(default_factory=_set_event)
+    idle: asyncio.Event = field(default_factory=_set_event)
+    pointing: int = 0
+    in_turn: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_frame_at: float = 0.0
     pending_frame: dict[str, Any] | None = None
     pending_session: int | None = None
@@ -257,6 +362,9 @@ class _PageRecord:
     # Set when the service closes the page itself: a navigation this
     # aborts is no error to report.
     closing: bool = False
+    # The URL ``open_for_user`` opened this tab on, until an agent takes
+    # the tab over (``take_for_agent``); ``None`` for every other tab.
+    handoff_url: str | None = None
 
 
 @dataclass
@@ -283,8 +391,11 @@ class AgentTab:
         target_id: Chromium's target id of the page, so a second CDP
             client can tell this page from the user's other tabs.
         cdp_url: ``ws://127.0.0.1:<port>/devtools/browser/<id>``, the
-            browser's DevTools endpoint (``connect_over_cdp`` accepts it);
-            the id is minted at launch, so it names this browser instance.
+            DevTools endpoint to attach to (``connect_over_cdp`` accepts
+            it): the browser's own, or that of the relay which keeps a
+            page drawn enlarged for its viewers in CSS pixels for the
+            agent (:mod:`kiss.server.cdp_relay`).  The id is minted at
+            launch, so it names this browser instance.
     """
 
     tab_id: str
@@ -350,23 +461,31 @@ def _offer_new_loop(offered: list[asyncio.AbstractEventLoop]) -> None:
     offered.append(asyncio.new_event_loop())
 
 
-def _run_loop(offered: list[asyncio.AbstractEventLoop]) -> None:
+def _run_loop(offered: list[asyncio.AbstractEventLoop], requests: set[asyncio.Task[Any]]) -> None:
     """Run the loop *offered* until it is stopped, then close it: the service's loop thread.
 
     The loop is the thread's once it has taken it out of *offered*, and
     a starter that gives the start up takes it back the same way:
     whoever takes the loop closes it, so no start leaves one open.  A
     stop asked for before the loop runs ends the run at once.
+
+    *requests*, the loop's requests in flight (:func:`_run_request`),
+    are let go of when the thread stops running the loop, however that
+    ends: one the loop did not end never will.
     """
     try:
         loop = offered.pop()
     except IndexError:
         return  # the starter took it back
-    loop.run_forever()
-    loop.close()
+    try:
+        loop.run_forever()
+        loop.close()
+    finally:
+        requests.clear()
 
 
 def _run_request(
+    requests: set[asyncio.Task[Any]],
     future: concurrent.futures.Future[Any],
     timeout: float | None,
     request: Callable[[], Coroutine[Any, Any, Any]],
@@ -380,6 +499,8 @@ def _run_request(
     stop the request: no caller does).
 
     Args:
+        requests: The loop's requests in flight, which holds this one
+            until it ends.
         future: The asking thread's handle on the request.
         timeout: Seconds after which the request is cancelled
             (``asyncio.wait_for``); ``None`` for no limit.
@@ -389,6 +510,8 @@ def _run_request(
     if timeout is not None:
         coro = asyncio.wait_for(coro, timeout)
     task = asyncio.ensure_future(coro)
+    requests.add(task)
+    task.add_done_callback(requests.discard)
     task.add_done_callback(functools.partial(_hand_over, future))
 
 
@@ -500,9 +623,21 @@ class BrowserTabService:
         self._lock = threading.RLock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
+        # The requests in flight on the loop, a set of its own for each
+        # loop, touched on the loop's thread alone.  An event loop
+        # refers to its tasks weakly: a request that waits on something
+        # nothing else refers to would be garbage, collected mid-flight,
+        # and its future never end.
+        self._requests: set[asyncio.Task[Any]] = set()
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
         self._browser: ResolvedBrowser | None = None
+        # Whether nobody can look at the running browser's own window
+        # (headless, or headed on a virtual display), and the DevTools
+        # endpoint of such a browser for agents: its pages may be drawn
+        # enlarged (_fit), which the relay keeps from an agent's client.
+        self._unattended = False
+        self._relay: CdpRelay | None = None
         self._pages: dict[str, _PageRecord] = {}
         self._by_page: dict[int, _PageRecord] = {}
         self._next_id = 1
@@ -577,13 +712,16 @@ class BrowserTabService:
             raise
 
     def open_for_user(self, url: str) -> bool:
-        """Open *url* in a new tab that every surface switches to, for the user to complete.
+        """Open *url* in a new tab that every surface switches to, for the user to see.
 
         The hand-off behind :func:`kiss.core.browser_handoff.open_for_user`:
-        a sign-in page, consent screen or developer portal the agent may
-        not drive itself.  Blocks until the page has started loading
-        (launching the browser first when needed), so the caller knows
-        the user is looking at it.
+        a sign-in page, consent screen or developer portal.  The user
+        sees it at once, and the agent that asks for the same URL takes
+        the tab over and works the page there (:meth:`take_for_agent`);
+        an agent without browser tools leaves the page to the user.
+        Blocks until the page has started loading (launching the browser
+        first when needed), so the caller knows the user is looking at
+        it.
 
         Args:
             url: The page to load, as given (no address-bar normalisation).
@@ -609,6 +747,72 @@ class BrowserTabService:
             logger.warning("browser tab: cannot open %s for the user: %s", url, exc)
             return False
         return True
+
+    def take_for_agent(self, url: str) -> AgentTab | None:
+        """Hand the tab :meth:`open_for_user` opened on *url* to an agent, once.
+
+        The agent that asks for the page the user was handed drives that
+        very tab, in front of the user, instead of a copy of the page in
+        a browser of its own.  Nothing is announced: every surface shows
+        the tab already.  A tab taken as a Stop lands is closed (nobody
+        is left to use it).  Called on the agent's thread; no browser is
+        launched for the question.
+
+        Args:
+            url: Exactly the URL :meth:`open_for_user` was given.
+
+        Returns:
+            The tab's ids and the DevTools endpoint to attach to, as
+            :meth:`open_for_agent` returns them; ``None`` when no tab
+            opened for the user on *url* waits (none was opened, it is
+            closed or closing, or it was taken before).  Of several
+            that wait, the newest: the one every surface switched to
+            last.  A tab a surface opened itself is never handed out.
+        """
+        taken: list[str] = []
+        try:
+            return locked_call(self._lock, self._take_locked, url, taken)
+        except BaseException:
+            # Also the task runner's Stop: nobody is left to use the tab.
+            for tab_id in taken:
+                self.close(tab_id)
+            raise
+
+    def _take_locked(self, url: str, taken: list[str]) -> AgentTab | None:
+        """:meth:`take_for_agent` under the lock; *taken* gets the tab's id before it is taken."""
+        rec = self._waiting_locked(url)
+        if rec is None:
+            return None
+        taken.append(rec.tab_id)
+        rec.handoff_url = None
+        return AgentTab(rec.tab_id, rec.target_id, self._agent_endpoint())
+
+    def waits_for_user(self, url: str) -> bool:
+        """Whether a tab :meth:`open_for_user` opened on *url* still waits for the user.
+
+        The reopen guard of :func:`kiss.core.browser_handoff.open_for_user`
+        asks before it answers a hand-off that is started again with the
+        tab of the first one: a tab that was closed, or that an agent
+        took over, no longer counts, and the page is opened again.
+
+        Args:
+            url: Exactly the URL :meth:`open_for_user` was given.
+
+        Returns:
+            ``True`` while such a tab is open and no agent has taken it.
+        """
+        return locked_call(self._lock, self._waiting_locked, url) is not None
+
+    def _waiting_locked(self, url: str) -> _PageRecord | None:
+        """The newest open tab that waits for the user on *url*; the caller holds the lock."""
+        for rec in reversed(self._pages.values()):
+            if rec.handoff_url == url and not (rec.closing or rec.page.is_closed()):
+                return rec
+        return None
+
+    def _agent_endpoint(self) -> str:
+        """The DevTools endpoint an agent attaches to: the relay's where one runs."""
+        return self._relay.url if self._relay is not None else self._cdp_url()
 
     def tab_for_target(self, target_id: str) -> str | None:
         """The tab id of the attached page whose Chromium target id is *target_id*, if any."""
@@ -660,13 +864,33 @@ class BrowserTabService:
         """
         self._submit(self._input, tab_id, event)
 
-    def viewport(self, tab_id: str, conn_id: str, width: int, height: int, visible: bool) -> None:
+    def viewport(
+        self,
+        tab_id: str,
+        conn_id: str,
+        width: int,
+        height: int,
+        visible: bool,
+        scale: float = 1.0,
+    ) -> None:
         """Record that *conn_id* shows (or hid) the tab at *width* x *height* CSS px.
 
         Frames are streamed only while at least one connection shows
-        the tab; the page viewport follows the most recent visible size.
+        the tab; the page viewport follows the most recent visible size,
+        and the frames the scale reported with it.
+
+        Args:
+            tab_id: The tab shown or hidden.
+            conn_id: The connection that shows it.
+            width: Width of the viewer's picture of the page, in CSS pixels.
+            height: Its height.
+            visible: False once the connection no longer shows the tab.
+            scale: Device pixels per CSS pixel of the viewer's screen, a
+                finite number of at least 1 (1 for a viewer that does
+                not report it).  Frames have that many pixels per CSS
+                pixel, up to ``_MAX_SCALE`` and ``_MAX_FRAME_PIXELS``.
         """
-        self._submit(self._viewport, tab_id, conn_id, width, height, visible)
+        self._submit(self._viewport, tab_id, conn_id, width, height, visible, scale)
 
     def frame_acked(self, tab_id: str, conn_id: str) -> None:
         """Record that *conn_id* received a frame of the tab (its ``browserFrameAck``).
@@ -806,8 +1030,15 @@ class BrowserTabService:
         locked_call(self._lock, self._run_threadsafe_locked, start, future, timeout, request)
         return future
 
-    def _run_threadsafe_locked(self, start: bool, *request: Any) -> None:
-        self._ensure_loop_locked(start).call_soon_threadsafe(_run_request, *request)
+    def _run_threadsafe_locked(
+        self,
+        start: bool,
+        future: concurrent.futures.Future[Any],
+        timeout: float | None,
+        request: Callable[[], Coroutine[Any, Any, Any]],
+    ) -> None:
+        loop = self._ensure_loop_locked(start)
+        loop.call_soon_threadsafe(_run_request, self._requests, future, timeout, request)
 
     def _ensure_loop_locked(self, start: bool = True) -> asyncio.AbstractEventLoop:
         """Return the private event loop, started on first use if *start*; ``_lock`` held.
@@ -834,8 +1065,12 @@ class BrowserTabService:
                 # coming up (the lock of its start held, gh-74174).
                 call_without_injection(_offer_new_loop, offered)
                 loop = offered[0]
+                self._requests = set()
                 thread = threading.Thread(
-                    target=_run_loop, args=(offered,), name="kiss-browser-tab", daemon=True
+                    target=_run_loop,
+                    args=(offered, self._requests),
+                    name="kiss-browser-tab",
+                    daemon=True,
                 )
                 call_without_injection(thread.start)
                 self._loop, self._thread = loop, thread
@@ -882,6 +1117,12 @@ class BrowserTabService:
         """
         if self._context is None:
             self._context = await self._launch_new()
+            if self._unattended:
+                # Before any page can be drawn enlarged (_fit): an agent
+                # attached past the relay would click beside its mark.
+                self._relay = CdpRelay(
+                    self._cdp_url, self._zoom_of, self._screenshot, asyncio.get_running_loop()
+                )
         return self._context
 
     async def _launch_new(self) -> BrowserContext:
@@ -980,12 +1221,18 @@ class BrowserTabService:
     ) -> BrowserContext:
         assert self._browser is not None
         width, height = _DEFAULT_VIEWPORT
-        # No one can see this browser's own window: a dialog Chrome puts
-        # up in it, over the page, reaches no viewer of the tab and is
-        # answered by nobody, so Chrome is kept from raising one.
-        unattended = headless or display is not None
+        # Whoever uses the tab watches the stream, never this browser's
+        # own window: there is none when it is headless, nobody looks
+        # at Xvfb, and on a desktop the window lies behind the user's
+        # own (a viewer on another machine has no way to it at all).
+        # A dialog Chrome puts up in it, over the page, is in no frame
+        # of the stream and is answered by nobody, so Chrome is kept
+        # from raising one, wherever it runs: Duo's "Use Touch ID"
+        # wedged a sign-in on a Mac that way (29 Nov 2026).
+        # Nobody looks at its own window when it is headless or on Xvfb.
+        self._unattended = headless or display is not None
         # Chrome's question before it opens a desktop application's link.
-        env = external_app_guard(unattended, kiss_home() / SHIM_DIR_NAME)
+        env = external_app_guard(True, kiss_home() / SHIM_DIR_NAME)
         if display:
             env["DISPLAY"] = display
         return await playwright.chromium.launch_persistent_context(
@@ -996,9 +1243,9 @@ class BrowserTabService:
             env={**os.environ, **env} if env else None,
             args=[
                 # Clears navigator.webdriver (dropping --enable-automation
-                # is not enough) and, in an unattended browser, WebAuthn
-                # with its native security-key dialog.
-                disabled_blink_features(unattended=unattended),
+                # is not enough) and WebAuthn with its native
+                # security-key dialog.
+                disabled_blink_features(unattended=True),
                 "--no-first-run",
                 "--no-default-browser-check",
                 # The debugging port lets an agent attach a second CDP
@@ -1039,6 +1286,73 @@ class BrowserTabService:
         port, path = (self._profile_dir / "DevToolsActivePort").read_text().split()[:2]
         return f"ws://127.0.0.1:{port}{path}"
 
+    def _zoom_of(self, target_id: str) -> float | None:
+        """How many times its CSS size the tab's page with the target id *target_id* is drawn.
+
+        None for a target that is no page of a tab.  Called by the relay
+        on its own thread.
+        """
+        with self._lock:
+            tab_id = self._tab_for_target_locked(target_id)
+            return None if tab_id is None else self._pages[tab_id].zoom
+
+    async def _screenshot(self, target_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Take the screenshot an agent asked of the tab's page with the target id *target_id*.
+
+        Args:
+            target_id: The page's Chromium target id.
+            params: The agent's ``Page.captureScreenshot`` parameters.
+
+        Returns:
+            The command's result.
+
+        Raises:
+            RuntimeError: No tab has that page any more.
+        """
+        with self._lock:
+            tab_id = self._tab_for_target_locked(target_id)
+            rec = self._pages[tab_id] if tab_id is not None else None
+        if rec is None:
+            raise RuntimeError("No tab has this page")
+        # Taken to its end even when the agent that asked has gone: the
+        # browser does so too, see _take_screenshot.
+        return await asyncio.shield(self._take_screenshot(rec, params))
+
+    async def _take_screenshot(self, rec: _PageRecord, params: dict[str, Any]) -> dict[str, Any]:
+        """Take the screenshot of *rec*'s page for *params*, at the size they give in CSS pixels.
+
+        Through the session that sets the page's zoom, and in turn with
+        its changes (:meth:`_fit`) and with other screenshots: Chrome
+        ends a screenshot by putting back the device metrics the page
+        had for the session when it began, which would undo a change
+        made meanwhile, and which for another session's screenshot are
+        none, the page at its plain size.
+
+        A ``clip`` has a scale of its own, here divided by the zoom.  A
+        screenshot without one is the page's picture as drawn, the zoom
+        times its CSS size, like that of a page on a HiDPI screen.
+        """
+        assert rec.cdp is not None
+        async with contextlib.AsyncExitStack() as turn:
+            await turn.enter_async_context(rec.drawing)
+            if rec.zoom != 1:
+                # Chrome draws an enlarged page at another scale for the
+                # time of a screenshot.
+                await turn.enter_async_context(self._remapped(rec))
+            if "clip" in params:
+                params["clip"]["scale"] = params["clip"].get("scale", 1) / rec.zoom
+            result: dict[str, Any] = await rec.cdp.send("Page.captureScreenshot", params)
+            if rec.zoom != 1:
+                # Chrome answers as it tells the page to go back to its
+                # zoom, and the page takes a pointer event before that
+                # message.  Its own answer comes after it.  A page that
+                # gives none, for a second (its script hangs) or because
+                # it is gone, has its screenshot all the same.
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(_ANSWER_TIMEOUT):
+                        await rec.cdp.send("Page.getLayoutMetrics")
+            return result
+
     async def _open_reporting(self, url: str, conn_id: str, open_id: str = "") -> None:
         try:
             await asyncio.wait_for(self._open(url, conn_id, open_id), _OPEN_TIMEOUT)
@@ -1075,7 +1389,7 @@ class BrowserTabService:
 
     async def _open_for_agent(self, claim: _OpenClaim) -> AgentTab:
         rec = await self._claimed_tab(claim)
-        return AgentTab(rec.tab_id, rec.target_id, self._cdp_url())
+        return AgentTab(rec.tab_id, rec.target_id, self._agent_endpoint())
 
     async def _open_for_user(self, url: str, claim: _OpenClaim) -> None:
         rec = await self._claimed_tab(claim)
@@ -1086,6 +1400,8 @@ class BrowserTabService:
             # so the caller can fall back to another browser.
             await self._close_page(rec)
             raise
+        # From here the agent that asks for this URL takes the tab over.
+        rec.handoff_url = url
 
     async def _claimed_tab(self, claim: _OpenClaim) -> _PageRecord:
         """Open a tab for the agent thread behind *claim* and switch every surface to it.
@@ -1229,6 +1545,8 @@ class BrowserTabService:
             async with asyncio.timeout(_ATTACH_TIMEOUT):
                 popup = popup or await page.opener() is not None
                 cdp = await page.context.new_cdp_session(page)
+                # For ``Page.frameNavigated`` (_on_new_document).
+                await cdp.send("Page.enable")
                 info = await cdp.send("Target.getTargetInfo")
             rec.target_id = info["targetInfo"]["targetId"]
             # Checked AFTER the last await: the transport dispatches every
@@ -1263,6 +1581,7 @@ class BrowserTabService:
         rec.cdp = cdp
         rec.attached.set()
         cdp.on("Page.screencastFrame", lambda params: self._on_frame(rec, params))
+        cdp.on("Page.frameNavigated", lambda params: self._on_new_document(rec, params))
         page.on("framenavigated", lambda frame: self._on_navigated(rec, frame))
         page.on("load", lambda _page: self._schedule_state(rec))
         page.on("close", lambda _page: self._schedule(self._on_page_closed(rec)))
@@ -1342,6 +1661,7 @@ class BrowserTabService:
             remaining = len(self._pages)
         if rec.flush_handle is not None:
             rec.flush_handle.cancel()
+        self._unwatch_cast(rec)
         rec.flow.close()
         if not known:
             # Already withdrawn by a teardown, whose context close is
@@ -1384,6 +1704,7 @@ class BrowserTabService:
             self._by_page.clear()
             context, playwright = self._context, self._playwright
             self._context, self._playwright = None, None
+            relay, self._relay = self._relay, None
         if context is not None:
             logger.info(
                 "browser tab: closing the browser (%s)",
@@ -1393,6 +1714,7 @@ class BrowserTabService:
             rec.closing = True  # the close below aborts a load: no error to report
             if rec.flush_handle is not None:
                 rec.flush_handle.cancel()
+            self._unwatch_cast(rec)
             rec.flow.close()
             if announce:
                 self._emit({"type": "closeBrowserTab", "tab_id": rec.tab_id})
@@ -1403,6 +1725,10 @@ class BrowserTabService:
                 logger.warning("browser tab: the browser did not exit; stopping the driver")
             except Exception as exc:  # noqa: BLE001 — browser may already be gone
                 logger.debug("browser tab: context close: %s", exc)
+        if relay is not None:
+            # After the browser, whose exit has ended the agents'
+            # connections: nothing is left to wait for.
+            await relay.close()
         if playwright is not None:
             try:
                 await asyncio.wait_for(playwright.stop(), _TEARDOWN_TIMEOUT)
@@ -1503,6 +1829,25 @@ class BrowserTabService:
             rec.url = frame.url
             self._schedule_state(rec)
 
+    def _on_new_document(self, rec: _PageRecord, params: dict[str, Any]) -> None:
+        """*rec*'s page shows a new document: start its screencast over.
+
+        Chrome casts a frame when what the page shows has changed, and
+        the first picture of a new document is such a change.  Chrome
+        does not always cast it: Chrome 158, headless on a Mac whose
+        screen was locked, sent no frame after five of six navigations
+        from one page that never repaints to another (30 Nov 2026), and
+        the tab went on showing the page left.  A screencast started
+        when the document is in place casts its first picture, or is
+        started over until it does (:meth:`_watch_cast`).
+
+        Not on a navigation within the document (a fragment, the
+        History API), which brings no new picture and may come many
+        times a second, nor for a frame embedded in the page.
+        """
+        if "parentId" not in params["frame"]:
+            self._schedule(self._sync_cast(rec))
+
     def _schedule_state(self, rec: _PageRecord) -> None:
         self._schedule(self._emit_state(rec))
 
@@ -1538,7 +1883,7 @@ class BrowserTabService:
     # ------------------------------------------------------------------
 
     async def _viewport(
-        self, tab_id: str, conn_id: str, width: int, height: int, visible: bool
+        self, tab_id: str, conn_id: str, width: int, height: int, visible: bool, scale: float
     ) -> None:
         rec = self._record(tab_id)
         if rec is None:
@@ -1546,9 +1891,7 @@ class BrowserTabService:
         if visible and width > 0 and height > 0:
             # A resize keeps the viewer's frames in flight on its
             # account: the window is the viewer's, not the size's.
-            rec.viewers[conn_id] = (width, height)
-            if rec.page.viewport_size != {"width": width, "height": height}:
-                await rec.page.set_viewport_size({"width": width, "height": height})
+            rec.viewers[conn_id] = rec.shown = (width, height, _frame_scale(width, height, scale))
         else:
             rec.viewers.pop(conn_id, None)
             rec.flow.forget(conn_id)
@@ -1567,7 +1910,12 @@ class BrowserTabService:
             if rec.viewers.pop(conn_id, None) is not None:
                 await self._sync_cast(rec)
 
-    async def _sync_cast(self, rec: _PageRecord, retry_in: float = _CAST_RETRY_MIN) -> None:
+    async def _sync_cast(
+        self,
+        rec: _PageRecord,
+        retry_in: float = _CAST_RETRY_MIN,
+        frame_in: float = _FIRST_FRAME_TIMEOUT,
+    ) -> None:
         """Start or stop the screencast to match whether anyone is watching.
 
         One change at a time (``cast_lock``), and ``casting`` follows
@@ -1580,6 +1928,16 @@ class BrowserTabService:
         and so on up to ``_CAST_RETRY_MAX``, for as long as the page is
         open: a closed page has nothing left to change, which ends the
         retries.
+
+        The page is fitted to the viewer that reported last (:meth:`_fit`)
+        between the stop and the start, one report at a time, so the
+        frames of a cast are all of one size and zoom.
+
+        A screencast that is started gets *frame_in* seconds to cast
+        its first frame (:meth:`_watch_cast`), unless that frame came
+        before the start was back here (``frameless``): Chrome's answer
+        to the start and the frame can be read in one go, and the frame
+        is then handled first.
         """
         if rec.cdp is None:
             return
@@ -1590,19 +1948,199 @@ class BrowserTabService:
                     # needs a fresh frame right away.
                     await rec.cdp.send("Page.stopScreencast")
                     rec.casting = False
+                    self._unwatch_cast(rec)
                 if rec.viewers and not rec.page.is_closed():
+                    await self._fit(rec)
+                    rec.frameless = True
                     await self._start_cast(rec)
                     rec.casting = True
+                    if rec.frameless:
+                        self._watch_cast(rec, frame_in)
                 return
             except Exception as exc:  # noqa: BLE001 — the page is navigating, or closing
                 logger.debug("browser tab: screencast toggle: %s", exc)
         again_in = min(2 * retry_in, _CAST_RETRY_MAX)
-        self._call_later(retry_in, lambda: self._schedule(self._sync_cast(rec, again_in)))
+        self._call_later(
+            retry_in, lambda: self._schedule(self._sync_cast(rec, again_in, frame_in))
+        )
+
+    def _watch_cast(self, rec: _PageRecord, frame_in: float) -> None:
+        """Start *rec*'s screencast over unless Chrome casts a frame of it in *frame_in* seconds.
+
+        A screencast that is started casts a frame of what the page
+        shows, at once or when the page first paints.  Chrome does not
+        always: Chrome 158, headless on a Mac, cast none, then or
+        later, for 7 of 75 screencasts started right after the page was
+        given another size (:meth:`_fit`) while a new document had yet
+        to paint (30 Nov 2026), and the tab stayed blank on a page that
+        never repaints.  Started over, each cast its frame within 20
+        ms.  The screencast is started over for as long as it casts
+        nothing, which a page that has yet to paint does not either:
+        after *frame_in* seconds, then after twice that and so on up to
+        ``_CAST_RETRY_MAX``.
+        """
+        self._unwatch_cast(rec)
+        rec.frame_watch = asyncio.get_running_loop().call_later(
+            frame_in, self._recast, rec, min(2 * frame_in, _CAST_RETRY_MAX)
+        )
+
+    def _recast(self, rec: _PageRecord, frame_in: float) -> None:
+        """Start over *rec*'s screencast, which cast no frame; the next gets *frame_in* seconds."""
+        rec.frame_watch = None
+        logger.debug("browser tab: no frame of %s's screencast: starting it over", rec.tab_id)
+        self._schedule(self._sync_cast(rec, frame_in=frame_in))
+
+    @staticmethod
+    def _unwatch_cast(rec: _PageRecord) -> None:
+        """Stop waiting for the first frame of *rec*'s screencast: it came, or the cast ended."""
+        if rec.frame_watch is not None:
+            rec.frame_watch.cancel()
+            rec.frame_watch = None
+
+    async def _fit(self, rec: _PageRecord) -> None:
+        """Give *rec*'s page the size and the scale of the viewer that reported last.
+
+        One page has one size and one scale.  Its viewport is the CSS
+        size of the viewer whose report came last, as it always was,
+        and by the same rule it is streamed at that viewer's scale; the
+        other viewers of the page get the same frames.
+
+        A page nobody can look at in the browser's own window (an
+        unattended browser: the relay is up) is drawn enlarged for a
+        scale above 1.  It is laid out in the viewer's CSS pixels as
+        before, with ``devicePixelRatio`` the scale, and painted
+        ``zoom`` times larger into a view that large, which is what the
+        screencast captures: Chrome emulates a device scale factor
+        without painting one more pixel, so it is the scale of the
+        picture that enlarges it.  An agent's client is kept unaware of
+        the zoom by :mod:`kiss.server.cdp_relay`.
+
+        That device metrics override is the service's own, on its own
+        session, beside Playwright's, which ``set_viewport_size`` sends
+        with every new size (it also sizes a headed browser's window)
+        and which paints at the plain size.  Chrome keeps one override
+        per session: the one sent last is in force until the page moves
+        to another process (a navigation to another site), where each
+        session's own is applied again, the service's after
+        Playwright's; and it ignores an override equal to the last one
+        of the same session.  So a page that was once enlarged has the
+        service's override follow every change from then on, at scale 1
+        too, which keeps that override the one in force and never twice
+        the same; a page that stays at scale 1 has Playwright's alone,
+        as it always had.
+
+        A browser on a real desktop is left as it is: its display
+        decides how many pixels it paints, and the user may be looking
+        at its window.
+
+        A view that lost the size it was given here (``astray``, see
+        :meth:`_on_frame`) is given it again.
+        """
+        assert rec.cdp is not None
+        width, height, scale = rec.shown
+        size: ViewportSize = {"width": width, "height": height}
+        relay = self._relay
+        zoom = scale if relay is not None else 1.0
+        # Whole pixels, rounded down: never more than ``_MAX_FRAME_PIXELS``.
+        picture = (int(width * zoom), int(height * zoom))
+        metrics = (width, height, zoom)
+        resized = rec.page.viewport_size != size
+        redrawn = metrics != rec.metrics and (rec.metrics is not None or zoom != 1)
+        if resized or redrawn:
+            # In turn with the agents' screenshots (_take_screenshot).
+            async with contextlib.AsyncExitStack() as turn:
+                await turn.enter_async_context(rec.drawing)
+                if rec.zoom != 1 or zoom != 1:
+                    # A new size takes an enlarged page through zoom 1 too.
+                    await turn.enter_async_context(self._remapped(rec))
+                if resized:
+                    await rec.page.set_viewport_size(size)
+                    rec.zoom = 1.0
+                if redrawn:
+                    await self._draw(rec, metrics, picture)
+        if rec.astray:
+            # In turn with the agents' screenshots, as the changes above.
+            async with rec.drawing:
+                await rec.cdp.send(
+                    "Emulation.setVisibleSize", {"width": picture[0], "height": picture[1]}
+                )
+            rec.astray = False
+        fit = (picture, (width, height))
+        if fit != rec.fits[-1]:
+            # Chrome may still send a frame of the page as it was.
+            rec.fits = [rec.fits[-1], fit]
+            rec.strays = 0
+
+    @contextlib.asynccontextmanager
+    async def _remapped(self, rec: _PageRecord) -> AsyncIterator[None]:
+        """For the time *rec*'s page is drawn at another zoom, send it no pointer event.
+
+        A pointer event is multiplied by the page's zoom before it is
+        sent, by :meth:`_input` for a viewer and by the relay for an
+        agent, and the browser divides it by the zoom the page has when
+        the event gets there: one sent at one zoom and met by another
+        lands at half or twice its position.  So the block is entered
+        once no more are sent and the browser has answered those under
+        way (or has not for a second: a frame whose script hangs answers
+        none), and they flow again when it is left.
+        """
+        relay = self._relay
+        rec.steady.clear()
+        try:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(_ANSWER_TIMEOUT):
+                    await rec.idle.wait()
+            try:
+                if relay is not None:
+                    await relay.hold(rec.target_id)
+                yield
+            finally:
+                if relay is not None:
+                    relay.release(rec.target_id)
+        finally:
+            rec.steady.set()
+
+    @staticmethod
+    async def _draw(
+        rec: _PageRecord, metrics: tuple[int, int, float], picture: tuple[int, int]
+    ) -> None:
+        """Have *rec*'s page laid out and drawn at *metrics* (CSS width, height, zoom).
+
+        By the service's own device metrics override (:meth:`_fit`), into
+        a view of *picture* pixels.
+        """
+        assert rec.cdp is not None
+        width, height, zoom = metrics
+        await rec.cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                # As Playwright's, but for the two scales and the
+                # visible size, which is set to the picture's below.
+                "width": width,
+                "height": height,
+                "screenWidth": width,
+                "screenHeight": height,
+                "screenOrientation": {"angle": 0, "type": "landscapePrimary"},
+                "mobile": False,
+                "deviceScaleFactor": zoom,
+                "scale": zoom,
+                "dontSetVisibleSize": True,
+            },
+        )
+        await rec.cdp.send("Emulation.setVisibleSize", {"width": picture[0], "height": picture[1]})
+        rec.metrics, rec.zoom = metrics, zoom
 
     async def _start_cast(self, rec: _PageRecord) -> None:
+        """Start the screencast, at up to the pixels of the largest viewer in each dimension.
+
+        Chrome scales a picture larger than that down to it and none
+        up: the frames are the page as it is drawn (:meth:`_fit`, or
+        the display of a browser on a desktop) unless no viewer has
+        that many pixels.
+        """
         assert rec.cdp is not None
-        width = max(w for w, _ in rec.viewers.values())
-        height = max(h for _, h in rec.viewers.values())
+        width = max(int(w * scale) for w, _, scale in rec.viewers.values())
+        height = max(int(h * scale) for _, h, scale in rec.viewers.values())
         await rec.cdp.send(
             "Page.startScreencast",
             {
@@ -1620,17 +2158,77 @@ class BrowserTabService:
         The frame is acknowledged only when it is sent (or superseded by
         a newer one), so Chrome's own in-flight limit throttles capture
         to what the daemon actually forwards.
+
+        The view of an unattended browser's page has the size the page
+        was fitted to (:meth:`_fit`), or still the one before.  Google
+        Chrome's headless window takes it away again: the window is the
+        size of the page's viewport, toolbar included, and when Chrome
+        lays it out, after the fit, the view gets what the toolbar
+        leaves (a page of 554x822 was streamed 554x735, one of 474x822
+        at scale 2 as a view of 500x735 instead of 948x1644; Chrome 158
+        on a Mac, 30 Nov 2026).  The view is given its size again and
+        the screencast started over, ``_VIEW_RESTORES`` times at most
+        for one fit.  A frame of the view it had meanwhile is not sent
+        on: where in the page a press on it lands is not where the
+        viewer aimed (on the second frame above, a press for the page's
+        point 200, 230 reached it at 211, 177).  A browser that goes on
+        taking the size away is left with the view it wants, and its
+        frames are sent on as they are.
+
+        Chrome reports with a frame the size its view has when the
+        frame is sent; the picture is the view as it was captured.  The
+        first frame after the view got its size may still be a picture
+        of the view before (after the fit to 474x822 at scale 2 above,
+        a picture of 948x1394 pixels came as one of a view of 948x1644,
+        and the picture of that view 2 to 8 ms later: 5 of 13 fits).
+        Such a frame is not sent on either: the viewer shows it as the
+        whole page, and a press 230 down the page went to 197.5.
+        ``_STALE_PICTURES`` in a row at most: a browser whose pictures
+        go on having other proportions than its view has them sent on.
+
+        The screencast has cast a frame (:meth:`_watch_cast`) once one
+        is sent on.
         """
+        session = int(params["sessionId"])
+        meta = params.get("metadata", {})
+        # Chrome reports the size of the view the frame shows.  That is
+        # the page's size in CSS pixels, except for a page drawn enlarged
+        # (_fit), whose view has the size of its picture.
+        view = (meta.get("deviceWidth", 0), meta.get("deviceHeight", 0))
+        fits = dict(rec.fits)
+        if self._relay is not None:
+            if view not in fits:
+                if not rec.astray and rec.strays < _VIEW_RESTORES:
+                    rec.astray = True
+                    rec.strays += 1
+                    self._schedule(self._sync_cast(rec))
+                if rec.astray:
+                    self._ack(rec, session)
+                    return
+            if _is_picture_of(params["data"], view):
+                rec.stale = 0
+            elif rec.stale < _STALE_PICTURES:
+                rec.stale += 1
+                logger.debug(
+                    "browser tab: %s sent a picture of %s pixels as its view of %s",
+                    rec.tab_id,
+                    _jpeg_size(params["data"]),
+                    view,
+                )
+                self._ack(rec, session)
+                return
+        rec.frameless = False
+        self._unwatch_cast(rec)
         if rec.pending_session is not None:
             self._ack(rec, rec.pending_session)
-        rec.pending_session = int(params["sessionId"])
-        meta = params.get("metadata", {})
+        rec.pending_session = session
+        width, height = fits.get(view, view)
         rec.pending_frame = {
             "type": "browserFrame",
             "tab_id": rec.tab_id,
             "data": params["data"],
-            "width": meta.get("deviceWidth"),
-            "height": meta.get("deviceHeight"),
+            "width": width,
+            "height": height,
         }
         now = time.monotonic()
         wait = rec.last_frame_at + _MIN_FRAME_INTERVAL - now
@@ -1666,8 +2264,15 @@ class BrowserTabService:
             return
         kind = ev.get("kind")
         try:
+            # Sent in the order they came, as they always were: a pointer
+            # event waits while the page is drawn at another zoom
+            # (_remapped), and what the viewer did next waits behind it.
+            # Nothing yields between the turn's end and the send.
+            async with rec.in_turn:
+                while kind == "mouse" and not rec.steady.is_set():
+                    await rec.steady.wait()
             if kind == "mouse":
-                await rec.cdp.send("Input.dispatchMouseEvent", _mouse_params(ev))
+                await self._point(rec, ev)
             elif kind == "key":
                 await rec.cdp.send("Input.dispatchKeyEvent", _key_params(ev))
             elif kind == "text":
@@ -1676,6 +2281,24 @@ class BrowserTabService:
                 await self._answer_touch(rec, ev)
         except Exception as exc:  # noqa: BLE001 — input on a closing page is dropped
             logger.debug("browser tab: input %s: %s", kind, exc)
+
+    @staticmethod
+    async def _point(rec: _PageRecord, ev: dict[str, Any]) -> None:
+        """Send the viewer's pointer event *ev* to *rec*'s page, at the zoom it will meet there.
+
+        The page is steady (:meth:`_input` waited for that), and a
+        change of its zoom waits for the browser's answer to this event
+        (:meth:`_remapped`).
+        """
+        assert rec.cdp is not None
+        rec.pointing += 1
+        rec.idle.clear()
+        try:
+            await rec.cdp.send("Input.dispatchMouseEvent", _mouse_params(ev, rec.zoom))
+        finally:
+            rec.pointing -= 1
+            if not rec.pointing:
+                rec.idle.set()
 
     async def _answer_touch(self, rec: _PageRecord, ev: dict[str, Any]) -> None:
         """Tell *rec*'s viewers what a drag to the right from the finger of *ev* would scroll.
@@ -1730,12 +2353,58 @@ def _modifiers(ev: dict[str, Any]) -> int:
     return sum(bit for name, bit in _MODIFIER_BITS.items() if ev.get(name))
 
 
-def _mouse_params(ev: dict[str, Any]) -> dict[str, Any]:
-    """Translate a client pointer/wheel event into ``Input.dispatchMouseEvent`` params."""
+def _frame_scale(width: int, height: int, scale: float) -> float:
+    """The scale a viewer of *width* x *height* CSS pixels asking for *scale* is streamed at.
+
+    At most ``_MAX_SCALE`` and what keeps a frame within
+    ``_MAX_FRAME_PIXELS``, and never less than 1: a viewer too large
+    for that many pixels at its scale gets as many as fit, and one
+    larger than that at scale 1 is streamed as it always was.
+    """
+    return max(1.0, min(scale, _MAX_SCALE, math.sqrt(_MAX_FRAME_PIXELS / (width * height))))
+
+
+def _jpeg_size(data: str) -> tuple[int, int]:
+    """Return the width and height in pixels of the JPEG picture that *data* is the base64 text of.
+
+    From its frame header, which Chrome's encoder writes in the first
+    bytes; (0, 0) for a picture without one in its first 3 kB.
+    """
+    head = base64.b64decode(data[:4096])
+    at = 2
+    while at + 9 <= len(head) and head[at] == 0xFF:
+        marker = head[at + 1]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            return (
+                int.from_bytes(head[at + 7 : at + 9], "big"),
+                int.from_bytes(head[at + 5 : at + 7], "big"),
+            )
+        at += 2 + int.from_bytes(head[at + 2 : at + 4], "big")
+    return 0, 0
+
+
+def _is_picture_of(data: str, view: tuple[float, float]) -> bool:
+    """Whether the JPEG picture *data* (base64) has the proportions of a view of the size *view*.
+
+    Chrome scales the picture of a view down to what the screencast may
+    send, by one factor both ways and to whole pixels: a pixel either
+    way is allowed for.  A picture whose size cannot be read is one.
+    """
+    wide, high = _jpeg_size(data)
+    width, height = view
+    return abs(wide * height - high * width) <= width + height
+
+
+def _mouse_params(ev: dict[str, Any], zoom: float = 1.0) -> dict[str, Any]:
+    """Translate a client pointer/wheel event into ``Input.dispatchMouseEvent`` params.
+
+    The client's position is in the page's CSS pixels; a page drawn
+    *zoom* times its CSS size takes it in the pixels of that picture.
+    """
     params: dict[str, Any] = {
         "type": str(ev.get("action", "mouseMoved")),
-        "x": float(ev.get("x", 0)),
-        "y": float(ev.get("y", 0)),
+        "x": float(ev.get("x", 0)) * zoom,
+        "y": float(ev.get("y", 0)) * zoom,
         "button": str(ev.get("button", "none")),
         "buttons": int(ev.get("buttons", 0)),
         "clickCount": int(ev.get("clickCount", 0)),

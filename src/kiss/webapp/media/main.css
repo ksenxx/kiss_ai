@@ -2536,10 +2536,9 @@ body.meta-section-resizing {
 
 .meta-info-pending { color: var(--faint); }
 
-/* Schedule and Apps rows (every surface).  A row is a name with an
+/* Schedule and Machines rows (every surface).  A row is a name with an
    optional badge, over a dim second line (a job's schedule and next
-   run); an app row is a status dot, the name and its state at the
-   right.  Apps that are not connected render as buttons.
+   run).
    The task-info panel is set like the Chats sidebar (.history-chat-header
    and .history-day-sep): a row's text has a chat summary's size, weight
    and line height, what is secondary to it (a second line, a badge, a
@@ -2569,16 +2568,14 @@ body.meta-section-resizing {
   transition: background var(--dur-base), border-color var(--dur-base);
 }
 
-/* The fill of a Schedule, Machines or Apps row reaches out of the
-   panel's column (--meta-bleed) and its padding puts the text back at
-   the column's edge, under the section's chevron (.app-row-main pads
-   an Apps row). */
+/* The fill of a Schedule or Machines row reaches out of the panel's
+   column (--meta-bleed) and its padding puts the text back at the
+   column's edge, under the section's chevron. */
 .sched-row,
-.machine-row,
-.app-row { margin-inline: calc(-1 * var(--meta-bleed, 0px)); }
-
-.sched-row,
-.machine-row { padding-inline: var(--meta-bleed, var(--space-1-5)); }
+.machine-row {
+  margin-inline: calc(-1 * var(--meta-bleed, 0px));
+  padding-inline: var(--meta-bleed, var(--space-1-5));
+}
 
 .sched-row:hover,
 .sched-row:focus-visible,
@@ -2764,8 +2761,7 @@ body.meta-section-resizing {
 
 /* The reachability dot before a machine's name.  With the line's gap
    the 2px margin makes the dot's slot as wide as a section header's
-   chevron slot, so the name starts under the section's title (as an
-   app's name does, .app-dot). */
+   chevron slot, so the name starts under the section's title. */
 .machine-status {
   flex: 0 0 auto;
   width: 8px;
@@ -2840,8 +2836,7 @@ body.meta-section-resizing {
 
 .meta-info-status.is-error { color: var(--status-fail); }
 
-.sidebar-panel-row-top,
-.app-row-main {
+.sidebar-panel-row-top {
   display: flex;
   align-items: center;
   gap: var(--space-1-5);
@@ -2881,64 +2876,166 @@ body.meta-section-resizing {
   color: var(--running-fg);
 }
 
-.app-row-main {
+/* Connectors grid (every surface): a square tile per app, as many to
+   a row as the panel fits, each the logo of the app's brand
+   (media/connectorLogos.js) or, for an app without one, a monogram
+   of its label.  The cells abut, so the pointer goes from one tile to
+   the next without leaving the tiles (main.js names the tile under it
+   in the status line) and a click anywhere in a cell is the tile's.
+   The logo's box is inset in its cell by --app-tile-inset, which the
+   grid's padding takes back: the outer logos stand at the edges of
+   the panel's column.  That padding replaces the one every body has
+   (#meta-panel .meta-section-body, above), so its rule names the
+   panel too. */
+.app-grid {
+  --app-tile: 2.25rem;
+  --app-tile-inset: var(--space-0-5);
+
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(var(--app-tile), 100%), 1fr));
+  align-content: start;
+  list-style: none;
+  font-size: var(--fs-base);
+  line-height: 1;
+}
+
+#meta-panel .app-grid {
+  padding-inline:
+    max(0px, calc(var(--meta-pad-x) - var(--app-tile-inset)))
+    max(0px, calc(var(--meta-pad-x) - var(--meta-gutter) - var(--app-tile-inset)));
+}
+
+/* A finger needs a larger tile than a mouse. */
+@media (pointer: coarse) {
+  .app-grid { --app-tile: 3.25rem; }
+}
+
+.app-tile-main {
+  display: block;
   width: 100%;
-  margin: 0;
-  padding: var(--space-1-5) var(--meta-bleed, var(--space-1-5));
+  padding: var(--app-tile-inset);
   border: none;
-  border-radius: var(--radius-lg);
   background: none;
   color: inherit;
   font: inherit;
-  text-align: left;
-  transition: background var(--dur-base);
 }
 
-button.app-row-main { cursor: pointer; }
+button.app-tile-main { cursor: pointer; }
 
-button.app-row-main:hover,
-button.app-row-main:focus-visible {
-  background: var(--hover);
-  outline: none;
-}
-
-/* A Connect row whose task is under way ("Connecting…"): its dot
-   takes the working colour. */
-button.app-row-main:disabled {
+/* The tile of an app that is being connected takes no pointer: a
+   disabled button swallows the pointer's events, and its cell passes
+   them on to main.js, which names the tile all the same. */
+button.app-tile-main:disabled {
   cursor: default;
-  background: none;
+  pointer-events: none;
 }
 
-button.app-row-main:disabled .app-state {
-  color: var(--dim);
-  font-weight: 400;
-}
-
-button.app-row-main:disabled .app-dot { background: var(--brand-clay); }
-
-.app-dot {
-  flex: 0 0 auto;
-  width: 8px;
-  height: 8px;
-  margin-right: var(--space-0-5);
-  border-radius: var(--radius-round);
-  background: var(--faint);
-}
-
-.app-dot.connected { background: var(--status-ok); }
-
-.app-dot.unknown { background: var(--warning); }
-
-.app-state {
-  flex: 0 0 auto;
-  font-size: var(--fs-md);
-  color: var(--dim);
-}
-
-/* "Connect", the action of a row that is a button. */
-button.app-row-main .app-state {
-  color: var(--fg);
+/* An app that is not connected is greyed out: its glyph in the faint
+   text colour on a faint fill, no colour of its brand. */
+.app-logo {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: var(--hover);
+  color: var(--faint);
   font-weight: 500;
+  transition: background var(--dur-base), border-color var(--dur-base), color var(--dur-base);
+}
+
+.app-logo svg {
+  width: 62%;
+  height: 62%;
+  fill: currentcolor;
+}
+
+/* A connected app's logo is in its brand's colours: the fill is the
+   brand's colour (--app-brand, set by main.js), the glyph white, or
+   dark on a colour too light for white (.light-brand).  The hairline
+   around the fill keeps a black brand a tile on the dark theme (3:1
+   against the panel, on a black fill too).  A monogram has no brand,
+   and neither has the pictogram of a service that is no brand's:
+   their tile is the text colour, inverted. */
+.app-tile.connected .app-logo {
+  border-color: color-mix(in srgb, var(--fg) 45%, transparent);
+  background: var(--app-brand, var(--fg));
+  color: var(--paper);
+}
+
+.app-tile.connected .light-brand { color: var(--ink); }
+
+.app-tile.connected .app-monogram,
+.app-tile.connected .app-pictogram { color: var(--bg2); }
+
+/* The tile of an app that can be connected lights up under the
+   pointer and with the keyboard focus, whose ring goes around the
+   logo (the cell's own would be cut by the grid's edges). */
+.app-tile-main:focus-visible { outline: none; }
+
+.app-tile-main:focus-visible .app-logo {
+  outline: 1px solid var(--ring-focus);
+  outline-offset: 1px;
+}
+
+button.app-tile-main:focus-visible .app-logo {
+  border-color: var(--border-hover);
+  background: var(--hover-strong);
+  color: var(--fg);
+}
+
+@media (hover: hover) {
+  button.app-tile-main:hover .app-logo {
+    border-color: var(--border-hover);
+    background: var(--hover-strong);
+    color: var(--fg);
+  }
+}
+
+/* A finger cannot hover: its tap points at a tile (main.js
+   `.is-tapped`, which names it in the status line).  The tile is drawn
+   selected, and the next tap on it connects its app. */
+.app-tile.is-tapped .app-logo { outline: 2px solid var(--fg); }
+
+.app-tile.is-tapped button:enabled .app-logo {
+  background: var(--hover-strong);
+  color: var(--fg);
+}
+
+/* An app whose state could not be checked: a dot in the warning
+   colour on the corner of its greyed tile. */
+.app-tile.unknown:not(.connecting) .app-logo::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-round);
+  background: var(--warning);
+}
+
+/* An app a task is connecting: its tile in the working colour,
+   pulsing while the task is under way. */
+.app-tile.connecting .app-logo {
+  border-color: var(--brand-clay);
+  background: color-mix(in srgb, var(--brand-clay) 12%, transparent);
+  color: var(--running-fg);
+  animation: blink-pending 1.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-tile.connecting .app-logo { animation: none; }
+}
+
+/* The status line while it names a tile: one line, cut where the
+   panel ends.  A second line would push the grid down, from under the
+   pointer that is on the tile. */
+.meta-info-status.names-tile {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 /* Skills · Extensions · Plugins section (every surface).  Its title is
@@ -3197,8 +3294,8 @@ a.sidebar-panel-name:focus-visible {
   outline-offset: -1px;
 }
 
-/* "Checking…", "Added", "Needs review", "Blocked": set like an
-   app's state (.app-state), a verdict in its status colour. */
+/* "Checking…", "Added", "Needs review", "Blocked": set a step
+   smaller than the row's name, a verdict in its status colour. */
 .skill-state {
   flex: 0 0 auto;
   font-size: var(--fs-md);

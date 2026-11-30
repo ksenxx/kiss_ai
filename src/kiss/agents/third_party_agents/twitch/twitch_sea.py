@@ -39,11 +39,13 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     save_json_config,
 )
 from kiss.agents.third_party_agents._device_auth import (
+    FOLLOW_ITS_INSTRUCTIONS,
     ConsentSession,
     DeviceFlowProvider,
     DeviceFlowSession,
     TokenGrant,
     connect_prompt,
+    consent_pending,
     consent_required,
 )
 from kiss.core.browser_handoff import portal_handoff
@@ -692,8 +694,8 @@ class TwitchAgent(BaseChannelAgent):
                     "Not authenticated with Twitch. Call "
                     "authenticate_twitch(client_id=...) to sign in the way the Muse "
                     "app connects: it opens a twitch.tv/activate page (code "
-                    "pre-filled) for the user (follow its 'instructions') to sign in "
-                    "and authorize; then call finish_twitch_auth(). The client_id "
+                    f"pre-filled) where the access is authorized; {FOLLOW_ITS_INSTRUCTIONS}; "
+                    "then call finish_twitch_auth(). The client_id "
                     "is the public Client ID of an app registered at "
                     "https://dev.twitch.tv/console/apps (client type Public; no "
                     "secret is needed). Never ask for the user's Twitch password or "
@@ -725,9 +727,10 @@ class TwitchAgent(BaseChannelAgent):
 
             Without ``access_token`` this starts Twitch's device code grant
             for the public app ``client_id`` and returns a
-            ``consent_required`` answer whose ``instructions`` say how to
-            hand the activation page to the user (ask_user_question); they
-            sign in and authorize; then call finish_twitch_auth().  With
+            ``consent_required`` answer whose ``instructions`` say who
+            completes the activation page (sign in, authorize): you, when
+            it opened in the user's own Chrome or in the Browser tab, else
+            the user (ask_user_question); then call finish_twitch_auth().  With
             ``access_token`` the token is validated and stored directly.
 
             Args:
@@ -746,9 +749,9 @@ class TwitchAgent(BaseChannelAgent):
             """
             if not client_id.strip():  # pragma: no branch
                 return (
-                    "client_id cannot be empty. The user registers an app once at "
-                    "https://dev.twitch.tv/console/apps (client type Public, any "
-                    "redirect URL) and hands you its Client ID. "
+                    "client_id cannot be empty. You need the Client ID of an app "
+                    "registered once at https://dev.twitch.tv/console/apps (client "
+                    "type Public, any redirect URL). "
                     + portal_handoff("https://dev.twitch.tv/console/apps")
                 )
             from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
@@ -798,7 +801,8 @@ class TwitchAgent(BaseChannelAgent):
         def finish_twitch_auth() -> str:
             """Complete a browser sign-in started by authenticate_twitch().
 
-            Call after the user reports that they authorized the app; the
+            Call once the app is authorized (by you in the user's Chrome
+            or in the Browser tab, else when the user reports it); the
             token pair Twitch issued is validated with a `/users` read and
             stored (Muse vault when enabled, where the daemon refreshes it
             with the public client ID; no secret involved).
@@ -811,14 +815,7 @@ class TwitchAgent(BaseChannelAgent):
 
             session, status = ConsentSession.finish("twitch")
             if status == "pending":
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "status": "pending",
-                        "error": "The user has not authorized yet; ask them to finish "
-                        "the sign-in, then call this tool again.",
-                    }
-                )
+                return json.dumps(consent_pending())
             if not isinstance(session, DeviceFlowSession) or session.result is None:
                 return json.dumps({"ok": False, "error": f"Twitch sign-in failed: {status}"})
             grant = TokenGrant.from_session(session)

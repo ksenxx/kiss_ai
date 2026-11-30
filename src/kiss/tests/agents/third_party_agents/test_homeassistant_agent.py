@@ -154,7 +154,7 @@ def test_authenticate_persists_config_and_exposes_tools() -> None:
     assert "cleared" in cleared.lower()
     assert not _config.path.exists()
     assert agent._is_authenticated() is False
-    assert len(agent._get_tools()) == 3
+    assert len(agent._get_tools()) == 4  # the auth trio and use_my_chrome
 
 
 def test_authenticate_rejects_empty_values() -> None:

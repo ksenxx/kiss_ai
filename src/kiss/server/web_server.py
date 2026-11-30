@@ -112,7 +112,7 @@ from kiss.agents.sorcar.persistence import (
 from kiss.agents.sorcar.sea_settings import file_stamp
 from kiss.agents.sorcar.useful_tools import _worktree_index, remap_vanished_worktree
 from kiss.core import tls_certs, user_config
-from kiss.core.brand import BRAND, HOME_DIR, PRODUCT_NAME
+from kiss.core.brand import BRAND, HOME_DIR, PRODUCT_NAME, chrome_extension_dir_name
 from kiss.core.browser_handoff import (
     in_docker,
     open_in_default_browser,
@@ -175,6 +175,7 @@ from kiss.server.stall_watchdog import start_stall_watchdog
 from kiss.server.task_update import TaskUpdateRunner
 from kiss.server.tips import tips_data
 from kiss.server.tricks import read_tricks_data
+from kiss.server.user_browser import UserBrowser
 from kiss.server.vscode_retired import vscode_retired_notice
 from kiss.viz_trajectory.server import list_jobs as list_jobs
 
@@ -5460,6 +5461,7 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
         "PAGE_TITLE": html.escape(_page_title()),
         "TAGLINE": html.escape(BRAND["tagline"]),
         "HOME_DIR": html.escape(HOME_DIR),
+        "CHROME_EXTENSION_DIR": html.escape(chrome_extension_dir_name(HOME_DIR)),
         "BRAND_JSON": json.dumps(
             {
                 "productName": PRODUCT_NAME,
@@ -5482,6 +5484,7 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
         "TERMINAL_TAB_SRC": _media_url("terminalTab.js"),
         "PDF_VIEW_SRC": _media_url("pdfView.js"),
         "PROJECTS_SRC": _media_url("projects.js"),
+        "CONNECTOR_LOGOS_SRC": _media_url("connectorLogos.js"),
         "MOBILE_SWIPE_SRC": _media_url("mobileSwipe.js"),
         "APP_WINDOW_SRC": _media_url("appWindow.js"),
         "MAIN_SRC": _media_url("main.js"),
@@ -6105,6 +6108,9 @@ class RemoteAccessServer:
         self._agent_server = AgentServer(printer=self._printer)
         if self.work_dir:
             self._agent_server.work_dir = self.work_dir
+        # Where a sign-in page goes: the browser of the machine the
+        # task's user sits at, which may be another daemon's.
+        self.user_browser = UserBrowser(self._printer, self._agent_server.browser_tabs)
         self._server_api = sorcar_api.ServerApi(self)
 
         self._tunnel_proc: subprocess.Popen[str] | None = None
@@ -6759,6 +6765,8 @@ class RemoteAccessServer:
             endpoint=websocket, conn_state=conn_state, is_local=is_local,
         )
         self._printer.bind_conn(conn_state["conn_id"], websocket)
+        if not auth.link:
+            self.user_browser.connected(conn_state["conn_id"], auth.kind, auth.user_browser)
         # The standalone app's popup window (kiss-app on macOS) marks
         # its connection; the daemon quits a browser whose popup closed.
         # (``request`` is None only before the handshake, done by now.)
@@ -6824,6 +6832,7 @@ class RemoteAccessServer:
                     self._agent_server.browser_tabs.viewer_gone,
                     self._agent_server.terminals.viewer_gone,
                     self._server_api.remote_views.viewer_gone,
+                    self.user_browser.disconnected,
                 ):
                     try:
                         gone_for(conn_id)
@@ -11796,11 +11805,18 @@ class RemoteAccessServer:
         # so a locked history.db never delays binding the listeners.
         try:
             # Sign-in pages that connectors hand to the user open in the
-            # streamed Browser tab, focused on every surface, while this
-            # daemon is up (kiss.core.browser_handoff.open_for_user).
-            # Inside the rollback scope: a setup that fails or is
-            # cancelled unregisters it again in _close_partial_setup.
-            set_browser_tab_opener(self._agent_server.browser_tabs.open_for_user)
+            # user's own browser while this daemon is up: on the machine
+            # the task's user sits at (another daemon's, for a chat tab
+            # shown through one), in their Chrome through the extension,
+            # which the agent then drives (kiss.server.user_browser);
+            # else the machine's default browser; and as the last resort
+            # the streamed Browser tab, focused on every surface
+            # (kiss.core.browser_handoff.open_for_user).  Inside the
+            # rollback scope: a setup that fails or is cancelled
+            # unregisters them again in _close_partial_setup.
+            self.user_browser.install()
+            browser_tabs = self._agent_server.browser_tabs
+            set_browser_tab_opener(browser_tabs.open_for_user, browser_tabs.waits_for_user)
             await self._bind_listeners()
         except BaseException:
             # Rollback (F4-04): a TLS/WSS/tunnel failure or a
@@ -11819,6 +11835,7 @@ class RemoteAccessServer:
         """Tear down listeners and loops armed by a failed/cancelled ``_setup_server``."""
         # No surfaces will ever attach to this server: sign-in pages
         # must not be sent to its Browser tab.
+        self.user_browser.uninstall()
         set_browser_tab_opener(None)
         # Every loop _bind_listeners armed before it failed (a failure
         # after the four watchdog-era loops are created — the SEA
@@ -12951,6 +12968,7 @@ class RemoteAccessServer:
         self._await_active_merges()
         self._disconnect_mcp_servers()
         self._agent_server.tab_registry.flush()
+        self.user_browser.uninstall()
         set_browser_tab_opener(None)
         self._agent_server.browser_tabs.shutdown()
         self._agent_server.terminals.shutdown()

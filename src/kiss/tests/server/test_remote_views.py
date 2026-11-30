@@ -53,6 +53,7 @@ from kiss.server.remote_views import RemoteViews, RemoteViewStream, namespaced, 
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
 from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.server.frame_picture import picture
 from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.test_terminal_tab_service import session_count
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
@@ -904,6 +905,19 @@ class RemoteViewsTest(TwoClientHarness):
         self.assertEqual(frame["machine"], "box")
         self.assertEqual(a.of_type("browserFrame"), [])
         self.assertEqual(c.of_type("browserFrame"), [])
+        # The scale of the viewer's screen reaches the machine with its
+        # size: the page is streamed there at two pixels per CSS pixel.
+        b.send({
+            "type": "browserViewport", "tab_id": tab_id, "width": 400, "height": 300,
+            "scale": 2, "visible": True,
+        })
+        self.wait_for(
+            lambda: [
+                f for f in b.of_type("browserFrame", tab_id=tab_id, width=400, height=300)
+                if picture(f).size == (800, 600)
+            ],
+            timeout=60, what="a frame of 800x600 pixels of the 400x300 page",
+        )
         # So does the machine's answer about a finger put down on the page.
         b.send({
             "type": "browserInput", "tab_id": tab_id,

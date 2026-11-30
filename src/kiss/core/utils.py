@@ -77,7 +77,7 @@ def dump_yaml(data: Any, **kwargs: Any) -> str:
     return dumped
 
 
-def seed_file_atomically(path: Path, content: str) -> None:
+def seed_file_atomically(path: Path, content: str | bytes) -> None:
     """Create *path* holding *content*, if it does not exist yet.
 
     The seed is **atomic and non-clobbering**: *content* is staged in a
@@ -91,7 +91,8 @@ def seed_file_atomically(path: Path, content: str) -> None:
 
     Args:
         path: The file to create.
-        content: UTF-8 text written on first creation only.
+        content: What is written on first creation only: bytes as they
+            are, text as UTF-8.
 
     Raises:
         OSError: When the directory cannot be created or written.
@@ -101,7 +102,8 @@ def seed_file_atomically(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     staged = _staging_path(path)
     try:
-        _write_staged(staged, content.encode("utf-8"), 0o600)
+        data = content.encode("utf-8") if isinstance(content, str) else content
+        _write_staged(staged, data, 0o600)
         os.link(staged, path)
     except FileExistsError:
         logger.debug("Exception caught", exc_info=True)

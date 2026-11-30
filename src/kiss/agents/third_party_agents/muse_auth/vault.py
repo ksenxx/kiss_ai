@@ -61,6 +61,15 @@ _OAUTH_ERROR_CODES = frozenset(
 _MAX_CACHE_LIFETIME = 30 * 86400.0
 
 
+class TokenRefusedError(RuntimeError):
+    """The token endpoint refused the stored grant: only a new sign-in helps.
+
+    Raised for the statuses RFC 6749 section 5.2 gives a refusal (HTTP
+    400, or 401 for the client), as opposed to an endpoint that could
+    not be asked (transport failure, 5xx, rate limit).
+    """
+
+
 class _TokenEndpointRedirectError(Exception):
     """Internal: the OAuth token endpoint answered with a 3xx status."""
 
@@ -141,7 +150,9 @@ def _token_endpoint_exchange(
         The decoded JSON body, guaranteed to carry ``access_token``.
 
     Raises:
-        RuntimeError: When the exchange fails.  Messages never contain
+        RuntimeError: When the exchange fails (a
+            :class:`TokenRefusedError` when the endpoint refused the
+            grant itself).  Messages never contain
             a secret: transport errors are reduced to the exception
             class plus the (credential-free) token URL, and endpoint
             refusals carry only a known OAuth error code or the HTTP
@@ -181,7 +192,8 @@ def _token_endpoint_exchange(
         detail = hint if isinstance(hint, str) and hint in _OAUTH_ERROR_CODES else (
             f"HTTP {resp.status_code}"
         )
-        raise RuntimeError(
+        error = TokenRefusedError if resp.status_code in (400, 401) else RuntimeError
+        raise error(
             f"the token endpoint at {token_url} refused the '{service}' {what}: {detail}"
         )
     return dict(data)
@@ -614,8 +626,10 @@ class CredentialVault:
         process never sees the refresh token — and rewrites the entry
         in place (preserving the credential generation).  Providers
         that rotate refresh tokens (Twitch, Microsoft) hand back a new
-        one, which replaces the stored one.  Must be called with the
-        vault lock held.
+        one, which replaces the stored one.  An entry that carries a
+        ``client_secret`` (a Google "Desktop app" client, whose token
+        endpoint demands it) sends it with the grant.  Must be called
+        with the vault lock held.
 
         Args:
             service: Connector service name.
@@ -636,6 +650,8 @@ class CredentialVault:
             "refresh_token": str(info["refresh_token"]),
             "client_id": str(info["client_id"]),
         }
+        if info.get("client_secret"):
+            form["client_secret"] = str(info["client_secret"])
         if info.get("token_scope"):
             form["scope"] = str(info["token_scope"])
         data = _token_endpoint_exchange(service, str(info["token_url"]), form, "token refresh")
@@ -645,6 +661,31 @@ class CredentialVault:
         info["expires_at"] = time.time() + _token_lifetime(data)
         write_private_file(path, json.dumps(payload))
         return str(info["access_token"])
+
+    def token_status(self, service: str) -> str:
+        """Return whether *service*'s credential still yields a token, without handing it out.
+
+        An access token that has not expired answers ``"ACTIVE"`` with no
+        round trip; an expired one is refreshed like any request would,
+        so ``"EXPIRED"`` is the token endpoint's own answer.
+
+        Args:
+            service: Connector service name.
+
+        Returns:
+            ``"ACTIVE"``, ``"EXPIRED"`` when the token endpoint refused
+            the stored grant, or ``"UNKNOWN"`` when it could not be asked.
+
+        Raises:
+            KeyError: When the service has no vault credential.
+        """
+        try:
+            self.resolve_token(service)
+        except TokenRefusedError:
+            return "EXPIRED"
+        except RuntimeError:
+            return "UNKNOWN"
+        return "ACTIVE"
 
     def resolve_token(self, service: str, generation: str | None = None) -> str:
         """Return a currently valid real bearer token for *service*.

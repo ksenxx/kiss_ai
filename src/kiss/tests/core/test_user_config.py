@@ -52,7 +52,7 @@ from kiss.core.utils import atomic_write_text
 from kiss.tests.conftest import (
     AMBIENT_AWS_ENV_VARS,
     HOT_READER_PAUSE,
-    IS_WINDOWS,
+    TRANSIENT_REPLACE_READ_ERRORS,
     is_root,
     posix_only,
 )
@@ -2230,14 +2230,13 @@ class TestSaveConfigAtomicity:
                 time.sleep(HOT_READER_PAUSE)
                 try:
                     raw = vc.CONFIG_PATH.read_bytes()
+                except TRANSIENT_REPLACE_READ_ERRORS:
+                    # Windows makes the target briefly unopenable, or
+                    # missing, while os.replace swaps it; that is neither
+                    # empty nor partial.
+                    continue
                 except FileNotFoundError:
                     bad_reads.append("FileNotFoundError")
-                    continue
-                except PermissionError:
-                    # Windows makes the target briefly inaccessible while
-                    # os.replace swaps it; that is neither empty nor partial.
-                    if not IS_WINDOWS:
-                        raise
                     continue
                 if not raw.strip():
                     bad_reads.append("empty")

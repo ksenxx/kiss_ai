@@ -108,7 +108,7 @@ Three client interfaces backed by the `kiss-web` local daemon:
 
 ## § 04 — Messaging & Third-Party Agents
 
-44 third-party agents (32 messaging-channel agents, 10 service agents, plus `kiss-a2a` and `kiss-oai` infrastructure agents) and a Govee smart-home CLI. Sign-in runs on demand via each connector's `check_<service>_auth`/`authenticate_<service>` tools or the Connectors panel (Composio OAuth for the six Google Workspace agents; public OAuth device-code/PKCE for GitHub, Teams, Slack, and Discord; Browser tab completion). On Linux, credentials for the 18 Muse-covered connectors are isolated behind a local auth daemon (`python -m kiss.agents.third_party_agents.muse_auth`; opt out with `KISS_MUSE_AUTH=0`). See [docs/messaging-agents.md](docs/messaging-agents.md).
+44 third-party agents (32 messaging-channel agents, 10 service agents, plus `kiss-a2a` and `kiss-oai` infrastructure agents) and a Govee smart-home CLI. Sign-in runs on demand via each connector's `check_<service>_auth`/`authenticate_<service>` tools or the Connectors panel (a direct Google sign-in through your own OAuth client for the six Google Workspace agents; public OAuth device-code/PKCE for GitHub, Teams, Slack, and Discord; Browser tab completion). On Linux, credentials for the 24 Muse-covered connectors (the six Google Workspace agents among them) are isolated behind a local auth daemon (`python -m kiss.agents.third_party_agents.muse_auth`; opt out with `KISS_MUSE_AUTH=0`). See [docs/messaging-agents.md](docs/messaging-agents.md).
 
 ## § 05 — Models Supported
 
