@@ -7,8 +7,7 @@
 This package ports the authentication architecture Meta published for
 its Muse personal agent (research.meta.ai, "How We Built Safety Into
 Muse", September 2026) to the KISS third-party connectors (Notion,
-GitHub, Slack, Firecrawl, Brave Search, ...; the Google agents go
-through Composio instead, see ``_composio_google``):
+GitHub, Slack, the Google agents, Firecrawl, Brave Search, ...):
 
 * **authd / vault** (:mod:`.vault`) — a daemon-owned credential store.
   OAuth tokens live in ``$KISS_HOME/muse_auth/vault/`` (0700/0600) and

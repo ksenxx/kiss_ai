@@ -49,8 +49,8 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
 from kiss.agents.sorcar.agent_dispatch import available_channels
+from kiss.agents.third_party_agents import _google_oauth
 from kiss.agents.third_party_agents._channel_agent_utils import BaseChannelAgent
-from kiss.agents.third_party_agents._composio_google import TOOLKITS
 
 logger = logging.getLogger(__name__)
 
@@ -190,9 +190,14 @@ def channel_status(name: str, enrolled: set[str] | None = None) -> dict[str, Any
         if agent_cls is None:
             raise RuntimeError("module defines no channel agent")
         service = getattr(module, "_SERVICE", None) or _MUSE_SERVICES.get(name, name)
-        # Google services left the vault for Composio: an old enrollment
-        # there says nothing about the current connection.
-        in_vault = enrolled is not None and service in enrolled and service not in TOOLKITS
+        # The agents are built with Muse-auth off (see ``main``), so a
+        # sign-in the vault holds is recognised here.  A Google one is its
+        # record file plus its vault entry: an entry alone may be the
+        # leftover of an older install.
+        if service in _google_oauth.SCOPES:
+            in_vault = enrolled is not None and _google_oauth.in_vault(service)
+        else:
+            in_vault = enrolled is not None and service in enrolled
         authenticated: bool | None = in_vault or bool(agent_cls()._is_authenticated())
         error = ""
     except Exception as exc:  # noqa: BLE001 - one broken channel must not hide the rest

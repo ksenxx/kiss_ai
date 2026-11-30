@@ -13,19 +13,28 @@ and the tab's persistent profile.  These tests run a REAL service (its
 own Chromium and event loop) and a REAL ``WebUseTool`` (a second CDP
 client on that Chromium); no mocks.
 
+The last part of the module is the take-over of a tab the daemon opened
+for the user (``open_for_user``: a connector's sign-in page).  The
+tool's ``go_to_url`` of that URL must put it on that very tab, without a
+second tab or a second load, and no session may travel between the
+tool's own browser and the tab's in either direction: the cookies are
+read on both sides, in two real browsers.  Every branch of that code is
+reached here (a Stop during the take-over and while the tool's own
+session comes back, a browser that exits before the tool connects, a
+driver that dies, a page that is gone when the tool comes back to it).
+
 Branches that cannot be reached without doubles: the headed
 ``_mask_headless_user_agent`` no-op needs a display; the "page closed
-while being scanned" skip in ``_find_live_page``, the tab clean-up when
-``connect_over_cdp`` itself fails in ``_attach_live``, and the
-``except`` arms of ``_live_tab_id``/``_disconnect_live`` need the browser
-or the page to vanish between two CDP round trips; the localStorage
-restore failure needs the page's origin to be unreachable at exactly that
-moment.
+while being scanned" skip in ``_find_live_page`` and the ``except`` arms
+of ``_live_tab_id``/``_disconnect_live`` need the browser or the page to
+vanish between two CDP round trips; the localStorage restore failure
+needs the page's origin to be unreachable at exactly that moment.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import signal
 import sys
@@ -40,7 +49,9 @@ import pytest
 
 from kiss.agents.sorcar import web_use_tool as wut
 from kiss.agents.sorcar.web_use_tool import WebUseTool
+from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
 from kiss.server.browser_tab import BrowserTabService
+from kiss.tests.agents.sorcar.test_web_devtools_tools import _dead_port, _UserChrome
 from kiss.tests.conftest import posix_only
 from kiss.tests.server._memory_printer import MemoryPrinter
 from kiss.tests.server.pause import Pause
@@ -53,6 +64,7 @@ pytestmark = pytest.mark.skipif(
 SESSION_COOKIE = "sid=only-in-memory"
 TAB_COOKIE = "tab=set-in-the-browser-tab"
 PERSISTENT_COOKIE = "keep=on-disk"
+SIGN_IN_COOKIE = "granted=by-the-sign-in"
 
 
 def _cookies_persist_on_disk() -> bool:
@@ -89,12 +101,16 @@ class _Handler(BaseHTTPRequestHandler):
     echoes them, ``/ua`` echoes the User-Agent, ``/form`` has a textbox
     and a ``target=_blank`` link, ``/flip`` is a page the first time and a
     redirect to the same server under the ``localhost`` origin afterwards,
-    anything else is inert."""
+    ``/handoff`` is a sign-in page whose Allow link leads to ``/callback``,
+    which sets a persistent cookie; anything else is inert.  Every path
+    asked for is recorded in ``requests``."""
 
     flip_served = False
+    requests: list[str] = []
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         """Answer according to the path."""
+        _Handler.requests.append(self.path)
         if self.path == "/flip" and _Handler.flip_served:
             port = self.headers.get("Host", "").rsplit(":", 1)[-1]
             self.send_response(302)
@@ -122,6 +138,10 @@ class _Handler(BaseHTTPRequestHandler):
             body, cookie = "kept", f"{PERSISTENT_COOKIE}; Path=/; Max-Age=3600"
         elif self.path == "/logout":
             body, cookie = "logged out", "keep=; Path=/; Max-Age=0"
+        elif self.path.startswith("/handoff"):
+            body = "<title>Sign in</title><a href='/callback?code=1'>Allow</a>"
+        elif self.path.startswith("/callback"):
+            body, cookie = "<title>Connected</title>done", f"{SIGN_IN_COOKIE}; Path=/; Max-Age=3600"
         elif self.path == "/hang":
             body = (
                 "<title>Hang</title><input id='h' autofocus>"
@@ -161,6 +181,7 @@ class _Handler(BaseHTTPRequestHandler):
 @pytest.fixture
 def server() -> Any:
     _Handler.flip_served = False
+    _Handler.requests = []
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -937,3 +958,648 @@ def test_browser_replaced_under_a_pending_reattach_is_adopted_once(tool, service
     assert (tool._page, tool._context, tool._browser) == (page, context, browser)
     assert tool.go_to_url(f"{server}/inert").startswith("Page:")
     assert list(svc._pages) == [tool._live_tab]
+
+
+def _hand_over(svc: BrowserTabService, printer: MemoryPrinter, url: str) -> str:
+    """Open *url* for the user, as the daemon does with a connector's sign-in page; the tab's id."""
+    assert svc.open_for_user(url) is True
+    return str(_events(printer, "openBrowserTab", focus=True)[-1]["tab_id"])
+
+
+def _tab_browser_cookies(svc: BrowserTabService) -> set[str]:
+    """``name=value`` of every cookie in the Browser tab's browser, read by the DAEMON's client."""
+    assert svc._loop is not None and svc._context is not None
+    cookies = asyncio.run_coroutine_threadsafe(svc._context.cookies(), svc._loop).result(10)
+    return {f"{c.get('name')}={c.get('value')}" for c in cookies}
+
+
+def _signed_in(svc: BrowserTabService, tab_id: str, server: str) -> bool:
+    """Whether the sign-in page of *tab_id* has gone on to its ``/callback``."""
+    return bool(svc._pages[tab_id].page.url == f"{server}/callback?code=1")
+
+
+def test_go_to_url_takes_over_the_tab_a_page_was_handed_to_the_user_in(tool, service, server):
+    """The agent that asks for the page the daemon opened for the user drives that very
+    tab: still one tab, the page not loaded again, no second switch on the surfaces,
+    and the tool's click lands on the page the user sees."""
+    svc, printer = service
+    url = f"{server}/handoff"
+    tab_id = _hand_over(svc, printer, url)
+    target = svc._pages[tab_id].target_id
+    _in_service(svc, tab_id, "window.kept = 'by the page'")
+
+    tree = tool.go_to_url(url)
+
+    assert tree.startswith(wut._HANDOFF_NOTE) and "Page: Sign in" in tree, tree
+    assert tool._live and (tool._live_tab, tool._live_target) == (tab_id, target)
+    assert tool._browser_pid is None  # no browser of the tool's own was launched for it
+    assert list(svc._pages) == [tab_id]
+    assert _Handler.requests.count("/handoff") == 1
+    assert _in_service(svc, tab_id, "window.kept") == "by the page"
+    assert len(_events(printer, "openBrowserTab", focus=True)) == 1
+    tool.click(1)  # the page's one element: its Allow link
+    _wait(lambda: _signed_in(svc, tab_id, server), "the click")
+
+
+def test_a_hand_off_tab_is_taken_once_and_only_for_its_own_url(tool, service, server):
+    """Another URL is opened headless as before; asking for the page a second time
+    is a navigation of the tab the tool is on, like any other."""
+    svc, printer = service
+    url = f"{server}/handoff"
+    tab_id = _hand_over(svc, printer, url)
+
+    assert tool.go_to_url(f"{server}/inert").startswith("Page:")
+    assert not tool._live and tool._browser_pid is not None and list(svc._pages) == [tab_id]
+    assert tool.go_to_url(url).startswith(wut._HANDOFF_NOTE) and tool._live_tab == tab_id
+    assert tool.go_to_url(url).startswith("Page: Sign in")
+    assert _Handler.requests.count("/handoff") == 2 and list(svc._pages) == [tab_id]
+
+
+def test_a_tab_the_user_opened_or_closed_is_not_taken(tool, service, server):
+    """A tab opened from a surface's address bar is the user's own, and a hand-off tab
+    the user closed is gone: ``go_to_url`` loads the page in the tool's browser as before."""
+    svc, printer = service
+    url = f"{server}/handoff"
+    svc.open(url, "user")
+    _wait(lambda: _events(printer, "browserState", url=url), "the user's tab")
+
+    assert tool.go_to_url(url).startswith("Page: Sign in") and not tool._live
+
+    closed = _hand_over(svc, printer, f"{url}?closed")
+    svc.close(closed)
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=closed), "the tab closed")
+    assert tool.go_to_url(f"{url}?closed").startswith("Page: Sign in") and not tool._live
+    assert _Handler.requests.count("/handoff?closed") == 2
+
+
+def test_leaving_a_taken_over_tab_closes_it_and_loads_its_page_nowhere(tool, service, server):
+    """``show_browser(visible=False)`` at the end of a sign-in closes the tab and answers
+    without an error; the page the sign-in ended on (a redirect that is spent once it
+    was served) is not requested again by any browser."""
+    svc, printer = service
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+    tool.go_to_url(f"{server}/handoff")
+    tool.click(1)
+    _wait(lambda: _signed_in(svc, tab_id, server), "the redirect")
+
+    assert tool.show_browser(visible=False) == "Browser is now headless."
+
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+    assert not tool._live and tool._is_alive() and tool._browser_pid is not None
+    assert tool._page.url == "about:blank"
+    assert _Handler.requests.count("/callback?code=1") == 1
+    assert tool.show_browser(visible=False) == "Browser is already headless."
+    assert tool.go_to_url(f"{server}/inert").startswith("Page:") and not svc._pages
+
+
+def test_close_browser_closes_a_taken_over_tab_and_the_own_session_comes_back(
+    tool, service, server
+):
+    """``close_browser()`` on a taken-over tab closes it; the next call is headless again,
+    on the page and with the cookie the tool had before the take-over."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/login")
+    tool.go_to_url(f"{server}/cookies")
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+    tool.go_to_url(f"{server}/handoff")
+
+    tool.close_browser()
+
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+    assert SESSION_COOKIE in tool.get_page_content(text_only=True)
+    assert not tool._live and tool._page.url == f"{server}/cookies" and not svc._pages
+
+
+def _go_headless(tool: WebUseTool) -> str:
+    """Leave the Browser tab the way the sign-in rule ends: ``show_browser(visible=False)``."""
+    return tool.show_browser(visible=False)
+
+
+def _lose_the_driver(tool: WebUseTool) -> str:
+    """The agent's driver dies; its next call notices and ends the hand-off."""
+    _kill_agent_driver(tool)
+    return tool.get_page_content()
+
+
+@pytest.mark.parametrize(
+    ("leave", "switched"),
+    [
+        (_go_headless, True),
+        (WebUseTool.close_browser, True),
+        (WebUseTool.close, True),
+        (WebUseTool.close, False),
+        pytest.param(_lose_the_driver, True, marks=posix_only("SIGKILL of the driver process")),
+    ],
+    ids=[
+        "show_browser(visible=False)",
+        "close_browser()",
+        "close()",
+        "close()-on-the-tab",
+        "driver-death",
+    ],
+)
+def test_a_taken_over_tab_is_closed_however_the_tool_lets_go_of_it(
+    tool, service, server, leave, switched
+):
+    """No agent can take the tab again, so it goes with the hand-off: at the end of the
+    task too (``close()``), when the agent's driver died, and also when the agent went
+    on to another tab with ``tab:N``.  That other tab is the user's own and stays open."""
+    svc, printer = service
+    svc.open(f"{server}/form", "user")
+    _wait(lambda: _events(printer, "browserState", url=f"{server}/form"), "the user's tab")
+    (users,) = svc._pages
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+    tool.go_to_url(f"{server}/handoff")
+    if switched:
+        tabs = tool.go_to_url("tab:list").splitlines()[1:]
+        (index,) = [i for i, line in enumerate(tabs) if line.endswith("/form")]
+        assert tool.go_to_url(f"tab:{index}").startswith("Page: Form")
+
+    leave(tool)
+
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+    assert list(svc._pages) == [users] and not _events(printer, "closeBrowserTab", tab_id=users)
+
+
+def test_a_taken_over_tab_the_user_closes_sends_the_tool_back_to_its_own_browser(
+    tool, service, server
+):
+    """No other tab is opened for a hand-off page the user closed: the next call is
+    headless again, on the page the tool was on before."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/form")
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+    tool.go_to_url(f"{server}/handoff")
+    svc.close(tab_id)
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+
+    tree = tool.get_page_content()
+
+    assert tree.startswith("Page: Form") and not tool._live and not svc._pages
+    assert {e["tab_id"] for e in _events(printer, "openBrowserTab")} == {tab_id}
+    assert _Handler.requests.count("/handoff") == 1
+
+
+@pytest.mark.skipif(
+    not _cookies_persist_on_disk(), reason="DPAPI unavailable: Chromium cannot store cookies"
+)
+def test_what_a_sign_in_leaves_in_the_browser_tab_stays_there_and_goes_nowhere_else(
+    tool, service, server
+):
+    """A cookie the page sets while the agent works it never reaches the tool's own
+    browser, and is still in the Browser tab's browser at the site's next hand-off
+    (that browser exits with its last tab and comes back with its profile)."""
+    svc, printer = service
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+    tool.go_to_url(f"{server}/handoff")
+    tool.click(1)
+    _wait(lambda: _signed_in(svc, tab_id, server), "the sign-in")
+    assert SIGN_IN_COOKIE in _tab_browser_cookies(svc)
+
+    tool.show_browser(visible=False)
+
+    _wait(lambda: svc._context is None, "the tab's browser exited")
+    tool.go_to_url(f"{server}/cookies")
+    assert SIGN_IN_COOKIE not in tool.get_page_content(text_only=True)
+    _hand_over(svc, printer, f"{server}/cookies")
+    assert tool.go_to_url(f"{server}/cookies").startswith(wut._HANDOFF_NOTE)
+    assert SIGN_IN_COOKIE in tool.get_page_content(text_only=True)
+
+
+def test_the_tools_own_session_stays_out_of_the_browser_tab_and_comes_back(tool, service, server):
+    """Taking a tab over puts nothing of the headless session into the Browser tab's
+    browser; leaving it brings the tool back to that session: its cookie (one that
+    lives in memory only), its localStorage and the page it was on."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/login")
+    tool.go_to_url(f"{server}/cookies")
+    tool._page.evaluate("localStorage.setItem('token', 'agent-login')")
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+
+    tool.go_to_url(f"{server}/handoff")
+
+    assert SESSION_COOKIE not in _tab_browser_cookies(svc)
+    assert _in_service(svc, tab_id, "localStorage.getItem('token')") is None
+    assert tool.show_browser(visible=False) == "Browser is now headless."
+    assert tool._page.url == f"{server}/cookies"
+    assert SESSION_COOKIE in tool.get_page_content(text_only=True)
+    assert tool._page.evaluate("localStorage.getItem('token')") == "agent-login"
+
+
+def test_a_take_over_deletes_no_cookie_an_earlier_show_browser_carried_in(tool, service, server):
+    """A cookie that an ordinary ``show_browser()`` carried into the Browser tab's
+    browser, and that has died in the headless browser since, is still there after a
+    take-over and after leaving it: only an ordinary switch reconciles the two jars."""
+    svc, printer = service
+    svc.open(f"{server}/inert", "user")  # the user's own tab keeps the tab's browser running
+    _wait(lambda: _events(printer, "openBrowserTab"), "user tab")
+    tool.go_to_url(f"{server}/persist-login")
+    tool.show_browser()  # carries the cookie into the Browser tab's browser
+    tool.show_browser(visible=False)  # and back: headless, it now counts as carried
+    tool.go_to_url(f"{server}/logout")  # where it dies
+    assert PERSISTENT_COOKIE in _tab_browser_cookies(svc)
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+
+    tool.go_to_url(f"{server}/handoff")
+    assert PERSISTENT_COOKIE in _tab_browser_cookies(svc)
+    tool.show_browser(visible=False)
+
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+    assert PERSISTENT_COOKIE in _tab_browser_cookies(svc)
+    tool.go_to_url(f"{server}/cookies")
+    assert PERSISTENT_COOKIE not in tool.get_page_content(text_only=True)
+
+
+def test_a_second_take_over_closes_the_first_tab_and_carries_nothing(tool, service, server):
+    """Moving from one hand-off tab to the next closes the first, reads nothing from
+    it, and the session the tool comes back to is still the one from before both."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/login")
+    tool.go_to_url(f"{server}/cookies")
+    first = _hand_over(svc, printer, f"{server}/handoff")
+    tool.go_to_url(f"{server}/handoff")
+    tool.click(1)
+    _wait(lambda: _signed_in(svc, first, server), "the first sign-in")
+    second = _hand_over(svc, printer, f"{server}/handoff?second")
+
+    assert tool.go_to_url(f"{server}/handoff?second").startswith(wut._HANDOFF_NOTE)
+
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=first), "the first tab closed")
+    assert tool._live_tab == second and list(svc._pages) == [second]
+    assert tool.show_browser(visible=False) == "Browser is now headless."
+    served = tool.get_page_content(text_only=True)
+    assert SESSION_COOKIE in served and SIGN_IN_COOKIE not in served
+    assert _Handler.requests.count("/callback?code=1") == 1
+
+
+@pytest.mark.parametrize(
+    ("leave", "answer"),
+    [(_go_headless, "Browser is now headless."), (WebUseTool.close_browser, "Browser closed.")],
+    ids=["show_browser(visible=False)", "close_browser()"],
+)
+def test_a_tool_live_on_a_tab_of_its_own_ends_on_the_hand_off_tab_alone(
+    tool, service, server, leave, answer
+):
+    """The former live tab is closed for the taken one.  What its ordinary leave
+    carries was read before the take-over, never from the hand-off tab afterwards:
+    whichever way the tool leaves, it comes back headless on that tab's page, with
+    that tab's cookie and without the sign-in's."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/inert")
+    tool.show_browser()
+    own = tool._live_tab
+    tool.go_to_url(f"{server}/tab-login")
+    tool.go_to_url(f"{server}/form")
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+
+    assert tool.go_to_url(f"{server}/handoff").startswith(wut._HANDOFF_NOTE)
+
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=own), "the former tab closed")
+    assert tool._live_tab == tab_id and list(svc._pages) == [tab_id]
+    tool.click(1)
+    _wait(lambda: _signed_in(svc, tab_id, server), "the sign-in")
+    assert leave(tool).startswith(answer)
+    assert tool.get_page_content().startswith("Page: Form") and not tool._live
+    tool.go_to_url(f"{server}/cookies")
+    served = tool.get_page_content(text_only=True)
+    assert TAB_COOKIE in served and SIGN_IN_COOKIE not in served
+
+
+def test_show_browser_on_a_taken_over_tab_that_is_gone_writes_nothing_into_its_browser(
+    tool, service, server
+):
+    """What the former live tab's leave carries is for the tool's own browser alone.
+    ``show_browser()`` once the taken-over tab is gone opens a blank tab: a cookie
+    that died in the Browser tab's browser during the hand-off is not written back."""
+    svc, printer = service
+    svc.open(f"{server}/inert", "user")  # the user's own tab keeps the tab's browser running
+    _wait(lambda: _events(printer, "openBrowserTab"), "user tab")
+    tool.go_to_url(f"{server}/inert")
+    tool.show_browser()
+    tool.go_to_url(f"{server}/persist-login")
+    tool.go_to_url(f"{server}/form")
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+    tool.go_to_url(f"{server}/handoff")  # the former tab's leave is read here, cookie included
+    tool.go_to_url(f"{server}/logout")  # in the taken-over tab: the cookie dies in its browser
+    svc.close(tab_id)
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+
+    assert tool.show_browser() == "Browser is now visible in the Browser tab."
+
+    assert tool._live and not tool._handoff and tool._page.url == "about:blank"
+    assert PERSISTENT_COOKIE not in _tab_browser_cookies(svc)
+
+
+def test_what_a_take_over_kept_survives_a_failed_switch_and_comes_back_in_order(
+    tool, service, server
+):
+    """The tool's own session waits for its own browser: ``show_browser()`` on a
+    taken-over tab that is gone puts none of it into the Browser tab's browser, one
+    that cannot open a tab loses none of it, and the own browser then gets it back
+    before what a live tab of the tool's carried since (the later page wins)."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/login")
+    tool.go_to_url(f"{server}/cookies")
+    first = _hand_over(svc, printer, f"{server}/handoff")
+    tool.go_to_url(f"{server}/handoff")
+    svc.close(first)
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=first), "the tab closed")
+
+    assert tool.show_browser() == "Browser is now visible in the Browser tab."
+    assert SESSION_COOKIE not in _tab_browser_cookies(svc)
+
+    tool.go_to_url(f"{server}/form")
+    _hand_over(svc, printer, f"{server}/handoff?second")
+    tool.go_to_url(f"{server}/handoff?second")
+    svc.shutdown()  # the tab's browser exits under the taken-over tab, and opens no other
+    assert tool.show_browser().startswith("Error making the browser visible:")
+    assert tool.get_page_content().startswith("Page: Form") and not tool._live
+    tool.go_to_url(f"{server}/cookies")
+    assert SESSION_COOKIE in tool.get_page_content(text_only=True)
+
+
+def test_a_hand_off_tab_the_tool_switched_to_itself_is_kept_and_carries_nothing(
+    tool, service, server
+):
+    """A live tool that went to the hand-off tab with ``tab:N`` and then asks for its
+    URL is on that tab already: the tab is not closed for itself and its page is not
+    loaded again.  Nothing is read at that point (the sign-in may have set cookies
+    by then), so the tab the tool left carries nothing, like one that is gone: no
+    cookie comes back, and one that dies headless later is not deleted in the
+    Browser tab."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/persist-login")
+    tool.show_browser()
+    own = tool._live_tab
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+    tabs = tool.go_to_url("tab:list").splitlines()[1:]
+    (index,) = [i for i, line in enumerate(tabs) if line.endswith("/handoff")]
+    assert tool.go_to_url(f"tab:{index}").startswith("Page: Sign in")
+
+    assert tool.go_to_url(f"{server}/handoff").startswith(wut._HANDOFF_NOTE)
+
+    assert tool._live_tab == tab_id and set(svc._pages) == {own, tab_id}
+    assert _Handler.requests.count("/handoff") == 1
+    tool.click(1)
+    _wait(lambda: _signed_in(svc, tab_id, server), "the sign-in")
+    assert tool.show_browser(visible=False) == "Browser is now headless."
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+    assert _Handler.requests.count("/callback?code=1") == 1
+    tool.go_to_url(f"{server}/cookies")
+    assert SIGN_IN_COOKIE not in tool.get_page_content(text_only=True)
+    tool.go_to_url(f"{server}/logout")
+    tool.go_to_url(f"{server}/inert")  # the page the next switch reopens must not log out again
+    tool.show_browser()
+    assert PERSISTENT_COOKIE in _tab_browser_cookies(svc)
+
+
+def test_a_closed_tab_of_the_tools_own_carries_nothing_through_a_take_over(tool, service, server):
+    """A tool whose own live tab the user closed has nothing to carry, as at that
+    tab's ordinary leave: the cookies ``show_browser()`` brought in no longer count
+    as carried, so one that dies headless later is not deleted in the Browser tab."""
+    svc, printer = service
+    svc.open(f"{server}/inert", "user")  # the user's own tab keeps the tab's browser running
+    _wait(lambda: _events(printer, "openBrowserTab"), "user tab")
+    tool.go_to_url(f"{server}/persist-login")
+    tool.show_browser()
+    own = tool._live_tab
+    svc.close(own)
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=own), "the own tab closed")
+    _hand_over(svc, printer, f"{server}/handoff")
+
+    assert tool.go_to_url(f"{server}/handoff").startswith(wut._HANDOFF_NOTE)
+
+    assert tool.show_browser(visible=False) == "Browser is now headless."
+    tool.go_to_url(f"{server}/logout")
+    tool.go_to_url(f"{server}/inert")  # the page the next switch reopens must not log out again
+    tool.show_browser()
+    assert PERSISTENT_COOKIE in _tab_browser_cookies(svc)
+
+
+def _stop_once(fired: threading.Event, _locals: dict[str, Any]) -> bool:
+    """Pause matcher: on the first entry, deliver a Stop to the entering thread."""
+    if not fired.is_set():
+        fired.set()
+        inject_async_exception(threading.get_ident(), ToolCallInterrupted)
+    return False
+
+
+@pytest.mark.parametrize(
+    ("entered", "live"),
+    [
+        (BrowserTabService._agent_endpoint, False),
+        (WebUseTool._capture_session, False),
+        (WebUseTool._live_connected, False),
+        (WebUseTool._disconnect_live, True),
+    ],
+    ids=[
+        "service-hands-the-tab-out",
+        "tool-leaves-its-browser",
+        "tool-attaches",
+        "live-tool-has-closed-its-tab",
+    ],
+)
+def test_a_stop_during_the_take_over_closes_the_tab_and_browsing_goes_on_headless(
+    tool, service, server, entered, live
+):
+    """A Stop landing while the service hands the tab out, while the tool leaves its
+    own browser (or has just closed the live tab it was on), or while it attaches to
+    the tab, leaves no tab adrift and no other tab in its place; the next call is
+    headless, on the page and with the cookie the tool had."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/login")
+    tool.go_to_url(f"{server}/cookies")
+    if live:
+        tool.show_browser()
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+    fired = threading.Event()
+
+    with (
+        Pause(entered.__code__, functools.partial(_stop_once, fired)),
+        pytest.raises(ToolCallInterrupted),
+    ):
+        tool.go_to_url(f"{server}/handoff")
+
+    assert fired.is_set()
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+    assert SESSION_COOKIE in tool.get_page_content(text_only=True)
+    assert not tool._live and tool._page.url == f"{server}/cookies" and not svc._pages
+
+
+@pytest.mark.parametrize(
+    ("entered", "live", "then"),
+    [
+        (WebUseTool._resume_parked_session, False, ""),
+        (WebUseTool._restore_session, False, ""),
+        (WebUseTool._restore_session, False, "take-over"),
+        (WebUseTool._restore_session, False, "show_browser"),
+        (WebUseTool._goto, False, ""),
+        (WebUseTool._resume_stranded_session, True, ""),
+        (WebUseTool._resume_stranded_session, True, "show_browser"),
+    ],
+    ids=[
+        "before-it-starts",
+        "cookies",
+        "cookies-then-another-take-over",
+        "cookies-then-show-browser",
+        "page",
+        "a-former-live-tabs-leave",
+        "a-former-live-tabs-leave-then-show-browser",
+    ],
+)
+def test_a_stop_while_the_tools_own_session_comes_back_loses_none_of_it(
+    tool, service, server, entered, live, then
+):
+    """A Stop landing before or while the session kept for the end of a hand-off goes
+    back into the tool's browser (its cookies, then its page) leaves it kept, and the
+    record of what the last ordinary switch carried as it was: the next call brings
+    all of it back, also when another take-over comes first, and an ordinary
+    ``show_browser()`` that comes first shows the user that session, whole.  So it
+    does what the leave of a former live tab carried."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/login")
+    tool.go_to_url(f"{server}/cookies")
+    tool._page.evaluate("localStorage.setItem('token', 'agent-login')")
+    tool.show_browser()
+    if not live:
+        tool.show_browser(visible=False)  # an ordinary round trip: its carry is on record
+    carried = list(tool._carried_cookies), tool._carried_storage
+    assert carried[0] and carried[1][1]
+    _hand_over(svc, printer, f"{server}/handoff")
+    tool.go_to_url(f"{server}/handoff")
+    fired = threading.Event()
+
+    with (
+        Pause(entered.__code__, functools.partial(_stop_once, fired)),
+        pytest.raises(ToolCallInterrupted),
+    ):
+        tool.show_browser(visible=False)
+
+    assert live or (tool._carried_cookies, tool._carried_storage) == carried
+    if then == "take-over":
+        _hand_over(svc, printer, f"{server}/handoff?again")
+        tool.go_to_url(f"{server}/handoff?again")
+        tool.show_browser(visible=False)
+    if then == "show_browser":
+        assert SESSION_COOKIE in tool.show_browser()
+        tool.show_browser(visible=False)
+    assert SESSION_COOKIE in tool.get_page_content(text_only=True)
+    assert tool._page.url == f"{server}/cookies"
+    assert tool._parked_session is None and tool._stranded_session is None
+    assert live or (tool._carried_cookies, tool._carried_storage) == carried
+
+
+def _shut_down_when_paused(svc: BrowserTabService, pause: Pause) -> None:
+    """Let the Browser tab's browser exit while the tool is held at *pause*."""
+    assert pause.paused.wait(30)
+    svc.shutdown()
+    pause.release()
+
+
+def test_a_take_over_that_cannot_connect_is_reported_and_browsing_goes_on_headless(
+    tool, service, server
+):
+    """The Browser tab's browser exiting just before the tool connects to it:
+    ``go_to_url`` reports the failure, no tab is left, and the next call is headless
+    again, on the page and with the cookie the tool had."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/login")
+    tool.go_to_url(f"{server}/cookies")
+    _hand_over(svc, printer, f"{server}/handoff")
+
+    with Pause(WebUseTool._live_connected.__code__, lambda _locals: True) as pause:
+        closer = threading.Thread(target=_shut_down_when_paused, args=(svc, pause), daemon=True)
+        closer.start()
+        answer = tool.go_to_url(f"{server}/handoff")
+        closer.join(60)
+
+    assert answer.startswith(f"Error navigating to {server}/handoff:"), answer
+    assert "connect_over_cdp" in answer, answer  # the connect itself is what failed
+    assert not svc._pages and tool._page is None
+    content = tool.get_page_content(text_only=True)  # starts the tool's own browser again
+    assert SESSION_COOKIE in content and f"\nURL: {server}/cookies\n" in content
+    assert not tool._live
+
+
+def test_a_tool_on_no_page_comes_back_to_no_page_after_a_take_over(tool, service, server):
+    """A tool whose own browser shows no page yet has none to come back to: none is opened."""
+    svc, printer = service
+    tool.get_page_content()  # the tool's own browser, on its blank page
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+    assert tool.go_to_url(f"{server}/handoff").startswith(wut._HANDOFF_NOTE)
+    asked = list(_Handler.requests)
+
+    assert tool.show_browser(visible=False) == "Browser is now headless."
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+    assert tool._page.url == "about:blank" and _Handler.requests == asked
+
+
+def test_a_page_that_is_gone_after_the_hand_off_does_not_stop_the_tool(tool, service, server):
+    """The page the tool left for a hand-off may be unreachable when the tool comes
+    back to it: that is logged, and browsing goes on."""
+    svc, printer = service
+    elsewhere = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=elsewhere.serve_forever, daemon=True).start()
+    try:
+        tool.go_to_url(f"http://127.0.0.1:{elsewhere.server_address[1]}/inert")
+        _hand_over(svc, printer, f"{server}/handoff")
+        assert tool.go_to_url(f"{server}/handoff").startswith(wut._HANDOFF_NOTE)
+    finally:
+        elsewhere.shutdown()
+        elsewhere.server_close()
+
+    assert tool.show_browser(visible=False) == "Browser is now headless."
+    # Chromium is still committing its error page for an instant, and a navigation
+    # started in that instant is interrupted, as after any go_to_url that failed.
+    _wait(lambda: tool.go_to_url(f"{server}/inert").startswith("Page:"), "browsing goes on")
+
+
+def test_attaching_to_the_users_chrome_from_a_taken_over_tab_closes_the_tab(
+    tool, service, server
+):
+    """``attach_to_chrome`` from a taken-over tab: the tab goes with the hand-off, the
+    user's Chrome takes over, and the session kept for the end of the hand-off is not
+    brought back after it (as a stranded one is not)."""
+    svc, printer = service
+    tool.go_to_url(f"{server}/login")
+    tab_id = _hand_over(svc, printer, f"{server}/handoff")
+    assert tool.go_to_url(f"{server}/handoff").startswith(wut._HANDOFF_NOTE)
+    chrome = _UserChrome(_dead_port())
+    try:
+        chrome.launch()
+        chrome.new_page(f"{server}/inert")
+        assert tool.attach_to_chrome(f"http://localhost:{chrome.port}").startswith("Page:")
+        _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed")
+        assert not tool._live and not tool._handoff and tool._parked_session is None
+        assert tool.close_browser().startswith("Browser closed.")
+        assert chrome.is_connected()
+    finally:
+        chrome.stop()
+    # Back in its own browser the tool starts from its profile: nothing kept is restored.
+    assert SESSION_COOKIE not in tool.go_to_url(f"{server}/cookies")
+
+
+def test_a_tool_attached_to_the_users_chrome_leaves_it_running_for_a_hand_off_tab(
+    tool, service, server
+):
+    """A tool attached to a Chrome the user started leaves it, running, for the hand-off
+    tab.  Of that Chrome only the page's URL is kept, as at an ordinary switch: the
+    tool's own browser opens it when the hand-off ends, without that Chrome's cookies."""
+    svc, printer = service
+    chrome = _UserChrome(_dead_port())
+    try:
+        chrome.launch()
+        chrome.new_page(f"{server}/login")
+        assert tool.attach_to_chrome(f"http://localhost:{chrome.port}").startswith("Page:")
+        assert SESSION_COOKIE in tool.go_to_url(f"{server}/cookies")
+        tab_id = _hand_over(svc, printer, f"{server}/handoff")
+
+        assert tool.go_to_url(f"{server}/handoff").startswith(wut._HANDOFF_NOTE)
+
+        assert tool._live_tab == tab_id and chrome.is_connected()
+        assert tool.show_browser(visible=False) == "Browser is now headless."
+        assert chrome.is_connected()
+    finally:
+        chrome.stop()
+    assert tool._page.url == f"{server}/cookies" and not tool._live
+    assert SESSION_COOKIE not in tool.get_page_content(text_only=True)

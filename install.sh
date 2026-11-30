@@ -2103,13 +2103,18 @@ fi
     fi
 
     # The Chrome extension of the "Drive my Chrome" setting, as files in
-    # $KISS_HOME_DIR/chrome_extension (Settings names the folder for
-    # Chrome's "Load unpacked").  The daemon writes them when it starts,
+    # a folder of the home directory named after $KISS_HOME_DIR
+    # (~/kiss_chrome_extension for ~/.kiss), or in
+    # $KISS_HOME_DIR/chrome_extension when $KISS_HOME_DIR is not directly
+    # in the home directory: chrome_bridge.extension_dir decides, and
+    # Settings names the folder for Chrome's "Load unpacked".  The folder
+    # of an earlier install, $KISS_HOME_DIR/chrome_extension, becomes a
+    # link to it.  The daemon writes the files when it starts,
     # but an update can leave the old daemon running (tasks in flight,
     # KISS_SKIP_LAUNCH), so the installer writes them itself.
     KISS_HOME="$KISS_HOME_DIR" "$APP_DIR/.venv/$VENV_BIN/python" -c \
         'from kiss.agents.sorcar.chrome_bridge import install_extension; install_extension()' 9>&- \
-        || warn "could not install the Chrome extension files into $KISS_HOME_DIR/chrome_extension."
+        || warn "could not install the Chrome extension files for $KISS_HOME_DIR (Settings names their folder)."
 
     # Other brand homes.  A white-label brand (Seamless Loop, say) keeps
     # its own state directory ~/.<brand> with its own app copy in

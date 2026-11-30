@@ -34,10 +34,18 @@
 //   view.resubscribe()      -> report the viewport again after a reconnect
 //   view.dispose()          -> stop observers, tell the daemon we left
 //
-// Coordinates: a frame is at most as large as the viewer, so it is
-// drawn with object-fit: contain; pointer positions are mapped through
-// the letterboxed image rectangle back to the page's CSS pixels
-// (ev.width x ev.height of the frame the image shows).
+// Sharpness: the view reports its size in CSS pixels and how many
+// device pixels this screen has per CSS pixel (browserViewport's
+// width, height and scale).  The daemon gives the page that size and
+// streams it at that scale, so a frame has one pixel per pixel of this
+// screen: 2x2 of them for a CSS pixel of a HiDPI screen, where a frame
+// of one pixel per CSS pixel was stretched and looked grainy.
+//
+// Coordinates: a frame is at most as large as the viewer, in the
+// pixels of its screen, so it is drawn with object-fit: contain;
+// pointer positions are mapped through the letterboxed image rectangle
+// back to the page's CSS pixels (ev.width x ev.height of the frame the
+// image shows, whatever the scale of its picture).
 
 (function (global) {
   'use strict';
@@ -532,23 +540,35 @@
 
     // ---- viewport reporting ---------------------------------------------
 
+    // The device pixels this screen has per CSS pixel, as the daemon
+    // takes it: a finite number of at least 1.
+    function screenScale() {
+      const ratio = window.devicePixelRatio;
+      return Number.isFinite(ratio) && ratio >= 1 ? ratio : 1;
+    }
+
     function reportViewport() {
       if (view.disposed) return;
       const w = Math.round(screen.clientWidth);
       const h = Math.round(screen.clientHeight);
+      const scale = screenScale();
       const visible = view.visible && w > 0 && h > 0;
       if (
         visible === lastSent.visible &&
-        (!visible || (w === lastSent.width && h === lastSent.height))
+        (!visible ||
+          (w === lastSent.width &&
+            h === lastSent.height &&
+            scale === lastSent.scale))
       ) {
         return;
       }
-      lastSent = {width: w, height: h, visible};
+      lastSent = {width: w, height: h, scale, visible};
       send({
         type: 'browserViewport',
         tab_id: tabId,
         width: w,
         height: h,
+        scale,
         visible,
       });
     }
@@ -563,6 +583,21 @@
       });
       observer.observe(screen);
     }
+    // The screen's scale can change with nothing resized (the window
+    // moved to another display).  A media query for the scale of now
+    // tells when it is another; then the next one is watched.
+    let scaleQuery = null;
+    function watchScale() {
+      scaleQuery = window.matchMedia(
+        '(resolution: ' + window.devicePixelRatio + 'dppx)',
+      );
+      scaleQuery.addEventListener('change', scaleChanged, {once: true});
+    }
+    function scaleChanged() {
+      watchScale();
+      if (view.visible) scheduleViewport();
+    }
+    if (typeof window.matchMedia === 'function') watchScale();
 
     // After a reconnect the daemon has no viewer for this surface any
     // more: forget what was last reported so the next report goes out.
@@ -673,6 +708,7 @@
       clearTimeout(resizeTimer);
       if (moveFrame !== null) cancelAnimationFrame(moveFrame);
       if (observer) observer.disconnect();
+      if (scaleQuery) scaleQuery.removeEventListener('change', scaleChanged);
       if (lastSent.visible) {
         send({
           type: 'browserViewport',

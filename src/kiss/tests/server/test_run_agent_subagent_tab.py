@@ -278,6 +278,18 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
         )
         assert parent.success is True
         assert parent.task_id
+        # The parent's own ``api-…`` tab goes when the daemon gets to
+        # the ``closeTab`` its client sent on the way out, which
+        # ``daemon_client.run`` does not wait for: in a loaded run the
+        # child's run took its snapshot first, and step 2 below took
+        # that tab for the child's.
+        self._wait_for(
+            lambda: not any(
+                str(entry.get("tabId", "")).startswith("api-")
+                for entry in self.server._agent_server.tab_registry.snapshot()
+            ),
+            what="the parent run's tab to close",
+        )
 
         child_out: dict[str, Any] = {}
 

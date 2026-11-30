@@ -28,7 +28,11 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import pytest
 import requests
 from nio import AsyncClient
+from patchright.sync_api import sync_playwright
 
+from kiss.agents.sorcar import my_chrome, web_stealth
+from kiss.agents.sorcar.chrome_bridge import ChromeBridge, extension_dir
+from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.agents.third_party_agents import _device_auth
 from kiss.agents.third_party_agents._device_auth import (
     ConsentSession,
@@ -60,6 +64,12 @@ from kiss.agents.third_party_agents.signal.signal_sea import _config as sg_confi
 from kiss.agents.third_party_agents.twitch.twitch_sea import TwitchAgent
 from kiss.agents.third_party_agents.twitch.twitch_sea import _config as tw_config
 from kiss.core.brand import PRODUCT_NAME
+from kiss.core.browser_handoff import (
+    my_chrome_tab,
+    set_browser_tab_opener,
+    set_user_browser_opener,
+)
+from kiss.server.browser_tab import BrowserTabService
 from kiss.tests.agents.third_party_agents.conftest import FAKE_SIGNAL_LINK_CLI
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     auth_tools,
@@ -71,6 +81,7 @@ from kiss.tests.agents.third_party_agents.recording_http import (
     serve_recording,
 )
 from kiss.tests.conftest import IS_WINDOWS, install_cli_script
+from kiss.tests.server._memory_printer import MemoryPrinter
 
 _MS_TENANT = "contoso.onmicrosoft.com"
 
@@ -421,8 +432,18 @@ class _AuthHandler(RecordingHandler):
             self._json(404, {"error": "not_found"})
 
 
+# The page a flow's login URL shows a signed-in user: one press on the button grants.
+_GRANT_PAGE = """<!doctype html><title>Nextcloud</title>
+<h1>Connect to your account</h1>
+<p>You are about to grant KISS Sorcar access to the account alice@example.com.</p>
+<form method="post" action="/login/v2/grant">
+<input type="hidden" name="stateToken" value="{token}">
+<a href="/">Cancel</a> <button type="submit">Grant access</button>
+</form>"""
+
+
 class _NextcloudServer(RecordingServer):
-    """Emulates Nextcloud Login Flow v2 and the Talk ``/room`` read."""
+    """Emulates Nextcloud Login Flow v2 (its sign-in page too) and the Talk ``/room`` read."""
 
     def __init__(self, address: tuple[str, int], handler: type) -> None:
         super().__init__(address, handler)
@@ -492,6 +513,9 @@ class _NextcloudHandler(RecordingHandler):
                     "appPassword": app_password,
                 },
             )
+        elif path == "/login/v2/grant":
+            self.server.flows[form["stateToken"]] = True
+            self._reply(200, "<!doctype html><h1>Account connected</h1>", "text/html")
         else:
             self._json(404, {})
 
@@ -509,9 +533,12 @@ class _NextcloudHandler(RecordingHandler):
         return password if self.server.app_passwords.get(password) == user else None
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
-        """Serve the OCS ``/room`` read with Basic-auth checking."""
+        """Serve a flow's sign-in page, and the OCS ``/room`` read with Basic-auth checking."""
         path = urlsplit(self.path).path
         self.server.requests.append({"path": path, "headers": dict(self.headers), "form": {}})
+        if path.startswith("/login/v2/flow/"):
+            self._reply(200, _GRANT_PAGE.format(token=path.rpartition("/")[2]), "text/html")
+            return
         ok = self._basic_password() is not None
         meta = {"status": "ok" if ok else "failure", "statuscode": 200 if ok else 997}
         rooms = [{"token": "r1", "displayName": "General"}] if ok else []
@@ -612,11 +639,15 @@ def test_github_device_flow_enrolls_bearer_and_connects(
 
     monkeypatch.setattr(_device_auth, "_FINISH_WAIT_S", 0.2)
     pending = json.loads(tools["finish_github_auth"]())
+    # Whoever completes the page finishes it: the agent in the user's
+    # Chrome or in the Browser tab, else the user; the answer never sends
+    # a page the agent can work back to the user.
     assert pending == {
         "ok": False,
         "status": "pending",
-        "error": "The user has not approved yet; ask them to finish the sign-in, then call "
-        "this tool again.",
+        "error": "The sign-in has not been approved yet; finish the page as the "
+        "'instructions' said (yourself in the user's Chrome or in the Browser "
+        "tab, else ask the user to finish it), then call this tool again.",
     }
     auth_server.approve()
     done = _finish(tools["finish_github_auth"])
@@ -1035,6 +1066,159 @@ def test_nextcloud_login_flow_v2_enrolls_app_password(
     assert nextcloud_server.revoked == ["app-password-poll-1"]
     assert not vault_has_credentials("nextcloud")
     assert not nc_config.path.exists()
+
+
+@pytest.fixture()
+def users_chrome(isolated_kiss_home: Path, tmp_path: Path) -> Any:
+    """The user's Chrome as the kiss-web daemon reaches it.
+
+    A real Chromium runs the extension this installation ships, connected
+    to this process's bridge, and sign-in pages go to it through the
+    opener the daemon registers at start-up.
+    """
+    bridge = ChromeBridge.instance(takeover=True)
+    extension = str(extension_dir())
+    try:
+        with sync_playwright() as playwright:
+            context = playwright.chromium.launch_persistent_context(
+                str(tmp_path / "chrome_profile"),
+                channel="chromium",
+                headless=True,
+                args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}"],
+            )
+            try:
+                assert bridge.wait_for_extension(30), "the extension never connected"
+                set_user_browser_opener(my_chrome.open_here)
+                yield
+            finally:
+                set_user_browser_opener(None)
+                context.close()
+    finally:
+        ChromeBridge.shutdown()
+
+
+def test_the_agent_completes_the_nextcloud_sign_in_in_the_users_chrome(
+    muse_env: Path, nextcloud_server: _NextcloudServer, users_chrome: None
+) -> None:
+    """With the user's Chrome reachable the whole sign-in runs without the user.
+
+    The page opens as a tab of that Chrome, the tool the agent holds
+    while Nextcloud is not signed in presses "Grant access" on it, and
+    the finish tool enrolls the app password: nobody is asked anything.
+    """
+    agent = NextcloudTalkAgent()
+    tools = auth_tools(agent)
+    started = json.loads(tools["authenticate_nextcloud"](nextcloud_server.base_url))
+    assert started["status"] == "consent_required" and started["opened_in"] == "my_chrome"
+    tab = my_chrome_tab(started["verification_uri"])
+    assert f"is open in the user's own Chrome (tab id {tab})" in started["instructions"]
+    assert "Work the page YOURSELF with use_my_chrome" in started["instructions"]
+    # What the instructions ask of the agent: snapshot the tab, press the button.
+    use_my_chrome = agent._get_tools()[-1]
+    assert use_my_chrome.__name__ == "use_my_chrome"
+    page = use_my_chrome("snapshot", tab_id=tab).split("\n")
+    (grant,) = [line for line in page if line.endswith('<button> "Grant access"')]
+    clicked = use_my_chrome("click", tab_id=tab, uid=int(grant[1 : grant.index("]")]))
+    assert "Grant access" in clicked
+    # The page confirms (its text is read with evaluate: a snapshot lists only
+    # controls), and the agent closes the tab it worked in, as the rule says.
+    assert "read the page's text or a value with evaluate" in started["instructions"]
+    assert "close that tab with close_tab" in started["instructions"]
+    deadline = time.monotonic() + 15
+    while "Account connected" not in use_my_chrome(
+        "evaluate", tab_id=tab, script="document.body.innerText"
+    ):
+        assert time.monotonic() < deadline, "the page never confirmed"
+        time.sleep(0.1)
+    assert f"id={tab} " in use_my_chrome("list_tabs")
+    assert use_my_chrome("close_tab", tab_id=tab) == "Tab closed."
+    assert f"id={tab} " not in use_my_chrome("list_tabs")
+    done = _finish(tools["finish_nextcloud_auth"])
+    granted = [r["form"] for r in nextcloud_server.requests if r["path"] == "/login/v2/grant"]
+    assert granted == [{"stateToken": "poll-1"}]  # the page's own form, sent by that Chrome
+    assert done == {"ok": True, "message": "Nextcloud credentials saved (Muse-auth)."}
+    assert json.loads(tools["check_nextcloud_auth"]()) == {"ok": True, "room_count": 1}
+    # Signed in, the agent holds the Nextcloud tools and no browser tool.
+    assert "use_my_chrome" not in [tool.__name__ for tool in agent._get_tools()]
+
+
+@pytest.fixture()
+def browser_tab_daemon(
+    isolated_kiss_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Any:
+    """The Browser tab as the kiss-web daemon offers it on a machine without a desktop.
+
+    The daemon's real service streams a real Chromium; sign-in pages go
+    to it through the opener the daemon registers at start-up, and the
+    agent's browser tool is given the service, as the daemon gives it.
+    """
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    printer = MemoryPrinter()
+    service = BrowserTabService(printer, tmp_path / "tab_profile")
+    tool = WebUseTool(user_data_dir=str(tmp_path / "agent_profile"), live_browser=service)
+    set_browser_tab_opener(service.open_for_user, service.waits_for_user)
+    try:
+        yield service, printer, tool
+    finally:
+        set_browser_tab_opener(None)
+        tool.close()
+        service.shutdown()
+        web_stealth.stop_virtual_display()
+
+
+def _tab_events(printer: MemoryPrinter, kind: str) -> list[str]:
+    """The tab ids of the *kind* events the service has broadcast so far."""
+    return [e["tab_id"] for e in list(printer.emitted) if e["type"] == kind]
+
+
+def test_the_agent_completes_the_nextcloud_sign_in_in_the_browser_tab(
+    muse_env: Path, nextcloud_server: _NextcloudServer, browser_tab_daemon: Any
+) -> None:
+    """On a machine without a desktop the agent completes the sign-in in the Browser tab.
+
+    The page opens in the tab every surface shows, the agent's own
+    ``go_to_url`` of that URL puts it on that very tab (no second tab,
+    no second load), it presses "Grant access" there, the finish tool
+    enrolls the app password, and ``show_browser(visible=False)`` closes
+    the tab: nobody is asked anything.
+    """
+    service, printer, tool = browser_tab_daemon
+    agent = NextcloudTalkAgent()
+    tools = auth_tools(agent)
+    started = json.loads(tools["authenticate_nextcloud"](nextcloud_server.base_url))
+    assert started["status"] == "consent_required" and started["opened_in"] == "browser_tab"
+    login_url = started["verification_uri"]
+    assert f"The sign-in page {login_url} is open in the Browser tab" in started["instructions"]
+    assert "Work the page YOURSELF with your browser tools" in started["instructions"]
+    opened = _tab_events(printer, "openBrowserTab")  # announced, then focused
+    (tab_id,) = set(opened)
+    flow_path = urlsplit(login_url).path
+
+    # What the instructions ask of the agent: go to that exact URL, press the button.
+    page = tool.go_to_url(login_url)
+    assert page.startswith("Note: you are on the page in the Browser tab that the user sees")
+    assert tool._live_tab == tab_id and _tab_events(printer, "openBrowserTab") == opened
+    loads = [r for r in nextcloud_server.requests if r["path"] == flow_path]
+    assert len(loads) == 1  # the daemon's load; the agent's go_to_url added none
+    (grant,) = [line for line in page.split("\n") if 'button "Grant access"' in line]
+    confirmed = tool.click(int(grant[grant.index("[") + 1 : grant.index("]")]))
+    assert "Account connected" in confirmed
+
+    done = _finish(tools["finish_nextcloud_auth"])
+    granted = [r["form"] for r in nextcloud_server.requests if r["path"] == "/login/v2/grant"]
+    assert granted == [{"stateToken": "poll-1"}]  # the page's own form, sent by that tab
+    assert done == {"ok": True, "message": "Nextcloud credentials saved (Muse-auth)."}
+    assert json.loads(tools["check_nextcloud_auth"]()) == {"ok": True, "room_count": 1}
+
+    # The page confirmed: the agent leaves, the tab closes, nothing is loaded again.
+    assert "call show_browser(visible=False), which closes that tab" in started["instructions"]
+    asked = [r["path"] for r in nextcloud_server.requests]
+    assert tool.show_browser(visible=False) == "Browser is now headless."
+    deadline = time.monotonic() + 15
+    while _tab_events(printer, "closeBrowserTab") != [tab_id]:
+        assert time.monotonic() < deadline, "the tab never closed"
+        time.sleep(0.05)
+    assert [r["path"] for r in nextcloud_server.requests] == asked
 
 
 def test_nextcloud_login_flow_failure_paths(
@@ -1670,7 +1854,8 @@ def test_matrix_oauth_device_flow_registers_client_and_refreshes(
     agent = MatrixAgent()
     tools = auth_tools(agent)
     unauth = tools["check_matrix_auth"]()
-    assert "finish_matrix_auth" in unauth and "opens a sign-in page for the user" in unauth
+    assert "finish_matrix_auth" in unauth
+    assert "opens a sign-in page where the access is approved" in unauth
     assert tools["authenticate_matrix"]("  ") == "homeserver_url cannot be empty."
     assert json.loads(tools["authenticate_matrix"]("not a url"))["ok"] is False
 

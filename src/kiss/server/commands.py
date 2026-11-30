@@ -241,6 +241,26 @@ def _parse_int(value: Any) -> int | None:
         return None
 
 
+def _parse_scale(value: Any) -> float:
+    """Parse the device pixel ratio a frontend reports with a browser tab's size.
+
+    Args:
+        value: The ``scale`` of a ``browserViewport`` command.
+
+    Returns:
+        The ratio when it is a finite number of at least 1, else 1.0:
+        a client that does not report one (an older page, an older
+        daemon forwarding for its clients) is streamed at one pixel per
+        CSS pixel, as every client was.
+    """
+    try:
+        scale = float(value)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: an integer too long for a float.
+        return 1.0
+    return scale if math.isfinite(scale) and scale >= 1 else 1.0
+
+
 def _parse_time(value: Any) -> float:
     """Parse a frontend-supplied JSON value as a time in seconds, ``0.0`` when it is not one.
 
@@ -3162,13 +3182,14 @@ class _CommandsMixin:
             self.browser_tabs.input(str(cmd.get("tab_id") or ""), event)
 
     def _cmd_browser_viewport(self, cmd: dict[str, Any]) -> None:
-        """A client shows (or hid) a browser tab at the given CSS-pixel size."""
+        """A client shows (or hid) a browser tab at the given CSS-pixel size and screen scale."""
         self.browser_tabs.viewport(
             str(cmd.get("tab_id") or ""),
             cmd.get("connId", ""),
             max(0, _parse_int(cmd.get("width")) or 0),
             max(0, _parse_int(cmd.get("height")) or 0),
             bool(cmd.get("visible", True)),
+            _parse_scale(cmd.get("scale")),
         )
 
     def _cmd_browser_frame_ack(self, cmd: dict[str, Any]) -> None:

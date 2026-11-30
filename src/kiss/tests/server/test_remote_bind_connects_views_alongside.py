@@ -16,10 +16,11 @@ Now the view stream connects alongside the tab's stream
 
 The remote daemon is reached through a TCP proxy that delays every
 byte by ``DELAY`` seconds in each direction, so each round trip costs
-``2 * DELAY``.  The gap between the binding's ``tabMachine`` (sent once
-the tab's stream is up) and the replay's first frame (``status``) is
-one forwarded round trip when the view stream connected alongside,
-and three or more round trips (its own connect) when it did not.
+``2 * DELAY``, and that counts the connections it accepts.  Between
+the binding's ``tabMachine`` (sent once the tab's stream is up) and
+the replay's first frame (``status``) lies one forwarded round trip
+when the view stream connected alongside, and its own connect (one
+more connection, three or more round trips) when it did not.
 
 A bind that is refused (the machine is down) leaves no view stream
 behind: the one warmed for it is closed, as the registry has nothing
@@ -39,7 +40,6 @@ then refused is closed once the refusal is in.
 from __future__ import annotations
 
 import asyncio
-import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -122,17 +122,20 @@ class TestRemoteBindConnectsViewsAlongside(RemoteTabsHarness):
             "tabId": tab, "machine": machine, "title": row["title"],
         })
 
-    async def _frames_after_click(self, tab: str, row: dict[str, Any]) -> dict[str, float]:
-        """Click *row* into *tab* through ``slow``; seconds after the click per first frame type."""
+    async def _frames_after_click(self, tab: str, row: dict[str, Any]) -> dict[str, int]:
+        """Click *row* into *tab* through ``slow``; the proxy's connections per first frame type.
+
+        That is, how many connections the proxy had accepted when the
+        first frame of each type arrived for *tab*.
+        """
         await self._send({"type": "openTab", "tabId": tab, "title": row["title"]})
         await self._until("tabs_state")
-        t0 = time.monotonic()
         await self._click_history_row(tab, row, "slow")
-        seen: dict[str, float] = {}
+        seen: dict[str, int] = {}
         for _ in range(300):
             msg = await self._next()
             if msg.get("tabId") == tab:
-                seen.setdefault(str(msg["type"]), time.monotonic() - t0)
+                seen.setdefault(str(msg["type"]), self.dials)
                 if msg["type"] == "error":
                     raise AssertionError(f"the click was refused: {msg['text']}")
             if "task_events" in seen:
@@ -180,17 +183,19 @@ class TestRemoteBindConnectsViewsAlongside(RemoteTabsHarness):
         self.assertNotIn("slow", views._streams)
 
     async def test_the_replay_follows_the_binding_within_one_round_trip(self) -> None:
-        """The first replay frame comes one forwarded round trip after ``tabMachine``."""
+        """No connection is made between ``tabMachine`` and the first replay frame."""
         await self._submit("tab-a", "Say hello", "box")
         await self._run_until_idle("tab-a")
         await self._send({"type": "closeTab", "tabId": "tab-a"})
         await self._until("tabs_state")
         hello = await self._box_row("Say hello")
         seen = await self._frames_after_click("tab-slow", hello)
-        gap = seen["status"] - seen["tabMachine"]
-        # One round trip (2 * DELAY) plus the daemons' own work; a view
-        # stream connected in between costs at least three more.
-        self.assertLess(gap, 5 * DELAY, seen)
+        # The view stream was connected before the binding, alongside the
+        # tab's.  Counted, not timed: the seconds between the two frames
+        # (one round trip against four) include the daemons' own work,
+        # which beside 48 other test processes took longer than a round
+        # trip and a half (Windows full run of 2026-11-30).
+        self.assertEqual(seen["status"], seen["tabMachine"], seen)
         views = self.server._server_api.remote_views
         self.assertIn("slow", views._streams)
         # The binding keeps the view stream; closing the tab releases it.

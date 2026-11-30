@@ -65,11 +65,13 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     save_json_config,
 )
 from kiss.agents.third_party_agents._device_auth import (
+    FOLLOW_ITS_INSTRUCTIONS,
     ConsentSession,
     LoopbackPkceSession,
     PkceProvider,
     TokenGrant,
     connect_prompt,
+    consent_pending,
     consent_required,
 )
 from kiss.agents.third_party_agents._oauth_apps import (
@@ -1058,8 +1060,8 @@ class DiscordAgent(BaseChannelAgent):
         "Discord",
         "authenticate_discord() with no arguments",
         "It asks Discord for the scopes identify, guilds and webhook.incoming, so "
-        "on the approval page the user also picks the server and channel KISS may "
-        "post into.",
+        "the approval page also asks for the server and the channel KISS may post "
+        "into (the user's choice: ask them which ones unless they named them).",
     ).lstrip() + (
         "\nReading messages, channel poll mode and message management need a bot "
         "token because Discord offers no OAuth sign-in for them: only for those, ask "
@@ -1116,9 +1118,8 @@ class DiscordAgent(BaseChannelAgent):
             if not agent._is_authenticated():  # pragma: no branch
                 return (
                     "Not authenticated with Discord. Call authenticate_discord() to "
-                    "start the browser sign-in and follow its 'instructions': the user "
-                    "signs in to Discord on the page it opened for them, picks a server "
-                    "and channel, and clicks Authorize; "
+                    "start the browser sign-in (its page asks for a server and a "
+                    f"channel and for Authorize) and {FOLLOW_ITS_INSTRUCTIONS}; "
                     "then call finish_discord_auth(). Never ask for the user's Discord "
                     "password or 2FA code."
                 )
@@ -1154,8 +1155,9 @@ class DiscordAgent(BaseChannelAgent):
             Without ``bot_token`` this starts the OAuth sign-in (PKCE, KISS's
             public Discord app, scopes ``identify guilds webhook.incoming``)
             and returns a ``consent_required`` answer whose ``instructions``
-            say how to hand the page to the user (ask_user_question); they
-            sign in, pick a server and channel, and click Authorize; then
+            say who completes the page (pick a server and channel, click
+            Authorize): you, when it opened in the user's own Chrome or in
+            the Browser tab, else the user (ask_user_question); then
             call finish_discord_auth().  A ``bot_token`` is the advanced
             path, only for bot-only features (reading messages, channel
             poll mode, managing messages); it is validated and stored.
@@ -1227,7 +1229,8 @@ class DiscordAgent(BaseChannelAgent):
         def finish_discord_auth() -> str:
             """Complete a browser sign-in started by authenticate_discord().
 
-            Call after the user reports that they clicked Authorize.  The
+            Call once Authorize is clicked (by you in the user's Chrome
+            or in the Browser tab, else when the user reports it).  The
             user token Discord issued is validated with a ``/users/@me``
             read and stored (Muse vault when enabled, where the daemon
             refreshes it with the public client ID; no secret involved),
@@ -1241,14 +1244,7 @@ class DiscordAgent(BaseChannelAgent):
             """
             session, status = ConsentSession.finish("discord")
             if status == "pending":
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "status": "pending",
-                        "error": "The user has not authorized yet; ask them to finish "
-                        "the sign-in, then call this tool again.",
-                    }
-                )
+                return json.dumps(consent_pending())
             if not isinstance(session, LoopbackPkceSession) or session.result is None:
                 return json.dumps({"ok": False, "error": f"Discord sign-in failed: {status}"})
             grant = TokenGrant.from_session(session)

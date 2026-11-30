@@ -52,11 +52,13 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     save_json_config,
 )
 from kiss.agents.third_party_agents._device_auth import (
+    FOLLOW_ITS_INSTRUCTIONS,
     ConsentSession,
     LoopbackPkceSession,
     PkceProvider,
     TokenGrant,
     connect_prompt,
+    consent_pending,
     consent_required,
 )
 from kiss.agents.third_party_agents._oauth_apps import (
@@ -1272,10 +1274,9 @@ class SlackAgent(BaseChannelAgent):
             if agent._backend._client is None:
                 return (
                     "Not authenticated with Slack. Call authenticate_slack() to "
-                    "start the browser sign-in to KISS's Slack app and follow its "
-                    "'instructions' (ask_user_question) so the user signs in and "
-                    "clicks Allow on the page it opened for them, then call "
-                    "finish_slack_auth(). Never ask for the user's Slack password "
+                    "start the browser sign-in to KISS's Slack app (its page asks for "
+                    f"the workspace and for Allow) and {FOLLOW_ITS_INSTRUCTIONS}; then "
+                    "call finish_slack_auth(). Never ask for the user's Slack password "
                     "or 2FA code."
                 )
             try:
@@ -1296,12 +1297,15 @@ class SlackAgent(BaseChannelAgent):
             """Start the browser sign-in to the KISS-owned Slack app.
 
             Opens Slack's authorization page (user scopes only, PKCE, no
-            client secret) for the user (the Browser tab on every KISS
-            surface, else their default browser) and waits for Slack's
+            client secret) in the user's own browser (their Chrome
+            through the extension, else their default browser, else the
+            Browser tab on every KISS surface) and waits for Slack's
             redirect on http://localhost:53682/callback.  Follow the
-            returned ``instructions`` with ask_user_question(); after
-            they click Allow,
-            call finish_slack_auth().  The credential is stored under the
+            returned ``instructions``: in the user's Chrome and in the
+            Browser tab you pick the workspace and press Allow yourself
+            (go_to_url of the returned URL puts you on that Browser
+            tab), elsewhere the user does; then call
+            finish_slack_auth().  The credential is stored under the
             current workspace (set via ``--workspace``).
 
             Returns:
@@ -1332,7 +1336,8 @@ class SlackAgent(BaseChannelAgent):
         def finish_slack_auth() -> str:
             """Complete the sign-in started by authenticate_slack().
 
-            Call after the user reports that they clicked Allow.  The
+            Call once Allow is clicked (by you in the user's Chrome or in
+            the Browser tab, else when the user reports it).  The
             user token Slack issued is validated with auth.test and
             stored: in the Muse vault when Muse-auth is enabled (the
             daemon refreshes the rotating token with the public client
@@ -1345,14 +1350,7 @@ class SlackAgent(BaseChannelAgent):
             """
             session, status = ConsentSession.finish("slack")
             if status == "pending":
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "status": "pending",
-                        "error": "The user has not approved yet; ask them to finish "
-                        "the sign-in, then call this tool again.",
-                    }
-                )
+                return json.dumps(consent_pending())
             if not isinstance(session, LoopbackPkceSession):
                 return json.dumps({"ok": False, "error": f"Slack sign-in failed: {status}"})
             # Slack nests the user token under ``authed_user``.

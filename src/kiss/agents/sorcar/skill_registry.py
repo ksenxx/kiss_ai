@@ -53,6 +53,11 @@ SEARCH_LIMIT = 50
 # One connect or read of a download, and the download as a whole.
 _TIMEOUT_SECONDS = 20.0
 _DOWNLOAD_SECONDS = 300.0
+# What a wait may end before its time is up: Windows ends the wait of a
+# socket or of a lock at a tick of its clock, up to one tick (1/64 s) early.
+# A download with no more than this left has no time left, or what one that
+# timed out leaves of its block's time starts a request nothing answers in it.
+_TICK_SECONDS = 0.02
 _HEADERS = {"User-Agent": "kiss-sorcar-skills", "Accept": "application/json, */*"}
 _MAX_JSON_BYTES = 4 * 1024 * 1024
 # The archive as a whole: the download, then what a walk may meet:
@@ -184,7 +189,7 @@ def downloads_within(seconds: float) -> Iterator[None]:
 
     A download under way when they are over ends then, as one that
     outlives its own :data:`_DOWNLOAD_SECONDS` does, and one started
-    after that fails at once.
+    after that, or :data:`_TICK_SECONDS` or less before it, fails at once.
 
     Args:
         seconds: How long the downloads of the block may take in all.
@@ -200,10 +205,11 @@ def _time_left() -> float:
     """Return the seconds the next connect or read of this thread's download may take.
 
     Raises:
-        TimeoutError: The download has no time left.
+        TimeoutError: The download has no time left
+            (:data:`_TICK_SECONDS` at most).
     """
     left = _deadline.get() - time.monotonic()
-    if left <= 0:
+    if left <= _TICK_SECONDS:
         raise TimeoutError("it took too long to answer")
     return min(left, _TIMEOUT_SECONDS)
 

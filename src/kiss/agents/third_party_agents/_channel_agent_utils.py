@@ -22,6 +22,7 @@ from typing import Any
 import yaml
 
 from kiss.agents.seas.base.base_sea import BaseSea
+from kiss.agents.sorcar.my_chrome import use_my_chrome
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import lock_exclusive, unlock
@@ -1036,7 +1037,14 @@ class BaseChannelAgent:
         """Assemble the channel tool list: auth tools + backend tools.
 
         The standard agent tools (bash, file editing, browser) are
-        supplied by the daemon-built agent, not by this instance.
+        supplied by the daemon-built agent, not by this instance.  A
+        channel that is not signed in holds ``use_my_chrome`` instead of
+        its backend tools: a sign-in ends on a page of the service, and
+        the agent completes that page itself in the user's own Chrome
+        (see :mod:`kiss.core.browser_handoff`) instead of asking the
+        user to.  A signed-in channel never holds it: its agent may be
+        answering a message a third party sent (the gateway), and what
+        such a message says must not reach the user's browser.
 
         Returns:
             Combined list of channel tool callables.
@@ -1044,6 +1052,8 @@ class BaseChannelAgent:
         tools: list = list(self._get_auth_tools())
         if self._is_authenticated():
             tools.extend(self._backend.get_tool_methods())
+        else:
+            tools.append(use_my_chrome)
         return tools
 
     def run(self, prompt_template: str = "", **kwargs: Any) -> str:

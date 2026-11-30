@@ -67,6 +67,7 @@ from kiss.agents.sorcar.chrome_bridge import (
     MAX_MESSAGE_BYTES,
     ChromeBridge,
     ChromeBridgeError,
+    bundled_extension,
     extension_dir,
     extension_version,
     install_extension,
@@ -79,6 +80,7 @@ from kiss.tests.agents.sorcar.chrome_extension_harness import (
     stop_chromium,
 )
 from kiss.tests.branded_package import SEAMLESS_LOOP, make_branded_package
+from kiss.tests.conftest import posix_only
 
 # What a command answers once its deadline has passed, wherever it was then.
 _EXPIRED = re.compile(r"command (exceeded|waited out) its ")
@@ -1455,7 +1457,10 @@ bridge.stop()
 
 @pytest.mark.parametrize(
     ("brand", "product", "folder"),
-    [(DEFAULT_BRAND, "KISS Sorcar", ".kiss"), (SEAMLESS_LOOP, "Seamless Loop", ".s10s")],
+    [
+        (DEFAULT_BRAND, "KISS Sorcar", "kiss_chrome_extension"),
+        (SEAMLESS_LOOP, "Seamless Loop", "s10s_chrome_extension"),
+    ],
     ids=["stock", "branded"],
 )
 def test_an_install_is_the_same_extension_under_the_products_own_name(
@@ -1470,6 +1475,8 @@ def test_an_install_is_the_same_extension_under_the_products_own_name(
 
     The product runs from a copy of the package carrying *brand*, in a
     home of its own: the checkout's brand and ``$KISS_HOME`` play no part.
+    The folder is in that home itself, named after the brand's state
+    directory: Chrome's "Load unpacked" dialog shows no hidden folder.
     """
     package = make_branded_package(tmp_path / "package", brand)
     home = tmp_path / "home"
@@ -1490,12 +1497,12 @@ def test_an_install_is_the_same_extension_under_the_products_own_name(
         assert steps == (
             "Tick this box and close Settings. Then, in Chrome on the computer "
             f"that runs {product}, open chrome://extensions, turn on Developer mode, click "
-            f'"Load unpacked" and select the folder ~/{folder}/chrome_extension. '
+            f'"Load unpacked" and select the folder ~/{folder}. '
             f'It is listed there as "{product} Bridge". '
             "Leave Developer mode on: without it Chrome switches the extension off."
         )
         # The help's folder and name are the install's own.
-        assert Path(installed) == home / folder / "chrome_extension"
+        assert Path(installed) == home / folder
         manifest = json.loads((Path(installed) / "manifest.json").read_text())
         worker = Path(installed) / manifest["background"]["service_worker"]
         assert worker.read_bytes() == BACKGROUND_JS.read_bytes()
@@ -1658,6 +1665,50 @@ def test_an_upgrade_with_developer_mode_off_is_back_once_the_mode_is_on(
             newer.stop()
     finally:
         chrome.release()
+        browser.close()
+
+
+@posix_only("creating a symlink needs no privilege")
+def test_a_chrome_that_loaded_the_extension_from_the_old_folder_runs_the_moved_install(
+    chromium: str, tmp_path: Path
+) -> None:
+    """Chrome reads an unpacked extension from the path it was loaded from, for good.
+
+    It was loaded from the folder in the state directory, where every
+    install had it.  The product, which keeps it in the home directory
+    now, starts in that home: the old folder becomes a link, and the
+    worker Chrome then starts from the path it holds is read through the
+    link, as are the port and the token of the bridge it connects to.
+    """
+    home = tmp_path / "home"
+    old, new = home / ".kiss" / "chrome_extension", home / "kiss_chrome_extension"
+    old.mkdir(parents=True)
+    for name, data in bundled_extension().items():
+        (old / name).write_bytes(data)
+    browser = ExtensionChromium(chromium, tmp_path / "profile", old)
+    try:
+        product = subprocess.Popen(
+            [sys.executable, "-c", _SERVE],
+            env=os.environ
+            | {"HOME": str(home), "USERPROFILE": str(home), "KISS_HOME": str(home / ".kiss")},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert product.stdin is not None and product.stdout is not None
+            assert product.stdout.readline().strip() == extension_version()  # its bridge is up
+            assert Path(os.readlink(old)) == new
+            assert CONFIG_FILE_NAME in os.listdir(new)
+            browser.new_worker()
+            browser.click_toolbar_icon()
+            product.stdin.write("30\n")
+            product.stdin.flush()
+            assert json.loads(product.stdout.readline()) == "list"
+        finally:
+            product.kill()
+            product.wait()
+    finally:
         browser.close()
 
 

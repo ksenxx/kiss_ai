@@ -52,11 +52,13 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     save_json_config,
 )
 from kiss.agents.third_party_agents._device_auth import (
+    FOLLOW_ITS_INSTRUCTIONS,
     ConsentSession,
     DeviceFlowProvider,
     DeviceFlowSession,
     TokenGrant,
     connect_prompt,
+    consent_pending,
     consent_required,
 )
 from kiss.agents.third_party_agents._oauth_apps import (
@@ -1244,8 +1246,9 @@ class GitHubAgent(BaseChannelAgent):
         "github",
         "GitHub",
         "authenticate_github()",
-        "It uses the KISS GitHub OAuth app, so the user only signs in and clicks "
-        "Authorize; pass read_only=True to block every write tool.",
+        "It uses the KISS GitHub OAuth app, so no app has to be registered and its "
+        "page only asks to sign in and to Authorize; pass read_only=True to block "
+        "every write tool.",
     )
 
     def __init__(self) -> None:
@@ -1292,10 +1295,10 @@ class GitHubAgent(BaseChannelAgent):
                 return (
                     "Not configured for GitHub. Call authenticate_github() to sign "
                     "in the way the Muse app connects: it opens "
-                    "https://github.com/login/device for the user (follow its "
-                    "'instructions') with a short code they enter after signing in "
-                    "and clicking Authorize; then call finish_github_auth(). Never ask for the "
-                    "user's GitHub password or 2FA code."
+                    "https://github.com/login/device, where a short code is entered "
+                    f"and Authorize is pressed; {FOLLOW_ITS_INSTRUCTIONS}; then call "
+                    "finish_github_auth(). Never ask for the user's GitHub password "
+                    "or 2FA code."
                 )
             return json.dumps({"ok": True, "read_only": agent._backend._read_only})
 
@@ -1305,8 +1308,9 @@ class GitHubAgent(BaseChannelAgent):
             Starts GitHub's device flow with the KISS-owned OAuth app
             (``$KISS_GITHUB_CLIENT_ID`` overrides its client ID) and
             returns a ``consent_required`` answer whose ``instructions``
-            say how to hand the page and code to the user
-            (ask_user_question), then call finish_github_auth().  The
+            say who enters the code and approves on the page: you, when
+            it opened in the user's own Chrome or in the Browser tab, else
+            the user (ask_user_question); then call finish_github_auth().  The
             credential in use stays in force until the sign-in finishes.
 
             Args:
@@ -1339,8 +1343,9 @@ class GitHubAgent(BaseChannelAgent):
         def finish_github_auth() -> str:
             """Complete a browser sign-in started by authenticate_github().
 
-            Call after the user reports that they entered the code and
-            approved access; the OAuth token GitHub issued is validated
+            Call once the code is entered and access approved on the page
+            (by you in the user's Chrome or in the Browser tab, else when
+            the user reports it); the OAuth token GitHub issued is validated
             with a `/user` read and stored (Muse vault when enabled, where
             an expiring token is refreshed by the daemon).
 
@@ -1352,14 +1357,7 @@ class GitHubAgent(BaseChannelAgent):
 
             session, status = ConsentSession.finish("github")
             if status == "pending":
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "status": "pending",
-                        "error": "The user has not approved yet; ask them to finish "
-                        "the sign-in, then call this tool again.",
-                    }
-                )
+                return json.dumps(consent_pending())
             if not isinstance(session, DeviceFlowSession) or session.result is None:
                 return json.dumps({"ok": False, "error": f"GitHub sign-in failed: {status}"})
             grant = TokenGrant.from_session(session)

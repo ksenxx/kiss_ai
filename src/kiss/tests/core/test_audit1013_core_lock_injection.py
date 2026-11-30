@@ -89,10 +89,10 @@ class _BrowserHandoffClaim:
     def __call__(self) -> None:
         self.calls += 1
         url = f"http://audit1013.invalid/{self.calls}"
-        assert browser_handoff._claim(url, browser_handoff.BROWSER_TAB) is None
-        browser_handoff._settle(url)
+        assert browser_handoff._claim(url) is None
         tab = browser_handoff.BROWSER_TAB
-        assert browser_handoff._claim(url, tab) == tab
+        browser_handoff._settle(url, tab, 0)
+        assert browser_handoff._claim(url) == tab
         browser_handoff._release(url)
 
 

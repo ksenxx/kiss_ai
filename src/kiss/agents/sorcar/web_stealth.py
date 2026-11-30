@@ -298,17 +298,19 @@ def disabled_blink_features(unattended: bool) -> str:
 
     ``AutomationControlled`` is always disabled: Chromium forces
     ``navigator.webdriver`` on for any ``--remote-debugging-*`` flag and
-    only this switch clears it.  An *unattended* browser (headless, or
-    headed on an Xvfb display nobody looks at) also disables ``WebAuth``:
-    a security-key or passkey request there opens Chrome's native modal
-    dialog, which is neither streamed to the Browser tab nor visible to
-    the agent and which swallows every click on the page underneath
-    (Duo's "Use your security key" prompt wedged the Browser tab this
-    way).  No key can be plugged into such a browser anyway; without the
-    API, sign-in pages offer their other methods instead.
+    only this switch clears it.  An *unattended* browser (headless,
+    headed on an Xvfb display nobody looks at, or the Browser tab's,
+    which is watched through its stream even where it has a window on a
+    desktop) also disables ``WebAuth``: a security-key or passkey
+    request there opens Chrome's native modal dialog, which is neither
+    streamed to the Browser tab nor visible to the agent and which
+    swallows every click on the page underneath (Duo's "Use your
+    security key" and "Use Touch ID" prompts wedged the Browser tab
+    this way).  Without the API, sign-in pages offer their other
+    methods instead.
 
     Args:
-        unattended: True when no human can see the browser's own window.
+        unattended: True when no human watches the browser's own window.
 
     Returns:
         The complete command-line switch.
@@ -370,16 +372,16 @@ exit 1
 def external_app_guard(unattended: bool, shim_dir: Path) -> dict[str, str]:
     """Return the environment changes that keep a Chromium launch from asking about app links.
 
-    An *unattended* browser (headless, or headed on an Xvfb display
-    nobody looks at) gets :data:`_XDG_SETTINGS_STAND_IN` first on its
-    PATH: a page that opens a desktop application's link there would
-    otherwise raise a dialog nobody can answer, which takes every click
-    and key from the page.  Such a browser has no desktop application
-    to hand the link to anyway; sign-in pages offer to go on in the
-    browser instead.
+    An *unattended* browser (headless, headed on an Xvfb display nobody
+    looks at, or the Browser tab's, which is watched through its stream
+    even where it has a window on a desktop) gets
+    :data:`_XDG_SETTINGS_STAND_IN` first on its PATH: a page that opens
+    a desktop application's link there would otherwise raise a dialog
+    nobody answers, which takes every click and key from the page.
+    Sign-in pages offer to go on in the browser instead.
 
     Args:
-        unattended: True when no human can see the browser's own window.
+        unattended: True when no human watches the browser's own window.
         shim_dir: Directory that holds the stand-in, created when missing.
 
     Returns:

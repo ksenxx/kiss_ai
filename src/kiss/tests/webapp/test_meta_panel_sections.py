@@ -47,7 +47,7 @@ import http.server
 import json
 import math
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -56,6 +56,7 @@ from playwright.sync_api import Browser, Locator, Page, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from kiss.agents.sorcar.task_metadata import ALL_TAGS
+from kiss.agents.third_party_agents import auth_status
 from kiss.server.web_server import MEDIA_DIR, _build_html
 from kiss.tests.conftest import (
     goto_retrying_network_change,
@@ -1585,8 +1586,8 @@ _GLOBAL_GEOMETRY_JS = """
       .filter(h => h.getClientRects().length > 0)
       .map(h => h.querySelector('.meta-section-toggle').textContent),
     appsStatus: document.getElementById('meta-apps-status').textContent,
-    firstApp: apps.querySelector('.app-row .sidebar-panel-name').textContent,
-    buttons: apps.querySelectorAll('button.app-row-main').length,
+    firstApp: apps.querySelector('.app-tile').dataset.app,
+    buttons: apps.querySelectorAll('button.app-tile-main').length,
   };
 }
 """
@@ -1650,7 +1651,7 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
         ), geo
         assert geo["appsScrolls"], geo
         assert geo["appsStatus"] == "1 of 40 connected"
-        assert geo["firstApp"] == "App 07", "connected apps are listed first"
+        assert geo["firstApp"] == "app07", "connected apps are listed first"
         assert geo["buttons"] == 39, "every app that is not connected is a button"
 
         # The static server never completes the websocket handshake, so
@@ -1685,7 +1686,7 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
               window.dispatchEvent(new MessageEvent('message', {
                 data: {type: 'daemonStatus', connected: true},
               }));
-              document.querySelector('.app-row[data-app="slack"] button').click();
+              document.querySelector('.app-tile[data-app="slack"] button').click();
               return window.__posted.filter(m => m.type === 'submit').pop() || null;
             }"""
         )
@@ -1706,9 +1707,9 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
 def test_a_long_task_update_leaves_the_apps_list_a_usable_share(
     browser: Browser, remote_url: str
 ) -> None:
-    """A long Task update above the Apps list takes only its equal
-    share and scrolls instead of squeezing the Apps list, whose first
-    app stays readable."""
+    """A long Task update above the Apps grid takes only its equal
+    share and scrolls instead of squeezing the Apps grid, whose first
+    row of tiles stays in view."""
     page = _open_page(browser, remote_url, 1200, height=700, global_sections=True)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
@@ -1719,23 +1720,414 @@ def test_a_long_task_update_leaves_the_apps_list_a_usable_share(
             """() => {
               const r = id => document.getElementById(id).getBoundingClientRect();
               const c = document.getElementById('meta-info-content');
-              const name = document.querySelector('#meta-apps-list .sidebar-panel-name');
+              const tile = document.querySelector('#meta-apps-list .app-tile');
               return {apps: r('meta-apps-list').height,
                       update: r('meta-info-content').height,
                       panel: r('meta-panel').height,
-                      nameBottom: name.getBoundingClientRect().bottom - r('meta-apps-list').top,
+                      tileBottom: tile.getBoundingClientRect().bottom - r('meta-apps-list').top,
                       updateScrolls: c.scrollHeight > c.clientHeight + 1};
             }"""
         )
         # Seven equal shares of a 700px panel after the headers, status
         # lines, the Skills search row, the separators and the tools
-        # footer leave the Apps list about 37px at the 13px root size
-        # (Recommendations, with no task, is hidden): its first app's
-        # 30px row is in view whole.
+        # footer leave the Apps grid about 37px at the 13px root size
+        # (Recommendations, with no task, is hidden): its first row of
+        # 30px tiles is in view whole.
         assert geo["apps"] >= 24, geo
-        assert geo["nameBottom"] <= geo["apps"], geo
+        assert geo["tileBottom"] <= geo["apps"], geo
         assert geo["update"] == pytest.approx(geo["apps"], abs=1), geo
         assert geo["updateScrolls"], geo
+    finally:
+        page.close()
+
+
+# The Connectors tiles as the browser paints them: what each shows (its
+# glyph's path or its monogram), its fill, how far the fill and what
+# it shows are from grey (the widest gap between two of red, green and
+# blue), and two WCAG 2 contrasts: of what it shows against the fill,
+# and of the tile against the panel behind it, by its fill or by the
+# hairline around the fill.  A canvas reads any CSS colour as red,
+# green, blue and alpha.
+_APP_TILES_JS = """
+() => {
+  const rgba = css => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = css;
+    ctx.fillRect(0, 0, 1, 1);
+    return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+  };
+  const over = (top, under) =>
+    [0, 1, 2].map(i => (top[i] * top[3] + under[i] * (255 - top[3])) / 255);
+  const luminance = colour => {
+    const [r, g, b] = colour.map(v =>
+      v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a, b) => {
+    const [dark, light] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+    return (light + 0.05) / (dark + 0.05);
+  };
+  const spread = colour => Math.max(...colour) - Math.min(...colour);
+  const panel = rgba(getComputedStyle(document.getElementById('meta-panel')).backgroundColor);
+  return Array.from(document.querySelectorAll('#meta-apps-list .app-tile'), tile => {
+    const logo = tile.querySelector('.app-logo');
+    const style = getComputedStyle(logo);
+    const path = logo.querySelector('svg path');
+    const fill = over(rgba(style.backgroundColor), panel);
+    const shown = over(rgba(path ? getComputedStyle(path).fill : style.color), fill);
+    return {
+      name: tile.dataset.app,
+      glyph: path ? path.getAttribute('d') : '',
+      monogram: logo.textContent,
+      fill: fill.map(Math.round),
+      colour: Math.max(spread(fill), spread(shown)),
+      reads: contrast(shown, fill),
+      stands: Math.max(
+        contrast(fill, panel), contrast(over(rgba(style.borderTopColor), fill), panel)),
+    };
+  });
+}
+"""
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_every_connector_is_a_logo_in_colour_when_connected_and_grey_when_not(
+    browser: Browser, remote_url: str, theme: str
+) -> None:
+    """Every connector the daemon reports has a tile that shows its
+    brand's glyph or, for want of one, a monogram of its label that no
+    other tile has.  Connected, the tile is filled (a brand's with the
+    brand's colour) and stands out from the panel by that fill or by
+    the hairline around it; not connected, it is grey.  Either way what
+    it shows has WCAG 2's 3:1 for a graphic against the fill, in the
+    dark theme and in the light one."""
+    statuses = auth_status.all_channel_statuses()
+    page = _open_page(
+        browser, remote_url, 1200, global_sections=True, storage={"kissRemoteTheme": theme},
+    )
+    try:
+        light = page.evaluate("() => document.body.classList.contains('light-theme')")
+        assert light == (theme == "light")
+        for connected in (True, False):
+            _deliver(page, {
+                "type": "appsStatus", "checkedAt": 1,
+                "apps": [dict(status, authenticated=connected, error="") for status in statuses],
+            })
+            tiles = {tile["name"]: tile for tile in page.evaluate(_APP_TILES_JS)}
+            assert sorted(tiles) == sorted(status["name"] for status in statuses) != []
+            for tile in tiles.values():
+                assert bool(tile["glyph"]) != bool(tile["monogram"]), tile
+                assert tile["reads"] >= 3, tile
+                if connected:
+                    assert tile["stands"] >= 3, tile
+                else:
+                    assert tile["colour"] <= 12, tile
+            monograms = [tile["monogram"] for tile in tiles.values() if tile["monogram"]]
+            assert len(set(monograms)) == len(monograms), monograms
+            assert all(len(monogram) == 2 for monogram in monograms), monograms
+            # A service that is no brand's is a pictogram, not letters.
+            assert all(tiles[name]["glyph"] for name in ("email", "irc", "phone", "sms", "webhook"))
+            if connected:
+                # Slack's aubergine and WhatsApp's green.
+                assert tiles["slack"]["fill"] == [74, 21, 75], tiles["slack"]
+                assert tiles["whatsapp"]["fill"] == [37, 211, 102], tiles["whatsapp"]
+    finally:
+        page.close()
+
+
+# The Connectors grid's boxes: how many tiles the first row holds, a
+# cell's width, whether every cell has one size, every logo is square
+# and the cells of a row touch, how far the row's first and last logos
+# are from the section header's ends (its title and its refresh
+# button), and whether the grid overflows sideways.
+_APP_GRID_JS = """
+() => {
+  const list = document.getElementById('meta-apps-list');
+  const box = el => el.getBoundingClientRect();
+  const cells = Array.from(list.querySelectorAll('.app-tile'), box);
+  const logos = Array.from(list.querySelectorAll('.app-logo'), box);
+  const perRow = cells.filter(cell => cell.top === cells[0].top).length;
+  return {
+    perRow,
+    cell: cells[0].width,
+    sizes: new Set(cells.map(c => c.width.toFixed(1) + ' x ' + c.height.toFixed(1))).size,
+    square: logos.every(logo => Math.abs(logo.width - logo.height) < 0.5),
+    touching: cells.every(
+      (cell, i) => i % perRow === 0 || Math.abs(cell.left - cells[i - 1].right) < 0.5),
+    left: logos[0].left - box(document.querySelector('#meta-apps .meta-section-toggle')).left,
+    right: box(document.getElementById('meta-apps-refresh')).right - logos[perRow - 1].right,
+    overflows: list.scrollWidth > list.clientWidth,
+  };
+}
+"""
+
+_DRAWER_OPEN_JS = (
+    "() => Math.abs(document.getElementById('meta-panel')"
+    ".getBoundingClientRect().right - innerWidth) < 1"
+)
+
+
+@pytest.mark.parametrize(
+    ("width", "touch", "panel_width", "per_row", "cell"),
+    [(1200, False, None, 6, 28), (1200, False, 120, 2, 28), (390, True, None, 6, 40)],
+    ids=["desktop dock", "narrow dock", "phone drawer"],
+)
+def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
+    browser: Browser, remote_url: str, width: int, touch: bool, panel_width: int | None,
+    per_row: int, cell: int,
+) -> None:
+    """The Connectors tiles are equal cells that touch, each a square
+    logo, as many to a row as the panel's column fits: the row starts
+    under the section's title and ends under its refresh button, and
+    nothing overflows sideways, in a panel dragged narrow too.  A
+    finger's tile is larger than a mouse's."""
+    storage = {"kiss-meta-w": str(panel_width)} if panel_width else None
+    page = _open_page(
+        browser, remote_url, width, global_sections=True, storage=storage, touch=touch,
+    )
+    try:
+        if touch:
+            page.locator("#meta-drawer-btn").tap()
+            page.wait_for_function(_DRAWER_OPEN_JS)
+        _deliver(page, {"type": "appsStatus", "apps": _APPS, "checkedAt": 1})
+        grid = page.evaluate(_APP_GRID_JS)
+        assert grid["sizes"] == 1 and grid["square"] and grid["touching"], grid
+        assert grid["left"] == pytest.approx(0, abs=0.5), grid
+        assert grid["right"] == pytest.approx(0, abs=0.5), grid
+        assert not grid["overflows"], grid
+        assert grid["perRow"] >= per_row and cell <= grid["cell"] < 1.5 * cell, grid
+    finally:
+        page.close()
+
+
+# Two connected apps, two that are not (one of them without a logo) and
+# one whose check failed.  The grid shows GitHub, WhatsApp, IRC,
+# Matrix, Slack.
+_FEW_APPS = [
+    {"name": "slack", "label": "Slack", "authenticated": False, "error": ""},
+    {"name": "whatsapp", "label": "WhatsApp", "authenticated": True, "error": ""},
+    {"name": "matrix", "label": "Matrix", "authenticated": None, "error": "TimeoutError: slow"},
+    {"name": "github", "label": "GitHub", "authenticated": True, "error": ""},
+    {"name": "irc", "label": "IRC", "authenticated": False, "error": ""},
+]
+
+# The outline around the logo of the app with the given name, and the
+# animation of the logo.
+_APP_LOGO_JS = """
+name => {
+  const cs = getComputedStyle(
+    document.querySelector(`.app-tile[data-app="${name}"] .app-logo`));
+  return [cs.outlineStyle, cs.outlineWidth, cs.animationName];
+}
+"""
+
+
+def _connect_submits(page: Page) -> list[dict[str, Any]]:
+    """Return the prompts the page has submitted."""
+    submits: list[dict[str, Any]] = page.evaluate(
+        "() => window.__posted.filter(m => m.type === 'submit')"
+    )
+    return submits
+
+
+def _connect_with_the_daemon_up(page: Page, activate: Callable[[], None]) -> dict[str, Any]:
+    """Activate a connector tile while the page believes the daemon is up.
+
+    The shim reports the daemon down after every failed attempt to
+    reach it, and the page holds a prompt back while it is down.  A
+    report that lands between the ``connected`` delivered here and the
+    activation leaves the tile as it was, so both are done again.
+
+    Args:
+        activate: Presses or taps the tile.
+
+    Returns:
+        The one prompt the activation submitted.
+    """
+    before = _connect_submits(page)
+    for _ in range(3):
+        _deliver(page, {"type": "daemonStatus", "connected": True})
+        activate()
+        if _connect_submits(page) != before:
+            break
+    (submit,) = _connect_submits(page)[len(before):]
+    return submit
+
+
+def test_a_connector_is_named_by_the_pointer_and_the_keyboard_and_connects_on_enter(
+    browser: Browser, remote_url: str
+) -> None:
+    """A tile shows no name, so the status line says it: the name and
+    state of the tile under the pointer, else of the tile the keyboard
+    focused, else the count.  The text keeps to the line it has, so the
+    grid stays where the pointer is.  Tab reaches every tile, ringed, a
+    connected app's too (its logo is all it shows of the app); Enter
+    connects the focused app that is not connected, whose tile then
+    pulses in the working colour, unless the user asked for less
+    motion."""
+    page = _open_page(browser, remote_url, 1200, global_sections=True)
+    try:
+        page.wait_for_selector("body.remote-desktop", state="attached")
+        _deliver(page, {"type": "appsStatus", "apps": _FEW_APPS, "checkedAt": 1})
+        status = page.locator("#meta-apps-status")
+        slack = page.locator('.app-tile[data-app="slack"]')
+        count = "2 of 5 connected"
+        off = ": not connected. Click to connect in a new task"
+        assert status.text_content() == count
+        line, tile = status.bounding_box(), slack.bounding_box()
+        assert line is not None and tile is not None
+
+        slack.hover()
+        assert status.text_content() == "Slack" + off
+        assert slack.locator("button").get_attribute("title") == "Slack" + off
+        # The text is longer than the panel is wide: it is cut, on its line.
+        assert status.evaluate("line => line.scrollWidth > line.clientWidth")
+        assert status.bounding_box() == line and slack.bounding_box() == tile
+        page.locator('.app-tile[data-app="github"]').hover()
+        assert status.text_content() == "GitHub: connected"
+        page.locator("#task-input").hover()
+        assert status.text_content() == count
+
+        # Tab stops at the connected apps first, which Enter leaves alone.
+        page.locator("#meta-apps-refresh").focus()
+        for name, said in (("github", "GitHub: connected"), ("whatsapp", "WhatsApp: connected")):
+            page.keyboard.press("Tab")
+            assert page.evaluate("() => document.activeElement.parentElement.dataset.app") == name
+            assert page.evaluate(_APP_LOGO_JS, name)[:2] == ["solid", "1px"]
+            assert status.text_content() == said
+            page.keyboard.press("Enter")
+        assert _connect_submits(page) == []
+        page.keyboard.press("Tab")
+        assert page.evaluate("() => document.activeElement.parentElement.dataset.app") == "irc"
+        assert page.evaluate(_APP_LOGO_JS, "irc")[:2] == ["solid", "1px"]
+        assert status.text_content() == "IRC" + off
+        # The pointer's tile comes first; the keyboard's is back once it leaves.
+        slack.hover()
+        assert status.text_content() == "Slack" + off
+        page.locator("#task-input").hover()
+        assert status.text_content() == "IRC" + off
+        page.keyboard.press("Tab")
+        assert status.text_content() == (
+            "Matrix: status unknown (TimeoutError: slow). Click to connect in a new task"
+        )
+
+        submit = _connect_with_the_daemon_up(page, functools.partial(page.keyboard.press, "Enter"))
+        assert submit["prompt"].startswith('Connect my Matrix app: authenticate the "matrix"')
+        matrix = page.locator('.app-tile[data-app="matrix"] button')
+        assert matrix.is_disabled()
+        assert matrix.get_attribute("aria-label") == "A task is connecting Matrix"
+        # The disabled tile is named like any other.
+        page.locator('.app-tile[data-app="matrix"]').hover()
+        assert status.text_content() == "A task is connecting Matrix"
+        assert page.evaluate(_APP_LOGO_JS, "matrix")[2] == "blink-pending"
+        page.emulate_media(reduced_motion="reduce")
+        assert page.evaluate(_APP_LOGO_JS, "matrix")[2] == "none"
+    finally:
+        page.close()
+
+
+def test_on_a_phone_a_tap_names_a_connector_and_a_second_tap_connects_it(
+    browser: Browser, remote_url: str
+) -> None:
+    """A finger cannot hover, so a logo it does not know would cost a
+    task to find out: the first tap on a tile only selects it, ringed,
+    and the status line names it; a tap on another tile selects that
+    one, a tap elsewhere none; the second tap on the selected tile
+    connects its app."""
+    page = _open_page(browser, remote_url, 390, 844, global_sections=True, touch=True)
+    try:
+        page.locator("#meta-drawer-btn").tap()
+        page.wait_for_function(_DRAWER_OPEN_JS)
+        _deliver(page, {"type": "appsStatus", "apps": _FEW_APPS, "checkedAt": 1})
+        status = page.locator("#meta-apps-status")
+        slack = page.locator('.app-tile[data-app="slack"]')
+
+        slack.tap()
+        assert status.text_content() == "Slack is not connected. Tap again to connect."
+        assert page.evaluate(_APP_LOGO_JS, "slack")[:2] == ["solid", "2px"]
+        page.locator('.app-tile[data-app="github"]').tap()
+        assert status.text_content() == "GitHub: connected"
+        assert page.evaluate(_APP_LOGO_JS, "slack")[0] == "none"
+        assert page.evaluate(_APP_LOGO_JS, "github")[:2] == ["solid", "2px"]
+        status.tap()
+        assert status.text_content() == "2 of 5 connected"
+        assert page.evaluate(_APP_LOGO_JS, "github")[0] == "none"
+        slack.tap()
+        assert _connect_submits(page) == [], "no tap so far was a second one on a tile"
+
+        submit = _connect_with_the_daemon_up(page, slack.tap)
+        assert submit["prompt"].startswith('Connect my Slack app: authenticate the "slack"')
+    finally:
+        page.close()
+
+
+_NEXT_CLICK_JS = """
+() => {
+  window.__nextClick = new Promise(resolve => document.addEventListener(
+    'click', () => resolve(true), {capture: true, once: true}));
+}
+"""
+
+
+def _touch(page: Page, target: Locator) -> None:
+    """Tap *target* with a finger on a page that has a mouse, and wait
+    for the click the browser makes of the tap.
+
+    The touch is sent to the browser itself: Playwright's ``tap`` needs
+    a context made for touch, and the primary pointer of such a page
+    cannot hover.
+    """
+    box = target.bounding_box()
+    assert box is not None
+    point = {"x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 2}
+    page.evaluate(_NEXT_CLICK_JS)
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [point]})
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    cdp.detach()
+    assert page.evaluate("() => window.__nextClick")
+
+
+def test_a_finger_on_a_laptops_touch_screen_names_a_connector_before_it_connects_it(
+    browser: Browser, remote_url: str
+) -> None:
+    """Review 2026-11-29: the two taps were asked of a page whose primary
+    pointer cannot hover, so on a laptop with a touch screen the first
+    touch of a grey logo launched its task.  The finger's tap goes by
+    the tap, not by the page's mouse: the first names the app, also on
+    the tile the mouse rests on, and the second connects it; the mouse
+    still connects with one click."""
+    page = _open_page(browser, remote_url, 1200, global_sections=True)
+    try:
+        page.wait_for_selector("body.remote-desktop", state="attached")
+        assert page.evaluate("() => matchMedia('(hover: hover)').matches")
+        _deliver(page, {"type": "appsStatus", "apps": _FEW_APPS, "checkedAt": 1})
+        status = page.locator("#meta-apps-status")
+        slack = page.locator('.app-tile[data-app="slack"]')
+        irc = page.locator('.app-tile[data-app="irc"]')
+        tapped = "Slack is not connected. Tap again to connect."
+        touch_slack = functools.partial(_touch, page, slack)
+
+        touch_slack()
+        assert status.text_content() == tapped
+        assert page.evaluate(_APP_LOGO_JS, "slack")[:2] == ["solid", "2px"]
+        # The mouse over the tile takes the pointing over; a tap there is a first one.
+        slack.hover()
+        assert status.text_content() == "Slack: not connected. Click to connect in a new task"
+        assert page.evaluate(_APP_LOGO_JS, "slack")[0] == "none"
+        touch_slack()
+        assert status.text_content() == tapped
+        assert _connect_submits(page) == [], "no tap so far was a second one on a tile"
+
+        submit = _connect_with_the_daemon_up(page, touch_slack)
+        assert submit["prompt"].startswith('Connect my Slack app: authenticate the "slack"')
+        # The mouse names a tile by being over it: its one click connects.
+        irc.hover()
+        assert status.text_content() == "IRC: not connected. Click to connect in a new task"
+        submit = _connect_with_the_daemon_up(page, irc.click)
+        assert submit["prompt"].startswith('Connect my IRC app: authenticate the "irc"')
     finally:
         page.close()
 
@@ -2062,12 +2454,12 @@ _FONTS_JS = """
       '#meta-schedule-list .sidebar-panel-name', '#meta-machines-list .sidebar-panel-name',
       '#meta-skills-status', '#meta-skills-list .sidebar-panel-name',
       '#meta-skills-results a.sidebar-panel-name',
-      '#meta-apps-status', '#meta-apps-list .sidebar-panel-name',
+      '#meta-apps-status',
       '.spend-total', '.spend-model-name', '.spend-model-value',
       '#meta-recommendations-list .sidebar-panel-name',
     ]),
     details: fonts([
-      '.sidebar-panel-sub', '.sidebar-panel-badge', '.app-state', '.spend-models-title',
+      '.sidebar-panel-sub', '.sidebar-panel-badge', '.spend-models-title',
       '.sidebar-inline-form-label',
       '#meta-skills-found-title', '.skills-clear', '.skill-state', '.skill-verdict-message',
       '.skill-severity', '.skill-finding-text', '.skill-finding-where', '.skill-add-anyway',
@@ -2178,13 +2570,13 @@ def test_the_panel_text_is_set_like_the_chats_sidebar(
 ) -> None:
     """The task-info panel has the Chats sidebar's two fonts and no
     other.  A row's text (a Task Info row, the Task update status line
-    and report, the name of a job, a machine, an app or a model, a
+    and report, the name of a job, a machine or a model, a
     recommendation, a skill, a section's status line or its example
     line) has the font of a chat's summary: the same family, size,
     weight, style and line height.
-    What is secondary to a row (a job's next-run line, a badge, an
-    app's state, a group label, a form's label, what a skill's check
-    found) has the family and size of a day label, and a form's field
+    What is secondary to a row (a job's next-run line, a badge, a
+    group label, a form's label, what a skill's check found) has the
+    family and size of a day label, and a form's field
     and the Skills search field are set as the Chats search field.
     Every other piece of text in the panel is in that family at one of
     those two sizes, at the regular or the medium weight.  The report
@@ -2203,7 +2595,7 @@ def test_the_panel_text_is_set_like_the_chats_sidebar(
         # folds all but Task Info and Task update, which it fills.
         idle = shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL)
         for name in (
-            "sidebar-panel-name", "sidebar-panel-sub", "app-state", "spend-model-name",
+            "sidebar-panel-name", "sidebar-panel-sub", "app-monogram", "spend-model-name",
             "sidebar-inline-form-label", "skill-state review", "skill-state added",
             "skill-severity medium", "skill-finding-where", "skill-add-anyway", "skill-cancel",
             "meta-section-example", "meta-example-cmd",
@@ -2367,24 +2759,21 @@ selectors => selectors.map(selector => {
 """
 
 _CHAT_ROW = "#history-list .history-chat-header"
-_BOXED_ROWS = [
-    ".sched-row", ".machine-row", ".skill-row", ".skill-found-row", "button.app-row-main",
-]
+_BOXED_ROWS = [".sched-row", ".machine-row", ".skill-row", ".skill-found-row"]
 
 
 @pytest.mark.parametrize("surface", list(_SURFACES))
 def test_a_panel_row_is_boxed_like_a_chat_row(
     browser: Browser, remote_url: str, surface: str
 ) -> None:
-    """A Schedule, Machines, Skills or Apps row is a chat row's box: its
+    """A Schedule, Machines or Skills row is a chat row's box: its
     corner, its vertical padding, and a fill that ends as far inside the
     panel as a chat row's fill does inside the Chats sidebar (a model row
     of Spend, a denser list, has the fill's reach).  The fill reaches out of
     the panel's column while the row's content stays in it: a job's name
-    starts where the section header does and an app's state ends where
-    the header does.  A body spans the panel, so a list that overflows
-    scrolls at the panel's edge, and its rows are as wide as the rows of
-    a list that does not overflow."""
+    starts where the section header does.  A body spans the panel, so a
+    list that overflows scrolls at the panel's edge, and its rows are as
+    wide as the rows of a list that does not overflow."""
     width, setup = _SURFACES[surface]
     page = _open_page(browser, remote_url, width, global_sections=True)
     try:
@@ -2393,10 +2782,10 @@ def test_a_panel_row_is_boxed_like_a_chat_row(
         _deliver_global_sections(page)
         chat = panel_insets(page, "sidebar", [_CHAT_ROW])[_CHAT_ROW]
         assert min(chat) > 0, chat
-        name, state = ".sched-row .sidebar-panel-name", "button.app-row-main .app-state"
+        name = ".sched-row .sidebar-panel-name"
         header, apps = "#meta-schedule .meta-section-hdr", "#meta-apps-list"
         insets = panel_insets(
-            page, "meta-panel", [*_BOXED_ROWS, ".spend-model-row", header, name, state, apps],
+            page, "meta-panel", [*_BOXED_ROWS, ".spend-model-row", header, name, apps],
         )
         for selector in (*_BOXED_ROWS, ".spend-model-row"):
             assert insets[selector] == pytest.approx(chat, abs=0.5), (selector, insets)
@@ -2404,7 +2793,6 @@ def test_a_panel_row_is_boxed_like_a_chat_row(
         assert shapes.count(shapes[0]) == len(shapes), shapes
         assert insets[header][0] > chat[0], insets
         assert insets[name][0] == pytest.approx(insets[header][0], abs=0.5), insets
-        assert insets[state][1] == pytest.approx(insets[header][1], abs=0.5), insets
         # The 40 apps overflow their body, which scrolls at the panel's edges.
         assert page.evaluate(
             "() => { const list = document.getElementById('meta-apps-list');"

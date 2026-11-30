@@ -51,11 +51,13 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
 )
 from kiss.agents.third_party_agents._device_auth import (
     DEVICE_CODE_GRANT,
+    FOLLOW_ITS_INSTRUCTIONS,
     ConsentSession,
     DeviceFlowProvider,
     DeviceFlowSession,
     TokenGrant,
     connect_prompt,
+    consent_pending,
     consent_required,
 )
 from kiss.core.brand import PRODUCT_NAME
@@ -1039,7 +1041,7 @@ class MatrixAgent(BaseChannelAgent):
                     "Not authenticated with Matrix. Call "
                     "authenticate_matrix(homeserver_url=...) (e.g. https://matrix.org) "
                     "to sign in the way the Muse app connects: it opens a sign-in page "
-                    "for the user (follow its 'instructions') to sign in and approve; then call "
+                    f"where the access is approved; {FOLLOW_ITS_INSTRUCTIONS}; then call "
                     "finish_matrix_auth(). Never ask for the user's Matrix password or "
                     "2FA code. Only when the homeserver lacks the OAuth 2.0 API (the "
                     "tool says so) may the user hand you an access token (Element > All "
@@ -1067,9 +1069,10 @@ class MatrixAgent(BaseChannelAgent):
             API: the authorization server is discovered, this client is
             registered as a public client, and the device authorisation
             grant starts.  The answer is ``consent_required`` with a
-            verification URL (and code) and ``instructions`` on how to
-            hand the page to the user (ask_user_question), then
-            call finish_matrix_auth().  With ``access_token`` the token is
+            verification URL (and code) and ``instructions`` saying who
+            completes the page: you, when it opened in the user's own
+            Chrome or in the Browser tab, else the user (ask_user_question);
+            then call finish_matrix_auth().  With ``access_token`` the token is
             stored directly (needed for homeservers without the OAuth
             2.0 API).
 
@@ -1154,7 +1157,8 @@ class MatrixAgent(BaseChannelAgent):
         def finish_matrix_auth() -> str:
             """Complete a browser sign-in started by authenticate_matrix().
 
-            Call after the user reports that they approved the sign-in;
+            Call once the sign-in is approved (by you in the user's
+            Chrome or in the Browser tab, else when the user reports it);
             the access token is validated with ``/account/whoami`` and
             stored together with its refresh token, which the agent uses
             to renew the short-lived access token by itself.
@@ -1165,14 +1169,7 @@ class MatrixAgent(BaseChannelAgent):
             """
             session, status = ConsentSession.finish("matrix")
             if status == "pending":
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "status": "pending",
-                        "error": "The user has not approved yet; ask them to finish "
-                        "the sign-in, then call this tool again.",
-                    }
-                )
+                return json.dumps(consent_pending())
             if not isinstance(session, DeviceFlowSession) or session.result is None:
                 return json.dumps({"ok": False, "error": f"Matrix sign-in failed: {status}"})
             grant = TokenGrant.from_session(session)

@@ -10960,8 +10960,9 @@
   // * Machines lists the local machine and every registered one with
   //   its reachability (reply `machines` to getMachines);
   // * Apps, headed "Connectors" on the page (the ids, classes and
-  //   commands keep the name it had), lists every third-party agent
-  //   with its authentication state (reply `appsStatus` to
+  //   commands keep the name it had), is a grid of the third-party
+  //   agents' logos (media/connectorLogos.js), coloured or greyed out
+  //   by their authentication state (reply `appsStatus` to
   //   getAppsStatus).  Clicking an app that is not connected launches
   //   a new task that connects it;
   // * Spend shows the task history's all-time cost, a daily cost
@@ -11004,6 +11005,24 @@
   // it connected, or after APP_AUTH_WAIT_MS.
   const appsAwaitingAuth = new Map();
   const APP_AUTH_WAIT_MS = 30 * 60000;
+  // The apps of the Connectors grid by name, and the reply the grid
+  // was built from with the apps then awaited, as text: a reply that
+  // changes neither leaves the tiles alone (renderAppsStatus).
+  const appsShown = new Map();
+  let appsPainted = '';
+  // What the Connectors status line says while it names no tile: the
+  // last reply's count of connected apps, or what went wrong with it.
+  let appsSummary = '';
+  let appsFailed = false;
+  // The tile of the grid the pointer is at (null for none): the one
+  // under the mouse, or the one a finger tapped last; and whether a
+  // tap pointed at it, which the next tap on it then connects
+  // (onAppsClick).
+  let appTilePointed = null;
+  let appTileTapped = false;
+  // Whether the pointer that went down last in the page cannot hover
+  // (a finger, a pen): the click it makes is a tap.
+  let appsPointerTaps = false;
   let sidebarPanelsTimer = 0;
   // The registered machine the Schedule, Machines, Connectors, Skills
   // Extensions Plugins, Spend and Recommendations subpanels show ('' for
@@ -11194,6 +11213,9 @@
     // The next machine's list is its first: no machine of it is new.
     knownMachineNames = null;
     lastMachinesEvent = null;
+    // No tile of a held grid is pointed at: the status line is back
+    // at the count.
+    pointAtAppTile(null);
     holdPanel(appsList, appsStatusLine, 'Checking\u2026');
     holdSkillsPanel();
     holdPanel(spendGraph, spendStatus, 'Loading\u2026');
@@ -11237,6 +11259,12 @@
     );
     machinesRefreshBtn.addEventListener('click', requestMachinesRefresh);
     appsRefreshBtn.addEventListener('click', requestAppsRefresh);
+    appsList.addEventListener('pointerover', onAppsHover);
+    appsList.addEventListener('pointerleave', onAppsHover);
+    appsList.addEventListener('focusin', showAppsStatus);
+    appsList.addEventListener('focusout', showAppsStatus);
+    appsList.addEventListener('click', onAppsClick);
+    document.addEventListener('pointerdown', onPagePointerDown, true);
     startSkillsPanel();
     spendRefreshBtn.addEventListener('click', () =>
       api.getSpendReport(panelCommand()),
@@ -12375,10 +12403,268 @@
   });
 
   /**
-   * Render the daemon's `appsStatus` reply into the Connectors subpanel:
-   * connected apps first, then the rest alphabetically.  A connected
-   * app is a plain row; any other app is a button that launches the
-   * task connecting it.
+   * The linear-light value of one sRGB channel (the term of WCAG 2's
+   * relative luminance).
+   *
+   * @param {number} channel The channel, 0 to 255.
+   * @returns {number} Its linear value, 0 to 1.
+   */
+  function srgbLinear(channel) {
+    const v = channel / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  }
+
+  /**
+   * Whether a white glyph reads on a fill of the colour *hex*: its
+   * contrast with white is 3:1 at least (WCAG 2's minimum for a
+   * graphic), which is a relative luminance of 0.3 at most.  The glyph
+   * on a lighter fill is drawn dark.
+   *
+   * @param {string} hex The fill's colour, six hex digits.
+   * @returns {boolean} Whether white reads on it.
+   */
+  function whiteReadsOn(hex) {
+    const rgb = parseInt(hex, 16);
+    const luminance =
+      0.2126 * srgbLinear(rgb >> 16) +
+      0.7152 * srgbLinear((rgb >> 8) & 255) +
+      0.0722 * srgbLinear(rgb & 255);
+    return luminance <= 0.3;
+  }
+
+  /**
+   * The characters that stand for an app without a logo: the initials
+   * of its label's first two words ("Phone Control": "PC"); of a label
+   * of one word, its first character and its next capital or digit
+   * ("WeCom": "WC", "A2A": "A2"), else its first two characters
+   * ("Email": "Em").
+   *
+   * @param {string} label The app's label.
+   * @returns {string} The monogram.
+   */
+  function appMonogram(label) {
+    const [first, second] = label.match(/[\p{L}\p{N}]+/gu) || [label];
+    if (second) return first.slice(0, 1) + second.slice(0, 1);
+    const inner = /[\p{Lu}\p{N}]/u.exec(first.slice(1));
+    return first.slice(0, 1) + (inner ? inner[0] : first.slice(1, 2));
+  }
+
+  /**
+   * The logo of *app*: its brand's glyph on the brand's colour
+   * (media/connectorLogos.js), white, or dark on a colour too light
+   * for white (main.css `.light-brand`); the pictogram of a service
+   * that is no brand's, which has no colour (`.app-pictogram`); a
+   * monogram of its label when that file has no glyph of it.
+   *
+   * @param {{name: string, label: string}} app The app.
+   * @returns {HTMLSpanElement} The logo.
+   */
+  function appLogo(app) {
+    const brand = window.ConnectorLogos && window.ConnectorLogos.get(app.name);
+    if (!brand) {
+      return sidebarPanelSpan(
+        'app-logo app-monogram',
+        appMonogram(String(app.label)),
+      );
+    }
+    const logo = sidebarPanelSpan(
+      !brand.hex
+        ? 'app-logo app-pictogram'
+        : whiteReadsOn(brand.hex)
+          ? 'app-logo'
+          : 'app-logo light-brand',
+      '',
+    );
+    if (brand.hex) logo.style.setProperty('--app-brand', '#' + brand.hex);
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', brand.path);
+    svg.appendChild(path);
+    logo.appendChild(svg);
+    return logo;
+  }
+
+  /**
+   * What the tile of *app* says: its title and accessible name, and
+   * the status line while it names the tile.
+   *
+   * @param {{name: string, label: string, authenticated: ?boolean,
+   *   error: string}} app The app.
+   * @param {boolean} tapped Whether a tap pointed at the tile: the
+   *   next tap on it connects the app.
+   * @returns {string} The text.
+   */
+  function appTileText(app, tapped) {
+    if (app.authenticated === true) return app.label + ': connected';
+    if (appsAwaitingAuth.has(appAuthKey(app.name)))
+      return 'A task is connecting ' + app.label;
+    const how = tapped
+      ? 'Tap again to connect.'
+      : 'Click to connect in a new task';
+    return app.authenticated === false
+      ? app.label + (tapped ? ' is' : ':') + ' not connected. ' + how
+      : app.label + ': status unknown (' + app.error + '). ' + how;
+  }
+
+  /**
+   * Paint on its tile what the tile of *app* says, and whether a task
+   * launched from this page is connecting the app: main.css then draws
+   * the tile in the working colour, and it cannot be clicked until a
+   * probe finds the app connected or the wait lapses.
+   *
+   * @param {HTMLLIElement} tile The app's tile.
+   * @param {{name: string, label: string, authenticated: ?boolean,
+   *   error: string}} app The app.
+   */
+  function paintAppTile(tile, app) {
+    const main = tile.firstChild;
+    if (appsAwaitingAuth.has(appAuthKey(app.name))) {
+      tile.classList.add('connecting');
+      main.disabled = true;
+    }
+    main.title = appTileText(app, false);
+    main.setAttribute('aria-label', main.title);
+  }
+
+  /**
+   * The Connectors grid's tile of *app*: its logo, in a button when
+   * the app is not connected (onAppsClick launches the task connecting
+   * it) and in an image when it is.  The Tab key stops at the image
+   * too: the logo is all the tile shows of the app, and the status
+   * line names the tile with the focus (showAppsStatus).
+   *
+   * @param {{name: string, label: string, authenticated: ?boolean,
+   *   error: string}} app The app.
+   * @returns {HTMLLIElement} The tile.
+   */
+  function appTile(app) {
+    const connected = app.authenticated === true;
+    const tile = document.createElement('li');
+    tile.className =
+      'app-tile ' +
+      (connected
+        ? 'connected'
+        : app.authenticated === false
+          ? 'disconnected'
+          : 'unknown');
+    tile.dataset.app = app.name;
+    const main = document.createElement(connected ? 'div' : 'button');
+    main.className = 'app-tile-main';
+    if (connected) {
+      main.setAttribute('role', 'img');
+      main.tabIndex = 0;
+    } else {
+      main.type = 'button';
+    }
+    main.appendChild(appLogo(app));
+    tile.appendChild(main);
+    paintAppTile(tile, app);
+    return tile;
+  }
+
+  /**
+   * Write the Connectors status line: what the tile the pointer is at
+   * says, else the tile with the keyboard focus, else the last reply's
+   * summary (in the error colour when the reply went wrong).  A tile's
+   * text keeps to one line (main.css `.names-tile`): a second line
+   * would push the grid down, from under the pointer.  The line is a
+   * live region for the summaries only: of a tile a screen reader reads
+   * the tile's own label, and would read the line's copy of it after
+   * that.
+   */
+  function showAppsStatus() {
+    const focused = appsList.querySelector('.app-tile-main:focus-visible');
+    const tile = appTilePointed || (focused && focused.parentElement);
+    appsStatusLine.setAttribute('aria-live', tile ? 'off' : 'polite');
+    appsStatusLine.textContent = tile
+      ? appTileText(appsShown.get(tile.dataset.app), appTileTapped)
+      : appsSummary;
+    appsStatusLine.classList.toggle('names-tile', Boolean(tile));
+    appsStatusLine.classList.toggle('is-error', appsFailed && !tile);
+  }
+
+  /**
+   * Point at *tile* of the Connectors grid (null: at none): the status
+   * line names it, and main.css draws the tile a tap pointed at
+   * selected.
+   *
+   * @param {?HTMLLIElement} tile The tile.
+   * @param {boolean} tapped Whether a tap points at it, not the mouse
+   *   over it (false with no tile).
+   */
+  function pointAtAppTile(tile, tapped) {
+    if (tile === appTilePointed && tapped === appTileTapped) return;
+    if (appTilePointed) appTilePointed.classList.remove('is-tapped');
+    if (tapped) tile.classList.add('is-tapped');
+    appTilePointed = tile;
+    appTileTapped = tapped;
+    showAppsStatus();
+  }
+
+  /**
+   * A pointer moved over the Connectors grid or left it: a mouse
+   * points at the tile under it.  A finger or a pen does not: its tap
+   * points (onAppsClick), and its pointer leaves the grid before the
+   * tap's click.
+   *
+   * @param {PointerEvent} e The grid's pointerover or pointerleave.
+   */
+  function onAppsHover(e) {
+    if (e.pointerType === 'mouse')
+      pointAtAppTile(e.target.closest('.app-tile'), false);
+  }
+
+  /**
+   * A click on the Connectors grid: on the tile of an app that is not
+   * connected it launches the task connecting the app.  A finger
+   * cannot hover, so the logo is all its user has seen of the app, and
+   * a task costs money: the first tap only points at the tile, which
+   * names the app in the status line, and a second tap on the same
+   * tile connects it; a tap beside the tiles points at none.  The
+   * click of a key (`detail` 0) is no tap: the tile with the keyboard
+   * focus is named already.
+   *
+   * @param {MouseEvent} e The click.
+   */
+  function onAppsClick(e) {
+    const tile = e.target.closest('.app-tile');
+    const tap = appsPointerTaps && e.detail > 0;
+    if (tap && !(tile === appTilePointed && appTileTapped)) {
+      pointAtAppTile(tile, Boolean(tile));
+      return;
+    }
+    if (!tile || !tile.querySelector('button:enabled')) return;
+    const app = appsShown.get(tile.dataset.app);
+    if (!launchAppAuthTask(app)) return;
+    paintAppTile(tile, app);
+    showAppsStatus();
+  }
+
+  /**
+   * A pointer went down somewhere in the page: its kind tells whether
+   * the click it makes is a tap (onAppsClick), and away from the
+   * Connectors grid it ends a tap's pointing at a tile.  The tap's
+   * `pointerdown` says so, not its click: Safari on an iPhone makes no
+   * click of a tap on what cannot be clicked.
+   *
+   * @param {PointerEvent} e The pointer going down.
+   */
+  function onPagePointerDown(e) {
+    appsPointerTaps = e.pointerType !== 'mouse';
+    if (appTileTapped && !appsList.contains(e.target))
+      pointAtAppTile(null, false);
+  }
+
+  /**
+   * Render the daemon's `appsStatus` reply into the Connectors
+   * subpanel: a grid of logo tiles, connected apps first, then the
+   * rest alphabetically.  A connected app's tile is its logo in the
+   * brand's colours; any other app's is greyed out, and a button that
+   * launches the task connecting it.  A reply that changes no tile
+   * builds none, so the tile under the pointer, the one with the focus
+   * and the grid's scroll position outlive the poll.
    *
    * @param {{apps: Array<Object>, error?: string}} ev The reply.
    */
@@ -12398,59 +12684,44 @@
     );
     const connected = apps.filter(app => app.authenticated === true).length;
     const error = String(ev.error || '');
-    appsStatusLine.textContent =
+    appsSummary =
       error ||
       (apps.length
         ? connected + ' of ' + apps.length + ' connected'
         : 'Could not check the connectors. Press refresh to try again.');
-    appsStatusLine.classList.toggle('is-error', Boolean(error));
-    appsList.textContent = '';
-    for (const app of apps) {
-      const li = document.createElement('li');
-      li.className = 'sidebar-panel-row app-row';
-      li.dataset.app = app.name;
-      const row = document.createElement(
-        app.authenticated === true ? 'div' : 'button',
-      );
-      row.className = 'app-row-main';
-      const state =
-        app.authenticated === true
-          ? 'connected'
-          : app.authenticated === false
-            ? 'disconnected'
-            : 'unknown';
-      row.appendChild(sidebarPanelSpan('app-dot ' + state, ''));
-      row.appendChild(sidebarPanelSpan('sidebar-panel-name', app.label));
-      if (state === 'connected') {
-        row.appendChild(sidebarPanelSpan('app-state', 'Connected'));
-        row.title = app.label + ' is connected';
-      } else {
-        row.type = 'button';
-        row.appendChild(sidebarPanelSpan('app-state', 'Connect'));
-        row.title =
-          (state === 'unknown' ? 'Status unknown (' + app.error + '). ' : '') +
-          'Click to connect ' +
-          app.label +
-          ' in a new task';
-        row.addEventListener('click', () => {
-          if (launchAppAuthTask(app)) markAppConnecting(row, app);
-        });
-        if (appsAwaitingAuth.has(appAuthKey(app.name)))
-          markAppConnecting(row, app);
+    appsFailed = Boolean(error);
+    // The apps awaited are keyed by machine: the same reply from
+    // another machine has other tiles being connected.
+    const painted = JSON.stringify([
+      apps,
+      panelsMachine,
+      Array.from(appsAwaitingAuth.keys()),
+    ]);
+    if (painted !== appsPainted) {
+      appsPainted = painted;
+      appTilePointed = null;
+      appTileTapped = false;
+      appsShown.clear();
+      appsList.textContent = '';
+      for (const app of apps) {
+        appsShown.set(app.name, app);
+        appsList.appendChild(appTile(app));
       }
-      li.appendChild(row);
-      appsList.appendChild(li);
     }
+    showAppsStatus();
     applyMetaSectionLayout();
   }
 
   /**
    * The prompt of the task that connects *app*: Sorcar hands it to the
    * app's own agent (run_agent), which drives the most autonomous
-   * sign-in the service offers — an OAuth consent page or device-code
-   * approval opened in the user's browser, the agent polling for the
-   * result — so the user only signs in and approves, the way Grok Bot
-   * plugins and Meta Muse connectors connect an app.
+   * sign-in the service offers.  The page (an OAuth consent, a
+   * device-code approval, a developer console) opens in the user's own
+   * browser, where they are signed in already; in their Chrome the
+   * agent completes it itself (use_my_chrome) and polls for the result,
+   * so the user is asked only for a password or a code of theirs (a
+   * device code the service issued to the sign-in is the agent's to
+   * enter, and the prompt tells the two apart).
    *
    * @param {{name: string, label: string}} app The app.
    * @returns {string} The task prompt.
@@ -12465,14 +12736,15 @@
         app.name +
         '").',
       '',
-      'Make it as autonomous as possible, like a one-tap OAuth connect:',
+      'Do everything you can yourself; I should only have to enter a password or a code:',
       '- Reuse anything already on this machine first (existing tokens, CLI logins, config files, environment variables).',
-      '- Prefer an OAuth consent or device-code flow: the authentication tools open the sign-in / approval page for me (in the Browser tab I am looking at, else my default browser) and poll or listen for completion, so all I do is sign in and click Approve. Never ask me to open a URL when the page is already in the Browser tab.',
-      '- When the service needs a developer app, API key or token, open the exact console page for it and walk me through it one step at a time; read values back from the page when you can.',
-      '- Ask me only for what cannot be automated (signing in, 2FA, CAPTCHA, approving consent, a secret only I can see), one short question at a time. Never ask for my password in chat.',
+      '- Prefer an OAuth consent or device-code flow. The authentication tools open the sign-in page in my own browser, where I am normally signed in already, and their instructions say who completes it. When it is open in my Chrome, complete it yourself with use_my_chrome (pick the account, press Continue / Allow / Authorize) and poll for the result: never ask me to click what you can click. In any other browser, tell me exactly what to press there.',
+      '- When the service needs a developer app, API key or token, open the exact console page for it. In my Chrome, create it there yourself and read the value back from the page; otherwise walk me through it one step at a time.',
+      '- Ask me only for a secret of mine (a password, a passkey, a one-time or 2FA code, a CAPTCHA), one short question at a time: I enter it on the page myself. Never ask for my password in chat.',
+      '- Ask me before a step that costs money or changes my account beyond this connection.',
       '',
       'Keep my accounts safe from being flagged or banned:',
-      "- Use only the service's official sign-in: OAuth, device codes, official API tokens or its own pairing flow (QR code, app approval). Never script a login form, type my password into a site, solve or bypass a CAPTCHA, or fake a browser or device.",
+      "- Use only the service's official sign-in: OAuth, device codes, official API tokens or its own pairing flow (QR code, app approval). Never type my password or a code that only I receive (by SMS, by email, from an authenticator), never solve or bypass a CAPTCHA, and never fake a browser or device. A device code that an authentication tool gives you for the sign-in page is not mine: enter it yourself.",
       '- Never retry a failed sign-in in a loop: after one failure, stop and tell me what happened. Respect rate limits and wait when the service asks you to.',
       "- If the only option is an unofficial client or automation the service's terms forbid (a risk of suspension), explain the risk and ask me before going ahead.",
       "- Finish by verifying the connection with the agent's auth-check tool and tell me which account is connected, or exactly what still blocks it.",
@@ -12504,24 +12776,11 @@
   }
 
   /**
-   * Show an app's Connect row as waiting for the task connecting it:
-   * disabled, until a probe finds the app connected or the wait lapses.
-   *
-   * @param {HTMLButtonElement} row The app's `.app-row-main` button.
-   * @param {{label: string}} app The app.
-   */
-  function markAppConnecting(row, app) {
-    row.disabled = true;
-    row.querySelector('.app-state').textContent = 'Connecting\u2026';
-    row.title = 'A task is connecting ' + app.label;
-  }
-
-  /**
    * Launch the task that connects *app* in a new chat, unless one is
    * already being awaited on the machine the subpanels show.  While
    * the daemon is away nothing is launched (sendMessage holds prompts
    * back then), like the refresh buttons: marking the app as
-   * connecting without a task would leave Connect dead until the wait
+   * connecting without a task would leave its tile dead until the wait
    * lapsed.
    *
    * @param {{name: string, label: string}} app The app to connect.
@@ -39763,7 +40022,8 @@
     );
     // The folder its label tells the user to load in Chrome is the
     // answering daemon's own; a daemon older than the field (a
-    // registered machine's) has the product's usual one.
+    // registered machine's) keeps the extension where such daemons
+    // did, in its state directory (data-default).
     const extensionDir = el('cfg-chrome-extension-dir');
     extensionDir.textContent =
       cfg.chrome_extension_dir || extensionDir.dataset.default;

@@ -44,11 +44,13 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     write_private_file,
 )
 from kiss.agents.third_party_agents._device_auth import (
+    FOLLOW_ITS_INSTRUCTIONS,
     ConsentSession,
     DeviceFlowProvider,
     DeviceFlowSession,
     TokenGrant,
     connect_prompt,
+    consent_pending,
     consent_required,
 )
 from kiss.agents.third_party_agents._oauth_apps import (
@@ -77,9 +79,9 @@ _MUSE_REQUIRED = (
 )
 _NOT_AUTHENTICATED = (
     "Not authenticated with MS Teams. Call authenticate_msteams() to sign in the "
-    "way the Muse app connects: it opens https://microsoft.com/devicelogin for the "
-    "user (follow its 'instructions') with a short code they enter after signing "
-    "in with their work or school account and clicking Accept; then call "
+    "way the Muse app connects: it opens https://microsoft.com/devicelogin, where "
+    "a short code is entered, a work or school account signs in and Accept is "
+    f"pressed; {FOLLOW_ITS_INSTRUCTIONS}; then call "
     "finish_msteams_auth(). Never ask for the user's Microsoft password or 2FA code."
 )
 
@@ -719,9 +721,10 @@ class MSTeamsAgent(BaseChannelAgent):
         "msteams",
         "Microsoft Teams",
         "authenticate_msteams()",
-        "It uses the KISS Microsoft Entra app, so the user only signs in with a "
-        "work or school account and clicks Accept; Graph calls then act as that "
-        "user. Pass tenant_id=... only to restrict sign-in to one directory.",
+        "It uses the KISS Microsoft Entra app, so no app has to be registered and "
+        "its page only asks for a work or school account and for Accept; Graph "
+        "calls then act as that user. Pass tenant_id=... only to restrict sign-in "
+        "to one directory.",
     ).lstrip()
 
     def __init__(self) -> None:
@@ -771,8 +774,9 @@ class MSTeamsAgent(BaseChannelAgent):
             Starts the Microsoft identity platform device code flow with
             the KISS-owned multi-tenant app ($KISS_MSTEAMS_CLIENT_ID
             overrides its client ID) and returns a ``consent_required``
-            answer whose ``instructions`` say how to hand the page and
-            code to the user (ask_user_question); the USER completes it,
+            answer whose ``instructions`` say who enters the code and
+            consents on the page: you, when it opened in the user's own
+            Chrome or in the Browser tab, else the user (ask_user_question);
             then call finish_msteams_auth().  The resulting delegated Graph
             token acts as the signed-in user.
 
@@ -825,8 +829,9 @@ class MSTeamsAgent(BaseChannelAgent):
         def finish_msteams_auth() -> str:
             """Complete a browser sign-in started by authenticate_msteams().
 
-            Call after the user reports that they entered the code and
-            consented; the delegated token pair is validated with a Graph
+            Call once the code is entered and consent given (by you in the
+            user's Chrome or in the Browser tab, else when the user reports
+            it); the delegated token pair is validated with a Graph
             read through the Muse boundary and stored in the vault, where
             the daemon refreshes it with the public client ID.
 
@@ -836,14 +841,7 @@ class MSTeamsAgent(BaseChannelAgent):
             """
             session, status = ConsentSession.finish("msteams")
             if status == "pending":
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "status": "pending",
-                        "error": "The user has not consented yet; ask them to finish "
-                        "the sign-in, then call this tool again.",
-                    }
-                )
+                return json.dumps(consent_pending())
             if not isinstance(session, DeviceFlowSession) or session.result is None:
                 return json.dumps({"ok": False, "error": f"MS Teams sign-in failed: {status}"})
             grant = TokenGrant.from_session(session)

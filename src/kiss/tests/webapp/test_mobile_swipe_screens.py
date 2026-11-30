@@ -687,6 +687,17 @@ _BAND_PAGE = (
 _STRIP_DOWN = 0.15
 _DOCUMENT_DOWN = 0.75
 
+# A page to look at closely, at ``/sharp``: lines half a CSS pixel wide,
+# black and white in turn, in the 200x100 CSS px at its top left, and a
+# button (100..300 x 200..260) that turns the page green.
+_SHARP_PAGE = (
+    b"<!doctype html><html><head><title>Sharp</title></head><body style='margin:0'>"
+    b"<div style='position:absolute;left:0;top:0;width:200px;height:100px;"
+    b"background:repeating-linear-gradient(90deg,#000 0 0.5px,#fff 0.5px 1px)'></div>"
+    b"<button style='position:absolute;left:100px;top:200px;width:200px;height:60px'"
+    b" onclick=\"document.body.style.background='#0c0'\">Press</button></body></html>"
+)
+
 # The colour the streamed picture shows near its left edge, the fraction
 # *down* of the way down: red while what is drawn there stands at its
 # left edge, green once it is scrolled 100px or more sideways ('' before
@@ -722,11 +733,12 @@ def _stays_on_the_page(page) -> bool:
 
 class _BandPage(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - http.server API
+        body = _SHARP_PAGE if self.path == "/sharp" else _BAND_PAGE
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(_BAND_PAGE)))
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(_BAND_PAGE)
+        self.wfile.write(body)
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass
@@ -734,15 +746,21 @@ class _BandPage(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def band_page(harness):
-    """The daemon's own browser, headless, opening on the band page."""
+    """The daemon's own browser, headless, opening on the band page (the URL of that page)."""
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BandPage)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     saved = {k: os.environ.get(k) for k in ("KISS_HEADLESS", "KISS_BROWSER_HOME")}
     os.environ["KISS_HEADLESS"] = "1"
     os.environ["KISS_BROWSER_HOME"] = f"http://127.0.0.1:{httpd.server_address[1]}/"
-    yield
-    # The browser goes before the display it draws on.
-    harness.server._agent_server.browser_tabs.shutdown()
+    yield os.environ["KISS_BROWSER_HOME"]
+    # The browser goes before the display it draws on.  It exits with
+    # its last tab; the service stays, for the next test's browser.
+    service = harness.server._agent_server.browser_tabs
+    for opened in service.open_events():
+        service.close(opened["tab_id"])
+    deadline = time.monotonic() + 30
+    while service._context is not None and time.monotonic() < deadline:
+        time.sleep(0.05)
     web_stealth.stop_virtual_display()
     for key, value in saved.items():
         if value is None:
@@ -1085,3 +1103,99 @@ def test_a_press_while_resized_frames_load_lands_where_the_picture_shows_it(brow
     finally:
         viewer.close()
         remote.close()
+
+
+# ---- The streamed picture on a screen of two device pixels per CSS pixel ----
+
+# The streamed picture as its screen shows it: its pixels per CSS pixel
+# of that screen, how far apart neighbouring pixels of the sharp page's
+# hairlines are in it (0 to 255), and what the page shows near its
+# bottom left (null before the first frame).
+_PICTURE_JS = """() => {
+  const img = document.querySelector('.browser-screen img.browser-frame');
+  if (!img || !img.naturalWidth) return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const g = canvas.getContext('2d');
+  g.drawImage(img, 0, 0);
+  const line = g.getImageData(0, 20, 100, 1).data;
+  let apart = 0;
+  for (let i = 0; i < 99; i++) apart += Math.abs(line[4 * i] - line[4 * i + 4]);
+  const [red, green, blue] = g.getImageData(20, img.naturalHeight - 20, 1, 1).data;
+  return {
+    scale: img.naturalWidth / img.closest('.browser-screen').clientWidth,
+    apart: apart / 99,
+    ground: blue > 200 ? 'white' : green > red ? 'green' : 'other',
+  };
+}"""
+
+
+# From now on, keep in ``window.pictures`` each picture the tab shows:
+# its pixels across and down, and the CSS size of the screen showing it.
+_WATCH_PICTURES_JS = """() => {
+  const img = document.querySelector('.browser-screen img.browser-frame');
+  const screen = img.closest('.browser-screen');
+  window.pictures = [];
+  img.addEventListener('load', () => window.pictures.push(
+    [img.naturalWidth, img.naturalHeight, screen.clientWidth, screen.clientHeight]));
+}"""
+
+
+def _wait_shown(page, shown: str) -> None:
+    """Wait until the streamed picture ``p`` (:data:`_PICTURE_JS`) passes the JS test *shown*."""
+    page.wait_for_function(
+        f"(() => {{ const p = ({_PICTURE_JS})(); return p !== null && ({shown}); }})()",
+        timeout=60000,
+    )
+
+
+def test_the_streamed_picture_has_the_pixels_of_the_screen_that_shows_it(
+    browser, harness, band_page,
+):
+    """The Browser tab's picture has one pixel per device pixel of the
+    screen that shows it.  On a screen of one device pixel per CSS pixel
+    that is the page's size in CSS pixels, as it always was, and lines
+    half a CSS pixel wide run into a grey.  On a screen of two, the
+    window narrower (a browser under DevTools' emulation tells a page of
+    a new scale only with a new size; a scale that changes alone is
+    ``browserTabView.test.js``'s), the page reports the scale with its
+    size: the picture has twice the pixels each way and shows every
+    line, and a press on it still lands on the button under the pointer.
+
+    Each way: Google Chrome 158 on a Mac sent, as the first picture of
+    the view of 948x1644 pixels, one of the view before it got that
+    size, 948x1394 (30 Nov 2026, 5 of 13 runs).  The tab showed it as
+    the whole page for 70 ms, and a press in that time went to another
+    point of the page (the last step here failed in 3 runs of 21)."""
+    context, page, sent = _open_page(browser, harness)
+    try:
+        _dismiss_toasts(page)
+        page.click("#browser-btn")
+        page.fill(".browser-url", band_page + "sharp")
+        page.press(".browser-url", "Enter")
+        _wait_shown(page, "p.scale === 1 && p.ground === 'white'")
+        assert page.evaluate(_PICTURE_JS)["apart"] < 20
+        page.evaluate(_WATCH_PICTURES_JS)
+
+        cdp = context.new_cdp_session(page)
+        cdp.send("Emulation.setDeviceMetricsOverride", {
+            "width": 1200, "height": 900, "deviceScaleFactor": 2, "mobile": False,
+        })
+        _wait_shown(page, "p.scale === 2 && p.apart > 100")
+        scales = [
+            frame["scale"] for frame in sent
+            if frame.get("type") == "browserViewport" and frame["visible"]
+        ]
+        assert scales[0] == 1 and scales[-1] == 2, scales
+
+        box = page.locator(".browser-screen").bounding_box()
+        assert box is not None
+        page.mouse.click(box["x"] + 200, box["y"] + 230)
+        _wait_shown(page, "p.scale === 2 && p.ground === 'green'")
+        pictures = page.evaluate("window.pictures")
+        assert all(
+            high == 2 * tall for wide, high, across, tall in pictures if wide == 2 * across
+        ), pictures
+    finally:
+        context.close()

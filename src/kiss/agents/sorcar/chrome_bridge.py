@@ -36,7 +36,8 @@ Protocol (JSON text frames), a mutual challenge-response handshake:
 
 The server binds an ephemeral loopback port.  The port and the token
 (generated at server start) are written to ``bridge-config.json`` (created
-mode 600) inside ``$KISS_HOME/chrome_extension/``, the directory the
+mode 600) inside the extension's folder (:func:`extension_dir`,
+``~/kiss_chrome_extension`` for the stock product), the directory the
 bundled extension files are installed into and the one place the
 unpacked extension can read them from (it re-reads the file on every
 connection attempt, so a restarted daemon on a new port is found
@@ -57,7 +58,9 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
+import shutil
 import socket
 import threading
 import time
@@ -71,12 +74,12 @@ from websockets.sync.client import connect
 from websockets.sync.server import Server, ServerConnection, serve
 
 from kiss.core import tool_interrupt
-from kiss.core.brand import BRAND, PRODUCT_NAME, render_brand
+from kiss.core.brand import BRAND, PRODUCT_NAME, chrome_extension_dir_name, render_brand
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import ACQUIRE_SLICE_SECONDS, LockTimeoutError, locked_call
 from kiss.core.user_config import load_config
-from kiss.core.utils import atomic_write_text
+from kiss.core.utils import atomic_write_text, seed_file_atomically
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +87,8 @@ MAX_MESSAGE_BYTES = 64 * 1024 * 1024  # screenshots ride this socket as data URL
 CONFIG_FILE_NAME = "bridge-config.json"
 
 _EXTENSION_SOURCE = Path(__file__).resolve().parent / "chrome_extension"
+# The lock of the config's writes and a staging file of an atomic write (kiss.core.utils).
+_LOCK_OR_STAGING_FILE = re.compile(r"\..+(\.lock|-[0-9a-f]{32})")
 _PROBE_TIMEOUT_SECS = 1.0
 _CONFIG_LOCK_TIMEOUT_SECS = 5.0
 _REPLY_MARGIN_SECS = 1.0  # the extension's deadline runs at most this much short of ours
@@ -103,8 +108,19 @@ _SERVER_EXIT_SECS = 5.0  # a shut-down server's thread leaves its accept loop wi
 def extension_dir() -> Path:
     """Return the install directory of the unpacked extension.
 
-    ``$KISS_HOME/chrome_extension`` (``~/.kiss/chrome_extension`` by
-    default): a stable, user-owned path that survives package upgrades
+    A folder directly in the user's home directory, named after the
+    state directory (:func:`~kiss.core.brand.chrome_extension_dir_name`):
+    ``~/kiss_chrome_extension`` for ``~/.kiss``,
+    ``~/s10s_chrome_extension`` for a brand whose state directory is
+    ``~/.s10s``.  The user picks the folder in Chrome's "Load unpacked"
+    dialog, which shows no hidden folder such as ``~/.kiss``.  A state
+    directory that is not directly in the home directory
+    (``KISS_HOME=/opt/sorcar``, the test suite's temporary one) keeps
+    the folder inside it, ``$KISS_HOME/chrome_extension``, where every
+    install had it until 2026-11-29: such an installation keeps its
+    files together.
+
+    Either way a stable, user-owned path that survives package upgrades
     (Chrome keeps pointing at it) and that stays writable on a read-only
     site-packages install.  Resolved on every call so a ``KISS_HOME`` set
     after import (the test suite's conftest) is honored.
@@ -112,7 +128,112 @@ def extension_dir() -> Path:
     Returns:
         Absolute path of the extension directory (may not exist yet).
     """
-    return kiss_home() / "chrome_extension"
+    state = kiss_home()
+    # Not Path.home(), which raises for a user without a home directory.
+    home = Path(os.path.expanduser("~"))
+    if state.parent == home:
+        return home / chrome_extension_dir_name(state.name)
+    return state / "chrome_extension"
+
+
+def _refuse(error: OSError) -> None:
+    """Fail a walk at the folder it could not list (``os.walk`` skips such a folder)."""
+    raise error
+
+
+def _carry_over(old: Path, new: Path) -> None:
+    """Copy into the folder *new* what the folder *old* holds and *new* lacks.
+
+    Its files, byte for byte, those of its subfolders too, and the
+    subfolders themselves; a symbolic link is carried as a link to the
+    same place (the walk does not enter a linked folder).  So deleting
+    *old* loses nothing.  Left behind are only the lock and the staging
+    files of the bridge's own writes, and what is neither a file, a
+    folder nor a link (a pipe, a socket: it has no content to copy, and
+    reading a pipe would wait for a writer).  Each file appears in one
+    step (Chrome may read the folder at any moment), readable by the
+    user alone (``bridge-config.json`` holds the bridge's token), and
+    nothing that is in *new* under a name is replaced.
+
+    Raises:
+        OSError: When an entry cannot be read or written, or, before
+            anything is copied, when a subfolder cannot be listed (what
+            is in it would be deleted with *old*).
+    """
+    for folder, subfolders, names in list(os.walk(old, onerror=_refuse)):
+        for name in subfolders + names:
+            source = Path(folder, name)
+            target = new / source.relative_to(old)
+            if source.is_symlink():
+                if not os.path.lexists(target):
+                    os.symlink(source.resolve(), target, target_is_directory=source.is_dir())
+            elif source.is_dir():
+                target.mkdir(exist_ok=True)
+            elif source.is_file() and not _LOCK_OR_STAGING_FILE.fullmatch(name):
+                seed_file_atomically(target, source.read_bytes())
+
+
+def _link_legacy_dir() -> None:
+    """Make ``$KISS_HOME/chrome_extension`` a symbolic link to :func:`extension_dir`.
+
+    Chrome reads an unpacked extension from the path the user once chose,
+    for good: the manifest at every start, a worker when the extension is
+    switched on, ``bridge-config.json`` at every connection attempt.
+    With a link in place of the folder of an earlier install all of that
+    leads to the new folder, and nobody has to load the extension again:
+    in Chromium 153 an extension loaded from the old folder kept its
+    connection through the change, found the next bridge and, after a
+    restart of the browser, was the same extension (Chrome derives the
+    id from the path it stored) and connected.  A daemon from before the
+    move, running until its update restarts it, writes through the link
+    too.
+
+    The old folder's files that the new folder lacks are copied first
+    (:func:`_carry_over`): the manifest and the workers of the build
+    Chrome loaded, the ``bridge-config.json`` of a daemon still running,
+    and whatever else was put there.  The link is made under a name of
+    its own, which fails where links cannot be made (Windows without the
+    privilege) before anything has changed; the old folder is then
+    renamed aside, the link renamed to its name, and the folder deleted.
+    Only between those two renames is the old path absent, and a run
+    killed there, or before the deletion, is finished by the next one.
+    A link that leads elsewhere or nowhere is replaced.
+
+    Nothing is done where the folder never moved (a state directory
+    outside the home directory) or where no earlier install left one.
+    A lock file beside the old folder serialises the change (a daemon
+    may start while ``install.sh`` installs).  A failure is logged,
+    never raised: the new folder is installed and Settings names it,
+    and only an extension loaded from the old one has to be loaded
+    again.
+    """
+    legacy, target = kiss_home() / "chrome_extension", extension_dir()
+    aside = legacy.with_name(f".{legacy.name}.old")  # the old folder, on its way out
+    linked = legacy.resolve() == target.resolve()  # also where the folder never moved
+    if (linked or not os.path.lexists(legacy)) and not aside.exists():
+        return
+    try:
+        lock = legacy.with_name(f".{legacy.name}.lock")
+        with exclusive_file_lock(lock, timeout=_CONFIG_LOCK_TIMEOUT_SECS):
+            if legacy.resolve() != target.resolve():  # not done by another process meanwhile
+                link = legacy.with_name(f".{legacy.name}.link")
+                link.unlink(missing_ok=True)  # of a run that failed or was killed
+                os.symlink(target, link, target_is_directory=True)
+                if legacy.is_dir() and not legacy.is_symlink():
+                    _carry_over(legacy, target)
+                    shutil.rmtree(aside, ignore_errors=True)  # of a run that was killed
+                    os.rename(legacy, aside)
+                os.replace(link, legacy)
+                logger.info("%s is now a link to the Chrome extension's folder %s", legacy, target)
+            shutil.rmtree(aside, ignore_errors=True)
+    except OSError as e:
+        logger.warning(
+            "%s could not be made a link to the Chrome extension's folder %s (%s): a Chrome "
+            "that loaded the extension from the old folder has to load it from the new one",
+            legacy,
+            target,
+            e,
+        )
 
 
 def bundled_extension(brand: dict[str, str] = BRAND) -> dict[str, bytes]:
@@ -196,6 +317,10 @@ def install_extension() -> Path:
     ``chrome://extensions``; the bridge refuses it and says so
     (:meth:`ChromeBridge.call`).
 
+    The folder of an install from before the extension moved to the home
+    directory becomes a link to this one (:func:`_link_legacy_dir`), so
+    a Chrome that loaded the extension from there runs this install.
+
     Returns:
         The extension directory.
     """
@@ -206,6 +331,7 @@ def install_extension() -> Path:
         dest = target / name
         if not dest.exists() or dest.read_bytes() != data:
             atomic_write_text(dest, data.decode("utf-8"), create_mode=0o644)
+    _link_legacy_dir()
     return target
 
 
@@ -238,7 +364,7 @@ def start_if_enabled(enabled: bool | None = None) -> None:
         return
     try:
         install_extension()
-    except OSError as e:  # an unwritable KISS_HOME
+    except OSError as e:  # an unwritable folder
         logger.warning("Chrome extension not installed in %s: %s", extension_dir(), e)
     if not (load_config().get("chrome_bridge") if enabled is None else enabled):
         return
@@ -252,6 +378,12 @@ def start_if_enabled(enabled: bool | None = None) -> None:
         bridge.port,
         extension_dir(),
     )
+
+
+def extension_connected() -> bool:
+    """Whether this process serves a bridge an extension is connected to (starts nothing)."""
+    bridge = ChromeBridge._instance
+    return bridge is not None and bridge.extension_connected
 
 
 class _Connection:
@@ -462,6 +594,11 @@ class ChromeBridge:
         predecessor's :func:`_remove_config_if_owned` from unlinking the
         file between its ownership check and its unlink.
 
+        The folder of an install from before the extension moved is
+        linked before the probe (:func:`_link_legacy_dir`): a daemon of
+        that install, still running, published its bridge there, and a
+        start that did not see it would take the extension from it.
+
         Raises:
             ChromeBridgeError: another process's bridge owns the file and
                 *takeover* is False; the extension files or the config
@@ -472,6 +609,7 @@ class ChromeBridge:
         config = extension_dir() / CONFIG_FILE_NAME
         try:
             with _config_lock(config):
+                _link_legacy_dir()
                 if not takeover:
                     other = _live_bridge_port(config)
                     if other is not None:
@@ -486,7 +624,7 @@ class ChromeBridge:
                     config, json.dumps({"port": self._port, "token": self._token}), mode=0o600
                 )
                 self._serve(server)
-        except OSError as e:  # an unwritable KISS_HOME, or the config lock stuck
+        except OSError as e:  # an unwritable folder, or the config lock stuck
             raise ChromeBridgeError(f"cannot publish the bridge in {extension_dir()}: {e}") from e
 
     def stop(self) -> None:

@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Connect-style consent sessions: the user signs in, the agent polls.
+"""Connect-style consent sessions: the sign-in page is approved, the agent polls.
 
 Meta's Muse app connects a third-party service with one click: a browser
 page opens, the user signs in with the service and approves, and the app
@@ -17,16 +17,20 @@ reach the agent's host:
 * Nextcloud's Login Flow v2 — needs no client registration at all.
 
 Both work the same way: ``authenticate_<service>()`` starts a session,
-opens the sign-in URL for the USER (in the Browser tab streamed to every
-KISS surface when the kiss-web daemon runs this agent, else in the
-user's default browser on this machine; see
-:mod:`kiss.core.browser_handoff`), and hands back that URL (plus a
+opens the sign-in URL in the user's own browser (their Chrome through
+the extension, else the default browser of the machine they sit at, and
+only as the last resort the Browser tab streamed to every KISS surface;
+see :mod:`kiss.core.browser_handoff`), and hands back that URL (plus a
 short code where the provider does not pre-fill it) so the agent can
 relay it when no page could be shown; a background thread polls the
 provider until the approval lands; and
 ``finish_<service>_auth()`` collects the result and enrolls the
-credential.  The sign-in page itself is never driven by the agent, and
-the user's password or second factor is never requested.
+credential.  In the user's Chrome the agent completes the page itself
+(the user is signed in there already, so that is one press on Allow),
+and so it does in the Browser tab, in front of the user; in the default
+browser, or when nothing could be opened, the user does.  The user's
+password or second factor is never requested: where a page asks for
+one, the user types it into the page.
 """
 
 from __future__ import annotations
@@ -45,7 +49,16 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 import requests
 
 from kiss.core.brand import PRODUCT_NAME
-from kiss.core.browser_handoff import BROWSER_TAB, DEFAULT_BROWSER, open_for_user
+from kiss.core.browser_handoff import (
+    BROWSER_TAB,
+    DEFAULT_BROWSER,
+    MY_CHROME,
+    WORK_THE_BROWSER_TAB_YOURSELF,
+    WORK_THE_PAGE_YOURSELF,
+    my_chrome_page,
+    open_for_user,
+    release_loopback_port,
+)
 
 DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 USER_AGENT = PRODUCT_NAME
@@ -465,6 +478,8 @@ class _LoopbackServer(HTTPServer):
     def __init__(self, port: int, callback_path: str, session: LoopbackPkceSession) -> None:
         self.callback_path = callback_path
         self.session = session
+        # The daemon's listener for a sign-in of another machine gives way.
+        release_loopback_port(port)
         super().__init__(("127.0.0.1", port), _CallbackHandler)
 
 
@@ -479,6 +494,9 @@ class LoopbackPkceSession(ConsentSession):
     approves on another device, their browser stops at an unreachable
     ``http://localhost:PORT/callback?...`` page; the agent replays that
     pasted URL here with ``curl`` and the exchange completes locally.
+    Google's "Desktop app" clients work the same way, except that
+    Google's token endpoint also demands their (non-confidential)
+    client secret, which *client_secret* sends with the code.
 
     At most one loopback session runs at a time because every KISS app
     registers the same fixed redirect port.
@@ -496,6 +514,7 @@ class LoopbackPkceSession(ConsentSession):
         redirect_uri: str,
         params: dict[str, str],
         lifetime: float = 600.0,
+        client_secret: str = "",
     ) -> None:
         """Bind the redirect server and build the authorization URL.
 
@@ -507,6 +526,9 @@ class LoopbackPkceSession(ConsentSession):
             params: Extra authorization parameters (scopes and any
                 provider-specific fields).
             lifetime: Seconds the user has to approve.
+            client_secret: The installed-app secret a provider demands
+                with the code besides the PKCE verifier (Google), or
+                ``""`` for a client without one.
 
         Raises:
             OSError: When the redirect port cannot be bound.
@@ -514,6 +536,7 @@ class LoopbackPkceSession(ConsentSession):
         super().__init__(service, lifetime, 0.5)
         self.provider = provider
         self.client_id = client_id
+        self.client_secret = client_secret
         self.redirect_uri = redirect_uri
         self._callback: dict[str, str] | None = None
         self._verifier = secrets.token_urlsafe(64)
@@ -600,6 +623,8 @@ class LoopbackPkceSession(ConsentSession):
             "client_id": self.client_id,
             "code_verifier": self._verifier,
         }
+        if self.client_secret:
+            form["client_secret"] = self.client_secret
         status, data = _post_form(self.provider.token_url, form)
         # Slack answers HTTP 200 with ``ok: false`` on failure.
         if status == 200 and not data.get("error") and data.get("ok", True) is not False:
@@ -621,6 +646,16 @@ def _origin(url: str) -> tuple[str, str, int | None]:
     return scheme, (parts.hostname or "").lower(), port
 
 
+#: What the ``check_<service>_auth()`` answer of a connector that is not
+#: signed in says about its start tool: only the ``instructions`` that
+#: tool returns know where the page was opened (:func:`consent_instructions`).
+FOLLOW_ITS_INSTRUCTIONS = (
+    "follow its 'instructions', which say who completes the page: you, when it "
+    "opened in the user's own Chrome or in the Browser tab, else the user "
+    "(ask_user_question)"
+)
+
+
 def consent_instructions(
     service: str, label: str, session: ConsentSession, opened_in: str = ""
 ) -> str:
@@ -631,43 +666,31 @@ def consent_instructions(
         label: Human-readable service label.
         session: The session whose URL and code the user needs.
         opened_in: Where :func:`~kiss.core.browser_handoff.open_for_user`
-            put the sign-in page: ``BROWSER_TAB`` (the streamed Browser
-            tab every KISS surface switched to), ``DEFAULT_BROWSER``
-            (the user's browser on this machine) or ``""`` (nowhere).
+            put the sign-in page: ``MY_CHROME`` (a tab of the user's own
+            Chrome, which the agent drives), ``DEFAULT_BROWSER`` (the
+            default browser of the user's machine), ``BROWSER_TAB`` (the
+            streamed Browser tab every KISS surface switched to, which
+            the agent takes over and drives) or ``""`` (nowhere).
 
     Returns:
-        Step-by-step instructions: the USER signs in and approves; in the
-        Browser tab the agent must not hand out the URL at all, otherwise
-        it shows the URL and code, then it calls the finish tool.
+        Step-by-step instructions.  In the user's Chrome and in the
+        Browser tab the agent completes the page itself and asks the
+        user only for a secret.  Elsewhere the USER signs in and
+        approves, and the agent shows the URL and code.  Then it calls
+        the finish tool.
     """
+    if opened_in in (MY_CHROME, BROWSER_TAB):
+        return _agent_instructions(service, label, session, opened_in)
     code_step = ""
     if session.user_code and session.code_prefilled:
         code_step = f" and confirm the code shown is {session.user_code}"
     elif session.user_code:
         code_step = f" and enter the code {session.user_code} when the page asks for it"
     minutes = max(session.expires_in // 60, 1)
-    if opened_in == BROWSER_TAB:
-        return (
-            f"Connect {label} the way the Muse app does: the USER signs in and "
-            "approves; you only tell them what to do. The sign-in page is already "
-            "open in the Browser tab that the web app "
-            "has just switched to, so the user is looking at it now: do NOT ask "
-            "them to open a URL and do NOT give them the URL to open; do NOT open "
-            f"this URL or any {label} sign-in page in your built-in browser, and "
-            "never ask for or type the user's password or 2FA code. Steps: 1) Call "
-            f"ask_user_question() telling the user to sign in to {label} in the "
-            f"Browser tab that just opened{code_step}, approve the access request, "
-            f"and reply here when done (the page is valid for about {minutes} "
-            "minutes); only if they answer that they cannot see the page, give "
-            f"them {session.verification_uri} to open themselves. 2) Call "
-            f"finish_{service}_auth(); if it returns 'pending', wait a few seconds "
-            "and call it again. Nothing has to be pasted back."
-            + _loopback_step(session)
-        )
     if opened_in == DEFAULT_BROWSER:
         opened = (
-            "The sign-in page has just been opened in the user's default browser "
-            "on this machine; "
+            "The sign-in page has just been opened in the user's default browser, "
+            "which you cannot operate; "
         )
     else:
         opened = "No browser could be opened from this machine (headless or remote); "
@@ -686,18 +709,82 @@ def consent_instructions(
     )
 
 
-def _loopback_step(session: ConsentSession) -> str:
-    """Return the paste-back hand-off for a loopback-redirect session.
+def _agent_instructions(
+    service: str, label: str, session: ConsentSession, opened_in: str
+) -> str:
+    """Build the hand-off text for a sign-in page the agent completes itself.
+
+    Args:
+        service: Connector service name (used in the finish tool name).
+        label: Human-readable service label.
+        session: The session whose page is open.
+        opened_in: ``MY_CHROME`` (a tab of the user's own Chrome) or
+            ``BROWSER_TAB`` (the streamed Browser tab, which the agent's
+            ``go_to_url`` of the page's URL takes over).
+
+    Returns:
+        Step-by-step instructions: the agent completes the page itself
+        (a code the provider did not pre-fill is KISS's own, so the agent
+        enters it, and the text says whose code it is: the rule beside it
+        forbids typing a secret of the user), the user is asked only for
+        a secret, then the agent calls the finish tool.
+    """
+    url = session.verification_uri
+    code_step = ""
+    if session.user_code and session.code_prefilled:
+        code_step = f" (the code the page shows must be {session.user_code})"
+    elif session.user_code:
+        code_step = (
+            f" (when the page asks for a code, enter {session.user_code} yourself: "
+            f"{label} issued it to this program for this sign-in, it is no secret "
+            "of the user)"
+        )
+    minutes = max(session.expires_in // 60, 1)
+    if opened_in == MY_CHROME:
+        where = (
+            f"{my_chrome_page(url)}, where the user is normally signed in to "
+            f"{label} already. {WORK_THE_PAGE_YOURSELF}"
+        )
+    else:
+        where = (
+            "the Browser tab that every KISS surface has just switched to, so "
+            f"the user sees it. {WORK_THE_BROWSER_TAB_YOURSELF}"
+        )
+    return (
+        f"Connect {label} yourself; the user is needed only for a secret. The "
+        f"sign-in page {url} is open in {where} Steps: "
+        f"1) Work the page until {label} confirms the access{code_step}; the page "
+        f"is valid for about {minutes} minutes. 2) Call finish_{service}_auth(); "
+        "if it returns 'pending', wait a few seconds and call it again. Nothing "
+        "has to be pasted back."
+        + _loopback_step(session, opened_in)
+    )
+
+
+def _loopback_step(session: ConsentSession, opened_in: str = "") -> str:
+    """Return the hand-off for a loopback redirect that did not reach this machine.
 
     Args:
         session: The started session.
+        opened_in: Where the sign-in page is (see
+            :func:`consent_instructions`).
 
     Returns:
         Extra instructions for a :class:`LoopbackPkceSession` (whose
-        redirect only reaches this machine), else ``""``.
+        redirect only reaches this machine), else ``""``: in the user's
+        Chrome the agent reads the callback URL off the tab itself,
+        elsewhere the user pastes it back.
     """
     if not getattr(session, "loopback", False):
         return ""
+    if opened_in == MY_CHROME:
+        return (
+            " Exception: when that Chrome runs on another machine than this one, "
+            "its tab may end on a http://localhost:PORT/callback?... page that "
+            "does not load; read the tab's complete URL with "
+            "use_my_chrome('list_tabs') and deliver it to this machine with Bash: "
+            "curl -s '<that URL>' (quote it), then call the finish tool."
+        )
     return (
         " Exception: if the user approved on ANOTHER device, their browser ends "
         "on an unreachable http://localhost:PORT/callback?... page; ask them to "
@@ -709,12 +796,12 @@ def _loopback_step(session: ConsentSession) -> str:
 def consent_required(service: str, label: str, session: ConsentSession) -> dict[str, Any]:
     """Build the ``authenticate_<service>()`` answer for a started session.
 
-    The verification page is opened for the user by
-    :func:`~kiss.core.browser_handoff.open_for_user`: in the streamed
-    Browser tab when the kiss-web daemon runs this agent, else in the
-    user's default browser when this machine has one.  The URL and code
-    are returned in every case so the agent can relay them when the
-    user cannot see the page.
+    The verification page is opened by
+    :func:`~kiss.core.browser_handoff.open_for_user`: in the user's own
+    Chrome where the extension is connected, else in the default browser
+    of the machine the user sits at, else in the streamed Browser tab.
+    The URL and code are returned in every case so the agent can relay
+    them when the user cannot see the page.
 
     Args:
         service: Connector service name.
@@ -724,9 +811,9 @@ def consent_required(service: str, label: str, session: ConsentSession) -> dict[
     Returns:
         A JSON-ready dict with ``status: consent_required``, the URL, the
         code (empty when pre-filled), the expiry, where the page was
-        opened (``opened_in``: ``browser_tab``, ``default_browser`` or
-        ``""``), ``browser_opened`` (whether it was opened anywhere), and
-        the instructions.
+        opened (``opened_in``: ``my_chrome``, ``default_browser``,
+        ``browser_tab`` or ``""``), ``browser_opened`` (whether it was
+        opened anywhere), and the instructions.
     """
     opened_in = open_for_user(session.verification_uri)
     return {
@@ -738,6 +825,24 @@ def consent_required(service: str, label: str, session: ConsentSession) -> dict[
         "opened_in": opened_in,
         "browser_opened": bool(opened_in),
         "instructions": consent_instructions(service, label, session, opened_in),
+    }
+
+
+def consent_pending() -> dict[str, Any]:
+    """Build a ``finish_<service>_auth()`` answer while the approval has not landed.
+
+    Returns:
+        A JSON-ready dict with ``status: pending`` and what to do: whoever
+        completes the sign-in page (the agent in the user's Chrome or in
+        the Browser tab, else the user) finishes it, then the finish tool
+        is called again.
+    """
+    return {
+        "ok": False,
+        "status": "pending",
+        "error": "The sign-in has not been approved yet; finish the page as the "
+        "'instructions' said (yourself in the user's Chrome or in the Browser "
+        "tab, else ask the user to finish it), then call this tool again.",
     }
 
 
@@ -854,19 +959,31 @@ def connect_prompt(service: str, label: str, start_call: str, prerequisite: str)
         "never re-run authentication over a valid credential.\n"
         f"2. To connect, call {start_call}. {prerequisite} It returns "
         "status 'consent_required' with a verification URL (and a short code when "
-        "the provider does not pre-fill it) and opens that page for the user by "
-        "itself: 'opened_in' is 'browser_tab' when it is already showing in the "
-        "Browser tab on every KISS surface, 'default_browser' when it opened in the "
-        "user's browser on this machine, or empty when nothing could be opened.\n"
-        "3. The USER completes the sign-in, exactly like clicking Connect in the "
-        "Muse app, and you follow the tool's 'instructions': when the page is in "
-        "the Browser tab, call ask_user_question() telling the user to sign in to "
-        f"{label} there (and the code, if any) and reply when done — never ask them "
-        "to open a URL; otherwise call ask_user_question() with the URL (and code) "
-        "so they can open it in their OWN browser. Do NOT open the URL or any "
-        "sign-in page in your built-in browser, do not retry or relaunch the "
-        "browser, and never ask for or type the user's password or 2FA code. "
-        "Nothing is pasted back.\n"
+        "the provider does not pre-fill it) and opens that page by itself: "
+        "'opened_in' is 'my_chrome' when it is a tab of the user's own Chrome, "
+        "which you drive with use_my_chrome, 'default_browser' when it opened in "
+        "the default browser of the user's machine, 'browser_tab' when it is "
+        "showing in the Browser tab on every KISS surface, which you drive with "
+        "your browser tools, or empty when nothing could be opened.\n"
+        "3. Follow the tool's 'instructions'. In the user's Chrome and in the "
+        "Browser tab YOU complete the sign-in. In the user's Chrome the user is "
+        "signed in already, so snapshot the tab; in the Browser tab the user "
+        "watches, so call go_to_url with the exact verification URL, which puts "
+        "you on that tab without loading the page again, and read it with "
+        "get_page_content. Then pick "
+        "the account or workspace, enter the short code when the page asks for one "
+        "(it is this program's, not a secret of the user), press Allow / Authorize, "
+        "and involve the user only when the page asks for a password, a passkey or "
+        "a one-time code of theirs, "
+        "which they enter in that tab themselves. On the other surfaces "
+        "('default_browser' or empty) the USER "
+        "completes the sign-in, exactly like clicking Connect in the Muse app: "
+        "call ask_user_question() "
+        "with the URL (and code) so they can open it in their OWN browser. Do NOT "
+        "open the URL or any sign-in page in your built-in browser on those two "
+        "surfaces, and do not retry "
+        "or relaunch the browser. On every surface, never ask for or type the "
+        "user's password or 2FA code. Nothing is pasted back.\n"
         f"4. Then call finish_{service}_auth(); if it returns 'pending', wait a few "
         "seconds and call it again. Confirm the result with "
         f"check_{service}_auth()."

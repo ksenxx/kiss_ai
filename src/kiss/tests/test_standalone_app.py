@@ -734,6 +734,7 @@ def test_the_start_page_takes_an_answer_that_came_while_its_process_did_not_run(
     the deadline is what the page sees first): the page takes the
     answer and does not ask again.
     """
+    from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
 
     _StallingDaemon.paths = []
@@ -766,7 +767,15 @@ def test_the_start_page_takes_an_answer_that_came_while_its_process_did_not_run(
                 # The page gives its answer 1.5 s more of its own running, and
                 # ran that long without one: asking again is then right.
                 pytest.skip("this process was held up between resuming the page and its answer")
-            page.wait_for_url(f"{daemon}/landing", timeout=30000)
+            try:
+                page.wait_for_url(f"{daemon}/landing", timeout=30000)
+            except PlaywrightError as exc:
+                # The page did leave for the app, which is what taking the answer is.
+                # Chromium dropped that navigation: a network link of the host had changed
+                # (the containers of other tests), of which its network process, stopped
+                # until a moment ago, heard just then.
+                if "net::ERR_NETWORK_CHANGED" not in str(exc):
+                    raise
             asked = _StallingDaemon.paths.count(standalone_app.APP_WINDOW_API)
             assert asked == 1, _StallingDaemon.paths
         finally:

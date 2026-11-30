@@ -267,7 +267,7 @@ def test_finish_denied_and_rejected(
         patch.setattr(_device_auth, "_FINISH_WAIT_S", 0.2)
         pending = json.loads(tools["finish_discord_auth"]())
     assert pending["ok"] is False and pending["status"] == "pending"
-    assert "not authorized yet" in pending["error"]
+    assert "has not been approved yet" in pending["error"]
     requests.get(
         _oauth_apps.LOOPBACK_REDIRECT_URI,
         params={"error": "access_denied", "state": state},
