@@ -262,6 +262,39 @@ def test_registry_round_trip_and_corrupt_file() -> None:
     assert mach.remove_machine("nobody") is False
 
 
+def _keep_loading(done: threading.Event, sizes: list[int]) -> None:
+    """Note in *sizes* how many machines each read of the registry finds, until *done*."""
+    while not done.is_set():
+        sizes.append(len(mach.load_machines()))
+
+
+def test_a_read_during_a_write_of_the_registry_finds_its_machines() -> None:
+    """A registry read while it is written holds the machines, old or new: never none.
+
+    Windows denies an ``open`` of a file for the moment ``os.replace``
+    swaps it in.  A read that took the denial for "no registry" was
+    empty: 246 of 55,633 reads by two threads beside 108 writes
+    (Windows Server 2022, 30 Nov 2026).  The callers take an empty
+    registry at its word: a bind refuses its machine as not registered,
+    and the daemon's registry watch retires every machine's link.
+    """
+    registry = [mach.Machine("one", "https://h:1", "pw"), mach.Machine("two", "https://h:2")]
+    mach.save_machines(registry)
+    done = threading.Event()
+    sizes: list[int] = []
+    readers = [threading.Thread(target=_keep_loading, args=(done, sizes)) for _ in range(2)]
+    for reader in readers:
+        reader.start()
+    try:
+        for _ in range(40):
+            mach.save_machines(registry)
+    finally:
+        done.set()
+        for reader in readers:
+            reader.join()
+    assert sizes and set(sizes) == {2}
+
+
 def test_local_machine_name_is_the_short_hostname() -> None:
     """The local label is the host's short name (never empty)."""
     name = mach.local_machine_name()

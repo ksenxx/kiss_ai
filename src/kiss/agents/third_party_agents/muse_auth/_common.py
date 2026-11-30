@@ -99,6 +99,14 @@ TOKEN_ENDPOINT_HOSTS: dict[str, tuple[str, ...]] = {
     # PKCE sign-ins through the KISS-owned public apps.
     "slack": ("slack.com",),
     "discord": ("discord.com",),
+    # PKCE sign-ins through the user's own Google "Desktop app" client,
+    # whose refresh also carries that client's secret.
+    "gmail": ("oauth2.googleapis.com",),
+    "google_calendar": ("oauth2.googleapis.com",),
+    "google_drive": ("oauth2.googleapis.com",),
+    "google_docs": ("oauth2.googleapis.com",),
+    "google_sheets": ("oauth2.googleapis.com",),
+    "googlechat": ("oauth2.googleapis.com",),
 }
 
 
@@ -323,11 +331,13 @@ SURROGATE_PREFIX = "muse-sgt."
 # v7: daemon-side ``oauth2_refresh_token`` credentials from device-
 # authorization sign-ins, which a v6 daemon would fail to resolve;
 # v8: the ``generation`` op, which an enrollment interrupted mid-store
-# asks to learn whether the store landed).
+# asks to learn whether the store landed; v9: the ``token_status`` op
+# and the ``client_secret`` of an ``oauth2_refresh_token`` credential,
+# without which a v8 daemon's refresh of a Google token is refused).
 # The client restarts a running daemon whose ``status`` reports an
 # older protocol, so a detached pre-upgrade daemon cannot serve new
 # clients.
-PROTOCOL_VERSION = 8
+PROTOCOL_VERSION = 9
 
 # One JSON object per line; requests carrying request/response bodies
 # are base64-encoded, so cap the frame to keep the daemon safe from

@@ -241,9 +241,22 @@ class RemoteTabsHarness(IsolatedAsyncioTestCase):
         return msg
 
     async def _ask(self, cmd: dict[str, Any], reply_type: str) -> dict[str, Any]:
-        """Send *cmd* and return the first *reply_type* message."""
+        """Send *cmd* and return the first *reply_type* message that answers it.
+
+        A ``machineAction`` is answered by the ``machines`` frame naming
+        its action and machine, not by the first one: the daemon's
+        registry watch pushes one of its own (``action`` "") within
+        ``MACHINES_REGISTRY_POLL_SECONDS`` of each change of the
+        registry, the set-up's ``box`` included.  A test that went on
+        from that push bound tabs to a machine yet to be registered.
+        """
         await self._send(cmd)
-        return await self._until(reply_type)
+        while True:
+            msg = await self._until(reply_type)
+            if cmd["type"] != "machineAction" or (
+                (msg["action"], msg["name"]) == (cmd["action"], cmd["name"])
+            ):
+                return msg
 
     async def _until(
         self, reply_type: str, tab_id: str = "", timeout: float = 90.0,

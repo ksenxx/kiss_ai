@@ -1001,10 +1001,13 @@ def test_a_stop_between_publishing_the_session_and_starting_it_leaves_nothing(
     assert replacement.done, replacement.error
 
 
-def test_login_opens_the_browser_tab_and_hands_off_without_a_url(
+def test_login_opens_the_browser_tab_and_hands_the_page_to_the_agent(
     server: _AuthMCPServer, home: Path
 ) -> None:
-    """Under the daemon the consent page opens in the Browser tab before the URL is announced."""
+    """Under the daemon the consent page opens in the Browser tab before the URL is announced.
+
+    The agent works it there: its go_to_url of that URL takes the tab over.
+    """
     from kiss.core.browser_handoff import set_browser_tab_opener
 
     seen: list[str] = []
@@ -1024,14 +1027,60 @@ def test_login_opens_the_browser_tab_and_hands_off_without_a_url(
         assert answer["status"] == "consent_required"
         assert answer["opened_in"] == "browser_tab"
         text = answer["instructions"]
-        assert "already open in the Browser tab" in text
-        assert "do NOT ask them to open a URL" in text and "OWN browser" not in text
-        assert f"cannot see the page, give them {session.auth_url}" in text
+        assert text.startswith(
+            "Sign in to MCP server 'authdemo' yourself; the user is needed only for a "
+            f"secret. The sign-in page {session.auth_url} is open in the Browser tab that "
+            "every KISS surface has just switched to, so the user sees it. Work the page "
+            "YOURSELF with your browser tools (go_to_url with that exact URL puts you on "
+            "that tab"
+        )
+        assert "call show_browser(visible=False), which closes that tab" in text
+        assert "Steps: 1) Work the page until the server confirms the access. 2) Call " in text
+        assert "finish_mcp_server_connect('authdemo')" in text
+        # Its own browser is the agent's tool here, and the URL is not the user's to open.
+        assert "built-in browser" not in text and "OWN browser" not in text
+        assert "use_my_chrome" not in text and "The USER signs in" not in text
+        assert "Never give the user the URL to open unless they say they cannot see" in text
+        # A user who was given the URL and approved elsewhere pastes the callback back.
+        assert "If the user approved on ANOTHER device" in text
         _approve(session.auth_url)
         assert session.wait(30)
         assert session.done, session.error
     finally:
         set_browser_tab_opener(None)
+
+
+def test_login_in_the_users_chrome_is_handed_to_the_agent(
+    server: _AuthMCPServer, home: Path
+) -> None:
+    """With the user's Chrome reachable the agent is told to work the consent page itself."""
+    from kiss.core.browser_handoff import set_user_browser_opener
+
+    seen: list[str] = []
+
+    def open_in_chrome(url: str) -> tuple[str, int]:
+        seen.append(url)
+        return "my_chrome", 12
+
+    set_user_browser_opener(open_in_chrome)
+    try:
+        session = MCPLoginSession.start(_cfg(server))
+        assert session.error == "" and seen == [session.auth_url]
+        answer = _session_answer(session)
+        assert answer["status"] == "consent_required" and answer["opened_in"] == "my_chrome"
+        text = answer["instructions"]
+        assert text.startswith("Sign in to MCP server 'authdemo' yourself; the user is needed only")
+        assert f"{session.auth_url} is open in the user's own Chrome (tab id 12)" in text
+        assert "Work the page YOURSELF with use_my_chrome" in text
+        assert "2) Call finish_mcp_server_connect('authdemo')" in text
+        # A redirect that did not reach this machine is read off the tab, not pasted by the user.
+        assert "read the tab's complete URL with use_my_chrome('list_tabs')" in text
+        assert "ask them to paste" not in text
+        _approve(session.auth_url)
+        assert session.wait(30)
+        assert session.done, session.error
+    finally:
+        set_user_browser_opener(None)
 
 
 def test_browser_tab_that_follows_an_immediate_redirect_does_not_deadlock(
@@ -1132,7 +1181,7 @@ def test_answer_waits_for_the_hand_off_outcome(server: _AuthMCPServer, home: Pat
             time.sleep(0.05)
         answer = _session_answer(session)
         assert answer["status"] == "consent_required" and answer["opened_in"] == "browser_tab"
-        assert "do NOT ask them to open a URL" in answer["instructions"]
+        assert "is open in the Browser tab that every KISS surface" in answer["instructions"]
     finally:
         set_browser_tab_opener(None)
         session.cancel()
@@ -1553,6 +1602,12 @@ def test_auth_tools_connect_and_finish(server: _AuthMCPServer, home: Path, work_
         "connect_mcp_server",
         "finish_mcp_server_connect",
     )
+    # The tool's own description says who completes the page on which surface.
+    assert (
+        "in the user's Chrome (with use_my_chrome) and in the Browser tab (go_to_url of the "
+        "returned URL puts you on that tab) you complete the page yourself and ask the user "
+        "only for a password or code; elsewhere the user signs in and clicks Allow."
+    ) in " ".join((connect.__doc__ or "").split())
 
     assert json.loads(finish("authdemo")) == {
         "ok": False,

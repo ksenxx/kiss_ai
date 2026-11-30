@@ -6,24 +6,26 @@
 
 Both bugs these tests pin down were observed on a live account:
 
-* ``list_messages`` returned empty subject/from/to because Composio's
-  proxy keeps only the last value of a repeated query parameter, so of
-  ``metadataHeaders=Subject&metadataHeaders=From&...`` only ``Date``
-  reached Gmail.  The query now travels in the endpoint URL.
+* ``list_messages`` returned empty subject/from/to because the proxy
+  the calls then went through kept only the last value of a repeated
+  query parameter, so of ``metadataHeaders=Subject&metadataHeaders=From&...``
+  only ``Date`` reached Gmail.  Gmail is now called directly, and every
+  value must still arrive.
 * ``create_draft`` could not attach a draft to an existing thread.  It
   now takes ``thread_id`` / ``in_reply_to`` / ``references`` and
   resolves the reply headers from the thread.
 
-The Gmail API calls go through the real googleapiclient and Composio
-SDK to the local Composio emulator, whose proxy forwards them to the
-local Gmail endpoint below (which, like Gmail, returns only the
-requested ``metadataHeaders``).
+The Gmail API calls go through the real googleapiclient, signed in at
+the local stand-in for Google of ``google_test_utils``, to the local
+Gmail endpoint below (which, like Gmail, returns only the requested
+``metadataHeaders``).
 """
 
 from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Iterator
 from email import message_from_bytes
 from email.message import Message
 from typing import Any, cast
@@ -31,8 +33,12 @@ from typing import Any, cast
 import pytest
 
 from kiss.agents.third_party_agents.gmail.gmail_sea import _SERVICE, GmailChannelBackend
-from kiss.tests.agents.third_party_agents.composio_test_utils import connected_endpoint
-from kiss.tests.agents.third_party_agents.recording_http import RecordingHandler, RecordingServer
+from kiss.tests.agents.third_party_agents.google_test_utils import GoogleServer, sign_in
+from kiss.tests.agents.third_party_agents.recording_http import (
+    RecordingHandler,
+    RecordingServer,
+    recording_server,
+)
 
 pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
@@ -144,15 +150,17 @@ class _GmailHandler(RecordingHandler):
 
 
 @pytest.fixture()
-def backend(monkeypatch):
+def backend(
+    google: GoogleServer, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[GmailChannelBackend, RecordingServer]]:
     """A connected GmailChannelBackend talking to the local Gmail endpoint.
 
     Yields:
         ``(backend, server)``.
     """
-    with connected_endpoint(
-        monkeypatch, _GmailHandler, _SERVICE, "https://gmail.googleapis.com"
-    ) as (_, server):
+    with recording_server(_GmailHandler) as server:
+        monkeypatch.setenv("GOOGLE_API_BASE", server.base_url)
+        sign_in(google, _SERVICE)
         gmail = GmailChannelBackend()
         assert gmail.connect() is True
         yield gmail, server

@@ -174,11 +174,11 @@ of channel identity (see `BaseChannelAgent` in `_channel_agent_utils.py`):
 - Config lives under `~/.kiss/third_party_agents/<service>/` (`$KISS_HOME` overrides
   `~/.kiss`; a white-label build uses the `home_dir` of its `brand.json` instead, so a
   Seamless Loop install keeps all of this under `~/.s10s/`, and every `~/.kiss` path
-  in this document moves with it). On Linux, outbound API secrets for the 18
+  in this document moves with it). On Linux, outbound API secrets for the 24
   Muse-covered services (see below) migrate out of those files into the
   `~/.kiss/muse_auth/vault` credential vault on first use; non-secret settings and
-  inbound-verification secrets (LINE's `channel_secret`) stay in the service directory. The Google Workspace agents keep no
-  Google token at all: Composio holds it (see *Composio sign-in* below). Because auth tools are always available,
+  inbound-verification secrets (LINE's `channel_secret`) stay in the service directory. The Google Workspace agents
+  store their token pair straight into the vault when they sign in (see *Google sign-in* below). Because auth tools are always available,
   a not-yet-configured agent can walk you through authentication *in chat* — you never
   have to hand-edit `config.json` first.
 - A `<name>_sea.py` module whose platform has an inbound message stream also
@@ -207,35 +207,62 @@ timed out"), as does one whose agent cannot be built. The subprocess itself has 
 seconds; if it fails or overruns, the daemon gets no list at all and serves the last
 good result; with none yet, the panel says "Could not check the connectors. Press refresh to
 try again." A service enrolled in the Muse
-vault counts as connected, except the six Google services, for which the probe reads
-the local Composio connection record instead — it does not ask Composio whether the
-account is still active, `check_<service>_auth` does. Google Chat also counts as
-connected when its local `service_account.json` loads, with or without a Composio
-record — and
+vault counts as connected; a Google service also needs its sign-in record
+(`<service>/oauth.json`), because a vault entry alone may be the leftover of an older
+install. The probe makes no network call, so it does not ask Google whether the
+sign-in is still accepted; `check_<service>_auth` does. Google Chat also counts as
+connected when its local `service_account.json` loads, with or without a Google
+sign-in — and
 clicking an app that is not connected
 opens a new chat that runs a "Connect my *X* app" task
 through `run_agent`, which drives the same auth tools described below.
 
 Each channel's `check_<service>_auth` returns setup instructions when unconfigured,
 and several channels go further with a guided sign-in. Three styles exist, and in
-every one the sign-in itself stays in your hands — the agent never types or asks for
-your password or 2FA code. In every style the agent first does what it can by itself:
-under the kiss-web daemon (the usual web app setup) it opens the sign-in
-page or developer portal in the **Browser tab** the web app switches to,
-so you approve or copy a token right there and are never asked to open a URL —
-wherever the daemon runs, a remote or headless host included. Without the daemon it
-opens the page in your **default browser** on that machine and shows you the URL
-(plus the short code, where the provider uses one) in the chat, so you can finish by
-hand when no window appeared. `$BROWSER` picks the default browser; `KISS_HEADLESS=1`
-turns that fallback off.
+every one your secrets stay in your hands — the agent never types or asks for
+your password or 2FA code. Everything else the agent does itself where it can.
+
+The sign-in page or developer portal opens in **your own browser**, the one you are
+signed in to everything with (`kiss.core.browser_handoff.open_for_user`). Each
+place is tried in this order and the first that works is used:
+
+1. **Your Chrome**, when the *KISS Sorcar Bridge* extension is connected there
+   ("Drive my Chrome" in Settings). The agent then completes the page itself with
+   `use_my_chrome`, a tool it holds only while the service is not signed in: it picks
+   the account, presses Continue / Allow / Authorize, creates the API key in a
+   developer portal and reads it back. It asks you only for a secret that is yours
+   alone (a password, a passkey, a one-time or 2FA code, a CAPTCHA), which you type on
+   the page, and before a step that costs money or changes your account beyond this
+   connection. If you are signed in already, a connection is made without a question.
+2. **Your default browser.** The agent cannot act there, so it tells you what to press
+   and polls for the result. `$BROWSER` picks the browser; `KISS_HEADLESS=1` turns this
+   step off.
+3. The **Browser tab**, the browser the daemon streams to the web app, only when the
+   daemon is watched from another device alone (a phone or a laptop through the
+   tunnel) and so has no browser of yours within reach. The agent completes the page
+   there as well, in front of you, with its own browser tools: its `go_to_url` of the
+   page's URL puts it on that very tab (no second tab, and the page is not loaded
+   again), it presses what it can and asks you only to type a secret into the tab, and
+   it closes the tab with `show_browser(visible=False)` when the page confirms. No
+   cookie moves between that browser and the agent's own, in either direction.
+
+"Your" browser is the one of the machine you sit at. When the chat tab is bound to a
+registered machine (the Machines panel), the task runs there, and that machine's
+daemon asks the daemon on your machine to open the page and to run the `use_my_chrome`
+calls (`kiss.server.user_browser`); a sign-in that ends with a redirect to
+`http://localhost:PORT` is forwarded back to the machine that waits for it. Without
+a daemon (a command-line run) the page opens in the default browser of that machine
+and the URL (plus the short code, where the provider uses one) is shown in the chat,
+so you can finish by hand when no window appeared.
 
 - **Connect-style browser sign-in** (GitHub, Microsoft Teams, Slack, Discord, Twitch,
   Nextcloud Talk, Matrix, Signal). `authenticate_<service>` starts the sign-in, opens
-  the page for you (Browser tab, else default browser), and returns it — for Signal, a
-  QR code to scan like Signal Desktop, also opened as a black-on-white page — that you
-  approve in the browser you see or scan from your phone, while the agent polls in the
+  the page as described above, and returns it together with instructions that say who
+  completes it (the agent in your Chrome or in the Browser tab, else you) — for Signal, a
+  QR code to scan like Signal Desktop, also opened as a black-on-white page, which you
+  scan from your phone — while the agent polls in the
   background; `finish_<service>_auth` collects the credential (answering `pending`
-  until your approval lands). WhatsApp has its own variant of this:
+  until the approval lands). WhatsApp has its own variant of this:
   `start_whatsapp_bridge` + `get_whatsapp_qr_code` open a pairing QR page that you
   scan from the phone, and `wait_for_whatsapp_pairing` waits for the scan.
   GitHub, Microsoft Teams, Slack and Discord sign in through *public* OAuth apps
@@ -269,38 +296,62 @@ turns that fallback off.
   Zoom's authorization server accepts only pre-registered apps: set
   `KISS_MCP_ZOOM_CLIENT_ID` / `KISS_MCP_ZOOM_CLIENT_SECRET` from an app that lists
   `http://localhost:53683/callback` as redirect URI.
-- **Composio sign-in** (Gmail, Google Calendar, Docs, Drive, Sheets and Chat).
-  Google only lets verified OAuth apps request Workspace scopes, so KISS brokers
-  Google through Composio. `authenticate_<service>` (pass `api_key=` once if no
-  `COMPOSIO_API_KEY` is configured; create a *project* API key (`ak_...`) at
-  https://dashboard.composio.dev/~/project/settings/api-keys — the older `ck_...`
-  consumer keys are rejected; the key is saved once in `google/composio_api_key.json`
-  and shared by all six Google agents) returns a Composio Connect Link and opens it for you (Browser tab, else default browser);
-  you sign in to Google and click Allow there, and `finish_<service>_auth` records the
-  connection (answering `pending` until you approve). Every API call then goes through
-  Composio's proxy, which adds the Google token, so no Google token is stored locally.
-  Once a connection record exists, `check_<service>_auth` makes one live call to
-  Composio for the account's status (`_composio_google.connection_status`): `ACTIVE`
-  answers "connected", and so does a status Composio could not be asked for
-  (`UNKNOWN`); any other status (`EXPIRED`, `FAILED`, ...) instead tells the agent to run
-  `authenticate_<service>` and `finish_<service>_auth` again before touching any
-  other tool, so an expired connection is not worked against for several steps. The
-  same status is exposed as a module-level `connection_status()` in each of the six
-  `*_sea.py` modules, which the cron scheduler calls before a scheduled prompt job that
-  names the service (see [Schedules](#schedules-and-always-on-gateways)).
-  One limit: Composio has no managed Google Chat app, so Chat user sign-in needs a custom
-  Composio auth config whose ID you set in `KISS_COMPOSIO_AUTH_CONFIG_GOOGLECHAT`.
-  Google Chat can instead act as a Chat bot via
-  `authenticate_googlechat_service_account(path)`.
+- **Google sign-in** (Gmail, Google Calendar, Docs, Drive, Sheets and Chat).
+  The six Google agents sign in to Google directly and call Google's API hosts from
+  your machine; no broker holds a token or sees a request (`_google_oauth.py`).
+  Google issues tokens only to an OAuth client of a Google Cloud project, and KISS
+  ships no verified Google app, so one free client of type "Desktop app" that you own
+  serves all six agents. With none configured, `authenticate_<service>` answers
+  `client_required` with the steps and opens
+  https://console.cloud.google.com/auth/overview/personal, Google's one-page setup
+  for a single-account app (no "unverified app" screen and no seven-day token expiry,
+  but the client works only for the Google account that created it): in your Chrome
+  or in the Browser tab the agent creates the client there, enables the six APIs and
+  reads the client ID and secret back; elsewhere you do, and paste the two values. They are
+  passed once as `authenticate_<service>(client_id=..., client_secret=...)` and saved
+  in `google/oauth_client.json` (0600); `KISS_GOOGLE_CLIENT_ID` and
+  `KISS_GOOGLE_CLIENT_SECRET` supply a client from the environment when none is saved. (Google's
+  token endpoint demands a Desktop client's secret even with PKCE, and Google does
+  not treat it as confidential.) A "Desktop app" client downloaded for an earlier
+  KISS version (`credentials.json` in a Google agent's folder or in `google/`) is
+  saved as that client on the first `authenticate_<service>` or `clear_<service>_auth`
+  when no other is configured, so nobody creates a second one.
+  With a client in place, `authenticate_<service>` starts the authorization-code flow
+  with PKCE on the loopback redirect `http://localhost:53682/callback`, asks only for
+  the scopes that service's tools need, and opens Google's consent page as described
+  above; the account is picked and Allow is clicked there (by the agent in your Chrome,
+  else by you), and `finish_<service>_auth` stores the token pair (answering `pending`
+  until the approval lands, and refusing a grant with a permission unticked). Each
+  service has its own pair: in the Muse vault when Muse-auth is on, where the daemon
+  refreshes it and the agent process holds only a surrogate, otherwise in
+  `<service>/oauth.json` (0600), refreshed by the agent. A pair stored in the file
+  moves into the vault the first time the service is used with Muse-auth on; after
+  switching Muse-auth off, sign in again.
+  `clear_<service>_auth` forgets that one service on this machine and revokes nothing
+  at Google, where one revocation would cancel the grant of all six; you remove the
+  access itself at https://myaccount.google.com/permissions.
+  Once a sign-in is stored, `check_<service>_auth` asks whether Google still accepts
+  it (`_google_oauth.connection_status`; an access token that has not expired answers
+  without a round trip): `ACTIVE` answers "connected", and so does a check that could
+  not be made (`UNKNOWN`); `EXPIRED` (Google refused the refresh token) instead tells
+  the agent to run `authenticate_<service>` and `finish_<service>_auth` again before
+  touching any other tool, so an expired sign-in is not worked against for several
+  steps. The same status is exposed as a module-level `connection_status()` in each of
+  the six `*_sea.py` modules, which the cron scheduler calls before a scheduled prompt
+  job that names the service (see [Schedules](#schedules-and-always-on-gateways)).
+  Google Chat has two conditions of Google's own: the Chat API serves Google Workspace
+  accounts only, and sending or changing anything needs a Chat app (name, avatar URL,
+  description) configured in the client's Cloud project; reading does not. Google Chat
+  can instead act as a Chat bot via `authenticate_googlechat_service_account(path)`.
 - **Portal hand-off with token paste-back** (the API-key channels such as Brave,
   Notion's REST agent, Firecrawl, Twilio, LINE, Feishu, QQ, Weixin, Zalo, Telegram;
   Overleaf, which has no OAuth or public API, is the same flow with the
   `overleaf_session2` browser cookie pasted back instead of a token).
-  `check_<service>_auth` opens the provider's developer portal for you (the
-  Browser tab under the kiss-web daemon, else your default browser, as above)
-  and tells the agent the steps to relay; you create the key there and paste
-  it back. The agent never drives the portal with its built-in
-  browser.
+  `check_<service>_auth` opens the provider's developer portal as described
+  above. In your Chrome or in the Browser tab the agent creates the key there and
+  reads it back; elsewhere it tells you the steps, and you create the key and paste
+  it back. The agent never drives the portal in its own headless
+  browser, where you are signed in to nothing.
 
 Do interactive auth from a chat surface — the agent may need to ask you questions,
 and the chat panel is where you answer them.
@@ -313,7 +364,7 @@ your **next** prompt:
 
 ## Credential isolation (Muse auth)
 
-On Linux, credentials for the 18 Muse-supported services are isolated by default behind
+On Linux, credentials for the 24 Muse-supported services are isolated by default behind
 a Meta-Muse-style security boundary implemented in the `muse_auth/` package: legacy
 tokens auto-migrate into a vault owned by a local auth daemon on first use (a one-time
 hand-off of the real credential through the agent process), after which ordinary
@@ -327,12 +378,14 @@ not whether the network call afterwards succeeded.
 
 Covered services: `slack`, `github`, `notion`, `discord`, `homeassistant`, `firecrawl`, `brave_search`, `ntfy`, `govee`,
 `line`, `mattermost`, `msteams`, `nextcloud`, `synology`, `telegram`, `twitch`, `zalo`,
-and `bluebubbles`. Other channels keep their legacy direct-credential path; the
-Google agents go through Composio instead. (The daemon's host table,
-`SERVICE_HOSTS` in `muse_auth/_common.py`, still lists the six Google service names
-— 24 entries in all — so a Google token imported into the vault before the Composio
-switch stays managed there, but no Google agent reads it any more, and the Connectors panel
-ignores such stale enrollments.)
+`bluebubbles`, and the six Google services (`gmail`, `google_calendar`, `google_drive`,
+`google_docs`, `google_sheets`, `googlechat`): the 24 entries of `SERVICE_HOSTS` in
+`muse_auth/_common.py`. Other channels keep their legacy direct-credential path. A
+Google vault entry counts only together with the sign-in record its agent wrote
+(`<service>/oauth.json`): an entry an older version left without one is ignored by
+the agent and the Connectors panel and signs no request. `clear_<service>_auth`
+removes the service's vault entry whether Muse-auth is on or off in the process
+that clears.
 
 The boundary is managed with `python -m kiss.agents.third_party_agents.muse_auth`
 (verbs: `status`, `import SERVICE`, `grant SERVICE read|write`,
@@ -344,12 +397,12 @@ you can run it yourself or simply ask Sorcar to do it:
 > Grant the github service a single-use write permission.
 
 Every covered service enrolls itself when its legacy credential auto-migrates on first use — and the
-Connect-style browser sign-ins for GitHub, Twitch, Microsoft Teams, Slack and Discord
-store their grant straight into the vault while Muse-auth is enabled (with
-`KISS_MUSE_AUTH=0`, GitHub, Slack and Discord fall back to their legacy credential
-files and Teams refuses to sign in): as a refresh-token credential the daemon
-renews itself when the grant includes a refresh token (Teams rejects a grant without
-one; GitHub OAuth apps issue one only with expiring tokens enabled), otherwise as a
+Connect-style browser sign-ins for GitHub, Twitch, Microsoft Teams, Slack, Discord and
+the six Google agents store their grant straight into the vault while Muse-auth is
+enabled (with `KISS_MUSE_AUTH=0`, GitHub, Slack, Discord and the Google agents fall
+back to their credential files and Teams refuses to sign in): as a refresh-token
+credential the daemon renews itself when the grant includes a refresh token (Teams
+and the Google agents reject a grant without one; GitHub OAuth apps issue one only with expiring tokens enabled), otherwise as a
 plain bearer token (a Discord bot token is stored as the `Authorization: Bot …`
 header). A token or password you paste (a Discord bot token, LINE, Mattermost,
 Zalo, BlueBubbles, Nextcloud) is checked with one direct read against the service
@@ -404,8 +457,8 @@ helpers noted below, such as `finish_<service>_auth` and the browser-setup tools
 | Discord | `discord` | yes | click-Allow sign-in through the KISS Discord app (`authenticate_discord`, `finish_discord_auth`; user token + one webhook channel), or `authenticate_discord(bot_token=...)` for bot-only features, `discord/config.json` | `list_guilds`, `list_channels`, `get_channel`, `get_channel_messages`, `post_message`, `edit_message`, `delete_message`, `add_reaction`, `create_thread`, `list_guild_members`, `create_invite` |
 | Email (any IMAP/SMTP mailbox) | `email` | yes | IMAP host + SMTP host + address + app-password, `email/config.json` | `send_email`, `list_unread_emails`, `read_email`, `mark_email_read` |
 | Feishu / Lark | `feishu` | yes | `app_id` + `app_secret`, `feishu/config.json` | `send_text_message`, `reply_message`, `delete_message`, `list_messages`, `list_chats`, `get_chat`, `get_user_info` |
-| Gmail | `gmail` | no | Composio Connect Link (`authenticate_gmail`, `finish_gmail_auth`), connection record in `gmail/` | `get_profile`, `list_messages`, `get_message`, `send_email`, `reply_to_message` (`draft_only=True` saves the reply as an in-thread draft instead of sending it), `create_draft` (given a `thread_id` it becomes an in-thread reply draft, with the recipient, subject and `In-Reply-To`/`References` headers resolved from the thread's newest message when omitted), `trash_message`, `untrash_message`, `modify_labels`, `list_labels`, `create_label`, `get_attachment`, `get_thread` |
-| Google Chat | `googlechat` | yes | service account (`authenticate_googlechat_service_account`) or Composio with a custom auth config (`finish_googlechat_auth`), `googlechat/` | `list_spaces`, `get_space`, `list_members`, `list_messages`, `get_message`, `post_message`, `update_message`, `delete_message`, `create_space` |
+| Gmail | `gmail` | no | Google sign-in (`authenticate_gmail`, `finish_gmail_auth`), sign-in record in `gmail/` | `get_profile`, `list_messages`, `get_message`, `send_email`, `reply_to_message` (`draft_only=True` saves the reply as an in-thread draft instead of sending it), `create_draft` (given a `thread_id` it becomes an in-thread reply draft, with the recipient, subject and `In-Reply-To`/`References` headers resolved from the thread's newest message when omitted), `trash_message`, `untrash_message`, `modify_labels`, `list_labels`, `create_label`, `get_attachment`, `get_thread` |
+| Google Chat | `googlechat` | yes | service account (`authenticate_googlechat_service_account`) or Google sign-in with a Workspace account (`authenticate_googlechat`, `finish_googlechat_auth`), `googlechat/` | `list_spaces`, `get_space`, `list_members`, `list_messages`, `get_message`, `post_message`, `update_message`, `delete_message`, `create_space` |
 | Home Assistant | `homeassistant` | no | `base_url` + long-lived token, `homeassistant/config.json` | `ha_get_states`, `ha_call_service`, `ha_list_services`, `ha_get_history`, `ha_render_template`, `ha_fire_event` |
 | iMessage (macOS AppleScript) | `imessage` | no | local Messages app, `imessage/config.json` | `send_imessage`, `send_attachment`, `list_conversations`, `get_messages` |
 | IRC | `irc` | yes | server/nick (+ NickServ), `irc/config.json` | `connect_irc`, `join_irc_channel`, `leave_channel`, `post_message`, `send_notice`, `get_topic`, `set_topic`, `kick_user`, `whois`, `identify_nickserv` |
@@ -457,10 +510,10 @@ instead of an empty list.
 | Brave Search | `brave` | subscription token, `brave_search/config.json` | `brave_web_search`, `brave_news_search`, `brave_image_search`, `brave_video_search` |
 | Firecrawl (scraping/crawling) | `firecrawl` | API key (+ optional self-hosted `base_url`), `firecrawl/config.json` | `firecrawl_scrape`, `firecrawl_map`, `firecrawl_search`, `firecrawl_start_crawl`, `firecrawl_get_crawl_status`, `firecrawl_cancel_crawl` |
 | GitHub | `github` | browser sign-in via the OAuth device flow through the KISS GitHub app (`authenticate_github(read_only=...)`, finish with `finish_github_auth`; `$KISS_GITHUB_CLIENT_ID` substitutes another app), `github/config.json` | `gh_get_me`, `gh_search_repositories`, `gh_get_repository`, `gh_list_issues`, `gh_get_issue`, `gh_list_issue_comments`, `gh_search_issues`, `gh_search_code`, `gh_list_pull_requests`, `gh_get_pull_request`, `gh_get_pull_request_diff`, `gh_get_file_contents`, `gh_list_commits`, `gh_list_branches`, `gh_create_issue`, `gh_comment_on_issue`, `gh_update_issue`, `gh_create_pull_request`, `gh_merge_pull_request` |
-| Google Calendar | `gcal` | Composio quartet (`check_google_calendar_auth`, `authenticate_google_calendar`, `clear_google_calendar_auth`, `finish_google_calendar_auth`), `google_calendar/` | `gcal_list_calendars`, `gcal_list_events`, `gcal_get_event`, `gcal_create_event`, `gcal_update_event`, `gcal_delete_event`, `gcal_quick_add` |
-| Google Docs | `gdocs` | Composio quartet (as above, for `google_docs`), `google_docs/` | `gdocs_create_document`, `gdocs_read_document`, `gdocs_append_text`, `gdocs_replace_text`, `gdocs_insert_text`, `gdocs_batch_update`, `gdocs_list_documents` |
-| Google Drive | `gdrive` | Composio quartet (for `google_drive`), `google_drive/` | `gdrive_search_files`, `gdrive_get_file`, `gdrive_read_file`, `gdrive_download_file`, `gdrive_upload_file`, `gdrive_create_folder`, `gdrive_share_file`, `gdrive_move_file`, `gdrive_trash_file` |
-| Google Sheets | `gsheets` | Composio quartet (for `google_sheets`), `google_sheets/` | `gsheets_create_spreadsheet`, `gsheets_get_info`, `gsheets_get_values`, `gsheets_update_values`, `gsheets_append_values`, `gsheets_clear_values`, `gsheets_add_sheet`, `gsheets_batch_update`, `gsheets_list_spreadsheets` |
+| Google Calendar | `gcal` | Google sign-in quartet (`check_google_calendar_auth`, `authenticate_google_calendar`, `clear_google_calendar_auth`, `finish_google_calendar_auth`), `google_calendar/` | `gcal_list_calendars`, `gcal_list_events`, `gcal_get_event`, `gcal_create_event`, `gcal_update_event`, `gcal_delete_event`, `gcal_quick_add` |
+| Google Docs | `gdocs` | Google sign-in quartet (as above, for `google_docs`), `google_docs/` | `gdocs_create_document`, `gdocs_read_document`, `gdocs_append_text`, `gdocs_replace_text`, `gdocs_insert_text`, `gdocs_batch_update`, `gdocs_list_documents` |
+| Google Drive | `gdrive` | Google sign-in quartet (for `google_drive`), `google_drive/` | `gdrive_search_files`, `gdrive_get_file`, `gdrive_read_file`, `gdrive_download_file`, `gdrive_upload_file`, `gdrive_create_folder`, `gdrive_share_file`, `gdrive_move_file`, `gdrive_trash_file` |
+| Google Sheets | `gsheets` | Google sign-in quartet (for `google_sheets`), `google_sheets/` | `gsheets_create_spreadsheet`, `gsheets_get_info`, `gsheets_get_values`, `gsheets_update_values`, `gsheets_append_values`, `gsheets_clear_values`, `gsheets_add_sheet`, `gsheets_batch_update`, `gsheets_list_spreadsheets` |
 | Notion | `notion` | internal-integration token, `notion/config.json` | `notion_search`, `notion_get_page`, `notion_get_block_children`, `notion_append_paragraph`, `notion_append_blocks`, `notion_create_page`, `notion_update_page`, `notion_get_database`, `notion_query_database`, `notion_list_users`, `notion_create_comment`, `notion_get_comments` |
 | Overleaf | `overleaf` | `overleaf_session2` browser session cookie (no OAuth or public API; sign in in your own browser and paste the cookie) + optional Git bridge token and Server Pro `host`, `overleaf/config.json` | `overleaf_whoami`, `overleaf_list_projects`, `overleaf_create_project`, `overleaf_upload_project_zip`, `overleaf_rename_project`, `overleaf_clone_project`, `overleaf_set_project_state`, `overleaf_update_project_settings`, `overleaf_download_project_zip`, `overleaf_list_files`, `overleaf_read_file`, `overleaf_download_file`, `overleaf_write_file`, `overleaf_upload_file`, `overleaf_create_folder`, `overleaf_rename_entity`, `overleaf_move_entity`, `overleaf_delete_entity`, `overleaf_compile`, `overleaf_download_pdf`, `overleaf_word_count`, `overleaf_clear_compile_cache`, `overleaf_list_members`, `overleaf_invite_collaborator`, `overleaf_set_collaborator_privileges`, `overleaf_remove_collaborator`, `overleaf_revoke_invite`, `overleaf_get_sharing_links`, `overleaf_leave_project`, `overleaf_transfer_ownership`, `overleaf_get_chat_messages`, `overleaf_send_chat_message`, `overleaf_list_tags`, `overleaf_create_tag`, `overleaf_edit_tag`, `overleaf_delete_tag`, `overleaf_tag_project`, `overleaf_get_history`, `overleaf_list_labels`, `overleaf_create_label`, `overleaf_delete_label`, `overleaf_get_diff`, `overleaf_download_version_zip`, `overleaf_restore_file`, `overleaf_revert_project`, `overleaf_list_notifications`, `overleaf_git_clone`, `overleaf_git_sync` |
 | PostgreSQL | `postgres` | `postgresql://` URI, `postgres/config.json` | `pg_query`, `pg_execute`, `pg_list_schemas`, `pg_list_tables`, `pg_describe_table`, `pg_list_indexes`, `pg_explain` |
@@ -840,9 +893,9 @@ What a prompt job's run is given, and what the scheduler does around it
   system prompt is the short `SYSTEM_LITE` base plus the cron run rules rather than
   the full `SYSTEM.md`.
 - *Connector pre-flight.* Before dispatching a prompt job whose text names a
-  Composio-backed Google service (gmail, google calendar/gcal, google docs/gdocs,
+  Google service (gmail, google calendar/gcal, google docs/gdocs,
   google drive/gdrive, google sheets/gsheets, google chat/googlechat), the scheduler
-  calls that SEA's `connection_status()`; unless the account is `ACTIVE` (or Composio
+  calls that SEA's `connection_status()`; unless the sign-in is `ACTIVE` (or Google
   could not be asked), the run is skipped and a fixed message naming the state and
   asking you to reconnect is delivered instead, so the job does not burn budget on a
   dead connector. The check is skipped for `in_chat` jobs (ones that run as a message
@@ -852,9 +905,9 @@ What a prompt job's run is given, and what the scheduler does around it
   (`$KISS_HOME/third_party_agents/googlechat/service_account.json`, the Chat-bot
   path) that parses as a service-account key wins, as it does when the agent loads
   its credentials (`_service_account_credentials`, no network call):
-  `connection_status()` answers `ACTIVE` without asking Composio, so a
+  `connection_status()` answers `ACTIVE` without asking Google, so a
   bot-authenticated job is never skipped as "not connected". A missing or
-  corrupt key file is ignored and the Composio status decides.
+  corrupt key file is ignored and the status of the user's sign-in decides.
 - *Repeated-failure back-off.* A run that fails with the same first non-blank line
   (whitespace-trimmed, compared within the first 4,000 characters the store keeps of
   a result, `MAX_STORED_SUMMARY_CHARS`) as the previous failed run (a job's run ends

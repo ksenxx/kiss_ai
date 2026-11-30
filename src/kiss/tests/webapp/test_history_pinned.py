@@ -26,6 +26,8 @@ that predates the write, the filters) is tested in jsdom:
 from __future__ import annotations
 
 import datetime
+import functools
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -34,10 +36,10 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from kiss.agents.sorcar import persistence
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.conftest import goto_retrying_network_change, reload_retrying_network_change
 from kiss.tests.persistence_helpers import close_db
 from kiss.tests.server.test_content_tab_file_links import _ServerHarness
-from kiss.tests.webapp.test_content_tab_file_links import _wait_ready
+from kiss.tests.webapp.test_history_filter_menu import _settle, _watch, _Window
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -164,12 +166,29 @@ async def _restarted(harness: _ServerHarness) -> dict:
     return {}
 
 
+def _load(page: Page, load: Callable[[], object]) -> None:
+    """Run *load*, which loads the daemon's page in *page*, and wait until the page has settled.
+
+    The daemon answers the page's ``ready`` with ``focusInput``, which
+    puts the keyboard into the composer at once and again 100 and 300
+    ms later.  On a busy machine that answer came a second after the
+    page was up, and a header a press had given the keyboard by then
+    lost it to the composer: ``_settle`` waits for the answer of this
+    load and for both repeats.
+    """
+    window = _Window(page, [], [])
+    watch = functools.partial(_watch, window)
+    page.on("websocket", watch)
+    load()
+    _settle(window, 0)
+    page.remove_listener("websocket", watch)
+
+
 def _open(browser, harness: _ServerHarness, **device) -> tuple[BrowserContext, Page]:
     """The daemon's page in a browser context of its own: nothing is cached."""
     context = browser.new_context(ignore_https_errors=True, **device)
     page = context.new_page()
-    goto_retrying_network_change(page, harness.base_url + "/")
-    _wait_ready(page)
+    _load(page, functools.partial(goto_retrying_network_change, page, harness.base_url + "/"))
     return context, page
 
 
@@ -315,8 +334,7 @@ def test_pinned_tasks_and_chats_are_listed_and_unpinned_across_a_restart(
             _expect_list(other, pinned)
         finally:
             other_context.close()
-        page.reload()
-        _wait_ready(page)
+        _load(page, functools.partial(reload_retrying_network_change, page))
         _expect_list(page, pinned)
 
         # Every chat is folded again: what is pinned is in sight, and
@@ -426,8 +444,7 @@ def test_a_project_and_what_is_pinned_in_one_are_listed_and_unpinned_across_a_re
             _expect_list(other, pinned)
         finally:
             other_context.close()
-        page.reload()
-        _wait_ready(page)
+        _load(page, functools.partial(reload_retrying_network_change, page))
         _expect_list(page, pinned)
 
         _press_pin(_project(page, paper), "Unpin project")

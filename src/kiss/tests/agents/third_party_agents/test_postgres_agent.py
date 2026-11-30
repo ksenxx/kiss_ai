@@ -120,7 +120,7 @@ def test_persisted_config_loaded_by_new_agent() -> None:
     assert not _config.path.exists()
     assert agent._is_authenticated() is False
     assert agent._backend._read_only is True
-    assert len(agent._get_tools()) == 3
+    assert len(agent._get_tools()) == 4  # the auth trio and use_my_chrome
 
 
 def test_read_only_defaults_to_true_when_key_missing() -> None:

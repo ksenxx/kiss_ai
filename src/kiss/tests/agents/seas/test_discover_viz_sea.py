@@ -927,6 +927,29 @@ def test_a_wide_run_keeps_every_edge_clear_of_the_points_it_only_passes(
     assert page.evaluate("window.discoverViz.selfCheck().ok") is True
 
 
+# The centre of the disc of the step's point while the point is drawn at *scale* of its size.
+_CENTRE_AT_SCALE = """scale => {
+  const pop = document.querySelector('.node.focus .pop');
+  pop.style.transition = 'none';
+  pop.style.transform = `scale(${scale})`;
+  const disc = pop.querySelector('.disc').getBoundingClientRect();
+  return [disc.x + disc.width / 2, disc.y + disc.height / 2];
+}"""
+
+
+def test_a_point_pops_in_its_own_place(page: Page, toy_page: Path) -> None:
+    """A point grows from nothing about its own centre, however small it is drawn yet.
+
+    Grown about the centre of the box around its disc and its name, it was drawn hundreds of
+    pixels from its place while it was the smallest: Chromium on Windows makes the box of a
+    name drawn at a few thousandths of its size that much wider (which failed the check of
+    the wide run above whenever it measured a point in the first instant of its pop)."""
+    page.goto(f"{toy_page.as_uri()}#frame=2")
+    place = page.evaluate(_CENTRE_AT_SCALE, 1)
+    for scale in (0.05, 0.004, -0.0011):
+        assert page.evaluate(_CENTRE_AT_SCALE, scale) == pytest.approx(place, abs=0.5), scale
+
+
 def test_agent_run_reads_the_trajectory_writes_the_story_and_renders_the_page(
     toy_run: str, tmp_path: Path
 ) -> None:

@@ -15,6 +15,8 @@ Request ops:
 * ``store_credentials`` — enroll a service's OAuth token into the vault.
 * ``clear_credentials`` — remove a service's token and surrogates.
 * ``generation`` — the nonce of a service's stored credential (no secret).
+* ``token_status`` — whether a service's credential still yields a
+  token (``ACTIVE`` / ``EXPIRED`` / ``UNKNOWN``; no secret).
 * ``mint_surrogate`` — get an opaque per-service surrogate token.
 * ``http_request`` — the boundary: Sentinel authorizes the concrete
   request, the surrogate Authorization header is swapped for the real
@@ -269,10 +271,12 @@ def _invalid_client_credentials_reason(service: str, info: dict[str, Any]) -> st
 def _invalid_refresh_token_reason(service: str, info: dict[str, Any]) -> str:
     """Validate an ``oauth2_refresh_token`` enrollment payload.
 
-    These entries come from a device-authorization sign-in with a
-    public OAuth client: the daemon later POSTs the refresh token to
-    ``token_url``, so the endpoint must be the service's pinned host
-    (or loopback), and every value must be a clean credential string.
+    These entries come from a device-authorization or PKCE sign-in with
+    a public OAuth client: the daemon later POSTs the refresh token to
+    ``token_url`` (with the ``client_secret`` of a Google "Desktop app"
+    client, when the entry has one), so the endpoint must be the
+    service's pinned host (or loopback), and every value must be a
+    clean credential string.
 
     Args:
         service: Connector service name the credential is stored under.
@@ -286,9 +290,10 @@ def _invalid_refresh_token_reason(service: str, info: dict[str, Any]) -> str:
     for key in ("client_id", "access_token", "refresh_token"):
         if not valid_credential_value(info.get(key)):
             return f"invalid {key} value"
-    scope = info.get("token_scope")
-    if scope is not None and not valid_credential_value(scope):
-        return "invalid token_scope value"
+    for key in ("token_scope", "client_secret"):
+        value = info.get(key)
+        if value is not None and not valid_credential_value(value):
+            return f"invalid {key} value"
     expires_at = info.get("expires_at")
     if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
         return "invalid expires_at value"
@@ -506,6 +511,12 @@ class MuseAuthDaemon:
             return {"ok": True}
         if op == "generation":
             return {"ok": True, "generation": self.vault.generation(request["service"])}
+        if op == "token_status":
+            service = request["service"]
+            try:
+                return {"ok": True, "status": self.vault.token_status(service)}
+            except KeyError:
+                return {"ok": False, "error": f"service '{service}' is not enrolled in the vault"}
         if op == "mint_surrogate":
             service = request["service"]
             if not self.vault.has_credentials(service):

@@ -782,7 +782,12 @@ def test_collapsed_sections_catch_up_when_expanded(browser, harness):
         _fold_section(page, "meta-explorer")
         _fold_section(page, "meta-scm")
         n_list = len(_sent(frames, "listDir"))
-        n_status = len(_sent(frames, "gitStatus"))
+        # A reload of Source Control asks for the status and the log.  The
+        # status alone is also what the header's badge asks for every five
+        # seconds, folded or not (``pollScmBadge``), and a page that took
+        # four seconds to get here has that tick in the wait below (Windows
+        # full run of 2026-11-30): the reload is told by its log.
+        n_log = len(_sent(frames, "gitLog"))
         extra.write_text("late\n")
         # The daemon's task news (a tasks_updated broadcast, here
         # delivered through the page's own message channel exactly as
@@ -794,7 +799,7 @@ def test_collapsed_sections_catch_up_when_expanded(browser, harness):
         )
         page.wait_for_timeout(700)
         assert len(_sent(frames, "listDir")) == n_list
-        assert len(_sent(frames, "gitStatus")) == n_status
+        assert len(_sent(frames, "gitLog")) == n_log
         # ...but each section reloads as soon as it is expanded.
         _show_section(page, "meta-explorer")
         page.wait_for_selector(

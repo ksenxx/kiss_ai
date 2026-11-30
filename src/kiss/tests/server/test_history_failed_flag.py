@@ -157,7 +157,10 @@ class TestHistoryFailedFlag(unittest.TestCase):
         """
         close_db()
         db_path = Path(self._tmp) / "legacy.db"
-        th._DB_PATH = db_path  # type: ignore[attr-defined]
+        # The legacy table first, the redirect after it: the server's
+        # start-up threads (orphan sweep, machine backfill) open the
+        # database at ``_DB_PATH`` whenever they get to run, and one that
+        # opened an empty ``legacy.db`` made today's table in it.
         with closing(sqlite3.connect(str(db_path))) as legacy, legacy:
             legacy.execute(
                 "CREATE TABLE task_history ("
@@ -170,6 +173,7 @@ class TestHistoryFailedFlag(unittest.TestCase):
                 " start_ts INTEGER DEFAULT 0, end_ts INTEGER DEFAULT 0,"
                 " is_favorite INTEGER DEFAULT 0, parent_task_id TEXT DEFAULT '')"
             )
+        th._DB_PATH = db_path  # type: ignore[attr-defined]
         columns = {
             r[1]
             for r in th._get_db().execute("PRAGMA table_info(task_history)").fetchall()

@@ -417,6 +417,27 @@ def credential_generation(service: str) -> str:
     return str(_checked({"op": "generation", "service": service})["generation"])
 
 
+def token_status(service: str) -> str:
+    """Ask the daemon whether *service*'s vault credential still yields a token.
+
+    The daemon refreshes an expired access token to find out; the token
+    itself never leaves it.
+
+    Args:
+        service: Connector service name.
+
+    Returns:
+        ``"ACTIVE"``, ``"EXPIRED"`` when the token endpoint refused the
+        stored grant (only a new sign-in helps), or ``"UNKNOWN"`` when
+        the endpoint could not be asked.
+
+    Raises:
+        MuseAuthError: When the service is not enrolled or the daemon
+            cannot be reached.
+    """
+    return str(_checked({"op": "token_status", "service": service})["status"])
+
+
 def enrolled_services() -> list[str]:
     """Return every service enrolled in the daemon vault.
 

@@ -42,6 +42,7 @@ from kiss.core.user_config import recent_work_dirs
 from kiss.tests.conftest import (
     TRANSIENT_REPLACE_READ_ERRORS,
     goto_retrying_network_change,
+    reload_retrying_network_change,
     wait_for,
 )
 from kiss.tests.server.test_scm_worktrees_and_actions import (
@@ -477,7 +478,7 @@ def test_folder_sort_submenu_orders_the_folder_and_is_remembered(browser, harnes
         assert page.locator(_SORT_ITEMS + "[aria-checked='true']").inner_text().strip() == (
             "Modified (Descending)"
         )
-        page.reload()
+        reload_retrying_network_change(page)
         page.wait_for_selector("#task-input", state="visible", timeout=30000)
         _open_explorer(page)
         if not page.locator(_explorer_row_sel("/sortme/sub")).count():
@@ -1783,6 +1784,7 @@ def test_pdf_click_opens_a_viewer_tab(browser, harness, worktree):
     on a canvas at fit-width scale, the toolbar zooms in and out and
     back to fit width, and the viewer goes with its tab."""
     context, page, frames = _open_page(browser, harness)
+    _pdfjs_through_playwright(context)
     try:
         _open_explorer(page)
         tabs_before = page.locator(".chat-tab").count()
@@ -1959,6 +1961,20 @@ def _answer_from_cdn(route) -> None:
         route.fulfill(response=response)
 
 
+def _pdfjs_through_playwright(context) -> None:
+    """Have Playwright download pdf.js for the pages of *context*
+    (``_answer_from_cdn``).  For the tests of the viewer, which are not
+    about its download: with an address of this host coming and going
+    every quarter of a second, the download and the viewer's one retry
+    of it were both dropped in 4 runs of 24, and the tab said "Cannot
+    display" with the CDN reachable (in a full run, the Docker tests'
+    containers make those events).  Called once the page has loaded: a
+    context with a route has every request of its pages paused on its
+    way, and under those events the page's own load then failed in 3
+    runs of 16 (none of 24 with the route added after it)."""
+    context.route(_PDFJS_BUILD_GLOB, _answer_from_cdn)
+
+
 def _open_report_pdf(page) -> None:
     _open_explorer(page)
     tabs_before = page.locator(".chat-tab").count()
@@ -2008,6 +2024,7 @@ def test_pdf_viewer_gives_up_after_one_retry(browser, harness, worktree):
         assert _pdf_note(page).startswith("Cannot display report.pdf: TypeError: Failed to fetch")
         assert Counter(requests) == {"pdf.min.mjs": 2, "pdf.worker.min.mjs": 2}
         context.unroute(_PDFJS_BUILD_GLOB)
+        _pdfjs_through_playwright(context)
         _panel_click(_explorer_row(page, "report.pdf"))
         # The reopened tab replaces the failed viewer (and its note).
         page.locator(_PDF_VIEWER + " div.content-binary-note").wait_for(
@@ -2058,6 +2075,7 @@ def test_pdf_scrolls_and_pinch_zooms_on_a_phone(browser, harness, worktree):
             timeout=30000,
         )
         assert page.locator("body.remote-desktop").count() == 0
+        _pdfjs_through_playwright(context)
         _inject_file_link(page, str(harness.work_dir / "report.pdf"), "lnk-pdf")
         page.click("#lnk-pdf")
         page.locator(_PDF_VIEWER).wait_for(timeout=15000)
@@ -2112,6 +2130,7 @@ def test_pdf_zoom_keeps_the_point_under_the_gesture(browser, harness, worktree):
     pdf = harness.work_dir / "pages8.pdf"
     pdf.write_bytes(_pdf_bytes(8))
     context, page, frames = _open_page(browser, harness, width=_PDF_PAGE_WIDTH)
+    _pdfjs_through_playwright(context)
     try:
         _inject_file_link(page, str(pdf), "lnk-pdf8")
         page.click("#lnk-pdf8")
@@ -2223,6 +2242,7 @@ def test_pdf_page_field_jumps_to_the_typed_page(browser, harness, worktree):
     pdf = harness.work_dir / "pages8.pdf"
     pdf.write_bytes(_pdf_bytes(8))
     context, page, frames = _open_page(browser, harness, width=_PDF_PAGE_WIDTH)
+    _pdfjs_through_playwright(context)
     try:
         _inject_file_link(page, str(pdf), "lnk-pdf8")
         page.click("#lnk-pdf8")
@@ -2345,6 +2365,7 @@ def test_pdf_keyboard_shortcuts_move_pages_and_zoom(browser, harness, worktree):
     context, page, frames = _open_page(
         browser, harness, width=_PDF_PAGE_WIDTH, received_frames=received
     )
+    _pdfjs_through_playwright(context)
     errors: list[str] = []
     page.on("pageerror", lambda err: errors.append(str(err)))
     try:

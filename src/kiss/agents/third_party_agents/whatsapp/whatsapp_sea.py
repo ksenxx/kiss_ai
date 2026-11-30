@@ -1101,12 +1101,13 @@ def _qr_handoff(page: Path) -> dict[str, Any]:
     """Open the QR pairing page for the user and describe the next step.
 
     The page is opened for the user by
-    :func:`~kiss.core.browser_handoff.open_for_user`: in the Browser tab
-    streamed to every KISS surface when the kiss-web daemon runs this
-    agent (the user then already sees it and must not be told to open
-    anything), else in the user's default browser when this machine has
-    one; the agent is told either way where the page is and how to show
-    it (``show_browser()`` + ``go_to_url``) when no window appeared.
+    :func:`~kiss.core.browser_handoff.open_for_user`.  It is a file of
+    this machine, so it goes to this machine's default browser when the
+    user sits here, else to the Browser tab streamed to every KISS
+    surface (the user then already sees it and must not be told to open
+    anything); the agent is told either way where the page is and how
+    to show it (``show_browser()`` + ``go_to_url``) when no window
+    appeared.
 
     Args:
         page: Path of the written QR pairing page.

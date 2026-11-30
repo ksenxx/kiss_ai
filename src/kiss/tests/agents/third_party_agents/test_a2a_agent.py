@@ -128,10 +128,14 @@ def test_authenticate_persists_check_and_clear() -> None:
     tools = _tool_names(agent._get_tools())
     assert _AUTH_TRIO <= tools
     assert _BACKEND_TOOLS <= tools
+    # A configured channel may be answering a third party's message: it
+    # never holds the tool that acts in the user's own browser.
+    assert "use_my_chrome" not in tools
 
     assert "cleared" in auth_tools(agent)["clear_a2a_auth"]()
     assert not _config.path.exists()
     assert agent._is_authenticated() is False
+    assert "use_my_chrome" in _tool_names(agent._get_tools())
 
 
 def test_authenticate_rejects_bad_input() -> None:

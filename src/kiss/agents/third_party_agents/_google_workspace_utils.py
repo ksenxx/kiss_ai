@@ -2,13 +2,13 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Shared Composio sign-in tools and prompt for the Google Workspace agents.
+"""Shared sign-in tools and prompt for the Google Workspace agents.
 
 Every Google agent (Gmail, Calendar, Drive, Docs, Sheets, Chat) signs in
-the same way: ``authenticate_<service>()`` hands the user a Composio
-Connect Link, the user signs in to Google and clicks Allow in their own
-browser, and ``finish_<service>_auth()`` records the connection.  The
-Google token stays at Composio (see :mod:`._composio_google`).
+the same way: ``authenticate_<service>()`` opens Google's consent page
+in the user's own browser, the page is approved there, and
+``finish_<service>_auth()`` stores the tokens Google issued (see
+:mod:`._google_oauth`).
 """
 
 from __future__ import annotations
@@ -17,13 +17,13 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-from kiss.agents.third_party_agents._composio_google import (
-    STATUS_UNKNOWN,
+from kiss.agents.third_party_agents._device_auth import connect_prompt
+from kiss.agents.third_party_agents._google_oauth import (
     clear_connection,
-    composio_api_key,
     connection_status,
     finish_connect,
-    save_api_key,
+    google_client,
+    is_connected,
     start_connect,
 )
 
@@ -36,27 +36,18 @@ def google_auth_prompt(service: str, label: str) -> str:
         label: Human-readable service label.
 
     Returns:
-        The prompt section: check, authenticate, the user opens the
-        Connect Link in their own browser, finish.
+        The Connect-style section of
+        :func:`~kiss.agents.third_party_agents._device_auth.connect_prompt`,
+        with the OAuth client as the prerequisite.
     """
-    return (
-        f"\n\n## {label} Authentication\n"
-        f"{label} access is brokered by Composio. Always call "
-        f"check_{service}_auth() first; if it returns ok, report that {label} "
-        "is connected and stop. Otherwise call "
-        f"authenticate_{service}() (pass api_key='...' only when it reports "
-        "that no Composio API key is configured; the user creates one at "
-        "https://dashboard.composio.dev under Settings > API Keys). It returns "
-        "a Composio Connect Link and opens it for the user by itself; follow its "
-        "'instructions': when 'opened_in' is 'browser_tab' the page is already "
-        "showing in the Browser tab on every KISS surface, so call "
-        "ask_user_question() telling the user to sign in to Google there and "
-        "click Allow — never ask them to open a URL; otherwise give that exact "
-        "URL to the user with ask_user_question() to open in their OWN browser. "
-        "Never open the link in your built-in browser and "
-        "never ask for the user's Google password or 2FA code. Then call "
-        f"finish_{service}_auth(); if it returns 'pending', wait a few seconds "
-        "and call it again."
+    return connect_prompt(
+        service,
+        label,
+        f"authenticate_{service}() with no arguments",
+        "Google signs the user in through an OAuth client of type 'Desktop app', "
+        "one for all six Google connectors: when none is configured yet, the call "
+        "answers status 'client_required' with the steps that create one, after "
+        f"which you call authenticate_{service}(client_id='...', client_secret='...').",
     )
 
 
@@ -66,20 +57,26 @@ def make_google_auth_tools(
     label: str,
     on_connected: Callable[[], bool],
     on_cleared: Callable[[], None] | None = None,
+    status: Callable[[], str] | None = None,
 ) -> list:
-    """Build the Composio sign-in tool set for a Google Workspace agent.
+    """Build the Google sign-in tool set for a Google Workspace agent.
 
     Args:
         agent: The channel agent; its ``_is_authenticated()`` reports
-            whether *service* has a Composio connection.
+            whether *service* has a stored sign-in, and its backend's
+            ``_connection_info`` why a first API call failed.
         service: KISS service name (e.g. ``"google_calendar"``), also
             used in the generated tool names.
         label: Human-readable service label (e.g. ``"Google Calendar"``).
-        on_connected: Called without arguments after a connection is
-            completed to wire the agent's backend (its ``connect()``);
-            a False result turns the finish answer into an error.
-        on_cleared: Called after the Composio connection is cleared so
-            the agent can drop other credentials it holds. Optional.
+        on_connected: Called without arguments after a sign-in is stored
+            to wire the agent's backend (its ``connect()``); a False
+            result turns the finish answer into an error.
+        on_cleared: Called after the sign-in is cleared so the agent can
+            drop other credentials it holds. Optional.
+        status: The agent's own ``connection_status`` hook, for an agent
+            that a credential other than the Google sign-in can
+            authenticate (Google Chat's bot key). Optional; the status
+            of the sign-in by default.
 
     Returns:
         ``check_<service>_auth``, ``authenticate_<service>``,
@@ -88,84 +85,97 @@ def make_google_auth_tools(
 
     def check_auth() -> str:
         if agent._is_authenticated():
-            # The local state says connected; ask Composio whether the
-            # account is still ACTIVE so an expired one is not worked
-            # against for several steps before the first API error.
-            status = connection_status(service)
-            if status in ("ACTIVE", STATUS_UNKNOWN, ""):
+            # A sign-in is stored; ask whether Google still accepts it, so
+            # an expired one is not worked against for several steps
+            # before the first API error.
+            state = status() if status is not None else connection_status(service)
+            if state != "EXPIRED":
                 return json.dumps({"ok": True, "message": f"{label} is connected."})
             return (
-                f"The {label} connection is {status}, not ACTIVE: call "
-                f"authenticate_{service}() to get a new Composio Connect Link for the "
-                f"user, then finish_{service}_auth(). Do not try other {label} tools first."
+                f"Google no longer accepts the stored {label} sign-in (its refresh "
+                f"token expired or the access was removed): call authenticate_{service}() "
+                f"to sign in again, then finish_{service}_auth(). Do not try other "
+                f"{label} tools first."
             )
-        missing_key = "" if composio_api_key() else (
-            " No Composio API key is configured: ask the user for a project "
-            "API key (ak_...) from "
-            "https://dashboard.composio.dev/~/project/settings/api-keys "
-            "(Settings → Project Settings → API Keys) and pass it "
-            f"as authenticate_{service}(api_key='...'). Note: old consumer "
-            "keys (ck_...) no longer work."
+        missing_client = "" if all(google_client()) else (
+            " No Google OAuth client is configured yet: the call answers with the "
+            "steps that create one."
         )
         return (
-            f"Not authenticated with {label}. Call authenticate_{service}() to get "
-            "a Composio Connect Link for the user to open in their own browser, "
-            f"then finish_{service}_auth().{missing_key}"
+            f"Not authenticated with {label}. Call authenticate_{service}() to start "
+            "the Google sign-in in the user's own browser, then "
+            f"finish_{service}_auth().{missing_client}"
         )
 
-    def authenticate(api_key: str = "") -> str:
-        if api_key.strip():
-            save_api_key(api_key)
-        return json.dumps(start_connect(service, label))
+    def authenticate(client_id: str = "", client_secret: str = "") -> str:
+        return json.dumps(start_connect(service, label, client_id.strip(), client_secret.strip()))
 
     def finish_auth() -> str:
         result = finish_connect(service, label)
         if result.get("ok") and not on_connected():
-            info = str(getattr(getattr(agent, "_backend", None), "_connection_info", "") or "")
             result = {
                 "ok": False,
-                "error": f"{label} is connected at Composio but its first API call failed"
-                + (f": {info}" if info else "."),
+                "error": f"{label} is signed in but its first API call failed: "
+                f"{agent._backend._connection_info}",
             }
         return json.dumps(result)
 
     def clear_auth() -> str:
+        signed_in = is_connected(service)
         clear_connection(service)
         if on_cleared is not None:
             on_cleared()
-        return f"{label} connection cleared."
+        message = f"{label} connection cleared on this machine."
+        if signed_in:
+            message += (
+                " Google still lists the access, which every Google connector signed "
+                "in with the same client shares: the user removes it at "
+                "https://myaccount.google.com/permissions."
+            )
+        return message
 
     check_auth.__name__ = f"check_{service}_auth"
     check_auth.__doc__ = (
-        f"Check whether {label} is connected through Composio.\n\n"
+        f"Check whether {label} is signed in to Google.\n\n"
         "Returns:\n"
         "    Connection status, or instructions for how to connect."
     )
     authenticate.__name__ = f"authenticate_{service}"
     authenticate.__doc__ = (
-        f"Start connecting {label} through a Composio Connect Link.\n\n"
-        "Opens the Connect Link for the user (the Browser tab on every KISS\n"
-        "surface, else their default browser) and says where it went in\n"
-        "'opened_in'; follow the returned 'instructions' so the user signs in\n"
-        f"to Google and clicks Allow; then call finish_{service}_auth().\n\n"
+        f"Start the Google sign-in for {label}.\n\n"
+        "Opens Google's consent page (authorization code with PKCE, only the\n"
+        f"scopes {label} needs) in the user's own browser (their Chrome through\n"
+        "the extension, else their default browser, else the Browser tab on\n"
+        "every KISS surface) and waits for Google's redirect on\n"
+        "http://localhost:53682/callback. Follow the returned 'instructions': in\n"
+        "the user's Chrome and in the Browser tab you pick the account and press\n"
+        "Continue / Allow yourself (go_to_url of the returned verification_uri\n"
+        "puts you on that Browser tab), elsewhere the user does; then call\n"
+        f"finish_{service}_auth().\n\n"
         "Args:\n"
-        "    api_key: Composio project API key (ak_...) to save first, shared\n"
-        "        by all Google agents. Optional; only needed when none is\n"
-        "        configured.\n\n"
+        "    client_id: Client ID of a Google OAuth client of type 'Desktop app'\n"
+        "        to save first, shared by all six Google connectors. Optional;\n"
+        "        only needed when none is configured.\n"
+        "    client_secret: That client's secret; required with client_id.\n\n"
         "Returns:\n"
         "    JSON with status 'consent_required', the verification_uri and\n"
-        "    instructions, or {\"ok\": false, \"error\": ...}."
+        "    instructions; status 'client_required' with the steps that create\n"
+        "    an OAuth client; or {\"ok\": false, \"error\": ...}."
     )
     finish_auth.__name__ = f"finish_{service}_auth"
     finish_auth.__doc__ = (
-        f"Complete the {label} connection started by authenticate_{service}().\n\n"
+        f"Complete the {label} sign-in started by authenticate_{service}().\n\n"
+        "The tokens Google issued are stored in the Muse vault when Muse-auth is\n"
+        "enabled (the daemon refreshes them), otherwise in a 0600 file.\n\n"
         "Returns:\n"
         "    JSON with ok true once connected, status 'pending' while the\n"
-        "    user has not approved yet, or an error."
+        "    consent page is not finished, or an error."
     )
     clear_auth.__name__ = f"clear_{service}_auth"
     clear_auth.__doc__ = (
-        f"Disconnect {label}: forget the Composio connection and delete it.\n\n"
+        f"Disconnect {label} on this machine: delete its stored Google sign-in.\n\n"
+        "The other Google connectors stay connected. Nothing is revoked at\n"
+        "Google, where one revocation would cancel them all.\n\n"
         "Returns:\n"
         "    Status message."
     )

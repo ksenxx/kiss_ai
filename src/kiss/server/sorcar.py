@@ -130,6 +130,7 @@ from kiss.server.remote_tabs import ROUTED_COMMANDS, RemoteTabs
 from kiss.server.remote_views import VIEW_COMMANDS, RemoteViews
 from kiss.server.signin import SigninLogin
 from kiss.server.tips import TIPS_OPT_OUT_MARKER
+from kiss.server.user_browser import UserBrowser
 from kiss.server.vscode_retired import NOTICE_ID as VSCODE_RETIRED_NOTICE_ID
 from kiss.server.vscode_retired import dismiss_vscode_retired_notice
 
@@ -362,6 +363,14 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("signinLogin", required=("provider",), handler="signin_login"),
     ApiCommand("signinPaste", required=("text",), handler="signin_paste"),
     ApiCommand("signinCancel", handler="signin_cancel"),
+    # Sent by another daemon on a stream it dialled, never by a page;
+    # see ``kiss.server.user_browser``.
+    ApiCommand("userBrowserOpened", required=("requestId",), handler="user_browser_answer"),
+    ApiCommand("userChromeResult", required=("requestId",), handler="user_browser_answer"),
+    ApiCommand(
+        "userBrowserLoopback", required=("requestId", "port", "target"),
+        handler="user_browser_loopback",
+    ),
 )}
 """Every command the daemon accepts, keyed by wire name.
 
@@ -505,20 +514,28 @@ class Auth:
         password: The stored password a ``"remote"`` client was
             admitted with (``""`` for the other kinds).  The transport
             shuts the session out once another one is in force.
+        user_browser: The id of the daemon that dialled the connection
+            as a stream and serves this daemon's requests for the
+            browser of its machine on it (a string ``"userBrowser"``
+            in its ``auth`` frame, see :mod:`kiss.server.user_browser`);
+            ``""`` for every other peer.
     """
 
     kind: AuthKind
     link: bool = False
     parts: bool = False
     password: str = ""
+    user_browser: str = ""
 
 
 def _auth_result(kind: AuthKind, msg: Any, password: str = "") -> Auth:
     """Return the :class:`Auth` of an accepted ``auth`` frame *msg*."""
     fields = msg if isinstance(msg, dict) else {}
+    link = fields.get("link") is True
+    daemon = fields.get("userBrowser")
     return Auth(
-        kind, link=fields.get("link") is True, parts=fields.get("parts") is True,
-        password=password,
+        kind, link=link, parts=fields.get("parts") is True, password=password,
+        user_browser=daemon if isinstance(daemon, str) and not link else "",
     )
 
 
@@ -653,6 +670,7 @@ class ServerBackend(Protocol):
     _agent_server: Any
     _shutdown_initiated: bool
     port: int
+    user_browser: UserBrowser
 
     def _lan_urls(self) -> list[str]: ...
 
@@ -1456,6 +1474,7 @@ class ServerApi:
         """
         if ctx.is_local:
             self._backend._printer.register_local_tab(ctx.conn_state["conn_id"], tab_id)
+        self._backend.user_browser.note_tab(ctx.conn_state["conn_id"], tab_id)
 
     async def _recv_auth_frame(self, websocket: Any, timeout: float) -> dict[str, Any] | None:
         """The peer's next frame as a JSON object, for the handshake.
@@ -3364,6 +3383,48 @@ class ServerApi:
                 ``conn_id``, so another window's sign-in hears it was ended.
         """
         await asyncio.to_thread(self.signin.cancel, ctx.conn_state["conn_id"])
+
+    async def user_browser_answer(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Take another daemon's answer to a request for the browser of its machine.
+
+        This daemon asked the daemon that shows a task's chat tab to
+        open a sign-in page there, or to run a ``use_my_chrome`` action
+        in the Chrome there (:class:`~kiss.server.user_browser.UserBrowser`);
+        the answer wakes the task thread that waits for it.
+
+        Args:
+            cmd: The ``userBrowserOpened`` command (``requestId``,
+                ``surface``, ``chromeTab``) or a ``userChromeResult``
+                (``requestId``, ``data``, ``more``); one that answers
+                no waiting request is dropped.
+            ctx: The transport context of the current call.
+        """
+        self._backend.user_browser.answered(cmd["connId"], cmd)
+
+    async def user_browser_loopback(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Answer a GET that a sign-in's redirect made on another daemon's machine.
+
+        The sign-in page this daemon asked that daemon to open ended
+        with the browser redirected to a loopback port, which that
+        daemon listens on in this one's stead.  The GET is made against
+        this machine's own loopback and its answer returned as a
+        ``userBrowserLoopbackReply`` (``requestId``, ``status``,
+        ``contentType``, ``body`` in base64) to the requester only;
+        :meth:`~kiss.server.user_browser.UserBrowser.serve_loopback`
+        says for which ports.  The listener may take seconds, and each
+        connection's commands are dispatched one at a time, so the
+        reply is produced by a background task.
+
+        Args:
+            cmd: The ``userBrowserLoopback`` command (``requestId``,
+                ``port``, ``target``).
+            ctx: The transport context of the current call.
+        """
+        self._spawn_reply(self._reply_from_thread(
+            ctx.endpoint, "userBrowserLoopback", {"requestId": cmd["requestId"]},
+            self._backend.user_browser.serve_loopback,
+            cmd["connId"], cmd["port"], cmd["target"],
+        ))
 
     async def update_when_idle(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Arm (or cancel) an update that runs once no task is running.

@@ -1346,7 +1346,26 @@ reported under the new page); a page's
 tab id is namespaced `browser__N@machine`, so a tab-addressed browser
 command finds its machine from the id, its frames go to the local
 connections whose last `browserViewport` for the tab was visible
-(each frame acknowledged to the machine as it arrives,
+(`{tab_id, width, height, scale, visible}`: the CSS size a viewer
+shows the page at and `scale`, the device pixels its screen has per
+CSS pixel, `window.devicePixelRatio`, sent again when either changes
+and forwarded to the machine as sent; the page takes the size of the
+viewer that reported last as its viewport and is streamed at that
+viewer's scale, at most 3 and at most the pixels of a 4K screen,
+`browser_tab._frame_scale`, so a frame has one pixel per device pixel
+of that screen while its `width`/`height` stay the page's CSS size,
+which pointer positions are sent in; a surface or a machine's daemon
+from before the field streams at scale 1, as every viewer did when a
+frame stretched over the 2x2 device pixels of a HiDPI screen looked
+grainy; `BrowserTabService._fit` draws the page of a browser nobody
+looks at, headless or on the virtual display, that many times larger,
+and `server.cdp_relay.CdpRelay`, the DevTools endpoint an agent that
+drives the page attaches to, `open_for_agent`, keeps the agent's
+pointer positions and screenshots in CSS pixels (for sessions attached
+with `flatten`, as Playwright attaches them) and, like the browser's
+own endpoint, refuses a handshake that carries an `Origin`; a browser
+on a real desktop is drawn by its display and streamed at up to the
+viewer's scale; each frame acknowledged to the machine as it arrives,
 `browserFrameAck`, and paced per viewer by
 `server.frame_flow.FrameFlow`, which the local `BrowserTabService`
 uses for its own viewers too: at most `MAX_IN_FLIGHT` (2) frames
@@ -1928,7 +1947,17 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   the page the agent is browsing into the Browser tab on every surface
   (the daemon's `BrowserTabService`, passed to the run as
   `live_browser` and forwarded to its sub-agents) so the user can
-  watch and act on it; there is no setting for it.  The browser the
+  watch and act on it; there is no setting for it.  A page the daemon
+  opened in such a tab for the user (a connector's sign-in page,
+  `BrowserTabService.open_for_user`) is the agent's to complete: its
+  `go_to_url` of the same URL takes that tab over
+  (`BrowserTabService.take_for_agent`, once per hand-off and never a
+  tab a surface opened; `WebUseTool._take_handoff_tab`), so no second
+  tab opens and the page is not loaded again, and
+  `show_browser(visible=False)` closes it, as the end of the run
+  does.  No session is carried
+  into such a tab or out of it: the agent's own session is kept aside
+  and comes back when its headless browser starts again.  The browser the
   tab launches is the one `core.default_browser.resolve_browser`
   picks — `$KISS_BROWSER`, else the machine's default browser when it
   is Chromium-based, else the first installed Chromium-family
@@ -2099,11 +2128,28 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   (`manifest.json`, with the product
   name filled in so a white-label install never shows "KISS Sorcar",
   and the worker it names, `background-<version>.js`) are installed
-  into `$KISS_HOME/chrome_extension/`
+  into `chrome_bridge.extension_dir()`, a folder directly in the home
+  directory named after the state directory (`~/kiss_chrome_extension`
+  for `~/.kiss`, `~/s10s_chrome_extension` for a brand's `~/.s10s`:
+  the "Load unpacked" dialog shows no hidden folder such as `~/.kiss`;
+  a `$KISS_HOME` that is not directly in the home directory keeps
+  `$KISS_HOME/chrome_extension/`),
   on the first bridge start and refreshed when the bundled copy
   changes; the user loads that directory once as an unpacked
   extension (`chrome://extensions` → Developer mode → Load unpacked),
   and the tool's error says so while no extension is connected.
+  Until 2026-11-29 the folder was `$KISS_HOME/chrome_extension/`
+  everywhere: an install turns such a folder into a symbolic link to
+  the new one, after copying every file the new one lacks (the
+  workers of other builds, the `bridge-config.json` of a daemon still
+  running, anything else put there, subfolders included, a link as a
+  link; only the bridge's own lock and staging files are left behind),
+  so a Chrome
+  that loaded the extension from the old
+  path keeps running it, also after a restart (it is the same
+  extension to Chrome, whose id comes from the path it stored); where
+  the link cannot be made (Windows without the privilege) a warning
+  is logged and the extension has to be loaded from the new folder.
   The installed manifest's `version` names the build (`1.` and three
   numbers of a hash of both bundled files), and every build's worker
   has a file of its own: Chrome reads a worker's size and, about a
@@ -2145,7 +2191,7 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   unconditionally at every start even when `chrome_bridge` is `false`,
   and `install.sh` also runs `install_extension()` on fresh installs
   and updates so an updated installation whose old daemon stays
-  running still gets `$KISS_HOME/chrome_extension/`; when enabled it
+  running still gets the folder; when enabled it
   starts the bridge with `takeover=True`, so its port and token
   replace whatever the file named; a start failure is logged and the
   first tool call retries lazily; switching the key off takes effect

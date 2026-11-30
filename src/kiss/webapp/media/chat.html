@@ -515,9 +515,12 @@
            packageSearch), where a found row's + has the daemon check
            it for vulnerabilities and add it (installSkill ->
            skillInstall, installPackage -> packageInstall); Connectors (the
-           #meta-apps section) lists every third-party agent with its
-           authentication state, and a click on one that is not
-           connected launches a new task that connects it. -->
+           #meta-apps section) is a grid of the third-party agents'
+           logos (media/connectorLogos.js, a monogram for an agent
+           without one): in its brand's colour when the agent is
+           connected, greyed out when it is not, and then a click on
+           it launches a new task that connects it.  The status line
+           names the logo under the pointer. -->
       <section class="meta-section" id="meta-schedule" aria-label="Schedule">
         <div class="sidebar-hdr meta-section-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-schedule-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Schedule</span></button>
@@ -605,7 +608,7 @@
           <button type="button" id="meta-apps-refresh" class="meta-section-refresh" title="Check the connectors' sign-in state again" aria-label="Refresh connectors"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
         </div>
         <div id="meta-apps-status" class="meta-info-status" aria-live="polite">Checking&hellip;</div>
-        <ul id="meta-apps-list" class="meta-section-body sidebar-panel-list"></ul>
+        <ul id="meta-apps-list" class="meta-section-body app-grid"></ul>
       </section>
       <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Connectors section" aria-controls="meta-apps-list" tabindex="0"></div>
       <!-- Spend section: global too.  The sidebarpanels block of
@@ -777,9 +780,11 @@
                (Escape, a press outside, its Close button); main.js only
                keeps Escape from closing the sheet under it and closes
                it with the sheet (openPopoverIn).  The folder shown is
-               the product's usual one (data-default) until the
-               configData of the daemon the sheet is for names its own
-               (main.js populateConfigForm). -->
+               the product's usual one, in the home directory, until
+               the configData of the daemon the sheet is for names its
+               own (main.js populateConfigForm); data-default is the
+               folder of a daemon too old to name one, which keeps the
+               extension in its state directory. -->
           <div class="config-help-row">
             <label class="config-label config-checkbox" title="Ticked: the bridge that the &quot;{{PRODUCT_NAME}} Bridge&quot; extension connects to runs from daemon start. Clear: an agent's first use of your Chrome starts it.">
               <input type="checkbox" id="cfg-chrome-bridge">
@@ -789,7 +794,7 @@
           </div>
           <div id="cfg-chrome-bridge-help" class="config-help auth-modal-content" popover role="dialog" aria-labelledby="cfg-chrome-bridge-help-title" aria-describedby="cfg-chrome-bridge-help-text">
             <div id="cfg-chrome-bridge-help-title" class="auth-modal-title">Drive my Chrome</div>
-            <p id="cfg-chrome-bridge-help-text" class="config-help-text">Tick this box and close Settings. Then, in Chrome on the computer that runs {{PRODUCT_NAME}}, open chrome://extensions, turn on Developer mode, click "Load unpacked" and select the folder <span id="cfg-chrome-extension-dir" data-default="~/{{HOME_DIR}}/chrome_extension">~/{{HOME_DIR}}/chrome_extension</span>. It is listed there as "{{PRODUCT_NAME}} Bridge". Leave Developer mode on: without it Chrome switches the extension off.</p>
+            <p id="cfg-chrome-bridge-help-text" class="config-help-text">Tick this box and close Settings. Then, in Chrome on the computer that runs {{PRODUCT_NAME}}, open chrome://extensions, turn on Developer mode, click "Load unpacked" and select the folder <span id="cfg-chrome-extension-dir" data-default="~/{{HOME_DIR}}/chrome_extension">~/{{CHROME_EXTENSION_DIR}}</span>. It is listed there as "{{PRODUCT_NAME}} Bridge". Leave Developer mode on: without it Chrome switches the extension off.</p>
             <div class="auth-modal-actions">
               <button type="button" class="auth-modal-btn auth-modal-ok" popovertarget="cfg-chrome-bridge-help" popovertargetaction="hide">Close</button>
             </div>
@@ -1015,6 +1020,8 @@
   <!-- The Projects page (the sidebar's Projects row opens it as a tab):
        one settings panel per project. -->
   <script src="{{PROJECTS_SRC}}"></script>
+  <!-- The brand logos of the Connectors grid (the #meta-apps section). -->
+  <script src="{{CONNECTOR_LOGOS_SRC}}"></script>
   <!-- Phone layout of the remote page: a horizontal swipe steps
        between the chats, chat, file and task-info screens. -->
   <script src="{{MOBILE_SWIPE_SRC}}"></script>

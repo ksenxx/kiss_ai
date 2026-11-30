@@ -256,28 +256,32 @@ def _stall_at_report_item(context, page, url: str):
     debugger.on("Debugger.paused", lambda pause: pauses.append(pause))
     debugger.send("Page.enable")
     debugger.send("Debugger.enable")
-    # The document of *url* stops before its first script: its Storage methods get the
-    # breakpoint.  No other document stops: a navigation that is retried after a network
-    # change leaves Chromium's error page behind, whose stop would come first and name a
-    # frame that is gone.
+    # A document of *url* stops before its first script: its Storage methods get the
+    # breakpoint.  Each one that loads does: the page loads itself again when a script of
+    # its does not arrive (assetLoadGuard.js, a network change on a busy host), and the
+    # breakpoints of the document before do not stop the new one.  No other document
+    # stops: a navigation that is retried after a network change leaves Chromium's error
+    # page behind, whose stop would come first and name a frame that is gone.
     first = debugger.send("Page.addScriptToEvaluateOnNewDocument", {
         "source": f"if (location.href === {json.dumps(url)}) debugger;",
     })
     goto_retrying_network_change(window, url, wait_until="commit")
-    frame = _next_pause(page, pauses)["callFrames"][0]["callFrameId"]
-    for method in ("getItem", "setItem"):
-        function = debugger.send("Debugger.evaluateOnCallFrame", {
-            "callFrameId": frame, "expression": f"Storage.prototype.{method}",
-        })
-        debugger.send("Debugger.setBreakpointOnFunctionCall", {
-            "objectId": function["result"]["objectId"], "condition": _NAMES_REPORT_ITEM,
-        })
+    while True:
+        stop = _next_pause(page, pauses)["callFrames"][0]["callFrameId"]
+        name: str | None = debugger.send("Debugger.evaluateOnCallFrame", {
+            "callFrameId": stop, "expression": "window._stalledAt",
+        })["result"].get("value")
+        if name:
+            break
+        for method in ("getItem", "setItem"):
+            function = debugger.send("Debugger.evaluateOnCallFrame", {
+                "callFrameId": stop, "expression": f"Storage.prototype.{method}",
+            })
+            debugger.send("Debugger.setBreakpointOnFunctionCall", {
+                "objectId": function["result"]["objectId"], "condition": _NAMES_REPORT_ITEM,
+            })
+        debugger.send("Debugger.resume")
     debugger.send("Page.removeScriptToEvaluateOnNewDocument", first)
-    debugger.send("Debugger.resume")
-    stop = _next_pause(page, pauses)["callFrames"][0]["callFrameId"]
-    name: str = debugger.send("Debugger.evaluateOnCallFrame", {
-        "callFrameId": stop, "expression": "window._stalledAt",
-    })["result"]["value"]
     return window, debugger, name, sent
 
 

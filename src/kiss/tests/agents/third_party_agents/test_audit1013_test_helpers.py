@@ -10,26 +10,15 @@
 * ``recording_http.raw_post_status`` sends header lines as latin-1, the
   encoding ``http.server`` decodes them with.
 * ``RecordingDaemon.close`` is idempotent.
-* ``FakeComposioServer`` answers a per-poll status queue, refuses
-  unknown API keys and undeletable accounts, and 404s unknown downloads.
 * ``EyreHandler`` and ``PhoneApiHandler`` answer their service's
   endpoints, 404 anything else, and record every request.
 """
 
 from __future__ import annotations
 
-import sys
-import threading
-
-import pytest
 import requests
 
 from kiss.agents.third_party_agents._backend_utils import ThreadedHTTPServer, stop_http_server
-from kiss.tests.agents.third_party_agents.composio_test_utils import (
-    API,
-    API_KEY,
-    fake_composio,
-)
 from kiss.tests.agents.third_party_agents.recording_daemon import RecordingDaemon
 from kiss.tests.agents.third_party_agents.recording_http import (
     EyreHandler,
@@ -92,103 +81,6 @@ def test_recording_daemon_close_is_idempotent() -> None:
     daemon.close()
     daemon.close()
     assert not daemon.tmp.exists()
-
-
-def test_fake_composio_status_queue_and_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
-    with fake_composio(monkeypatch) as composio:
-        account = f"{composio.base_url}{API}/connected_accounts/ca_x"
-        good = {"x-api-key": API_KEY}
-        composio.set_statuses("ca_x", "INITIATED", "ACTIVE")
-        polls = [requests.get(account, headers=good, timeout=10).json()["status"] for _ in range(3)]
-        assert polls == ["INITIATED", "ACTIVE", "ACTIVE"]
-        assert composio.paths("GET") == [f"{API}/connected_accounts/ca_x"] * 3
-
-        assert requests.get(account, headers={"x-api-key": "other"}, timeout=10).status_code == 401
-        composio.api_keys.add("other")
-        assert requests.get(account, headers={"x-api-key": "other"}, timeout=10).status_code == 200
-
-        composio.undeletable.add("ca_x")
-        assert requests.delete(account, headers=good, timeout=10).status_code == 404
-        composio.undeletable.clear()
-        assert requests.delete(account, headers=good, timeout=10).status_code == 200
-        assert composio.deleted == ["ca_x"] and "ca_x" not in composio.accounts
-
-        assert requests.get(f"{composio.base_url}/download/0", timeout=10).status_code == 404
-        composio.downloads.append(("text/plain", b"hi"))
-        assert requests.get(f"{composio.base_url}/download/0", timeout=10).content == b"hi"
-
-
-_BLOB_CALLERS = "abcdefghijklmnop"
-_BLOB_ROUNDS = 40
-
-
-class _BlobServer(RecordingServer):
-    """Upstream whose answers to one round of callers leave together."""
-
-    def __init__(self, address: tuple[str, int], handler: type) -> None:
-        super().__init__(address, handler)
-        self.barrier = threading.Barrier(len(_BLOB_CALLERS))
-
-
-class _BlobHandler(RecordingHandler):
-    """Answers ``GET /<letter>`` with 64 bytes of that letter (a binary body)."""
-
-    server: _BlobServer  # type: ignore[assignment]
-
-    def do_GET(self) -> None:  # noqa: N802
-        self.server.barrier.wait(timeout=30)  # the proxies then store their bodies at once
-        self._reply(200, self.path[1:2].encode() * 64, "application/octet-stream")
-
-
-def _proxy_blob(composio_url: str, upstream_url: str, letter: str, errors: list[str]) -> None:
-    """Fetch ``/<letter>`` through the proxy every round; record every wrong download."""
-    body = {"connected_account_id": "ca_x", "method": "GET", "endpoint": f"{upstream_url}/{letter}"}
-    try:
-        with requests.Session() as session:
-            for _ in range(_BLOB_ROUNDS):
-                answer = session.post(
-                    f"{composio_url}{API}/tools/execute/proxy",
-                    json=body,
-                    headers={"x-api-key": API_KEY},
-                    timeout=10,
-                ).json()
-                data = session.get(answer["binary_data"]["url"], timeout=10).content
-                if data != letter.encode() * 64:
-                    errors.append(f"{letter}: got {data[:1]!r} from {answer['binary_data']['url']}")
-    except Exception as exc:  # noqa: BLE001 (surfaced on the test thread)
-        errors.append(f"{letter}: {exc!r}")
-
-
-def test_fake_composio_binary_proxy_names_each_callers_own_download(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Concurrent binary proxies never hand one caller another caller's bytes."""
-    with (
-        fake_composio(monkeypatch) as composio,
-        recording_server(_BlobHandler, _BlobServer) as upstream,
-    ):
-        composio.accounts["ca_x"] = "ACTIVE"
-        errors: list[str] = []
-        threads = [
-            threading.Thread(
-                target=_proxy_blob,
-                args=(composio.base_url, upstream.base_url, letter, errors),
-                daemon=True,
-            )
-            for letter in _BLOB_CALLERS
-        ]
-        switch_interval = sys.getswitchinterval()
-        sys.setswitchinterval(1e-6)
-        try:
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(timeout=120)
-        finally:
-            sys.setswitchinterval(switch_interval)
-        assert not any(thread.is_alive() for thread in threads)
-        assert errors == []
-        assert len(composio.downloads) == len(_BLOB_CALLERS) * _BLOB_ROUNDS
 
 
 def test_eyre_handler_routes_and_records() -> None:

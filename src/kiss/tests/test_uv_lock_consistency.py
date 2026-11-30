@@ -9,8 +9,8 @@ Every install path (``install.sh``, the VS Code extension's
 ``pyproject.toml`` and runs ``uv sync`` / ``uv run`` against it.  A lock uv
 cannot parse therefore breaks every Sorcar surface at once: on 2026-09-26 a
 hand-edited lock dropped the ``[[package]]`` entry for ``websocket-client``
-while ``pysher`` (pulled in by ``composio``) still listed it as a dependency,
-so ``uv sync`` failed with "Failed to parse uv.lock" and no task could run.
+while ``pysher`` (both since removed) still listed it as a dependency, so
+``uv sync`` failed with "Failed to parse uv.lock" and no task could run.
 
 Three checks, all against the real files in the repository:
 
@@ -44,9 +44,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 UV_LOCK = REPO_ROOT / "uv.lock"
 INSTALL_SH = REPO_ROOT / "install.sh"
 
-# Locked packages that are published as source only.  Both are pure
-# Python: uv builds their wheel without a compiler.
-SOURCE_ONLY_PACKAGES = {"pysher", "srt"}
+# Locked packages that are published as source only.  ``srt`` is pure
+# Python: uv builds its wheel without a compiler.
+SOURCE_ONLY_PACKAGES = {"srt"}
 
 # Tables of a ``[[package]]`` entry that list other packages by name.
 _DEP_TABLES = ("dependencies", "dev-dependencies", "optional-dependencies")

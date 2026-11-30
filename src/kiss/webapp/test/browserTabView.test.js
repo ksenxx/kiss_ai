@@ -11,12 +11,16 @@
 // first frame replacing the placeholder, viewport reports on show /
 // hide / resubscribe, and dispose: a tab hidden again before the
 // layout tick reports nothing, and a hide already retracted the
-// viewport so a later dispose does not repeat it, and touch: a tap is
+// viewport so a later dispose does not repeat it; the scale of the
+// screen (its device pixels per CSS pixel) goes with the size, and
+// again, once, when the window moves to a screen of another scale;
+// and touch: a tap is
 // a click, a gesture a second finger joined, a cancelled touch or one
 // the view was hidden under is not; a finger that goes down asks the
 // daemon what a drag to the right would scroll, and only its answer
 // frees that drag for the phone layout's swipe back.  jsdom lays
-// nothing out, so the screen's size is stubbed.
+// nothing out and has no screen, so the screen's size is stubbed, and
+// its scale where a test is about it.
 
 const assert = require('assert');
 const fs = require('fs');
@@ -30,12 +34,44 @@ const {
 } = require('./simplify2_harness');
 const {IME_FORMS} = require('./ui_antipattern_harness');
 
-function makeView() {
+/**
+ * Put *win* on a screen of *ratio* device pixels per CSS pixel: its
+ * `devicePixelRatio`, and the media queries a page asks about its
+ * resolution (jsdom has none).  Returns `{queries, move}`: the queries
+ * asked so far, and `move(ratio)`, the window going to a screen of
+ * another scale, which the queries that match no longer, or now, hear
+ * of as a browser tells them (a `change` event).
+ */
+function onAScreenOf(win, ratio) {
+  const queries = [];
+  win.devicePixelRatio = ratio;
+  win.matchMedia = function (media) {
+    const query = new win.EventTarget();
+    query.media = media;
+    query.matches = media === '(resolution: ' + win.devicePixelRatio + 'dppx)';
+    queries.push(query);
+    return query;
+  };
+  function move(next) {
+    win.devicePixelRatio = next;
+    for (const query of queries.slice()) {
+      const matches = query.media === '(resolution: ' + next + 'dppx)';
+      if (matches === query.matches) continue;
+      query.matches = matches;
+      query.dispatchEvent(new win.Event('change'));
+    }
+  }
+  return {queries, move};
+}
+
+/** A view of tab `tab-1` in a jsdom window; given *ratio*, on a screen of that scale. */
+function makeView(ratio) {
   const dom = new JSDOM('<!DOCTYPE html><body></body>', {
     runScripts: 'outside-only',
   });
   const win = dom.window;
   const timers = captureTimers(win);
+  const display = ratio === undefined ? null : onAScreenOf(win, ratio);
   win.eval(fs.readFileSync(path.join(MEDIA, 'browserTab.js'), 'utf8'));
   const sent = [];
   const view = win.BrowserTabView.create('tab-1', {
@@ -46,7 +82,7 @@ function makeView() {
   Object.defineProperty(screen, 'clientWidth', {value: 640});
   Object.defineProperty(screen, 'clientHeight', {value: 480});
   // fireCapturedTimers(win, timers) runs the deferred layout tick now.
-  return {win, view, sent, timers};
+  return {win, view, sent, timers, display};
 }
 
 function keydown(win, el, key, init) {
@@ -165,6 +201,7 @@ async function testViewportAndDispose() {
       tab_id: 'tab-1',
       width: 640,
       height: 480,
+      scale: 1,
       visible: true,
     },
   ]);
@@ -190,6 +227,61 @@ async function testViewportAndDispose() {
   assert.strictEqual(sent[4].visible, false);
   view.frame({data: 'AAAA', width: 10, height: 10});
   assert.strictEqual(view.pageWidth, 0, 'no frame after dispose');
+}
+
+async function testTheScreensScaleGoesWithItsSize() {
+  // What was reported while visible: [width, height, scale].
+  const shown = sent =>
+    sent.filter(m => m.visible).map(m => [m.width, m.height, m.scale]);
+
+  // A screen of two device pixels per CSS pixel says so.
+  const {win, view, sent, timers, display} = makeView(2);
+  view.setVisible(true);
+  fireCapturedTimers(win, timers);
+  assert.deepStrictEqual(shown(sent), [[640, 480, 2]]);
+
+  // The window goes to a screen of another scale, nothing resized: the
+  // scale is reported again, once, and the scale of now is the one
+  // watched from then on.
+  display.move(1.5);
+  fireCapturedTimers(win, timers);
+  assert.deepStrictEqual(shown(sent), [
+    [640, 480, 2],
+    [640, 480, 1.5],
+  ]);
+  display.move(3);
+  display.move(2);
+  fireCapturedTimers(win, timers);
+  assert.deepStrictEqual(shown(sent).slice(2), [[640, 480, 2]], 'one report');
+  // Away and back before the report: nothing changed, nothing is sent.
+  display.move(3);
+  display.move(2);
+  fireCapturedTimers(win, timers);
+  assert.strictEqual(sent.length, 3, 'an unchanged scale is not resent');
+
+  // A hidden view reports no change; shown again, the scale of then.
+  view.setVisible(false);
+  display.move(1);
+  fireCapturedTimers(win, timers);
+  assert.strictEqual(sent.length, 4, 'only the hide');
+  view.setVisible(true);
+  fireCapturedTimers(win, timers);
+  assert.deepStrictEqual(shown(sent).slice(3), [[640, 480, 1]]);
+
+  // A disposed view watches no screen.
+  view.dispose();
+  const asked = display.queries.length;
+  display.move(2);
+  assert.strictEqual(display.queries.length, asked);
+
+  // Less than one device pixel per CSS pixel (a page zoomed out), or no
+  // number at all: the picture is never coarser than the page.
+  for (const ratio of [0.5, 0, NaN, Infinity, null]) {
+    const plain = makeView(ratio);
+    plain.view.setVisible(true);
+    fireCapturedTimers(plain.win, plain.timers);
+    assert.deepStrictEqual(shown(plain.sent), [[640, 480, 1]], String(ratio));
+  }
 }
 
 async function testShowHideBeforeTick() {
@@ -424,6 +516,7 @@ async function testHeldKeysReleasedWithFocus() {
 (async () => {
   await testAddressBarAndState();
   await testViewportAndDispose();
+  await testTheScreensScaleGoesWithItsSize();
   await testShowHideBeforeTick();
   await testHideThenDispose();
   await testTwoFingerTouchIsNoClick();
