@@ -127,7 +127,7 @@ With no explicit model configured, KISS Sorcar picks the first provider with con
 
 ### Router Agents
 
-Six bundled router SEAs appear under the `Router` group in the model picker: `autorouter`, `bestrouter`, `orautorouter`, `orbestrouter`, `ccxbestrouter`, and `brbestrouter`.
+Six bundled router SEAs appear under the `Router` group in the model picker: `autorouter`, `bestrouter`, `orbestrouter`, `ksrouter`, `ccxbestrouter`, and `brbestrouter`.
 
 ## Next Steps
 

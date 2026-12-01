@@ -87,7 +87,9 @@ _INFO_ORDER = [
 # and by how much the list is longer than its box; then the task-info
 # panel, its strip and that strip's buttons.  Of each strip also the
 # [left, right] of the room inside its padding, and of the name the
-# left edge of its text.
+# left edge of its text.  A button that leaves the page for another
+# view of the daemon (data-href) comes after these, in a release that
+# has such a view, and is measured by that view's tests.
 _LAYOUT_JS = """() => {
   const box = el => {
     const r = el.getBoundingClientRect();
@@ -106,7 +108,7 @@ _LAYOUT_JS = """() => {
   };
   const byId = id => document.getElementById(id);
   const buttons = id =>
-    Array.from(byId(id).querySelectorAll('.sidebar-tool-btn'))
+    Array.from(byId(id).querySelectorAll('.sidebar-tool-btn:not([data-href])'))
       .map(b => [b.id || 'font-step ' + b.dataset.fontStep, ...box(b)]);
   const list = byId('history-list');
   return {

@@ -305,10 +305,14 @@
 
     /* Hero screenshot */
     .screenshot { margin: 0 auto 1.5rem; padding: 0 1.5rem; }
-    .screenshot img, .screenshot video {
-      display: block; width: 100%;
+    .screenshot img {
+      display: block; width: 100%; height: auto; aspect-ratio: 16 / 10;
       border: 1px solid var(--border); border-radius: 12px;
       box-shadow: var(--shadow-2); background: #000;
+    }
+    .screenshot-caption {
+      margin: 0.6rem 0 0; text-align: center;
+      font-size: 0.85rem; color: var(--text-dim);
     }
 
     /* ========================================================== */
@@ -1269,7 +1273,7 @@
     .benchmark .cell .v { color: var(--text); }
 
     /* Hero screenshot frame. */
-    .screenshot img, .screenshot video {
+    .screenshot img {
       border: 1px solid rgba(167,139,250,0.30);
       box-shadow:
         0 30px 90px -30px rgba(45,212,191,0.45),
@@ -1839,9 +1843,9 @@
 
   <!-- Hero screenshot -->
   <div class="screenshot">
-    <img src="assets/ks-ss.png"
-         alt="KISS Sorcar UI"
-         loading="eager" decoding="async">
+    <img src="assets/KISS-Sorcar-tour.gif"
+         alt="Animated tour of KISS Sorcar: asking a task, three sub-agents working in parallel, the built-in browser, fixing a bug and opening a pull request, the editor and terminal, scheduled jobs and connectors, light and dark themes">
+    <p class="screenshot-caption">A 72-second tour: sub-agents working in parallel, the built-in browser, a bug fixed end to end, the editor and terminal, scheduled jobs.</p>
   </div>
 
   <!-- Preferred way to install KISS Sorcar (full stack) — directly below the screenshot. -->
@@ -2184,7 +2188,8 @@
           <ul class="feature-list">
             <li><code>autorouter</code> &mdash; routes on <code>claude-opus-5-5-medium</code>, splitting tasks into mechanically checkable units across Small (<code>openrouter/z-ai/glm-5.3-flash</code>, <code>gpt-6-luna-xhigh</code>), Medium (<code>openrouter/meta/muse-wonder</code>, <code>gemini-4-argon</code>), and Frontier (<code>gpt-6-astra</code>, <code>claude-fable-5-2-max</code>, <code>claude-opus-5-5-max</code>) tiers.</li>
             <li><code>bestrouter</code> &mdash; starts on <code>claude-opus-5-5-medium</code>, writes human-facing docs/reports on <code>openrouter/google/gemini-4-carbon</code>, runs engineering/analysis on <code>claude-fable-5-2-max</code>, and reviews read-only with <code>gpt-6-astra-xhigh</code>.</li>
-            <li><code>orautorouter</code> &amp; <code>orbestrouter</code> &mdash; OpenRouter-only equivalents needing only <code>OPENROUTER_API_KEY</code> (<code>orbestrouter</code> uses <code>openrouter/anthropic/claude-opus-5.5-medium</code>, <code>claude-fable-5.2-max</code>, <code>openrouter/google/gemini-4-neon</code>, and <code>openrouter/openai/gpt-6-astra-xhigh</code>).</li>
+            <li><code>orbestrouter</code> &mdash; the OpenRouter-only bestrouter, needing only <code>OPENROUTER_API_KEY</code> (uses <code>openrouter/anthropic/claude-opus-5.5-medium</code>, <code>claude-fable-5.2-max</code>, <code>openrouter/google/gemini-4-neon</code>, and <code>openrouter/openai/gpt-6-astra-xhigh</code>).</li>
+            <li><code>ksrouter</code> &mdash; a separate copy of <code>orbestrouter</code> with the same four OpenRouter models.</li>
             <li><code>ccxbestrouter</code> &mdash; runs on Claude Code and Codex CLI subscriptions (<code>cc/claude-opus-5-5-medium</code>, <code>cc/claude-fable-5-2-max</code>, <code>cc/claude-opus-5-5-max</code>, reviewing with <code>codex/gpt-6-astra-xhigh</code>).</li>
             <li><code>brbestrouter</code> &mdash; runs on Amazon Bedrock global cross-region profiles (<code>bedrock/global.anthropic.claude-opus-5-5-medium</code>, <code>claude-opus-5-5-max</code>, reviewing with <code>bedrock/global.anthropic.claude-fable-5-1-max</code>).</li>
           </ul>
@@ -2259,7 +2264,7 @@
           <div class="details-body">
             <div class="cmd-grid">
               <div class="cmd-item"><strong>Everyday &amp; ops:</strong> <code>/ask</code>, <code>/sh</code>, <code>/sync</code>, <code>/sync_history_and_memory</code>, <code>/install</code>, <code>/good_morning</code>, <code>/recommendations</code>, <code>/machine</code>, <code>/merge</code>, <code>/task_update</code>, <code>/devtools</code>, <code>/cron</code></div>
-              <div class="cmd-item"><strong>Model routers:</strong> <code>/autorouter</code>, <code>/bestrouter</code>, <code>/orautorouter</code>, <code>/orbestrouter</code>, <code>/ccxbestrouter</code>, <code>/brbestrouter</code></div>
+              <div class="cmd-item"><strong>Model routers:</strong> <code>/autorouter</code>, <code>/bestrouter</code>, <code>/orbestrouter</code>, <code>/ksrouter</code>, <code>/ccxbestrouter</code>, <code>/brbestrouter</code></div>
               <div class="cmd-item"><strong>AI discovery &amp; optimization:</strong> <code>/discover</code> (iterative Pareto frontier optimization), <code>/discover_viz</code>, <code>/gepa</code> (prompt evolution), <code>/skillopt</code>, <code>/rsi7d</code></div>
               <div class="cmd-item"><strong>Writing, papers &amp; patents:</strong> <code>/write</code>, <code>/write_paper</code>, <code>/review_paper</code>, <code>/revise_and_review_paper</code>, <code>/write_patent</code>, <code>/review_patent</code></div>
               <div class="cmd-item"><strong>Persistent memory:</strong> <code>/remember</code>, <code>/forget</code>, <code>/timeline</code>, <code>/memory_consolidate</code>, <code>/memory_quiz</code>, <code>/git_extract_knowledge</code></div>

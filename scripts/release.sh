@@ -16,7 +16,10 @@
 #    a no-op when that history is already clean
 # 3. Check if origin is ahead of kiss_ai repo, whose main must consist of one
 #    "Release X.Y.Z" commit per release and nothing else (no development
-#    commits); a main of any other shape is replaced
+#    commits); a main of any other shape is replaced. The public tree is
+#    origin's tree minus the paths listed in scripts/exclude.json, with the
+#    console scripts of excluded modules dropped from pyproject.toml; when a
+#    Python file of it imports an excluded module, nothing is released
 # 4. If ahead, bump version in _version.py and README.md (SYSTEM.md renders
 #    its "Version:" from _version.py through the {{VERSION}} placeholder)
 # 5. Build the installers of the new version (installers/: the Mac package,
@@ -265,9 +268,69 @@ for path in data:
 PYEOF
 }
 
+# Print the pyproject.toml of <commit> without the [project.scripts] entries
+# whose module $EXCLUDE_FILE keeps out of the public tree: a command the public
+# package would install and that could only fail. <index> is the index file
+# that holds <commit>'s tree minus the excluded paths. The module a.b of an
+# entry is out when a file of <commit> is a/b.py or a/b/__init__.py under some
+# folder and no file of <index> is.
+public_pyproject() {
+    GIT_INDEX_FILE="$2" python3 - "$1" <<'PYEOF'
+import re
+import subprocess
+import sys
+
+
+def git(*args):
+    return subprocess.run(("git",) + args, check=True, stdout=subprocess.PIPE).stdout
+
+
+def modules(listing):
+    """The dotted names the Python files of *listing* go by, wherever their packages start."""
+    names = set()
+    for path in listing.decode("utf-8", "surrogateescape").split("\0"):
+        if path.endswith(".py"):
+            parts = path[: -len(".py")].split("/")
+            if parts[-1] == "__init__":
+                parts.pop()
+            names.update(".".join(parts[start:]) for start in range(len(parts)))
+    return names
+
+
+commit = sys.argv[1]
+out = modules(git("ls-tree", "-r", "-z", "--name-only", commit)) - modules(git("ls-files", "-z"))
+in_scripts = False
+for line in git("show", commit + ":pyproject.toml").splitlines(keepends=True):
+    if line.lstrip().startswith(b"["):
+        in_scripts = line.split(b"#")[0].strip() == b"[project.scripts]"
+    entry = re.match(rb"""\s*[\w."'-]+\s*=\s*["']([\w.]+)""", line) if in_scripts else None
+    if entry is None or entry.group(1).decode() not in out:
+        sys.stdout.buffer.write(line)
+PYEOF
+}
+
+# Give the index file <index>, which holds <commit>'s tree minus the excluded
+# paths, the pyproject.toml that public_pyproject prints. A tree that lost no
+# path is left as it is: every tree that is already public, so that
+# build_release_chain, which filters each of them again, re-points no tag.
+drop_excluded_scripts() {
+    local commit="$1" index="$2" mode blob
+    if [[ "$(GIT_INDEX_FILE="$index" git write-tree)" == "$(git rev-parse "$commit^{tree}")" ]]; then
+        return 0
+    fi
+    mode=$(GIT_INDEX_FILE="$index" git ls-files -s -- pyproject.toml | cut -d' ' -f1)
+    if [[ -z "$mode" ]]; then
+        return 0
+    fi
+    blob=$(set -o pipefail; public_pyproject "$commit" "$index" | git hash-object -w --stdin) || return 1
+    GIT_INDEX_FILE="$index" git update-index --cacheinfo "$mode,$blob,pyproject.toml"
+}
+
 # Print the tree sha of <commit> with all paths listed in $EXCLUDE_FILE
-# removed. Uses a temporary index so neither the real index nor the working
-# tree is touched. Prints the commit's own tree when nothing is excluded.
+# removed, and with them the console scripts of the modules they hold (see
+# public_pyproject). Uses a temporary index so neither the real index nor the
+# working tree is touched. Prints the commit's own tree when nothing is
+# excluded.
 filtered_tree() {
     local commit="$1"
     local paths tmp_index path
@@ -291,6 +354,11 @@ filtered_tree() {
         if ! GIT_INDEX_FILE="$tmp_index" \
             git rm -r -f -q --cached --ignore-unmatch -- "${pathspecs[@]}" >/dev/null; then
             print_error "Failed to exclude the paths of $EXCLUDE_FILE from public tree" >&2
+            rm -f "$tmp_index"
+            return 1
+        fi
+        if ! drop_excluded_scripts "$commit" "$tmp_index"; then
+            print_error "Failed to drop the console scripts of excluded modules from pyproject.toml" >&2
             rm -f "$tmp_index"
             return 1
         fi
@@ -509,6 +577,111 @@ verify_no_excluded_paths_in_history() {
         return 1
     fi
     print_info "Verified: no excluded paths in any commit reachable from the public tip"
+}
+
+# Print "<file>:<line>: imports <module> (<file of the module>)" for every
+# import, in a Python file of <tree> (the tree of <commit> minus the paths of
+# $EXCLUDE_FILE), of a module that went with those paths. A module has the name
+# Python gives its file: the path from its outermost package (the first folder
+# without an __init__.py is not part of it) down. Two kinds of excluded files
+# do not count. A script that is in no package: it may be called like an
+# installed package (build.py). A module whose name a file of <tree> has too: a
+# private copy of a public package holds modules called like the public ones.
+# The files are parsed, not run, by a Python that reads the syntax of the code
+# base.
+excluded_imports() {
+    uv run --no-project --python '>=3.13' python - "$1" "$2" <<'PYEOF'
+import ast
+import subprocess
+import sys
+
+commit, tree = sys.argv[1:]
+
+
+def git(*args, stdin=None):
+    return subprocess.run(("git",) + args, input=stdin, check=True, stdout=subprocess.PIPE).stdout
+
+
+def python_files(rev):
+    """The Python files of *rev*: {path: blob id}."""
+    found = {}
+    for entry in git("ls-tree", "-r", "-z", rev).decode("utf-8", "surrogateescape").split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path.endswith(".py") and meta.split()[1] == "blob":
+            found[path] = meta.split()[2]
+    return found
+
+
+everything = python_files(commit)
+public = python_files(tree)
+
+
+def module(path):
+    """The parts of the dotted name of the module in the file *path*."""
+    *folders, stem = path[: -len(".py")].split("/")
+    top = len(folders)
+    while top and "/".join(folders[:top]) + "/__init__.py" in everything:
+        top -= 1
+    return folders[top:] if stem == "__init__" else folders[top:] + [stem]
+
+
+kept = {".".join(module(path)) for path in public}
+excluded = {}
+for path in sorted(everything.keys() - public.keys()):
+    name = module(path)
+    in_package = len(name) > 1 or path.endswith("/__init__.py")
+    if in_package and ".".join(name) not in kept:
+        excluded.setdefault(".".join(name), path)
+
+sources = git("cat-file", "--batch", stdin="".join(oid + "\n" for oid in public.values()).encode())
+start = 0
+for path in public:
+    header_end = sources.index(b"\n", start)
+    end = header_end + 1 + int(sources[start:header_end].split()[2])
+    source, start = sources[header_end + 1 : end], end + 1
+    try:
+        statements = ast.walk(ast.parse(source))
+    except (SyntaxError, ValueError):
+        continue  # not Python that runs: a test's sample of broken code
+    package = module(path) if path.endswith("/__init__.py") else module(path)[:-1]
+    found = []
+    for statement in statements:
+        if isinstance(statement, ast.Import):
+            imported = [alias.name.split(".") for alias in statement.names]
+        elif isinstance(statement, ast.ImportFrom):
+            origin = statement.module.split(".") if statement.module else []
+            if statement.level:
+                origin = package[: max(len(package) - statement.level + 1, 0)] + origin
+            imported = [origin] + [origin + [alias.name] for alias in statement.names]
+        else:
+            continue
+        # Every package on the way to an imported module is imported with it.
+        names = {".".join(name[:depth]) for name in imported for depth in range(1, len(name) + 1)}
+        missing = sorted(names & excluded.keys())
+        if missing:
+            found.append((statement.lineno, missing[0]))
+    for line, name in sorted(found):
+        print(f"{path}:{line}: imports {name} ({excluded[name]})")
+PYEOF
+}
+
+# Fail when a Python file of <tree>, the tree of <commit> minus the paths of
+# $EXCLUDE_FILE, imports a module that went with those paths (see
+# excluded_imports): the public repo's type check fails on such an import, and
+# the published package fails when it runs it.
+verify_public_imports() {
+    local commit="$1" tree="$2" imports
+    if ! imports=$(excluded_imports "$commit" "$tree"); then
+        print_error "Failed to read the imports of the public tree of $commit"
+        return 1
+    fi
+    if [[ -n "$imports" ]]; then
+        print_error "The public tree of $commit imports modules that $EXCLUDE_FILE keeps out of it:"
+        printf '%s\n' "$imports" | head -20
+        print_info "Nothing was released. Load such a module only where it is there (kiss.core.utils.optional_module), or exclude the file that imports it"
+        return 1
+    fi
+    print_info "Verified: the public tree imports no excluded module"
 }
 
 # Print "<commit>:<path>" for every commit that is reachable from the given
@@ -1067,6 +1240,11 @@ main() {
         exit 0
     fi
 
+    # Code that imports what the exclude list keeps private fails the kiss_ai
+    # repo's type check and fails to start once installed. A release of such
+    # code stops here: no version is bumped yet and nothing of it is pushed.
+    verify_public_imports "$ORIGIN_HEAD" "$FILTERED_ORIGIN_TREE"
+
     # Step 4: Bump version in _version.py and README.md
     CURRENT_VERSION=$(get_version)
     VERSION=$(bump_version "$CURRENT_VERSION")
@@ -1145,6 +1323,8 @@ main() {
     create_public_commit "$(git rev-parse HEAD)" "$VERSION" "$RELEASE_CHAIN_TIP"
     verify_no_excluded_paths "$PUBLIC_COMMIT"
     verify_no_excluded_paths_in_history "$PUBLIC_COMMIT"
+    # Again, on what is pushed: the pull of step 6 may have brought commits.
+    verify_public_imports "$(git rev-parse HEAD)" "$PUBLIC_COMMIT"
     TAG_OBJECT=$(release_tag "$TAG_NAME" "$VERSION" "$PUBLIC_COMMIT")
     push_public_snapshot "$PUBLIC_COMMIT" "$TAG_NAME" "$TAG_OBJECT" "$PUBLIC_HEAD" \
         "${RETAG_LEASES[@]}" "${RETAG_REFSPECS[@]}"

@@ -63,7 +63,7 @@ from kiss.tests.webapp.test_workspace_sections import (
 def browser():
     """One shared headless Chromium for every test in this module."""
     with sync_playwright() as p:
-        b = p.chromium.launch(headless=True)
+        b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
         yield b
         b.close()
 

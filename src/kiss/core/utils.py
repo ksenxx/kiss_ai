@@ -8,6 +8,7 @@
 import contextlib
 import functools
 import html as html_module
+import importlib
 import logging
 import ntpath
 import os
@@ -709,6 +710,32 @@ def coerce_bool(value: bool | str) -> bool:
     if isinstance(value, str):
         return value.lower() in ("true", "1", "yes")
     return bool(value)
+
+
+def optional_module(name: str) -> Any:
+    """Import module *name*, or return None when this installation ships without it.
+
+    A release may leave modules of the repository out.  The code that is
+    released imports such a module through this function and runs without
+    it: an ``import`` statement would fail there, at run time and in the
+    type check.
+
+    Only the absence of *name* itself, or of a package it is in, reads as
+    "not shipped".  A module that is there and cannot import something it
+    needs raises, as an ``import`` statement would.
+
+    Args:
+        name: The dotted name of the module.
+
+    Returns:
+        The module, or None when it is not part of this installation.
+    """
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as error:
+        if error.name and (name == error.name or name.startswith(error.name + ".")):
+            return None
+        raise
 
 
 _HTML_TAG_RE = re.compile(

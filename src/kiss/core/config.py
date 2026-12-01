@@ -527,12 +527,12 @@ class Config(BaseModel):
         default_factory=lambda: os.getenv("OPENROUTER_API_KEY", ""),
         description="OpenRouter API key (can also be set via OPENROUTER_API_KEY env var)",
     )
-    # Amazon Bedrock (``bedrock/<id>`` Claude models): a bearer token OR
-    # an access key pair; the region selects the Bedrock endpoint.
+    # Amazon Bedrock (``bedrock/<id>`` Claude and GPT models): a bearer token
+    # OR an access key pair; the region selects the Bedrock endpoint.
     AWS_BEARER_TOKEN_BEDROCK: str = Field(
         default_factory=lambda: os.getenv("AWS_BEARER_TOKEN_BEDROCK", ""),
         description=(
-            "Amazon Bedrock API key (bearer token) for bedrock/ Claude models "
+            "Amazon Bedrock API key (bearer token) for bedrock/ Claude and GPT models "
             "(can also be set via AWS_BEARER_TOKEN_BEDROCK env var)"
         ),
     )

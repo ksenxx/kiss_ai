@@ -32,7 +32,7 @@
   <sub>64-bit Linux &middot; x86-64 and ARM64 &middot; <a href="#linux-installer">how to install it</a></sub>
 </p>
 
-[![Version](https://img.shields.io/badge/version-2026.11.23-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
+[![Version](https://img.shields.io/badge/version-2026.12.0-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13-blue?style=flat-square)](https://www.python.org/)
 [![Website](https://img.shields.io/badge/website-kisssorcar.github.io-1976d2?style=flat-square)](https://kisssorcar.github.io/)
@@ -86,7 +86,7 @@ ______________________________________________________________________
 </details>
 
 <div align="center">
-  <img src="assets/ks-ss.png" alt="KISS Sorcar UI" width="100%">
+  <img src="assets/KISS-Sorcar-tour.gif" alt="Animated tour of KISS Sorcar: asking a task, three sub-agents working in parallel, the built-in browser, fixing a bug and opening a pull request, the editor and terminal, scheduled jobs and connectors, light and dark themes" width="100%">
 </div>
 
 ## Terminal-Bench 2.0: KISS Sorcar vs Pi, Codex CLI, and Claude Code
@@ -246,10 +246,11 @@ The default and fast models follow the first provider with a configured credenti
 
 #### Amazon Bedrock
 
-Claude models can also run through Amazon Bedrock:
+Claude and OpenAI GPT models can also run through Amazon Bedrock:
 
 - **Model IDs**:
-  - The catalog lists Bedrock-served Claude IDs as `bedrock/<Bedrock model or inference-profile id>` (for example, `bedrock/global.anthropic.claude-opus-5-5` or `bedrock/us.anthropic.claude-opus-4-6-v1`), including the standard `-high` and `-max` effort suffixes.
+  - The catalog lists Bedrock-served Claude and OpenAI GPT IDs as `bedrock/<Bedrock model or inference-profile id>` (for example, `bedrock/global.anthropic.claude-opus-5-5`, `bedrock/us.anthropic.claude-opus-4-6-v1`, or `bedrock/us.openai.gpt-6-astra`), including the effort suffixes of the model behind the ID (`-high` and `-max` for Claude, `-high` and `-xhigh` for GPT).
+  - A GPT ID is an inference profile (`us.openai.*` or `global.openai.*`) and runs over the OpenAI Responses API that Bedrock serves, with the same AWS credentials and region as a Claude ID.
   - Any other ID served by the configured region runs directly by name from the terminal (`sorcar -m bedrock/<id>`), or when a running agent switches to it with its `set_model` tool.
   - A task started through the daemon (the web app or the Python client API) accepts only the models the daemon lists, so add an ID missing from the catalog under Settings -> Custom Models first (name only, no endpoint); the daemon lists it, and the model picker shows it, from the next daemon start.
   - When Bedrock is the only configured provider, the default and fast models are the `global.` profiles of the Anthropic default and fast models.
@@ -298,12 +299,12 @@ Both CLIs are driven as plain models with their built-in tools, MCP servers, hoo
 The model picker lists six bundled router agents under the `Router` group. These are Sorcar Extension Agents (see below), not standalone models:
 
 - **`autorouter`**:
-  - Runs its routing session on `claude-opus-5-5-medium` (with pre-run classification off, and web tools and memory on).
+  - Runs its routing session on `openrouter/anthropic/claude-opus-5.5-medium` (with pre-run classification off, and web tools and memory on).
   - Splits a task into units with a mechanical acceptance check and dispatches them to the cheapest model tier that passes the check, escalating on failure.
-  - Resolves each tier as an ordered candidate list where each direct model is followed by its `openrouter/...` twin, selecting the first candidate the installation can run:
-    1. **Small tier**: Opens with `openrouter/z-ai/glm-5.3-flash`, `gpt-6-luna-xhigh`, `openrouter/openai/gpt-6-luna-xhigh`.
-    2. **Medium tier**: Opens with `openrouter/meta/muse-wonder`, `gemini-4-argon`, `openrouter/google/gemini-4-argon`.
-    3. **Frontier tier**: Opens with `gpt-6-astra`, `openrouter/openai/gpt-6-astra`, `claude-fable-5-2-max`, its OpenRouter twin, `claude-opus-5-5-max`.
+  - Keeps all candidates in one ordered list (`MODELS`) of `openrouter/...` models, so a single OpenRouter key runs every tier, and derives a model's tier from its catalog cost for a 200k-input, 20k-output unit, selecting the first candidate of the tier the installation can run:
+    1. **Small tier** (up to $0.10): Opens with `openrouter/z-ai/glm-5.3-flash`, `openrouter/openai/gpt-6-luna-xhigh`, `openrouter/deepseek/deepseek-v4.1-flash`.
+    2. **Medium tier** (up to $1): Opens with `openrouter/google/gemini-4-argon`, `openrouter/x-ai/grok-4.7`, `openrouter/openai/gpt-6.1-sol-high`.
+    3. **Frontier tier** (above $1): Opens with `openrouter/openai/gpt-6-astra`, `openrouter/anthropic/claude-fable-5.2-max`, `openrouter/anthropic/claude-opus-5.5-max`.
   - Keeps work that has no mechanical check in its own loop (plan and final acceptance on the frontier model, execution on the medium pick), and never routes guarded work, final acceptance of the whole task, root-cause analysis after two failed fixes, or prose sent on the user's behalf to the small or medium tier.
   - Switches its own model only at phase boundaries.
 - **`bestrouter`**:
@@ -311,12 +312,11 @@ The model picker lists six bundled router agents under the `Router` group. These
   - Switches to `gemini-4-neon-high` to write human-facing documents, papers, reports, and results (including the final summary).
   - Switches to `claude-fable-5-2-max` for all other work, including software development and analysis; a task that mainly dispatches sub-agents may dispatch, wait, and log on `claude-opus-5-5-medium`, while judgment steps (such as triaging a failed test run or acting on a sub-agent's failure) run on `claude-fable-5-2-max`.
   - Runs `gpt-6-astra-xhigh` to review the work of both models read-only through a non-blocking `run_agent` call on at most 75% of the budget.
-- **`orautorouter`**:
-  - Restricts `autorouter` to the OpenRouter vendor so a single OpenRouter key runs it.
-  - Routes on `openrouter/anthropic/claude-opus-5.5-medium` and populates its tiers only with `openrouter/...` models (the OpenRouter twins of `autorouter`'s candidates, in the same order).
 - **`orbestrouter`**:
   - Restricts `bestrouter` to the OpenRouter vendor so a single OpenRouter key runs it.
   - Starts on `openrouter/anthropic/claude-opus-5.5-medium`, works on `openrouter/anthropic/claude-fable-5.2-max`, writes on `openrouter/google/gemini-4-neon`, and reviews with `openrouter/openai/gpt-6-astra-xhigh`.
+- **`ksrouter`**:
+  - A separate copy of `orbestrouter` with the same four OpenRouter models, kept in its own SEA (`src/kiss/agents/seas/ksrouter/`) so its models can be changed without touching `orbestrouter`.
 - **`ccxbestrouter`**:
   - Runs `bestrouter` on the Claude Code and Codex CLIs so a Claude subscription and a ChatGPT subscription run it without API tokens.
   - Starts on `cc/claude-opus-5-5-medium`, works on `cc/claude-fable-5-2-max`, writes on `cc/claude-opus-5-5-max`, and reviews with `codex/gpt-6-astra-xhigh` (`codex/gpt-6-astra` at `xhigh` reasoning effort).
@@ -587,8 +587,8 @@ Channel agents (`/slack`, `/gmail`, and others) register as slash commands, alon
 - `/task_update`: Generates a progress report on a task.
 - `/autorouter`: Routes tasks across models automatically (see [Router agents](#router-agents) above).
 - `/bestrouter`: Runs the multi-model router protocol (see [Router agents](#router-agents) above).
-- `/orautorouter`: Model router variant (see [Router agents](#router-agents) above).
 - `/orbestrouter`: Model router variant (see [Router agents](#router-agents) above).
+- `/ksrouter`: Copy of `/orbestrouter` with the same models (see [Router agents](#router-agents) above).
 - `/ccxbestrouter`: Runs the `/bestrouter` protocol on Claude Code and Codex models.
 - `/brbestrouter`: Runs the `/bestrouter` protocol on Amazon Bedrock's Claude models.
 - `/skillopt`: Optimizes a skill or prompt constant against an evaluation set.
@@ -823,7 +823,7 @@ KISS Sorcar includes 44 third-party agents that act on messaging services, mailb
 
 ## Models Supported
 
-KISS Sorcar ships a catalog of **1009 models** across **7 provider categories**:
+KISS Sorcar ships a catalog of **1153 models** across **7 provider categories**:
 
 - **Catalog metadata**:
   - **Built-in prices**: Standard token rates, plus `image_output_price_per_1M` for generated image tokens on image-generation models (Gemini image models bill generated image tokens well above their text output rate; models without `image_output_price_per_1M` bill image tokens at their text output rate).

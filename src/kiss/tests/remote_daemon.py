@@ -99,8 +99,12 @@ def start_remote_daemon(
         password: Its remote password (stored hashed); empty means loopback-only.
         seed: Rows for its ``task_history``: dicts with ``chat_id``,
             ``task`` and optionally ``task_id`` (forced), ``timestamp``
-            (forced), ``result`` and ``running`` (true: the daemon holds
-            the task as running, for as long as it lives).
+            (forced), ``result``, ``suggested`` (the task's
+            ``finish(suggested_next_task=...)``), ``end_ts`` (when it
+            ended, in milliseconds), ``pinned`` and ``chat_pinned``
+            (true: the task, its chat, is pinned in the CHATS panel)
+            and ``running`` (true: the daemon holds the task as
+            running until it is stopped).
         certfile: Serve this certificate instead of a generated local CA.
         keyfile: The key of *certfile*.
         timeout: Seconds to wait for the child to publish its endpoint.
@@ -183,6 +187,12 @@ def _stderr_tail(home: Path) -> str:
     return "; its stderr ended:\n" + "\n".join(lines[-20:])
 
 
+def _run_until_stopped(state: Any, stop: threading.Event) -> None:
+    """The worker of a seeded running task: the task runs until a ``stop`` ends it."""
+    stop.wait()
+    state.is_task_active = False
+
+
 def _watch_database_redirect(home: Path, original: Path) -> None:
     """Apply a test-requested database path and publish an acknowledgement."""
     from kiss.agents.sorcar import persistence as th
@@ -244,14 +254,29 @@ def main() -> None:
             db.commit()
         if row.get("result"):
             th._save_task_result(row["result"], task_id=task_id)
+        if row.get("suggested"):
+            th._append_chat_event(
+                {"type": "followup_suggestion", "text": row["suggested"]}, task_id=task_id,
+            )
+            th._flush_chat_events(task_id)
+        if row.get("end_ts"):
+            th._save_task_extra({"endTs": row["end_ts"]}, task_id=task_id)
+        if row.get("pinned"):
+            th._set_task_pinned(task_id, True)
+        if row.get("chat_pinned"):
+            th._set_chat_pinned(chat_id, True)
         if row.get("running"):
-            # What a run registers: its state, a parked thread as its worker.
-            worker = threading.Thread(target=threading.Event().wait, daemon=True)
-            worker.start()
-            agent_state.register(agent_state.AgentState(
+            # What a run registers: its state, a thread parked until a stop as its worker.
+            stop = threading.Event()
+            state = agent_state.AgentState(
                 task_id, tab_id="seeded-" + task_id, chat_id=chat_id, server_owned=True,
-                task_thread=worker, is_task_active=True,
-            ))
+                stop_event=stop, is_task_active=True,
+            )
+            state.task_thread = threading.Thread(
+                target=_run_until_stopped, args=(state, stop), daemon=True,
+            )
+            state.task_thread.start()
+            agent_state.register(state)
         task_ids[f"{chat_id}/{row['task']}"] = task_id
     th._close_thread_db()
     threading.Thread(

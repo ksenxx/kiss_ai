@@ -114,7 +114,7 @@ def test_successful_finish_marks_task_done_successful(tmp_path: Path) -> None:
 
 def test_dispatched_subagent_task_done_is_marked(tmp_path: Path) -> None:
     """A ``run_agent`` child's end says so: its synthetic ``api-…`` tab
-    reaches every remote page, which must not play the victory sound."""
+    reaches every remote page, which must not play the "received" sound."""
     parent_id, _ = _add_task("tdv parent", chat_id="")
     ev = _task_done_event(tmp_path, "api-tdv-child", "tdv child", str(parent_id))
     assert ev["subagent"] is True

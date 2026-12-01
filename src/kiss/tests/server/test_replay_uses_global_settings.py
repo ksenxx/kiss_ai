@@ -234,7 +234,7 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
             tab_id=history_tab,
             prompt="task 2: what was the magic word?",
             work_dir=self.tmpdir,
-            model="claude-sonnet-4-5",
+            model="claude-sonnet-4-6",
             use_parallel=False,
         )
 
@@ -244,7 +244,7 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
         assert second_task_id != first_task_id
         second_extra = self._persisted_extra_for(second_task_id)
         assert second_extra.get("is_parallel") is False, second_extra
-        assert second_extra.get("model") == "claude-sonnet-4-5", second_extra
+        assert second_extra.get("model") == "claude-sonnet-4-6", second_extra
 
     def test_history_load_drops_the_tabs_model_pick_and_sets_none(self) -> None:
         """A history load leaves the tab without a model of its own.

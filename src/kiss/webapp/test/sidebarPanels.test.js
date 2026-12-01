@@ -1454,7 +1454,22 @@ async function main() {
     );
     pickMachine(win, 'gpu-box');
     assert.ok(select.classList.contains('remote'));
+    // A machine's row names the brand installed there: its welcome
+    // screen greets with it (welcomeBrand.test.js has the rest).
+    const greeting = () => el(win, 'welcome').querySelector('h2').textContent;
+    const own = greeting();
+    send(win, {
+      type: 'machines',
+      machines: MACHINES.map(m =>
+        m.name === 'gpu-box'
+          ? {...m, brand: {productName: 'Loop', tagline: 'Ask.', logos: 'loop'}}
+          : m,
+      ),
+      checkedAt: 2,
+    });
+    assert.strictEqual(greeting(), 'Welcome to Loop');
     pickMachine(win, '');
+    assert.strictEqual(greeting(), own);
     assert.ok(!select.classList.contains('remote'));
     // On a chat that shows a task the pick opens a new chat, which
     // follows the global pick as every new chat does: it moves when

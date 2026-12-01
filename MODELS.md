@@ -1,25 +1,25 @@
 # Models in the bundled catalog
 
-KISS Sorcar ships a catalog of **1009 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
+KISS Sorcar ships a catalog of **1153 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
 
-The Amazon Bedrock entries (`bedrock/<Bedrock model or inference-profile id>`, such as `bedrock/us.anthropic.claude-opus-4-6-v1` or `bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0`) are the Claude ids the updater found in its AWS region (`AWS_REGION`, default `us-east-1`): the system-defined cross-region inference profiles and any foundation model id that accepts on-demand calls there. Each one is a copy of its `claude-*` entry (same context length, capabilities and `-low`/`-medium`/`-high`/`-max` effort suffixes) with the prices scaled by Bedrock's regional premium: a `global.` profile costs the same as the `claude-*` entry, a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region (`anthropic.`) id of a Claude 4.5-or-later model 10% more. Configure `AWS_BEARER_TOKEN_BEDROCK` or an `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` pair, plus `AWS_REGION`, to use them; re-running the updater on a machine in another region relists the ids that region serves. An id the region serves that is not in the catalog can still be used by name or added under Settings → Custom Models.
+The Amazon Bedrock entries (`bedrock/<Bedrock model or inference-profile id>`, such as `bedrock/us.anthropic.claude-opus-4-6-v1`, `bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0` or `bedrock/us.openai.gpt-6-astra`) are the Claude and OpenAI GPT ids the updater found in its AWS region (`AWS_REGION`, default `us-east-1`): the system-defined cross-region inference profiles and any Claude foundation model id that accepts on-demand calls there. Each one is a copy of its `claude-*` or `gpt-*` entry (same context length, capabilities and effort suffixes: `-low`/`-medium`/`-high`/`-max` for Claude, `-low`/`-medium`/`-high`/`-xhigh` for GPT) with the prices scaled by Bedrock's regional premium: a `global.` profile costs the same as the direct entry, a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region (`anthropic.`, `openai.`) id of a Claude 4.5-or-later model or of a GPT model 10% more. Configure `AWS_BEARER_TOKEN_BEDROCK` or an `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` pair, plus `AWS_REGION`, to use them; re-running the updater on a machine in another region relists the ids that region serves. An id the region serves that is not in the catalog can still be used by name or added under Settings → Custom Models.
 
 | Provider category | Catalog entries |
 |---|---:|
 | OpenAI | 119 |
-| Anthropic | 82 |
-| Amazon Bedrock (`bedrock/*`) | 144 |
-| Gemini | 61 |
-| OpenRouter | 511 |
-| Claude Code CLI (`cc/*`) | 79 |
+| Anthropic | 80 |
+| Amazon Bedrock (`bedrock/*`) | 256 |
+| Gemini | 63 |
+| OpenRouter | 544 |
+| Claude Code CLI (`cc/*`) | 78 |
 | Codex CLI (`codex/*`) | 13 |
 
 Current catalog capability totals:
 
-- **958** generation-capable models
-- **808** function-calling-capable models
+- **1102** generation-capable models
+- **972** function-calling-capable models
 - **6** embedding models
-- **37** decision models
+- **38** decision models
 
 Full model list:
 
@@ -149,7 +149,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>Anthropic (82)</strong></summary>
+<summary><strong>Anthropic (80)</strong></summary>
 
 - `claude-fable-5`
 - `claude-fable-5-1`
@@ -214,8 +214,6 @@ Full model list:
 - `claude-opus-5-max`
 - `claude-opus-5-medium`
 - `claude-opus-5-xhigh`
-- `claude-sonnet-4-5`
-- `claude-sonnet-4-5-20250929`
 - `claude-sonnet-4-6`
 - `claude-sonnet-4-6-high`
 - `claude-sonnet-4-6-low`
@@ -237,7 +235,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>Amazon Bedrock (bedrock/*) (144)</strong></summary>
+<summary><strong>Amazon Bedrock (bedrock/*) (256)</strong></summary>
 
 - `bedrock/global.anthropic.claude-fable-5`
 - `bedrock/global.anthropic.claude-fable-5-1`
@@ -310,6 +308,62 @@ Full model list:
 - `bedrock/global.anthropic.claude-sonnet-5-max`
 - `bedrock/global.anthropic.claude-sonnet-5-medium`
 - `bedrock/global.anthropic.claude-sonnet-5-xhigh`
+- `bedrock/global.openai.gpt-5.4`
+- `bedrock/global.openai.gpt-5.5`
+- `bedrock/global.openai.gpt-5.5-high`
+- `bedrock/global.openai.gpt-5.5-low`
+- `bedrock/global.openai.gpt-5.5-medium`
+- `bedrock/global.openai.gpt-5.5-xhigh`
+- `bedrock/global.openai.gpt-5.6-luna`
+- `bedrock/global.openai.gpt-5.6-luna-high`
+- `bedrock/global.openai.gpt-5.6-luna-low`
+- `bedrock/global.openai.gpt-5.6-luna-medium`
+- `bedrock/global.openai.gpt-5.6-luna-xhigh`
+- `bedrock/global.openai.gpt-5.6-sol`
+- `bedrock/global.openai.gpt-5.6-sol-high`
+- `bedrock/global.openai.gpt-5.6-sol-low`
+- `bedrock/global.openai.gpt-5.6-sol-medium`
+- `bedrock/global.openai.gpt-5.6-sol-xhigh`
+- `bedrock/global.openai.gpt-5.6-terra`
+- `bedrock/global.openai.gpt-5.6-terra-high`
+- `bedrock/global.openai.gpt-5.6-terra-low`
+- `bedrock/global.openai.gpt-5.6-terra-medium`
+- `bedrock/global.openai.gpt-5.6-terra-xhigh`
+- `bedrock/global.openai.gpt-6-astra`
+- `bedrock/global.openai.gpt-6-astra-high`
+- `bedrock/global.openai.gpt-6-astra-low`
+- `bedrock/global.openai.gpt-6-astra-medium`
+- `bedrock/global.openai.gpt-6-astra-xhigh`
+- `bedrock/global.openai.gpt-6-luna`
+- `bedrock/global.openai.gpt-6-luna-high`
+- `bedrock/global.openai.gpt-6-luna-low`
+- `bedrock/global.openai.gpt-6-luna-medium`
+- `bedrock/global.openai.gpt-6-luna-xhigh`
+- `bedrock/global.openai.gpt-6-sol`
+- `bedrock/global.openai.gpt-6-sol-high`
+- `bedrock/global.openai.gpt-6-sol-low`
+- `bedrock/global.openai.gpt-6-sol-medium`
+- `bedrock/global.openai.gpt-6-sol-xhigh`
+- `bedrock/global.openai.gpt-6.1-sol`
+- `bedrock/global.openai.gpt-6.1-sol-high`
+- `bedrock/global.openai.gpt-6.1-sol-low`
+- `bedrock/global.openai.gpt-6.1-sol-medium`
+- `bedrock/global.openai.gpt-6.1-sol-xhigh`
+- `bedrock/global.openai.gpt-6.1-terra`
+- `bedrock/global.openai.gpt-6.1-terra-high`
+- `bedrock/global.openai.gpt-6.1-terra-low`
+- `bedrock/global.openai.gpt-6.1-terra-medium`
+- `bedrock/global.openai.gpt-6.1-terra-xhigh`
+- `bedrock/global.openai.gpt-6.2-astra`
+- `bedrock/global.openai.gpt-6.2-astra-high`
+- `bedrock/global.openai.gpt-6.2-astra-low`
+- `bedrock/global.openai.gpt-6.2-astra-medium`
+- `bedrock/global.openai.gpt-6.2-astra-xhigh`
+- `bedrock/global.openai.gpt-6.2-sol`
+- `bedrock/global.openai.gpt-6.2-sol-high`
+- `bedrock/global.openai.gpt-6.2-sol-low`
+- `bedrock/global.openai.gpt-6.2-sol-medium`
+- `bedrock/global.openai.gpt-6.2-sol-xhigh`
 - `bedrock/us.anthropic.claude-3-haiku-20240307-v1:0`
 - `bedrock/us.anthropic.claude-3-sonnet-20240229-v1:0`
 - `bedrock/us.anthropic.claude-fable-5`
@@ -383,11 +437,67 @@ Full model list:
 - `bedrock/us.anthropic.claude-sonnet-5-max`
 - `bedrock/us.anthropic.claude-sonnet-5-medium`
 - `bedrock/us.anthropic.claude-sonnet-5-xhigh`
+- `bedrock/us.openai.gpt-5.4`
+- `bedrock/us.openai.gpt-5.5`
+- `bedrock/us.openai.gpt-5.5-high`
+- `bedrock/us.openai.gpt-5.5-low`
+- `bedrock/us.openai.gpt-5.5-medium`
+- `bedrock/us.openai.gpt-5.5-xhigh`
+- `bedrock/us.openai.gpt-5.6-luna`
+- `bedrock/us.openai.gpt-5.6-luna-high`
+- `bedrock/us.openai.gpt-5.6-luna-low`
+- `bedrock/us.openai.gpt-5.6-luna-medium`
+- `bedrock/us.openai.gpt-5.6-luna-xhigh`
+- `bedrock/us.openai.gpt-5.6-sol`
+- `bedrock/us.openai.gpt-5.6-sol-high`
+- `bedrock/us.openai.gpt-5.6-sol-low`
+- `bedrock/us.openai.gpt-5.6-sol-medium`
+- `bedrock/us.openai.gpt-5.6-sol-xhigh`
+- `bedrock/us.openai.gpt-5.6-terra`
+- `bedrock/us.openai.gpt-5.6-terra-high`
+- `bedrock/us.openai.gpt-5.6-terra-low`
+- `bedrock/us.openai.gpt-5.6-terra-medium`
+- `bedrock/us.openai.gpt-5.6-terra-xhigh`
+- `bedrock/us.openai.gpt-6-astra`
+- `bedrock/us.openai.gpt-6-astra-high`
+- `bedrock/us.openai.gpt-6-astra-low`
+- `bedrock/us.openai.gpt-6-astra-medium`
+- `bedrock/us.openai.gpt-6-astra-xhigh`
+- `bedrock/us.openai.gpt-6-luna`
+- `bedrock/us.openai.gpt-6-luna-high`
+- `bedrock/us.openai.gpt-6-luna-low`
+- `bedrock/us.openai.gpt-6-luna-medium`
+- `bedrock/us.openai.gpt-6-luna-xhigh`
+- `bedrock/us.openai.gpt-6-sol`
+- `bedrock/us.openai.gpt-6-sol-high`
+- `bedrock/us.openai.gpt-6-sol-low`
+- `bedrock/us.openai.gpt-6-sol-medium`
+- `bedrock/us.openai.gpt-6-sol-xhigh`
+- `bedrock/us.openai.gpt-6.1-sol`
+- `bedrock/us.openai.gpt-6.1-sol-high`
+- `bedrock/us.openai.gpt-6.1-sol-low`
+- `bedrock/us.openai.gpt-6.1-sol-medium`
+- `bedrock/us.openai.gpt-6.1-sol-xhigh`
+- `bedrock/us.openai.gpt-6.1-terra`
+- `bedrock/us.openai.gpt-6.1-terra-high`
+- `bedrock/us.openai.gpt-6.1-terra-low`
+- `bedrock/us.openai.gpt-6.1-terra-medium`
+- `bedrock/us.openai.gpt-6.1-terra-xhigh`
+- `bedrock/us.openai.gpt-6.2-astra`
+- `bedrock/us.openai.gpt-6.2-astra-high`
+- `bedrock/us.openai.gpt-6.2-astra-low`
+- `bedrock/us.openai.gpt-6.2-astra-medium`
+- `bedrock/us.openai.gpt-6.2-astra-xhigh`
+- `bedrock/us.openai.gpt-6.2-sol`
+- `bedrock/us.openai.gpt-6.2-sol-high`
+- `bedrock/us.openai.gpt-6.2-sol-low`
+- `bedrock/us.openai.gpt-6.2-sol-medium`
+- `bedrock/us.openai.gpt-6.2-sol-xhigh`
 
 </details>
 
 <details>
-<summary><strong>Gemini (61)</strong></summary>
+<summary><strong>Gemini (63)</strong></summary>
 
 - `gemini-2.5-flash`
 - `gemini-2.5-flash-image`
@@ -442,10 +552,12 @@ Full model list:
 - `gemini-4-hydrogen-high`
 - `gemini-4-hydrogen-low`
 - `gemini-4-hydrogen-medium`
+- `gemini-4-hydrogen-xhigh`
 - `gemini-4-neon`
 - `gemini-4-neon-high`
 - `gemini-4-neon-low`
 - `gemini-4-neon-medium`
+- `gemini-4-neon-xhigh`
 - `gemini-embedding-001`
 - `gemini-embedding-2`
 - `gemini-embedding-2-preview`
@@ -454,7 +566,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>OpenRouter (511)</strong></summary>
+<summary><strong>OpenRouter (544)</strong></summary>
 
 - `openrouter/aion-labs/aion-2.0`
 - `openrouter/aion-labs/aion-3.0`
@@ -580,30 +692,66 @@ Full model list:
 - `openrouter/deepseek/deepseek-v4.1-flash-1017`
 - `openrouter/elorian/glimpse`
 - `openrouter/fireworks/ember-1`
-- `openrouter/google/gemini-2.5-flash`
 - `openrouter/google/gemini-2.5-flash-image`
 - `openrouter/google/gemini-2.5-flash-lite`
-- `openrouter/google/gemini-2.5-pro`
 - `openrouter/google/gemini-2.5-pro-preview`
 - `openrouter/google/gemini-3-flash-preview`
+- `openrouter/google/gemini-3-flash-preview-high`
+- `openrouter/google/gemini-3-flash-preview-low`
+- `openrouter/google/gemini-3-flash-preview-medium`
 - `openrouter/google/gemini-3-pro-image`
 - `openrouter/google/gemini-3-pro-image-preview`
 - `openrouter/google/gemini-3.1-flash-image`
 - `openrouter/google/gemini-3.1-flash-image-preview`
 - `openrouter/google/gemini-3.1-flash-lite`
+- `openrouter/google/gemini-3.1-flash-lite-high`
 - `openrouter/google/gemini-3.1-flash-lite-image`
+- `openrouter/google/gemini-3.1-flash-lite-low`
+- `openrouter/google/gemini-3.1-flash-lite-medium`
 - `openrouter/google/gemini-3.1-flash-lite-preview`
+- `openrouter/google/gemini-3.1-flash-lite-preview-high`
+- `openrouter/google/gemini-3.1-flash-lite-preview-low`
+- `openrouter/google/gemini-3.1-flash-lite-preview-medium`
 - `openrouter/google/gemini-3.1-pro-preview`
 - `openrouter/google/gemini-3.1-pro-preview-customtools`
 - `openrouter/google/gemini-3.5-flash`
+- `openrouter/google/gemini-3.5-flash-high`
 - `openrouter/google/gemini-3.5-flash-lite`
+- `openrouter/google/gemini-3.5-flash-lite-high`
+- `openrouter/google/gemini-3.5-flash-lite-low`
+- `openrouter/google/gemini-3.5-flash-lite-medium`
+- `openrouter/google/gemini-3.5-flash-low`
+- `openrouter/google/gemini-3.5-flash-medium`
 - `openrouter/google/gemini-3.6-flash`
+- `openrouter/google/gemini-3.6-flash-high`
+- `openrouter/google/gemini-3.6-flash-low`
+- `openrouter/google/gemini-3.6-flash-medium`
 - `openrouter/google/gemini-3.7-flash`
+- `openrouter/google/gemini-3.7-flash-high`
+- `openrouter/google/gemini-3.7-flash-low`
+- `openrouter/google/gemini-3.7-flash-medium`
 - `openrouter/google/gemini-3.8-flash`
+- `openrouter/google/gemini-3.8-flash-high`
+- `openrouter/google/gemini-3.8-flash-low`
+- `openrouter/google/gemini-3.8-flash-medium`
 - `openrouter/google/gemini-4-argon`
+- `openrouter/google/gemini-4-argon-high`
+- `openrouter/google/gemini-4-argon-low`
+- `openrouter/google/gemini-4-argon-medium`
 - `openrouter/google/gemini-4-carbon`
+- `openrouter/google/gemini-4-carbon-high`
+- `openrouter/google/gemini-4-carbon-low`
+- `openrouter/google/gemini-4-carbon-medium`
 - `openrouter/google/gemini-4-hydrogen`
+- `openrouter/google/gemini-4-hydrogen-high`
+- `openrouter/google/gemini-4-hydrogen-low`
+- `openrouter/google/gemini-4-hydrogen-medium`
+- `openrouter/google/gemini-4-hydrogen-xhigh`
 - `openrouter/google/gemini-4-neon`
+- `openrouter/google/gemini-4-neon-high`
+- `openrouter/google/gemini-4-neon-low`
+- `openrouter/google/gemini-4-neon-medium`
+- `openrouter/google/gemini-4-neon-xhigh`
 - `openrouter/google/gemini-decision-1`
 - `openrouter/google/gemini-omni-1.1-flash`
 - `openrouter/google/gemini-omni-1.2-flash`
@@ -621,8 +769,8 @@ Full model list:
 - `openrouter/ibm-granite/granite-4.2-8b`
 - `openrouter/inclusionai/ling-3.0-flash`
 - `openrouter/inclusionai/ling-3.0-flash-vl`
-- `openrouter/inclusionai/ling-3.0-tiny`
 - `openrouter/inclusionai/ling-3.1-flash`
+- `openrouter/inclusionai/ling-3.2-air`
 - `openrouter/inclusionai/ling-3.2-flash`
 - `openrouter/inclusionai/lingsante-3.1-air-vl`
 - `openrouter/inference-net/schematron-v2-small`
@@ -632,6 +780,7 @@ Full model list:
 - `openrouter/liquid/d1-ultra`
 - `openrouter/liquid/d1.2`
 - `openrouter/liquid/d1.2-ultra`
+- `openrouter/liquid/d1.3-ultra`
 - `openrouter/liquid/lfm-2.5-24b-a2b`
 - `openrouter/liquid/lfm-3-1.7b`
 - `openrouter/mancer/weaver`
@@ -671,9 +820,6 @@ Full model list:
 - `openrouter/mistralai/mixtral-8x22b-instruct`
 - `openrouter/mistralai/pixtral-large-2502`
 - `openrouter/mistralai/voxtral-small-24b-2507`
-- `openrouter/moondream/moondream3-preview`
-- `openrouter/moondream/moondream3.1-9b-a2b`
-- `openrouter/moonshotai/kimi-k2`
 - `openrouter/moonshotai/kimi-k2-0905`
 - `openrouter/moonshotai/kimi-k2.5`
 - `openrouter/moonshotai/kimi-k2.6`
@@ -691,14 +837,10 @@ Full model list:
 - `openrouter/nace-ai/drex-max-finance`
 - `openrouter/nace-ai/drex-v1.5`
 - `openrouter/nace-ai/drex-v2.0`
-- `openrouter/nex-agi/nex-n2.5-mini`
-- `openrouter/nex-agi/nex-n2.5-pro`
-- `openrouter/nex-agi/nex-n2.6`
 - `openrouter/nousresearch/hermes-4-405b`
 - `openrouter/nvidia/nemotron-3-nano-30b-a3b`
 - `openrouter/nvidia/nemotron-3-super-120b-a12b`
 - `openrouter/nvidia/nemotron-3-ultra-550b-a55b`
-- `openrouter/nvidia/nemotron-3.5-content-safety`
 - `openrouter/nvidia/nemotron-3.5-lightning`
 - `openrouter/nvidia/nemotron-3.5-super-vl`
 - `openrouter/openai/gpt-3.5-turbo-0613`
@@ -716,7 +858,6 @@ Full model list:
 - `openrouter/openai/gpt-4o:extended`
 - `openrouter/openai/gpt-5`
 - `openrouter/openai/gpt-5-image`
-- `openrouter/openai/gpt-5-image-mini`
 - `openrouter/openai/gpt-5-mini`
 - `openrouter/openai/gpt-5-nano`
 - `openrouter/openai/gpt-5.1`
@@ -861,10 +1002,10 @@ Full model list:
 - `openrouter/sakana/fugu-ultra`
 - `openrouter/sakana/fugu-ultra-v2`
 - `openrouter/sao10k/l3-lunaris-8b`
-- `openrouter/sao10k/l3.1-euryale-70b`
 - `openrouter/scaledown/classify-1`
 - `openrouter/scaledown/summarize`
 - `openrouter/stepfun/step-3.7-flash`
+- `openrouter/stepfun/step-5`
 - `openrouter/stepfun/step-5-preview`
 - `openrouter/tencent/hy-mt2-1.8b`
 - `openrouter/tencent/hy-mt2-30b-a3b`
@@ -934,11 +1075,15 @@ Full model list:
 - `openrouter/~deepseek/deepseek-flash-latest`
 - `openrouter/~deepseek/deepseek-pro-latest`
 - `openrouter/~deepseek/deepseek-v4-flash-latest`
+- `openrouter/~google/gemini-carbon-latest`
 - `openrouter/~google/gemini-flash-latest`
+- `openrouter/~google/gemini-hydrogen-latest`
+- `openrouter/~google/gemini-neon-latest`
 - `openrouter/~google/gemini-pro-latest`
 - `openrouter/~liquid/d1-latest`
 - `openrouter/~liquid/d1-ultra-latest`
 - `openrouter/~moonshotai/kimi-latest`
+- `openrouter/~moonshotai/kimi-pro-latest`
 - `openrouter/~openai/gpt-astra-latest`
 - `openrouter/~openai/gpt-astra-latest-high`
 - `openrouter/~openai/gpt-astra-latest-low`
@@ -971,7 +1116,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>Claude Code CLI (cc/*) (79)</strong></summary>
+<summary><strong>Claude Code CLI (cc/*) (78)</strong></summary>
 
 - `cc/claude-fable-5`
 - `cc/claude-fable-5-1`
@@ -1031,7 +1176,6 @@ Full model list:
 - `cc/claude-opus-5-max`
 - `cc/claude-opus-5-medium`
 - `cc/claude-opus-5-xhigh`
-- `cc/claude-sonnet-4-5-20250929`
 - `cc/claude-sonnet-4-6`
 - `cc/claude-sonnet-4-6-high`
 - `cc/claude-sonnet-4-6-low`

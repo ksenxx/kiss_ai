@@ -292,28 +292,34 @@ def _machine_row(machine: machines.Machine) -> tuple[machines.Machine, dict[str,
     """Ping one registered machine through its cached link and describe it.
 
     The ``pong`` names the machine's own host name
-    (:func:`~kiss.agents.sorcar.machines.note_host`).
+    (:func:`~kiss.agents.sorcar.machines.note_host`) and the brand
+    installed on it (:func:`~kiss.server.machine_brand.brand_info`).
 
     Returns:
         The machine and its row: ``name`` (as registered), ``address``
         (as registered), ``ip`` (the host's address), ``port`` (the
         daemon port, 0 for an SSH machine registered before enrollment
         existed), ``local`` (False), ``status`` (``"reachable"`` or
-        ``"unreachable"``) and ``error`` (the reason when unreachable).
-        :func:`machines_report` adds ``label``.
+        ``"unreachable"``), ``error`` (the reason when unreachable)
+        and, when the machine answered and its daemon names one,
+        ``brand`` (the welcome screen of a chat whose tasks run there
+        greets with it).  :func:`machines_report` adds ``label``.
     """
     link = machines.link_for(machine)
+    brand: dict[str, Any] = {}
     try:
         pong = link.request({"type": "ping"}, "pong")
         status, error = "reachable", ""
         machines.note_host(machine, pong.get("machine"))
+        if isinstance(pong.get("brand"), dict):
+            brand = {"brand": pong["brand"]}
     except machines.MachineError as exc:
         status, error = "unreachable", str(exc)
     host = machines.machine_host(machine)
     port = (urlsplit(machine.url).port or machines.DEFAULT_PORT) if machine.url else 0
     return machine, {
         "name": machine.name, "address": machine.address(), "ip": _resolve_ip(host),
-        "port": port, "local": False, "status": status, "error": error,
+        "port": port, "local": False, "status": status, "error": error, **brand,
     }
 
 
@@ -811,6 +817,24 @@ def machine_replay_image_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]
     return _machine_reply(name, cmd, "replayImage", refused, lane="panels")
 
 
+def machine_brand_logos_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
+    """Forward a chat page's ``getBrandLogos`` *cmd* to registered machine *name*.
+
+    The welcome screen of a chat whose tasks run on a machine shows
+    the brand installed there; its two pictures are on the machine, so
+    its daemon answers (:func:`~kiss.server.machine_brand.brand_logos`).
+    The command goes on the ``panels`` link lane, like the other
+    fetches of a view, so a submit to the machine never waits behind it.
+
+    Returns:
+        The machine's ``brandLogos`` stamped ``machine``, or one with
+        ``error`` and no picture (the page keeps the pictures hidden)
+        when the machine is not registered, unreachable or does not
+        know the command.
+    """
+    return _machine_reply(name, cmd, "brandLogos", {}, errors=True, lane="panels")
+
+
 def machine_task_events_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     """Forward a chat page's ``getTaskEvents`` *cmd* to registered machine *name*.
 
@@ -987,6 +1011,7 @@ MACHINE_FORWARDERS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any] | N
     "getTaskTags": machine_task_tags_reply,
     "setTaskTags": machine_task_tags_reply,
     "getReplayImage": machine_replay_image_reply,
+    "getBrandLogos": machine_brand_logos_reply,
     "getTaskEvents": machine_task_events_reply,
     "shareChatTasks": machine_share_tasks_reply,
     "getFiles": machine_files_reply,
@@ -1005,6 +1030,7 @@ MACHINE_READ_QUEUES: dict[str, str] = {
         ("listDir", "gitStatus", "gitLog", "gitShow", "openFile", "checkPaths"), "workspace",
     ),
     "getReplayImage": "images",
+    "getBrandLogos": "brand",
     "getTaskEvents": "events",
     "getTaskTags": "tags",
 }
@@ -1016,8 +1042,8 @@ status and log), each a round trip to the machine.  They change
 nothing there, so none of the sender's later commands waits for them;
 those sharing a queue are answered in the order asked, per connection
 and machine: the Explorer and the Source Control view as before, while
-a folded panel's events, a picture and the Task Info panel's tags wait
-for none of the others."""
+a folded panel's events, a picture, the welcome screen's logos and the
+Task Info panel's tags wait for none of the others."""
 
 MACHINE_COMMIT_TIMEOUT = 900.0
 """Seconds a machine gets to stage, write a commit message with an LLM and commit.

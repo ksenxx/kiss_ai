@@ -205,16 +205,18 @@ _RESPONSES_STREAM_OPTION_KEYS = frozenset(response_create_params.StreamOptions._
 _UNFINISHED_STATUSES = ("queued", "in_progress", "cancelled")
 
 
-_GPT_VERSION = re.compile(r"(?:^|/)gpt-(\d+)(?:\.(\d+))?")
+# ``gpt-<version>`` at the start of the name, after a route prefix or after
+# the vendor segment of a Bedrock id (``bedrock/us.openai.gpt-6-astra``).
+_GPT_VERSION = re.compile(r"(?:^|[/.])gpt-(\d+)(?:\.(\d+))?")
 
 
 def supports_reasoning_context(model_name: str) -> bool:
     """Return whether *model_name* takes the Responses ``reasoning.context`` field.
 
     OpenAI's GPT-5.6 family and later (``gpt-5.6-*``, ``gpt-6-*``, with or
-    without a route prefix) render the reasoning of earlier turns by
-    default and accept ``current_turn`` to stop; earlier GPT models and
-    other vendors reject or ignore the field.
+    without a route prefix, and their Amazon Bedrock ids) render the
+    reasoning of earlier turns by default and accept ``current_turn`` to
+    stop; earlier GPT models and other vendors reject or ignore the field.
 
     Args:
         model_name: The model name as the catalog spells it.

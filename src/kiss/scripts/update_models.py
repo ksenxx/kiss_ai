@@ -24,13 +24,13 @@ which takes those of its cheapest serving standard-tier endpoint (see
 Amazon Bedrock is onboarded from the configured region's listing (see
 ``fetch_bedrock``): every Claude id Bedrock serves there — the
 ``ON_DEMAND`` foundation ids and the system-defined cross-region
-inference profiles — becomes a ``bedrock/<id>`` entry copied from its
-``claude-*`` twin (context, capabilities, effort aliases) with the prices
-scaled by the Bedrock regional premium; an id the region stops listing is
-retired.  Bedrock credentials (``AWS_BEARER_TOKEN_BEDROCK``, an access
-key pair, or boto3's default chain) and ``AWS_REGION`` select the listing;
-without them the Bedrock step is skipped and the existing ``bedrock/``
-entries are kept.
+inference profiles — and every OpenAI GPT inference profile becomes a
+``bedrock/<id>`` entry copied from its ``claude-*`` or ``gpt-*`` twin
+(context, capabilities, effort aliases) with the prices scaled by the
+Bedrock regional premium; an id the region stops listing is retired.
+Bedrock credentials (``AWS_BEARER_TOKEN_BEDROCK``, an access key pair, or
+boto3's default chain) and ``AWS_REGION`` select the listing; without them
+the Bedrock step is skipped and the existing ``bedrock/`` entries are kept.
 
 Every direct Anthropic, OpenAI and Gemini entry whose model the catalog
 also lists in the vendor's OpenRouter namespace is written with an
@@ -942,7 +942,7 @@ def _bedrock_listings(verbose: bool) -> tuple[list[dict], list[dict]] | None:
 
 
 def fetch_bedrock(verbose: bool = False) -> dict[str, dict]:
-    """Fetch the Claude ids the configured Bedrock region serves (ids only).
+    """Fetch the Claude and OpenAI GPT ids the configured Bedrock region serves (ids only).
 
     Two listings make up the result, both keyed ``bedrock/<id>`` so a key
     is the catalog name the ``model()`` factory routes to Bedrock:
@@ -951,14 +951,19 @@ def fetch_bedrock(verbose: bool = False) -> dict[str, dict]:
       the ids callable directly (``ON_DEMAND`` inference) — most Claude
       models are ``INFERENCE_PROFILE``-only today and are skipped here;
     * ``ListInferenceProfiles`` (system-defined cross-region profiles such
-      as ``us.anthropic.claude-opus-4-6-v1`` or
-      ``global.anthropic.claude-haiku-4-5-20251001-v1:0``), keeping the
-      ``ACTIVE`` ones whose underlying model is a Claude.
+      as ``us.anthropic.claude-opus-4-6-v1``,
+      ``global.anthropic.claude-haiku-4-5-20251001-v1:0`` or
+      ``us.openai.gpt-6-astra``), keeping the ``ACTIVE`` ones whose
+      underlying model is a Claude or an OpenAI GPT model.
 
-    Only Claude ids are listed: KISS runs ``bedrock/`` names through the
-    Anthropic SDK's Bedrock client, which serves no other vendor.  Each
-    value carries ``source`` (``"bedrock"``) and ``claude`` (the Claude
-    name behind the id, see :func:`bedrock_claude_name`).
+    Only the ids KISS has an adapter for are listed: a Claude id runs
+    through the Anthropic SDK's Bedrock client and an OpenAI GPT id
+    through the OpenAI-compatible API of Bedrock's runtime endpoint
+    (``BedrockOpenAIModel``), which takes inference-profile ids only, so
+    the foundation listing stays Anthropic's.  Each value carries
+    ``source`` (``"bedrock"``) and the direct name behind the id: under
+    ``claude`` a Claude name (see :func:`bedrock_claude_name`), under
+    ``openai`` a GPT name (see :func:`bedrock_openai_name`).
 
     Without SigV4 credentials, without ``boto3``, when Bedrock refuses the
     call (no ``bedrock:ListFoundationModels`` permission, an unknown
@@ -969,7 +974,7 @@ def fetch_bedrock(verbose: bool = False) -> dict[str, dict]:
     :func:`find_deprecated_models` treats as "nothing known": no
     ``bedrock/`` entry is retired on the strength of a failed listing.
     """
-    from kiss.core.models.model_info import bedrock_claude_name
+    from kiss.core.models.model_info import bedrock_claude_name, bedrock_openai_name
 
     try:
         listings = _call_with_deadline(
@@ -1001,10 +1006,14 @@ def fetch_bedrock(verbose: bool = False) -> dict[str, dict]:
             continue
         name = f"bedrock/{profile['inferenceProfileId']}"
         claude = bedrock_claude_name(name)
+        gpt = bedrock_openai_name(name)
         if claude:
             models[name] = {"source": "bedrock", "claude": claude}
+        elif gpt:
+            models[name] = {"source": "bedrock", "openai": gpt}
     if verbose:  # pragma: no branch
-        print(f"    Found {len(models)} Claude ids")
+        gpt_ids = sum("openai" in fetched for fetched in models.values())
+        print(f"    Found {len(models) - gpt_ids} Claude ids and {gpt_ids} OpenAI GPT ids")
     return models
 
 
@@ -1358,11 +1367,24 @@ Unlike ``grok-4.5``/``grok-4.3``, the mini family accepts ONLY ``low`` and
 ``-low`` and ``-high`` siblings only; a bogus ``-medium`` alias would be a
 correctness bug."""
 
-_GEMINI_THINKING_LEVELS: tuple[str, ...] = ("low", "medium", "high")
+_GEMINI_THINKING_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 """The Gemini ``thinking_config.thinking_level`` scale that ``GeminiModel``
-sends for ``reasoning_effort``. ``gemini-4-argon`` and ``gemini-3.8-flash``
-accept these three and reject ``minimal`` with HTTP 400 (live probe,
-2026-11-05); models without thinking levels (Gemini 2.5) reject them all."""
+sends. ``gemini-4-neon`` and ``gemini-4-hydrogen`` accept all four;
+``gemini-4-argon``, ``gemini-4-carbon`` and ``gemini-3.8-flash`` reject
+``xhigh`` with HTTP 400 ("Thinking level XHIGH is not supported for this
+model") and stop at ``high`` (live probe, 2026-12-01; thinking-level table
+of https://ai.google.dev/gemini-api/docs/thinking).  ``minimal`` is left
+out: the Gemini 4 models reject it.  Models without thinking levels
+(Gemini 2.5) reject them all.  OpenRouter's ``google/gemini-*`` slugs run
+the same ladder (``reasoning.supported_efforts`` of its model listing) and
+mirror their direct twin (:func:`_sync_openrouter_gemini_thinking`)."""
+
+_OPENROUTER_GEMINI_PREFIX = "openrouter/google/gemini-"
+"""Catalog-key prefix of the Gemini models routed through OpenRouter.
+
+The ``openrouter/~google/*-latest`` rolling aliases are not covered: they
+name no fixed Gemini model, so no direct twin exists.
+"""
 
 _XAI_MODEL_PREFIXES: tuple[str, ...] = (
     "openrouter/x-ai/",
@@ -1497,8 +1519,9 @@ def _thinking_scale_for(model_name: str) -> tuple[str, ...]:
       (``low``/``medium``/``high``).
     * z-ai ``GLM-5.2`` uses :data:`_GLM_5_2_EFFORT_LEVELS`
       (``high``/``max``).
-    * Direct ``gemini-*`` models use :data:`_GEMINI_THINKING_LEVELS`
-      (``low``/``medium``/``high``).
+    * Direct ``gemini-*`` models and their ``openrouter/google/gemini-*``
+      slugs use :data:`_GEMINI_THINKING_LEVELS`
+      (``low``/``medium``/``high``/``xhigh``).
     * Direct ``claude-*`` models use the Anthropic ``output_config.effort``
       ladder from :func:`_anthropic_effort_scale` (up to
       ``low``/``medium``/``high``/``xhigh``/``max``); a ``bedrock/`` id,
@@ -1507,7 +1530,8 @@ def _thinking_scale_for(model_name: str) -> tuple[str, ...]:
       ``reasoning.effort`` to Anthropic unchanged; the Claude Code CLI
       takes the level as ``--effort``).
     * Every other model uses the OpenAI ladder :data:`_THINKING_LEVELS`
-      (``low``/``medium``/``high``/``xhigh``) — including OpenRouter's
+      (``low``/``medium``/``high``/``xhigh``) — including an OpenAI GPT
+      id on Bedrock (``bedrock/us.openai.gpt-6-astra``) and OpenRouter's
       open-weight ``openai/gpt-oss-*`` entries, which naturally top at
       ``high``.
 
@@ -1529,13 +1553,15 @@ def _thinking_scale_for(model_name: str) -> tuple[str, ...]:
         return _GROK_EFFORT_LEVELS
     if _is_glm_5_2_family(model_name):
         return _GLM_5_2_EFFORT_LEVELS
-    if model_name.startswith("gemini-"):
+    if model_name.startswith(("gemini-", _OPENROUTER_GEMINI_PREFIX)):
         return _GEMINI_THINKING_LEVELS
     if model_name.startswith("claude-"):
         return _anthropic_effort_scale(model_name)
     if model_name.startswith("bedrock/"):
-        from kiss.core.models.model_info import bedrock_claude_name
+        from kiss.core.models.model_info import bedrock_claude_name, bedrock_openai_name
 
+        if bedrock_openai_name(model_name) is not None:
+            return _THINKING_LEVELS
         return _anthropic_effort_scale(bedrock_claude_name(model_name) or model_name)
     if model_name.startswith(_OPENROUTER_CLAUDE_PREFIX):
         return _anthropic_effort_scale(_openrouter_claude_slug(model_name))
@@ -1610,12 +1636,16 @@ def detect_thinking_level(
     parameter (Haiku 4.5, Sonnet 4.5) fail every level and return ``None``.
 
     Direct ``gemini-*`` models are probed too, the ``-pro`` ones included
-    (Gemini 3.1 Pro takes ``low`` / ``medium`` / ``high``): ``GeminiModel``
-    sends ``reasoning_effort`` as ``thinking_config.thinking_level``, which
-    Gemini 2.5 models and unsupported levels reject with HTTP 400. A
-    ``high`` verdict (e.g. ``gemini-4-argon``) makes
-    :func:`_write_entry_with_thinking_split` emit the ``-low`` /
-    ``-medium`` / ``-high`` aliases.
+    (Gemini 3.1 Pro takes ``low`` / ``medium`` / ``high``).  The probe
+    asks for the level as ``thinking_config.thinking_level`` itself
+    (:func:`_probe_level_config`), which Gemini 2.5 models and unsupported
+    levels reject with HTTP 400: ``GeminiModel`` lowers a
+    ``reasoning_effort`` of ``xhigh`` to ``high`` for a model the catalog
+    lists without an ``-xhigh`` alias, so that spelling would pass on
+    every model.  An ``xhigh`` verdict (``gemini-4-neon``) makes
+    :func:`_write_entry_with_thinking_split` emit the ``-low`` …
+    ``-xhigh`` aliases, a ``high`` one (``gemini-4-argon``) ``-low`` /
+    ``-medium`` / ``-high``.
 
     Also returns ``None`` without an API call for:
 
@@ -1632,6 +1662,11 @@ def detect_thinking_level(
     * ``openrouter/anthropic/*`` — OpenRouter accepts every level for
       every Claude model, so a probe proves nothing; the level is mirrored
       from the direct twin by :func:`_sync_openrouter_claude_thinking`.
+    * ``openrouter/google/*`` — OpenRouter answers 200 at ``xhigh`` for
+      every Gemini model (``gemini-4-argon`` included, which Google
+      refuses at that level), so the level of an
+      ``openrouter/google/gemini-*`` slug is mirrored from its direct
+      twin by :func:`_sync_openrouter_gemini_thinking`.
     * Every other vendor not yet verified to support the parameter (only
       the OpenAI family — direct and via OpenRouter — Kimi K3, the xAI
       Grok effort family, and z-ai GLM-5.2 are probed).
@@ -1673,7 +1708,7 @@ def detect_thinking_level(
         try:
             m = create_model(
                 model_name,
-                model_config={**(model_config or {}), "reasoning_effort": level},
+                model_config={**(model_config or {}), **_probe_level_config(model_name, level)},
                 token_callback=_noop_token_callback,
             )
             m.initialize("Say hello in one word.", attachments=_probe_attachments(model_name))
@@ -1688,6 +1723,21 @@ def detect_thinking_level(
                 return UNVERIFIED
             continue
     return None
+
+
+def _probe_level_config(model_name: str, level: str) -> dict[str, Any]:
+    """Return the ``model_config`` entry asking ``model_name`` for the effort ``level``.
+
+    A direct ``gemini-*`` model is asked through its native
+    ``thinking_config.thinking_level``, which ``GeminiModel`` sends as
+    given; its ``reasoning_effort`` would be lowered from ``xhigh`` to
+    ``high`` for a model the catalog lists without an ``-xhigh`` alias,
+    so the vendor would never see the level being probed.  Every other
+    model is asked through ``reasoning_effort``.
+    """
+    if model_name.startswith("gemini-"):
+        return {"thinking_config": {"thinking_level": level}}
+    return {"reasoning_effort": level}
 
 
 _ALLOWED_ARITHMETIC_NODES = (
@@ -1937,11 +1987,13 @@ def _probe_capabilities(model_name: str, decisions: bool) -> dict[str, Any]:
             # call them; an untested ``fc`` leaves the transport unverified too.
             results["use_responses_api"] = None
         else:
-            # An OpenRouter Claude slug's level is its claude-* twin's, whatever
-            # its own (gated) ladder probe says: its stored level is asked for,
-            # and the sync that gives it another settles the flag again
-            # (_set_mirror_thinking).
-            mirrored = model_name.startswith(_OPENROUTER_CLAUDE_PREFIX)
+            # An OpenRouter Claude or Gemini slug's level is its direct twin's,
+            # whatever its own (gated) ladder probe says: its stored level is
+            # asked for, and the sync that gives it another settles the flag
+            # again (_set_mirror_thinking).
+            mirrored = model_name.startswith(
+                (_OPENROUTER_CLAUDE_PREFIX, _OPENROUTER_GEMINI_PREFIX)
+            )
             results["use_responses_api"] = test_responses_api(
                 model_name, results["fc"], UNVERIFIED if mirrored else results["thinking"]
             )
@@ -2296,14 +2348,15 @@ def _add_claude_code_candidates(
         )
 
 
-def _bedrock_twin_key(claude: str, names: Iterable[str]) -> str | None:
-    """Return the key in ``names`` naming the Claude model behind a Bedrock id.
+def _bedrock_twin_key(direct: str, names: Iterable[str]) -> str | None:
+    """Return the key in ``names`` naming the model behind a Bedrock id.
 
-    The dated name is preferred, else the undated one, as
-    :func:`model_info.bedrock_catalog_name` resolves at runtime.
+    ``direct`` is the Claude or GPT name behind the id.  The dated name is
+    preferred, else the undated one, as
+    :func:`model_info.bedrock_catalog_name` resolves a Claude id at runtime.
     """
     candidates = set(names)
-    for key in dict.fromkeys((claude, _strip_date_suffix(claude))):
+    for key in dict.fromkeys((direct, _strip_date_suffix(direct))):
         if key in candidates:
             return key
     return None
@@ -2331,6 +2384,9 @@ def _openrouter_claude_slug(name: str) -> str:
 
 _CLAUDE_CODE_PREFIX = "cc/"
 """Catalog-key prefix of the models routed through the Claude Code CLI."""
+
+_MIRRORED_PREFIXES = (_OPENROUTER_CLAUDE_PREFIX, _OPENROUTER_GEMINI_PREFIX, _CLAUDE_CODE_PREFIX)
+"""Catalog-key prefixes whose thinking level mirrors a direct twin's, never their own probe."""
 
 
 def _claude_code_twin_key(name: str, names: Iterable[str]) -> str | None:
@@ -2362,8 +2418,20 @@ def _openrouter_claude_twin_key(name: str, names: Iterable[str]) -> str | None:
     return twin if twin in names else None
 
 
+def _bedrock_direct(fetched: dict) -> tuple[str, str]:
+    """Return ``(direct name, vendor)`` of one :func:`fetch_bedrock` value.
+
+    The vendor is the ``source`` the direct model is listed under
+    (``"openai"`` for a GPT id, ``"anthropic"`` for a Claude id): the key
+    of its OpenRouter namespace and of its default context length.
+    """
+    if "openai" in fetched:
+        return fetched["openai"], "openai"
+    return fetched["claude"], "anthropic"
+
+
 def _bedrock_twin_entry(
-    claude: str,
+    fetched: dict,
     current: dict[str, dict],
     openrouter: dict[str, dict],
     new_by_name: dict[str, dict],
@@ -2371,15 +2439,17 @@ def _bedrock_twin_entry(
 ) -> dict | None:
     """Return the entry whose context, prices and flags a Bedrock id mirrors.
 
-    The direct ``claude-*`` entry as this run leaves it: a candidate new
+    The direct ``claude-*`` or ``gpt-*`` entry of ``fetched`` (one
+    :func:`fetch_bedrock` value) as this run leaves it: a candidate new
     this run, else the catalog entry with its pending changes applied (a
     zero price repaired from OpenRouter, a retested flag).  Without one,
     the OpenRouter listing's twin (:func:`_lookup_openrouter_pricing`);
     None when neither knows the model.
     """
-    key = _bedrock_twin_key(claude, current.keys() | new_by_name.keys())
+    direct, vendor = _bedrock_direct(fetched)
+    key = _bedrock_twin_key(direct, current.keys() | new_by_name.keys())
     if key is None:
-        return _lookup_openrouter_pricing(claude, "anthropic", openrouter)
+        return _lookup_openrouter_pricing(direct, vendor, openrouter)
     if key in new_by_name:
         return new_by_name[key]
     pending = update_by_name.get(key)
@@ -2393,16 +2463,18 @@ def _add_bedrock_candidates(
     updates: list[dict],
     new_models: list[dict],
 ) -> None:
-    """Mirror every Bedrock Claude id as a ``bedrock/<id>`` catalog entry.
+    """Mirror every Bedrock Claude and OpenAI GPT id as a ``bedrock/<id>`` catalog entry.
 
-    A ``bedrock/`` name runs the same Claude model as its ``claude-*``
-    entry through Amazon Bedrock, so the entry is a copy of that twin:
-    context length, ``fc`` / ``emb`` / ``gen`` flags, and the per-1M prices
-    scaled by :func:`model_info.bedrock_price_factor` (Bedrock bills a
-    geographic or in-region profile of a Claude 4.5-or-later model 10%
-    above the ``global.`` rate the ``claude-*`` entry holds).  The effort
-    level is not set here: :func:`_sync_bedrock_thinking` copies it from
-    the twin once this run's probes and retests have settled it.
+    A ``bedrock/`` name runs the same model as its ``claude-*`` or
+    ``gpt-*`` entry through Amazon Bedrock, so the entry is a copy of that
+    twin: context length, ``fc`` / ``emb`` / ``gen`` flags, and the per-1M
+    prices scaled by :func:`model_info.bedrock_price_factor` (Bedrock
+    bills a geographic or in-region profile of a Claude 4.5-or-later model
+    or of a GPT model 10% above the ``global.`` rate the direct entry
+    holds).  The twin's ``use_responses_api`` flag is not copied: a GPT id
+    has the one transport of its adapter.  The effort level is not set
+    here: :func:`_sync_bedrock_thinking` copies it from the twin once this
+    run's probes and retests have settled it.
 
     The twin is read as this run leaves it (:func:`_bedrock_twin_entry`).
     :func:`compute_changes` calls this once its other updates are known
@@ -2410,8 +2482,8 @@ def _add_bedrock_candidates(
     by :func:`_sync_bedrock_thinking`; a pass first drops the Bedrock
     records of the pass before it.
 
-    An id whose Claude model is in neither the catalog nor the OpenRouter
-    listing is added with the Anthropic default context and
+    An id whose model is in neither the catalog nor the OpenRouter
+    listing is added with its vendor's default context and
     ``needs_pricing`` set, like any other unpriced vendor model.  An
     existing ``bedrock/`` entry whose mirrored fields drifted from its
     twin (a price change upstream) gets an update.
@@ -2430,13 +2502,11 @@ def _add_bedrock_candidates(
     new_by_name = {nm["name"]: nm for nm in new_models}
     update_by_name = {upd["name"]: upd for upd in updates}
     for name, fetched in sorted(bedrock.items()):
-        twin = _bedrock_twin_entry(
-            fetched["claude"], current, openrouter, new_by_name, update_by_name
-        )
+        twin = _bedrock_twin_entry(fetched, current, openrouter, new_by_name, update_by_name)
         factor = bedrock_price_factor(name)
         if twin is None:
             mirrored: dict[str, Any] = {
-                "context_length": _ANTHROPIC_DEFAULT_CONTEXT_LENGTH,
+                "context_length": _DEFAULT_CONTEXT_LENGTH_BY_SOURCE[_bedrock_direct(fetched)[1]],
                 "input_price_per_1M": 0.0,
                 "output_price_per_1M": 0.0,
                 "fc": True,
@@ -2463,8 +2533,7 @@ def _add_bedrock_candidates(
             {
                 "name": name,
                 **mirrored,
-                "source": "bedrock",
-                "claude": fetched["claude"],
+                **fetched,
                 "needs_pricing": mirrored["input_price_per_1M"] == 0,
                 "thinking": None,
             }
@@ -2477,7 +2546,7 @@ def _sync_bedrock_thinking(
     updates: list[dict],
     new_models: list[dict],
 ) -> None:
-    """Give every listed ``bedrock/`` entry the effort level of its ``claude-*`` twin.
+    """Give every listed ``bedrock/`` entry the effort level of its ``claude-*`` or ``gpt-*`` twin.
 
     The twin's level is the latest this run knows: a twin discovered in
     the same run carries its probed level in ``new_models`` (None until
@@ -2488,9 +2557,10 @@ def _sync_bedrock_thinking(
     and retests; the second pass overwrites the first's levels.  A
     new Bedrock candidate takes that level; an existing entry whose
     recorded maximum differs gets a ``thinking`` update, which
-    :func:`apply_updates_to_file` turns into the matching ``-low`` …
-    ``-max`` siblings on the Anthropic ladder.  Bedrock ids are never
-    probed themselves: the level is a property of the Claude model.
+    :func:`apply_updates_to_file` turns into the matching siblings on the
+    twin's ladder (``-low`` … ``-max`` for a Claude id, ``-low`` …
+    ``-xhigh`` for a GPT id, see :func:`_thinking_scale_for`).  Bedrock
+    ids are never probed themselves: the level is a property of the model.
 
     Args:
         bedrock: :func:`fetch_bedrock`'s result.
@@ -2576,11 +2646,59 @@ def _sync_claude_code_thinking(
     )
 
 
-def _bedrock_id_twin_key(name: str, names: Iterable[str]) -> str | None:
-    """Return the direct ``claude-*`` key in ``names`` behind the ``bedrock/`` key ``name``."""
-    from kiss.core.models.model_info import bedrock_claude_name
+def _sync_openrouter_gemini_thinking(
+    current: dict[str, dict],
+    updates: list[dict],
+    new_models: list[dict],
+) -> None:
+    """Give every ``openrouter/google/gemini-*`` entry the thinking level of its ``gemini-*`` twin.
 
-    return _bedrock_twin_key(bedrock_claude_name(name) or "", names)
+    OpenRouter forwards ``reasoning.effort`` to Google as the thinking
+    level, so a Gemini slug runs the direct model's ``low`` … ``xhigh``
+    ladder, yet it cannot be probed: OpenRouter answers 200 at ``xhigh``
+    for every Gemini (``gemini-4-argon`` and ``gemini-3.8-flash``
+    included, which Google refuses at that level), so
+    :func:`detect_thinking_level` would record the ladder top for all of
+    them.  The level is therefore a mirror of the direct twin's, resolved
+    as :func:`_sync_openrouter_claude_thinking` resolves a Claude slug's.
+    A slug without a direct twin (Gemma, Lyria, a ``:batch`` variant)
+    keeps no level.  Called from :func:`compute_changes` and again from
+    ``main`` after the probes and retests, like the other mirror syncs.
+
+    Args:
+        current: The current catalog.
+        updates: This run's update records; extended in place.
+        new_models: This run's candidates (probed); mutated in place.
+    """
+    _mirror_twin_thinking(
+        _mirror_bases(_OPENROUTER_GEMINI_PREFIX, current, new_models),
+        _openrouter_gemini_twin_key,
+        "openrouter-gemini",
+        current,
+        updates,
+        new_models,
+    )
+
+
+def _openrouter_gemini_twin_key(name: str, names: Iterable[str]) -> str | None:
+    """Return the direct ``gemini-*`` key in ``names`` serving an OpenRouter Gemini id.
+
+    OpenRouter and Google spell Gemini ids alike
+    (``openrouter/google/gemini-4-neon`` → ``gemini-4-neon``).  None when
+    ``name`` is not an ``openrouter/google/gemini-`` key or ``names`` lacks
+    the twin.
+    """
+    if not name.startswith(_OPENROUTER_GEMINI_PREFIX):
+        return None
+    twin = name.removeprefix("openrouter/google/")
+    return twin if twin in names else None
+
+
+def _bedrock_id_twin_key(name: str, names: Iterable[str]) -> str | None:
+    """Return the direct ``claude-*`` or ``gpt-*`` key in ``names`` behind the ``bedrock/`` key."""
+    from kiss.core.models.model_info import bedrock_claude_name, bedrock_openai_name
+
+    return _bedrock_twin_key(bedrock_claude_name(name) or bedrock_openai_name(name) or "", names)
 
 
 def _mirror_bases(prefix: str, current: dict[str, dict], new_models: list[dict]) -> list[str]:
@@ -2600,9 +2718,9 @@ def _mirror_twin_thinking(
     updates: list[dict],
     new_models: list[dict],
 ) -> None:
-    """Give each mirror entry of ``names`` the effort level of its direct ``claude-*`` twin.
+    """Give each mirror entry of ``names`` the effort level of its direct twin.
 
-    The one resolution the three mirror syncs share: a twin new this run
+    The one resolution the mirror syncs share: a twin new this run
     hands over its probed level, a retested twin its new level, any other
     twin the maximum recorded on disk; an entry without a twin gets None.
 
@@ -2866,10 +2984,10 @@ def compute_changes(
 
     Returns (updates, new_models) where each is a list of dicts with model
     info.  ``bedrock`` (:func:`fetch_bedrock`'s listing) adds one
-    ``bedrock/<id>`` mirror of the ``claude-*`` entry per Claude id, see
-    :func:`_add_bedrock_candidates`.  No ``openrouter/`` entry leaves with a
-    cache-read price above the input price in force with it
-    (:func:`_cap_cache_reads_at_input`).
+    ``bedrock/<id>`` mirror of the ``claude-*`` or ``gpt-*`` entry per
+    listed id, see :func:`_add_bedrock_candidates`.  No ``openrouter/``
+    entry leaves with a cache-read price above the input price in force
+    with it (:func:`_cap_cache_reads_at_input`).
     """
     updates: list[dict] = []
     new_models: list[dict] = []
@@ -2986,6 +3104,7 @@ def compute_changes(
         _add_claude_code_candidates(anthropic, current, openrouter, new_models)
 
     _sync_openrouter_claude_thinking(current, updates, new_models)
+    _sync_openrouter_gemini_thinking(current, updates, new_models)
     _sync_claude_code_thinking(current, updates, new_models)
 
     from kiss.core.models.model_info import _OPENAI_PREFIXES
@@ -2997,7 +3116,7 @@ def compute_changes(
         if name.startswith(_MIRROR_PREFIXES):
             # Subscription-billed CLI backends: pricing stays $0/0 forever,
             # even though their slugs have priced OpenRouter twins.  A
-            # bedrock/ entry is repriced from its claude-* twin below.
+            # bedrock/ entry is repriced from its claude-* or gpt-* twin below.
             continue
         if _alias_base_name(name, cur) is not None:
             # A generated thinking alias copies its base entry, which is
@@ -3858,7 +3977,7 @@ def _probe_new_models(new_models: list[dict], verbose: bool = False) -> list[dic
     :func:`test_model_capabilities`; a candidate flagged ``is_decisions``
     gets the decisions probe.  Mirror candidates (:data:`_MIRROR_PREFIXES`)
     are not probed: the subscription CLIs run on the user's plan and a
-    ``bedrock/`` id runs the Claude model its entry was copied from.
+    ``bedrock/`` id runs the model its entry was copied from.
     Candidates that are neither generators nor embedders nor decisions
     models are dropped, and so is one the user's ``MY_MODELS.json`` defines
     too: it would be probed with the settings of that entry, as a known
@@ -3903,7 +4022,7 @@ def _probe_new_models(new_models: list[dict], verbose: bool = False) -> list[dic
 _MIRROR_PREFIXES: tuple[str, ...] = ("codex/", "cc/", "bedrock/")
 """Catalog namespaces whose candidates copy another entry's capabilities
 instead of being live-probed: the Codex and Claude Code CLIs, and Bedrock
-ids mirrored from their ``claude-*`` entry."""
+ids mirrored from their ``claude-*`` or ``gpt-*`` entry."""
 
 
 def _capable(new_models: list[dict]) -> list[dict]:
@@ -4126,8 +4245,8 @@ def main() -> None:
             if name.endswith(_XHIGH_SUFFIX) or cur.get("alias_of") or name in deprecated_names:
                 continue
             if name.startswith("bedrock/"):
-                # A mirror of its claude-* twin: the twin's retest reaches
-                # it through the Bedrock passes below.
+                # A mirror of its claude-* or gpt-* twin: the twin's retest
+                # reaches it through the Bedrock passes below.
                 continue
             if name in overridden:
                 # The probes would run with the settings of the user's
@@ -4151,14 +4270,15 @@ def main() -> None:
                 if caps[flag] is not None and caps[flag] != cur[flag]
             ]
             stored_thinking = _stored_max_thinking_level(current, name, cur)
-            # An OpenRouter Claude slug's or a cc/ key's level mirrors its
-            # claude-* twin (_sync_openrouter_claude_thinking and
-            # _sync_claude_code_thinking below); its own probe is gated
-            # off and says nothing about the ladder.
+            # An OpenRouter Claude or Gemini slug's or a cc/ key's level
+            # mirrors its direct twin (_sync_openrouter_claude_thinking,
+            # _sync_openrouter_gemini_thinking and _sync_claude_code_thinking
+            # below); its own probe is gated off and says nothing about the
+            # ladder.
             thinking_changed = (
                 caps["thinking"] != UNVERIFIED
                 and caps["thinking"] != stored_thinking
-                and not name.startswith((_OPENROUTER_CLAUDE_PREFIX, _CLAUDE_CODE_PREFIX))
+                and not name.startswith(_MIRRORED_PREFIXES)
             )
             responses_verdict = caps.get("use_responses_api")
             if (
@@ -4209,6 +4329,7 @@ def main() -> None:
         _add_bedrock_candidates(bedrock_models, current, openrouter_models, updates, new_models)
         _sync_bedrock_thinking(bedrock_models, current, updates, new_models)
     _sync_openrouter_claude_thinking(current, updates, new_models)
+    _sync_openrouter_gemini_thinking(current, updates, new_models)
     _sync_claude_code_thinking(current, updates, new_models)
 
     print("\n[6/6] Applying changes...")

@@ -87,7 +87,7 @@ export GEMINI_API_KEY=...
 export OPENROUTER_API_KEY=...
 ```
 
-Default and fast model priority order: Anthropic (`claude-opus-5-5` / `claude-sonnet-5-5`), OpenAI (`gpt-6.1-sol-medium` / `gpt-6-luna`), Gemini (`gemini-3.8-flash` / `gemini-3.5-flash-lite`), OpenRouter, Amazon Bedrock (`bedrock/*`), Claude Code CLI (`cc/opus` / `cc/haiku`), and Codex CLI (`codex/default`). Also configurable via the Settings panel (API keys, Custom Models in `~/.kiss/MY_MODELS.json`, Bedrock, Claude Code `cc/*` subscription billing, Codex `codex/*` subscription billing). Six bundled router SEAs (`autorouter`, `bestrouter`, `orautorouter`, `orbestrouter`, `ccxbestrouter`, `brbestrouter`) appear under `Router` in the model picker. See [docs/installation.md](docs/installation.md).
+Default and fast model priority order: Anthropic (`claude-opus-5-5` / `claude-sonnet-5-5`), OpenAI (`gpt-6.1-sol-medium` / `gpt-6-luna`), Gemini (`gemini-3.8-flash` / `gemini-3.5-flash-lite`), OpenRouter, Amazon Bedrock (`bedrock/*`), Claude Code CLI (`cc/opus` / `cc/haiku`), and Codex CLI (`codex/default`). Also configurable via the Settings panel (API keys, Custom Models in `~/.kiss/MY_MODELS.json`, Bedrock, Claude Code `cc/*` subscription billing, Codex `codex/*` subscription billing). Six bundled router SEAs (`autorouter`, `bestrouter`, `orbestrouter`, `ksrouter`, `ccxbestrouter`, `brbestrouter`) appear under `Router` in the model picker. See [docs/installation.md](docs/installation.md).
 
 ## § 03 — Using KISS Sorcar
 

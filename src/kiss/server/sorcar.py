@@ -124,7 +124,7 @@ from kiss.core.config import kiss_home
 from kiss.core.remote_password import password_accepted
 from kiss.core.user_config import load_config
 from kiss.core.utils import is_root_dir
-from kiss.server import input_draft, sidebar_panels
+from kiss.server import input_draft, machine_brand, sidebar_panels
 from kiss.server.commands import broadcast_to_conn, request_generation, str_field
 from kiss.server.remote_tabs import ROUTED_COMMANDS, RemoteTabs
 from kiss.server.remote_views import VIEW_COMMANDS, RemoteViews
@@ -227,6 +227,8 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("appendUserMessage", required=("prompt",)),
     ApiCommand("stop"),
     ApiCommand("interruptTool", required=("tabId",)),
+    ApiCommand("deleteSteerMessage", required=("tabId", "promptIds")),
+    ApiCommand("forceSteerMessage", required=("tabId", "promptIds")),
     ApiCommand("userAnswer", required=("answer",)),
     ApiCommand("newChat"),
     ApiCommand("openTab", required=("tabId",)),
@@ -243,6 +245,7 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("setChatPinned", required=("chatId", "isPinned")),
     ApiCommand("getTaskTags", required=("taskId",)),
     ApiCommand("setTaskTags", required=("taskId", "tags")),
+    ApiCommand("getTaskResult", required=("taskId",)),
     ApiCommand("deleteTask", required=("taskId",)),
     ApiCommand("deleteChat", required=("chatId",)),
     ApiCommand("getProjects"),
@@ -256,6 +259,7 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("getInputDraft", handler="get_input_draft"),
     ApiCommand("getSeaCommands"),
     ApiCommand("getWelcomeInfo", handler="get_welcome_info"),
+    ApiCommand("getBrandLogos", handler="get_brand_logos"),
     ApiCommand("activeTasksQuery", handler="active_tasks_query"),
     ApiCommand("getModels"),
     ApiCommand("selectModel", required=("model",)),
@@ -1525,8 +1529,9 @@ class ServerApi:
 
         True when the raw TCP peer is loopback AND the client IP the
         backend derives for it (:meth:`_client_ip`) is loopback too:
-        the upgrade request carried no ``Cf-Connecting-Ip`` /
-        ``X-Forwarded-For``, so no tunnel or proxy relayed it.  These
+        the upgrade request carried no ``Cf-Connecting-Ip``,
+        ``X-Forwarded-For``, ``X-Forwarded-Host`` or
+        ``X-Forwarded-Proto``, so no tunnel or proxy relayed it.  These
         are the only peers served while no remote password is set.
 
         Args:
@@ -3164,6 +3169,26 @@ class ServerApi:
         """
         await self._backend._send_welcome_info(ctx.conn_state["conn_id"])
 
+    async def get_brand_logos(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Send the welcome pictures of the brand installed on this machine to the asking client.
+
+        The welcome screen of a chat whose tasks run on a registered
+        machine shows that machine's brand: the page's request is
+        stamped ``machine`` and never reaches this handler on its own
+        daemon, :meth:`dispatch` forwards it to the machine's, which
+        answers here (:func:`~kiss.server.sidebar_panels.machine_brand_logos_reply`).
+
+        Args:
+            cmd: The ``getBrandLogos`` command (no fields are used).
+            ctx: The transport context of the current call; the
+                ``brandLogos`` reply (``logo``, ``logoDark``: ``data:``
+                URLs) goes to this sender only.
+        """
+        logos = await asyncio.to_thread(machine_brand.brand_logos)
+        await self._backend._reply_direct(
+            ctx.endpoint, {"type": "brandLogos", **logos}, "getBrandLogos",
+        )
+
     async def run_update(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Run the KISS Sorcar installer to update the checkout.
 
@@ -3457,16 +3482,22 @@ class ServerApi:
         :class:`~kiss.agents.sorcar.machines.MachineLink` pings this
         one the same way; the ``pong`` names this machine (its short
         host name, ``machine``) so that daemon can label this machine
-        by its name rather than by the address it was registered at.
+        by its name rather than by the address it was registered at,
+        and the brand installed here (``brand``,
+        :func:`~kiss.server.machine_brand.brand_info`), which that
+        daemon's pages greet with on the welcome screen of a chat
+        whose tasks run here.
 
         Args:
             cmd: The ``ping`` command (no fields are used).
             ctx: The transport context of the current call; the reply
                 goes to this sender only.
         """
-        await self._backend._reply_direct(
-            ctx.endpoint, {"type": "pong", "machine": local_machine_name()}, "ping",
-        )
+        pong = {
+            "type": "pong", "machine": local_machine_name(),
+            "brand": machine_brand.brand_info(),
+        }
+        await self._backend._reply_direct(ctx.endpoint, pong, "ping")
 
     async def auth(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Discard an ``auth`` frame on an already-authenticated connection.

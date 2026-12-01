@@ -33,6 +33,22 @@ Protocol (JSON text frames), a mutual challenge-response handshake:
   listens (it does so for ``_LATE_REPLY_SECS`` past its timeout at most).
 - extension -> server: ``{"id": N, "ok": true, "result": ...}`` or
   ``{"id": N, "ok": false, "error": "<message>"}``.
+- the DevTools protocol of a tab, for showing the tab to the user
+  (:mod:`kiss.agents.sorcar.chrome_mirror`): the commands
+  ``debugger_attach`` ``{"tabId", "watch"}`` (answered ``false`` when
+  the browser has no such tab), ``debugger_send`` ``{"tabId", "watch",
+  "method", "params"}`` and ``debugger_detach`` ``{"tabId", "watch"}``,
+  and from the extension, unasked, ``{"type": "debugger_event", "tabId",
+  "watch", "method", "params"}`` for every DevTools event of an attached
+  tab and ``{"type": "debugger_detached", "tabId", "watch", "reason"}``
+  when the attachment ended other than by ``debugger_detach`` (Chrome
+  ended it, another attach took the tab, or the server fell behind:
+  more than the largest frame waited in the extension's socket for it
+  to read).  *watch* is the server's number of one attach: the same
+  tab is attached again and again, and what is said of one attachment,
+  or a command sent for it, may cross the next attach on the wire.
+- extension -> server: ``{"type": "tab_removed", "tabId"}`` for every
+  tab the browser closes.
 
 The server binds an ephemeral loopback port.  The port and the token
 (generated at server start) are written to ``bridge-config.json`` (created
@@ -64,6 +80,7 @@ import shutil
 import socket
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import AbstractContextManager
 from itertools import count
@@ -85,6 +102,12 @@ logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024  # screenshots ride this socket as data URLs
 CONFIG_FILE_NAME = "bridge-config.json"
+
+#: What takes the messages the extension sends unasked about one attachment of its
+#: debugger: the message and the length of its frame.  Called on the thread that reads
+#: every reply of the connection: it must neither wait, nor raise, nor call the bridge.
+TabListener = Callable[[dict[str, Any], int], None]
+_TAB_MESSAGES = ("debugger_event", "debugger_detached", "tab_removed")
 
 _EXTENSION_SOURCE = Path(__file__).resolve().parent / "chrome_extension"
 # The lock of the config's writes and a staging file of an atomic write (kiss.core.utils).
@@ -339,6 +362,10 @@ class ChromeBridgeError(Exception):
     """Raised when the bridge cannot reach or use the user's Chrome extension."""
 
 
+class ChromeTabGoneError(ChromeBridgeError):
+    """Raised when the browser has no tab of the id a command named."""
+
+
 def start_if_enabled(enabled: bool | None = None) -> None:
     """Start the process-wide bridge when the ``chrome_bridge`` setting is on.
 
@@ -400,7 +427,8 @@ class _Connection:
         self.ws = ws
         self.lock = threading.RLock()  # serializes sends
         self.pending: dict[int, Future] = {}
-        self.pending_lock = threading.RLock()
+        self.listeners: dict[int, TabListener] = {}  # the number of an attach -> who listens
+        self.pending_lock = threading.RLock()  # of pending and listeners
 
 
 class ChromeBridge:
@@ -409,6 +437,11 @@ class ChromeBridge:
     A process-wide singleton (see :meth:`instance`).  Commands are issued
     with :meth:`call`, which blocks the calling thread until the extension
     answers or the timeout expires.
+
+    Attributes:
+        on_tab_removed: Called with the id of every tab the browser
+            closed, on the thread that reads the connection (it must
+            not wait); ``None`` for nobody.
     """
 
     _instance: ChromeBridge | None = None
@@ -484,6 +517,7 @@ class ChromeBridge:
         self._conn_lock = threading.RLock()
         self._server: Server | None = None
         self._server_thread: threading.Thread | None = None  # serves _server
+        self.on_tab_removed: Callable[[int], None] | None = None
 
     @property
     def extension_connected(self) -> bool:
@@ -729,6 +763,88 @@ class ChromeBridge:
                 "If it is installed, keep Developer mode on (Chrome switches the extension "
                 "off without it) and click its toolbar icon to wake it."
             )
+        return self._request(conn, cmd, args, timeout)
+
+    def attach_debugger(self, tab_id: int, listener: TabListener, timeout: float) -> int:
+        """Attach the extension's debugger to a tab; what it says of the tab goes to *listener*.
+
+        The listener gets the tab's DevTools events (``debugger_event``)
+        and, last, a ``debugger_detached`` with the ``reason`` they
+        ended for: Chrome detached the debugger (the tab was closed),
+        another attach took the tab, the server fell behind what the
+        extension sent it, or the extension's connection was lost.  It
+        is registered on the connection the command goes to,
+        before the command: the events follow the attach at once, and a
+        connection that is lost tells the listeners it had.
+
+        Args:
+            tab_id: Chrome's id of the tab.
+            listener: What takes the messages of this attachment.
+            timeout: Seconds to wait for the extension's reply.
+
+        Returns:
+            The number of this attachment, for :meth:`detach_debugger`.
+
+        Raises:
+            ChromeTabGoneError: The browser has no such tab (any more).
+            ChromeBridgeError: No extension is connected, or it could
+                not attach (the message is Chrome's: the tab shows a
+                page that may not be debugged).
+        """
+        conn = self._conn
+        if conn is None:
+            raise ChromeBridgeError(f"the {PRODUCT_NAME} Bridge extension is not connected")
+        watch = next(self._ids)  # no other attachment's, on this connection or a later one
+        locked_call(conn.pending_lock, conn.listeners.__setitem__, watch, listener)
+        try:
+            command = {"tabId": tab_id, "watch": watch}
+            if not self._request(conn, "debugger_attach", command, timeout):
+                raise ChromeTabGoneError(f"the browser has no tab {tab_id} any more")
+        except BaseException:
+            locked_call(conn.pending_lock, conn.listeners.pop, watch, None)
+            raise
+        return watch
+
+    def detach_debugger(self, tab_id: int, watch: int, timeout: float) -> None:
+        """Detach the extension's debugger from a tab, and tell the attachment's listener no more.
+
+        Nothing is sent for an attachment that is over (Chrome ended
+        it, another attach took the tab, its connection was lost): the
+        tab's debugger is not its to detach.
+
+        The detach is asked for until the extension has answered it or
+        its connection is gone, which takes the tab's debugger along.
+        One given up while the connection lives (other commands kept
+        it busy for *timeout*, so it was never sent) would leave the
+        debugger on the tab, with no listener left to detach it by.
+
+        Args:
+            tab_id: Chrome's id of the tab.
+            watch: The attachment, as :meth:`attach_debugger` numbered it.
+            timeout: Seconds to wait for the extension's reply, each time.
+
+        Raises:
+            ChromeBridgeError: The extension did not detach: its
+                connection was lost meanwhile.
+        """
+        conn = self._conn
+        if conn is None:
+            return
+        if locked_call(conn.pending_lock, conn.listeners.pop, watch, None) is None:
+            return
+        command = {"tabId": tab_id, "watch": watch}
+        while True:
+            try:
+                self._request(conn, "debugger_detach", command, timeout)
+                return
+            except ChromeBridgeError:
+                if self._conn is not conn:
+                    raise
+
+    def _request(
+        self, conn: _Connection, cmd: str, args: dict[str, Any] | None, timeout: float
+    ) -> Any:
+        """Send *cmd* on *conn* and wait for its reply, as :meth:`call` describes."""
         msg_id = next(self._ids)
         fut: Future = Future()
         # The deadline covers queueing behind other sends too: a caller whose
@@ -885,13 +1001,17 @@ class ChromeBridge:
                 threading.Thread(target=_close_replaced, args=(old.ws,), daemon=True).start()
             logger.info("chrome bridge extension connected")
             while True:
-                self._on_message(conn, json.loads(ws.recv()))
+                frame = ws.recv()
+                self._on_message(conn, json.loads(frame), len(frame))
         except Exception:  # noqa: BLE001 - any recv/parse failure ends the connection
             logger.debug("Exception caught", exc_info=True)
         finally:
             self._drop_connection(conn, "extension disconnected")
 
-    def _on_message(self, conn: _Connection, msg: dict[str, Any]) -> None:
+    def _on_message(self, conn: _Connection, msg: dict[str, Any], size: int) -> None:
+        if msg.get("type") in _TAB_MESSAGES:
+            self._on_tab_message(conn, msg, size)
+            return
         if msg.get("type") == "ping":
             # Bounded like a command's write: unbounded, a pong to a peer
             # that stopped reading held the send lock for good, so every
@@ -911,6 +1031,27 @@ class ChromeBridge:
         else:
             fut.set_exception(ChromeBridgeError(str(msg.get("error", "extension error"))))
 
+    def _on_tab_message(self, conn: _Connection, msg: dict[str, Any], size: int) -> None:
+        """Hand what the extension says of a tab, unasked, to whom it is for.
+
+        A removed tab is told to :attr:`on_tab_removed`.  An event, and
+        the end of an attachment (the last its listener gets), go to the
+        listener of the attachment they name: one that is over has none.
+        """
+        if msg["type"] == "tab_removed":
+            removed = self.on_tab_removed
+            if removed is not None:
+                removed(msg["tabId"])
+            return
+        watch = msg.get("watch", 0)  # no attach has the number 0
+        with conn.pending_lock:
+            if msg["type"] == "debugger_event":
+                listener = conn.listeners.get(watch)
+            else:
+                listener = conn.listeners.pop(watch, None)
+        if listener is not None:
+            listener(msg, size)
+
     def _drop_connection(self, conn: _Connection, reason: str) -> None:
         # Also run on task threads (call()'s timeout path, stop()), so both
         # sections go through locked_call (see _Connection).
@@ -928,6 +1069,16 @@ class ChromeBridge:
         for fut in locked_call(conn.pending_lock, take_pending):
             if not fut.done():
                 fut.set_exception(ChromeBridgeError(reason))
+        lost = f"the connection to the Bridge extension was lost ({reason})"
+        for listener in locked_call(conn.pending_lock, _take_listeners, conn):
+            listener({"type": "debugger_detached", "reason": lost}, 0)
+
+
+def _take_listeners(conn: _Connection) -> list[TabListener]:
+    """The listeners of a connection that is over; it keeps none."""
+    listeners = list(conn.listeners.values())
+    conn.listeners.clear()
+    return listeners
 
 
 def _result_before(fut: Future, deadline: float) -> Any:

@@ -6,7 +6,8 @@
 // server starts and which is re-read on every connection attempt and on
 // every keepalive of a live connection) and executes the commands KISS
 // sends: list/open/activate/close tabs, navigate, evaluate JavaScript in a
-// page, screenshot.
+// page, screenshot, and the DevTools protocol of a tab KISS shows to its
+// user (see the debugger tunnel).
 //
 // Handshake is mutual: the server sends a one-time nonce, this worker
 // answers with sha256(token + ":" + nonce), and accepts commands only
@@ -31,6 +32,7 @@ const MAX_FRAME_BYTES = 64 * 1024 * 1024; // KISS takes no larger frame (MAX_MES
 const FOCUS_MUTATING = new Set(['open_tab', 'navigate', 'activate_tab', 'close_tab', 'screenshot']);
 
 let ws = null;
+let latest = null; // the link (see connect) of the socket made last: closed tabs are told to it
 let connecting = false;
 let pingTimer = null;
 let retryTimer = null;
@@ -119,6 +121,7 @@ function giveUp(sock) {
   if (sock !== ws) return; // closed or replaced meanwhile: not this caller's to close
   ws = null;
   clearInterval(pingTimer);
+  dropTunnels(sock);
   sock.close();
   scheduleReconnect();
 }
@@ -189,6 +192,7 @@ async function connect() {
     clearInterval(pingTimer);
     pingTimer = setInterval(() => keepAlive(sock, cfg), PING_INTERVAL_MS);
     const link = { sock, token: cfg.token, nonce: null, authed: false };
+    latest = link;
     // A peer that accepts the connection and never completes the handshake
     // (a stalled bridge, an unrelated listener on a stale port) would hold
     // the one connection for good: connect() leaves an open socket alone.
@@ -206,6 +210,7 @@ async function connect() {
       inbox = inbox.finally(() => onFrame(link, event.data));
     };
     sock.onclose = (event) => {
+      dropTunnels(sock);
       if (sock !== ws) return; // an obsolete socket must not clear the live one
       ws = null;
       clearInterval(pingTimer);
@@ -383,17 +388,38 @@ async function evalViaScripting(tabId, script, limit) {
 // banner for the duration.
 //
 // chrome.debugger knows one attachment per tab, with no handle to name it
-// by: a detach is for whatever is attached right now. debuggerOwners
-// records which evalViaDebugger call owns the tab's attachment, so a
-// cleanup (the finally below, or the deadline's detachDebugger) only
-// detaches its own and never the attachment of the next command on the
-// tab, which may have attached while a timed-out command's debugger
-// call was still failing.
-const debuggerOwners = new Map(); // tabId -> the owner token of the live attachment
+// by: a detach is for whatever is attached right now. So the tab's
+// attachment is shared by whoever uses it: an evaluate behind a page's
+// policy for one script (its limit is its name here), the tunnel for as
+// long as KISS shows the tab (TUNNEL). The first user attaches, one that
+// comes while that attach is under way waits for it, and the last one to
+// go detaches. A script never detaches the debugger a viewer still
+// watches through, nor a viewer the one a script runs on, and a cleanup
+// that comes late (the finally of a command its deadline released
+// already) is no user of the attachment the next command made.
+const debuggers = new Map(); // tabId -> { users, attached, live }: the tab's attachment and who uses it
 
-function detachDebugger(tabId, owner) {
-  if (debuggerOwners.get(tabId) !== owner) return Promise.resolve();
-  debuggerOwners.delete(tabId);
+async function useDebugger(tabId, user) {
+  let shared = debuggers.get(tabId);
+  if (!shared) {
+    shared = { users: new Set(), attached: chrome.debugger.attach({ tabId }, '1.3'), live: false };
+    debuggers.set(tabId, shared);
+  }
+  shared.users.add(user);
+  try {
+    await shared.attached;
+  } catch (e) {
+    // Nothing is attached: the next user attaches anew.
+    if (debuggers.get(tabId) === shared) debuggers.delete(tabId);
+    throw e;
+  }
+  shared.live = true; // Chrome answered: what it says of the tab's debugger from here on is of this one
+}
+
+function releaseDebugger(tabId, user) {
+  const shared = debuggers.get(tabId);
+  if (!shared || !shared.users.delete(user) || shared.users.size) return Promise.resolve();
+  debuggers.delete(tabId);
   return chrome.debugger.detach({ tabId }).catch(() => {});
 }
 
@@ -415,14 +441,10 @@ const orphansDropped = dropOrphanedDebuggers();
 
 async function evalViaDebugger(tabId, script, limit) {
   const target = { tabId };
-  await chrome.debugger.attach(target, '1.3');
-  const owner = {};
-  debuggerOwners.set(tabId, owner);
-  limit.debuggerOwner = owner; // lets the deadline detach this attachment, and only this one
+  await useDebugger(tabId, limit); // the deadline releases it as well (see handleCommand)
   try {
-    // The attach itself may have waited past the deadline: this attach
-    // is detached by the finally below, not by the deadline's one-shot
-    // detach, which ran before it existed.
+    // The attach itself may have waited past the deadline, whose
+    // release came first: nothing is evaluated then.
     if (pastDeadline(limit)) throw deadlineError(limit);
     // The same gate runCode applies, in the page: the evaluation can
     // queue behind a busy renderer past the deadline, and the deadline's
@@ -448,8 +470,91 @@ async function evalViaDebugger(tabId, script, limit) {
     }
     return resp.result && resp.result.value !== undefined ? resp.result.value : null;
   } finally {
-    await detachDebugger(tabId, owner);
+    await releaseDebugger(tabId, limit);
   }
+}
+
+// ------------------------------------------------------- the debugger tunnel
+// KISS shows a tab it works in to its user, who may sit at another
+// computer: a live picture, and the user's pointer and keys replayed.
+// Both are the DevTools protocol of the tab, which KISS speaks through
+// chrome.debugger here: debugger_attach, debugger_send (one DevTools
+// command) and debugger_detach, and the tab's DevTools events sent on
+// unasked, in the order Chrome gave them. KISS attaches only while
+// somebody looks at the tab, since Chrome shows its "debugging this
+// browser" bar for as long.
+//
+// A tunnel is its socket's: the events go to the bridge that asked, and
+// a socket that closes takes its tunnels down, so no debugger stays on a
+// tab for a bridge that is gone. KISS numbers each attach (watch): what
+// is said of a tunnel carries its number, and a command or a detach
+// names it, so none is taken for the tunnel that followed it on the
+// same tab.
+//
+// A send never waits. KISS reads without pause and bounds what waits
+// for a viewer on its side, so a socket it reads has little left to
+// send (bufferedAmount): the frame it was just given. A bridge that
+// stops reading leaves all it is sent there (less of text that
+// repeats, which the socket's compression shrinks). So when an event
+// is to be sent while more waits than the largest frame
+// (MAX_FRAME_BYTES: no smaller limit tells a bridge that reads from
+// one that does not), its bridge has fallen behind and the tunnel is
+// over: the bridge is told so, behind what waits, and the tab's
+// debugger is let go.
+const MAX_UNSENT_BYTES = MAX_FRAME_BYTES;
+const TUNNEL = {}; // the tunnel among the users of a tab's debugger (see useDebugger)
+const tunnels = new Map(); // tabId -> { sock, watch }: the bridge that watches the tab
+
+function dropTunnel(tabId) {
+  tunnels.delete(tabId);
+  return releaseDebugger(tabId, TUNNEL);
+}
+
+function dropTunnels(sock) {
+  for (const [tabId, tunnel] of tunnels) {
+    if (tunnel.sock === sock) dropTunnel(tabId);
+  }
+}
+
+// The last a bridge hears of a tunnel it did not end itself.
+function tellDetached(tabId, tunnel, reason) {
+  sendOn(tunnel.sock, { type: 'debugger_detached', tabId, watch: tunnel.watch, reason });
+}
+
+function onDebuggerEvent(source, method, params) {
+  const tabId = source.tabId;
+  const tunnel = tunnels.get(tabId); // none: the attachment is an evaluate's own
+  if (tunnel && tunnel.sock.bufferedAmount > MAX_UNSENT_BYTES) {
+    dropTunnel(tabId);
+    tellDetached(tabId, tunnel, `the bridge fell behind: more than ${MAX_UNSENT_BYTES >> 20} MB waited for it to read`);
+  } else if (tunnel) {
+    sendOn(tunnel.sock, { type: 'debugger_event', tabId, watch: tunnel.watch, method, params });
+  }
+}
+
+// Chrome ended the tab's attachment (the tab closed, the user cancelled
+// the bar, the tab went to a page no extension may debug): it is gone
+// for all of its users, and the next one attaches anew. Its word of an
+// attachment the last user let go at that moment can come when the next
+// one is being made already: Chrome has yet to answer that attach, so
+// it is not the one that ended.
+function onDebuggerDetach(source, reason) {
+  const tabId = source.tabId;
+  const shared = debuggers.get(tabId);
+  if (shared && !shared.live) return;
+  debuggers.delete(tabId);
+  const tunnel = tunnels.get(tabId);
+  if (tunnel) {
+    tunnels.delete(tabId);
+    tellDetached(tabId, tunnel, reason);
+  }
+}
+
+// Told to KISS whether it watches the tab or not: it shows no tab that
+// is gone. Only on a socket that proved itself: ahead of the handshake's
+// answer the frame would be taken for that answer.
+function onTabRemoved(tabId) {
+  if (latest && latest.authed) sendOn(latest.sock, { type: 'tab_removed', tabId });
 }
 
 // A tab Chrome unloaded to save memory, one not loaded yet since the
@@ -917,6 +1022,48 @@ const COMMANDS = {
     lastCaptureAt = Date.now();
     return chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }); // data URL
   },
+
+  // The tunnel is its socket's from the first moment: a socket that
+  // closes while the attach is under way takes it down (dropTunnels).
+  // A tab has one tunnel: the one it had is told that it lost the tab.
+  // Chrome refuses in words alone, and KISS shows a tab that is refused
+  // but not one that is gone: which it is, is asked of Chrome, and a tab
+  // that is gone is answered false.
+  async debugger_attach(args, limit, id, sock) {
+    const tabId = args.tabId;
+    const tunnel = { sock, watch: args.watch };
+    const taken = tunnels.get(tabId);
+    tunnels.set(tabId, tunnel);
+    if (taken) tellDetached(tabId, taken, 'another viewer attached to the tab');
+    try {
+      await useDebugger(tabId, TUNNEL);
+    } catch (e) {
+      if (tunnels.get(tabId) === tunnel) tunnels.delete(tabId);
+      if (!(await chrome.tabs.get(tabId).catch(() => null))) return false;
+      throw e;
+    }
+    // Answered "exceeded" meanwhile: KISS takes the tab for unwatched.
+    if (pastDeadline(limit)) {
+      if (tunnels.get(tabId) === tunnel) await dropTunnel(tabId);
+      throw deadlineError(limit);
+    }
+    return true;
+  },
+
+  // For the tunnel it names: a command that was on its way when its
+  // tunnel ended does not run on the one that followed it on the tab.
+  debugger_send(args, limit, id, sock) {
+    const tunnel = tunnels.get(args.tabId);
+    if (!tunnel || tunnel.sock !== sock || tunnel.watch !== args.watch) throw new Error(`the debugger is not attached to tab ${args.tabId} for this viewer`);
+    return chrome.debugger.sendCommand({ tabId: args.tabId }, args.method, args.params);
+  },
+
+  // For the tunnel it names: one another viewer made meanwhile stays.
+  async debugger_detach(args, limit, id, sock) {
+    const tunnel = tunnels.get(args.tabId);
+    if (tunnel && tunnel.sock === sock && tunnel.watch === args.watch) await dropTunnel(args.tabId);
+    return true;
+  },
 };
 
 // A command gets a hard deadline: a never-settling page promise (or a wedged
@@ -986,20 +1133,21 @@ async function handleCommand(sock, msg) {
       if (pastDeadline(limit)) {
         throw new Error(`command waited out its ${budget / 1000}s deadline in the queue`);
       }
-      return fn(args, limit, msg.id); // the evaluate family rechecks the deadline at each stage
+      return fn(args, limit, msg.id, sock); // the evaluate family rechecks the deadline at each stage
     };
     // Focus-mutating commands serialize globally; evaluate serializes per
-    // tab (one debugger attach per tab at a time); read-only commands run
-    // free but still under the deadline.
+    // tab (one script of a tab at a time); the rest run free but still
+    // under the deadline: read-only commands, and the tunnel's, which
+    // share a tab's debugger with its scripts instead of waiting for
+    // them (a viewer attaches, clicks and leaves while a script runs).
     let work;
     if (FOCUS_MUTATING.has(msg.cmd)) {
       work = enqueue('focus', run, null, limit);
     } else if (msg.cmd === 'evaluate' || msg.cmd === 'snapshot' || msg.cmd === 'click' || msg.cmd === 'type_text') {
-      // At the deadline, a debugger this command attached (a wedged
-      // Runtime.evaluate) is detached; one attached by another command
-      // on the tab is not its to detach.
+      // At the deadline the command lets go of the tab's debugger (a
+      // wedged Runtime.evaluate): detached when no one else uses it.
       work = enqueue(args.tabId || 0, run, () => {
-        detachDebugger(args.tabId, limit.debuggerOwner);
+        releaseDebugger(args.tabId, limit);
       }, limit);
     } else {
       work = Promise.resolve().then(run);
@@ -1018,6 +1166,9 @@ async function handleCommand(sock, msg) {
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
 chrome.action.onClicked.addListener(connect); // clicking the toolbar icon wakes the bridge
+chrome.debugger.onEvent.addListener(onDebuggerEvent);
+chrome.debugger.onDetach.addListener(onDebuggerDetach);
+chrome.tabs.onRemoved.addListener(onTabRemoved);
 // A tick that finds the alarm gone was on its way when a replacement by
 // another profile (close code 4002) disarmed it: this profile stays down.
 chrome.alarms.onAlarm.addListener(async () => {

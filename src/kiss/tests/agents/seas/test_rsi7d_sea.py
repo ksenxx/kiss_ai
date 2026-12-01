@@ -33,7 +33,6 @@ import pytest
 
 from kiss.agents.seas.autorouter import autorouter_sea
 from kiss.agents.seas.bestrouter import bestrouter_sea
-from kiss.agents.seas.orautorouter import orautorouter_sea
 from kiss.agents.seas.orbestrouter import orbestrouter_sea
 from kiss.agents.seas.rsi7d import rsi7d_sea as sea
 from kiss.agents.sorcar import sea_commands
@@ -298,15 +297,8 @@ def test_indexed_seas_reports_editable_paths_and_prompt_shapes(checkout: Path) -
 
 @pytest.mark.parametrize(
     ("picker", "clone", "anchors"),
-    [
-        (
-            autorouter_sea,
-            orautorouter_sea,
-            ("{EVIDENCE}", "You are the autorouter. Finish the task"),
-        ),
-        (bestrouter_sea, orbestrouter_sea, ("Use '{PRIMARY_MODEL}' model for all other tasks",)),
-    ],
-    ids=["autorouter", "bestrouter"],
+    [(bestrouter_sea, orbestrouter_sea, ("Use '{PRIMARY_MODEL}' model for all other tasks",))],
+    ids=["bestrouter"],
 )
 def test_rsi7d_tunes_a_picker_constant_but_not_its_clones_derived_prompt(
     tmp_path: Path,

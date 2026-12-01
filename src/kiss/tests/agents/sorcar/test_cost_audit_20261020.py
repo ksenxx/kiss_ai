@@ -57,7 +57,7 @@ def _claude_turn(text: str) -> list[dict[str, Any]]:
     """One ``claude --print`` stream answering *text* with 1000/100 tokens."""
     usage = {"input_tokens": 1000, "output_tokens": 100}
     return [
-        {"type": "message_start", "message": {"model": "claude-sonnet-4-5", "usage": usage}},
+        {"type": "message_start", "message": {"model": "claude-sonnet-5-5", "usage": usage}},
         {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage},
         {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}},
         {"type": "result", "result": text, "usage": usage},

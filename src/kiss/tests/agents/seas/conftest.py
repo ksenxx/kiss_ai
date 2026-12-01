@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 import yaml
 
-from kiss.agents.seas.autorouter.autorouter_sea import Tiers
+from kiss.agents.seas.autorouter.autorouter_sea import Candidates, tiers_by_cost
 from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.seas.recommendations.recommendations_sea import recommendations_file
 from kiss.agents.seas.write_paper.write_paper_sea import _find_tex_binary
@@ -88,10 +88,10 @@ def _overrides_git(key: str) -> bool:
     return key.startswith("GIT_") and key != "GIT_CEILING_DIRECTORIES"
 
 
-def runnable_candidates(tiers: Tiers, tier: str) -> list[str]:
-    """Return the models of *tiers*[*tier*] whose provider credential is configured, in order."""
+def runnable_candidates(models: Candidates, tier: str) -> list[str]:
+    """Return the models of *models* in cost *tier* whose provider credential is configured."""
     available = set(get_available_models())
-    return [model for model, _ in tiers[tier] if model in available]
+    return [model for model, _ in tiers_by_cost(models)[tier] if model in available]
 
 
 def gate(report: str, name: str) -> str:

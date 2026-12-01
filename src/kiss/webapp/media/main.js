@@ -332,6 +332,8 @@
    */
   function foldTrajectory(root) {
     if (!root || !root.children) return;
+    // Nothing reads a message that still waits for the agent.
+    root.querySelectorAll('.steer-waiting').forEach(endSteerWaiting);
     let panel = null;
     const adopt = [];
     for (let i = 0; i < root.children.length; i++) {
@@ -2829,6 +2831,16 @@
   function onSettingsClick(e) {
     closeMetaDrawer();
     openSettingsPanel(e.currentTarget);
+  }
+
+  /**
+   * Leave this page for the one the clicked strip button names in
+   * data-href: another view of the same daemon, whose own button comes
+   * back here.
+   * @param {Event} e The click.
+   */
+  function onViewButtonClick(e) {
+    window.location.assign(e.currentTarget.dataset.href);
   }
 
   /**
@@ -12149,6 +12161,105 @@
   // `history` reply relabels a machine. Cached without
   // its `action`: a repaint is not a reply to one.
   let lastMachinesEvent = null;
+  // sidebarpanels-coverage:end
+
+  // welcomebrand-coverage:start
+  // The welcome screen greets with the brand installed on the machine
+  // the chat's tasks run on.  This daemon's brand is in the page as
+  // served (ownBrand).  A registered machine names its brand in its row
+  // of the `machines` report: the product name, the tagline and the
+  // version of its two logos (machineBrands).  The logos themselves, a
+  // megabyte, are fetched from the machine the first time its welcome
+  // screen is on screen (getBrandLogos), unless it holds the very
+  // pictures of this daemon.
+  const welcomeTitle = welcome.querySelector('h2');
+  const welcomeTagline = welcome.querySelector('p');
+  const welcomeLogo = document.getElementById('welcome-logo');
+  const welcomeLogoDark = document.getElementById('welcome-logo-dark');
+  const ownBrand = {
+    title: welcomeTitle.textContent,
+    tagline: welcomeTagline.textContent,
+    logos: {
+      logo: welcomeLogo.getAttribute('src'),
+      logoDark: welcomeLogoDark.getAttribute('src'),
+    },
+  };
+  // name -> {productName, tagline, logos}, as the machine last named it.
+  const machineBrands = new Map();
+  // name -> {logo, logoDark} (data: URLs); null while they are asked for.
+  const machineLogos = new Map();
+
+  /**
+   * Note the brand a reachable machine's row of the `machines` report
+   * names.  Pictures of another version than the row's are dropped:
+   * the brand was replaced there.
+   *
+   * @param {string} name The registered name.
+   * @param {{productName: string, tagline: string, logos: string}} brand
+   *     The machine's brand.
+   */
+  function noteMachineBrand(name, brand) {
+    const known = machineBrands.get(name);
+    if (known && known.logos !== brand.logos) machineLogos.delete(name);
+    machineBrands.set(name, brand);
+  }
+
+  /**
+   * Paint the welcome screen for the machine of the chat on screen
+   * (activeMachine): this daemon's brand for its own chats and for a
+   * machine that has named none (a daemon from before brands were
+   * reported), else the machine's.  While a machine's logos are on
+   * their way none is shown, rather than this daemon's under another
+   * brand's name; they are asked for only while the welcome screen is
+   * on screen and the machine answers.
+   */
+  function paintWelcomeBrand() {
+    const machine = activeMachine();
+    const brand = machineBrands.get(machine);
+    welcomeTitle.textContent = brand
+      ? 'Welcome to ' + brand.productName
+      : ownBrand.title;
+    welcomeTagline.textContent = brand ? brand.tagline : ownBrand.tagline;
+    let logos = ownBrand.logos;
+    if (brand && brand.logos !== (window.__BRAND__ || {}).logos) {
+      logos = machineLogos.get(machine);
+      if (
+        logos === undefined &&
+        O.contains(welcome) &&
+        welcome.style.display !== 'none' &&
+        (reachableMachines || []).includes(machine)
+      ) {
+        machineLogos.set(machine, null);
+        api.getBrandLogos({machine: machine});
+      }
+    }
+    welcome.classList.toggle('logos-pending', !logos);
+    if (!logos) return;
+    welcomeLogo.setAttribute('src', logos.logo);
+    welcomeLogoDark.setAttribute('src', logos.logoDark);
+  }
+
+  /**
+   * The answer to getBrandLogos: keep the machine's pictures and show
+   * them when its chat is on screen.  A refused fetch (`error`: the
+   * machine went away) is forgotten, so a later paint asks again; none
+   * is made here, which would ask in a loop.
+   *
+   * @param {{machine: string, logo?: string, logoDark?: string,
+   *     error?: string}} ev The `brandLogos` event.
+   */
+  function noteBrandLogos(ev) {
+    if (ev.error) {
+      machineLogos.delete(ev.machine);
+      return;
+    }
+    machineLogos.set(ev.machine, {logo: ev.logo, logoDark: ev.logoDark});
+    paintWelcomeBrand();
+  }
+  // welcomebrand-coverage:end
+
+  // sidebarpanels-coverage:start
+
   /**
    * What the registered machine `name` is called wherever it is shown
    * (the drop-down, the Machines subpanel, the CHATS panel): the label
@@ -12312,6 +12423,8 @@
     renderChatHeaderSeparator();
     // The project drop-down beside it is for a chat of this machine.
     renderChatProject();
+    // The welcome screen greets with the machine's brand.
+    paintWelcomeBrand();
   }
 
   /**
@@ -12331,7 +12444,9 @@
     if (local) setLocalMachineName(String(local.name));
     const labels = {};
     for (const m of rows) {
-      if (m && !m.local && m.name && m.label) labels[m.name] = m.label;
+      if (!m || m.local || !m.name) continue;
+      if (m.label) labels[m.name] = m.label;
+      if (m.brand) noteMachineBrand(m.name, m.brand);
     }
     const relabelled = noteMachineLabels(labels);
     renderChatMachine();
@@ -18823,23 +18938,35 @@
 
   // projects-coverage:end
 
-  // victory-coverage:start
+  // chatsound-coverage:start
   /**
-   * What the project of chat *chatId* says about the jingle of a
-   * finished task (playVictorySound).  The daemon names the chat in
-   * the task's end, so the project has its say whether or not this
+   * What the project of chat *chatId* says about the "received" clip
+   * of a finished task (playReceiveSound).  The daemon names the chat
+   * in the task's end, so the project has its say whether or not this
    * page has the tab the task was launched from.
    *
    * @param {string|undefined} chatId The finished task's chat.
-   * @returns {boolean|undefined} The project's "Play a sound when a
-   *     task finishes", which it stores when it differs from the
-   *     browser's; undefined for a chat in no project and a project
-   *     that leaves the setting alone.
+   * @returns {boolean|undefined} The project's "Play chat
+   *     send/receive sounds" (stored as `victory_sound`, the name of
+   *     the one sound there was at first), which it stores when it
+   *     differs from the browser's; undefined for a chat in no project
+   *     and a project that leaves the setting alone.
    */
-  function projectVictorySound(chatId) {
+  function projectChatSounds(chatId) {
     return projectSetting(chatProjects.get(chatId) || '', 'victory_sound');
   }
-  // victory-coverage:end
+
+  /**
+   * What the project of *tab*'s chat says about the chat sounds, for
+   * a message sent from the tab and a question asked in it.
+   *
+   * @param {object} tab A chat tab.
+   * @returns {boolean|undefined} As projectChatSounds.
+   */
+  function tabChatSounds(tab) {
+    return projectSetting(tabProjectId(tab), 'victory_sound');
+  }
+  // chatsound-coverage:end
 
   // projects-coverage:start
 
@@ -19045,7 +19172,7 @@
     tab.projectsView.update({
       projects: projects,
       config: Object.assign({}, productConfig, {
-        victory_sound: victorySoundEnabled(),
+        victory_sound: chatSoundsEnabled(),
       }),
       apiKeys: productApiKeys,
     });
@@ -19269,6 +19396,8 @@
     welcome.style.display = '';
     if (!O.contains(welcome)) O.appendChild(welcome);
     O.scrollTop = 0;
+    // On screen now: a machine's logos are fetched for it.
+    paintWelcomeBrand();
   }
 
   /**
@@ -19333,6 +19462,121 @@
     addCollapse(el, header, ts);
     return el;
   }
+
+  // steer-coverage:start
+  /**
+   * The Message panel of a `prompt` event flagged `steer`.  The panel
+   * remembers the ids the message was sent under (`data-steer-ids`),
+   * by which a `steer_settled` event names it.  A message the agent
+   * has not read yet (the daemon flagged its echo `queued`) also gets
+   * its buttons (addSteerActions), unless nothing can read it any
+   * more: on an exported page, and in the transcript of a task that
+   * has ended (under its Trajectory panel, or a neighbouring task's;
+   * foldTrajectory takes the buttons off a transcript replayed whole).
+   *
+   * @param {Object} ev The event.
+   * @param {Node} target Where the panel is going.
+   * @param {string} ownerTabId The tab that owns the transcript.
+   * @returns {HTMLElement} The `.ev.user-msg` element.
+   */
+  function steerMessagePanel(ev, target, ownerTabId) {
+    const panel = createUserMessagePanel(ev.text || '', ev.ts);
+    const ids = Array.isArray(ev.promptIds) ? ev.promptIds : [];
+    if (!ids.length) return panel;
+    panel.dataset.steerIds = JSON.stringify(ids);
+    const ended =
+      target.closest && target.closest('.trajectory, .adjacent-task');
+    if (ev.queued && !_shareExportReplay && !ended)
+      addSteerActions(panel, ids, ownerTabId);
+    return panel;
+  }
+
+  /**
+   * Give the Message panel of a message that waits for the agent its
+   * two buttons, under its text: Force (`forceSteerMessage`: the
+   * daemon stops what the agent is doing and hands it the message)
+   * and Delete (`deleteSteerMessage`: the daemon takes the message
+   * out of its queue).  A click disables both until the daemon's
+   * `steer_settled` event, or the end of the task, takes them away.
+   *
+   * @param {HTMLElement} panel The `.ev.user-msg` element.
+   * @param {Array<string>} ids The ids the message was sent under.
+   * @param {string} ownerTabId The tab that owns the transcript.
+   */
+  function addSteerActions(panel, ids, ownerTabId) {
+    // The owning tab's id is read at click time: a sub-agent tab may
+    // be renamed meanwhile (retagSubagentTab).
+    const ownerTab = getTab(ownerTabId);
+    const row = mkEl('div', 'steer-actions');
+    const specs = [
+      [
+        'Force',
+        'steer-force',
+        'Stop what the agent is doing and give it this message now',
+        api.forceSteerMessage,
+      ],
+      [
+        'Delete',
+        'steer-delete',
+        'Delete this message: the agent has not read it yet',
+        api.deleteSteerMessage,
+      ],
+    ];
+    for (const [label, cls, title, command] of specs) {
+      const btn = mkEl('button', 'steer-btn ' + cls);
+      btn.type = 'button';
+      btn.textContent = label;
+      btn.title = title;
+      btn.addEventListener('click', () => {
+        // A scripted click reaches a disabled button too.
+        if (btn.disabled) return;
+        for (const b of row.children) b.disabled = true;
+        command({tabId: ownerTab ? ownerTab.id : ownerTabId, promptIds: ids});
+      });
+      row.appendChild(btn);
+    }
+    panel.classList.add('steer-waiting');
+    panel.appendChild(row);
+  }
+
+  /**
+   * Take the buttons off a Message panel that still waits
+   * (`.steer-waiting`): the agent read the message or its task has
+   * ended, so there is nothing left to delete or to force.
+   *
+   * @param {HTMLElement} panel The `.ev.user-msg` element.
+   */
+  function endSteerWaiting(panel) {
+    panel.classList.remove('steer-waiting');
+    panel.querySelector(':scope > .steer-actions').remove();
+  }
+
+  /**
+   * A `steer_settled` event: the messages it names stopped waiting for
+   * the agent.  One the agent read keeps its panel and loses its
+   * buttons; one the user deleted (`deleted`) loses its panel.  The
+   * event follows the echoes of the messages it names, in a replay
+   * as well (a lazily loaded transcript sends it with them, see
+   * server/lazy_replay.py).
+   *
+   * @param {Object} ev The event.
+   * @param {Node} target Where the transcript's events are rendered.
+   */
+  function settleSteers(ev, target) {
+    const ids = Array.isArray(ev.promptIds) ? ev.promptIds : [];
+    // The whole transcript the events go into: the page's, a hidden
+    // tab's fragment or a detached replay.
+    const named = target.getRootNode().querySelectorAll('[data-steer-ids]');
+    for (let i = 0; i < named.length; i++) {
+      const panel = named[i];
+      const own = JSON.parse(panel.dataset.steerIds);
+      if (!own.some(id => ids.includes(id))) continue;
+      if (ev.deleted) panel.remove();
+      else if (panel.classList.contains('steer-waiting'))
+        endSteerWaiting(panel);
+    }
+  }
+  // steer-coverage:end
 
   /**
    * Put the tab's own task panel at the top of *root* (the live
@@ -22148,11 +22392,17 @@
   ]);
 
   /**
+   * The tools whose `path` argument titles the call: folded, their
+   * panel reads "<Tool> <path>" (class `tc-path`).
+   */
+  const PATH_TITLED_TOOLS = new Set(['Read', 'Write', 'Edit']);
+
+  /**
    * The one argument a folded tool panel's header shows after the tool
    * name: the description of a Bash, run_agent, run_parallel or
    * run_commands_parallel call ("Bash list the files", "run_parallel
-   * review the diff"), a Read or Write call's path ("Read src/app.py"),
-   * with no "description:" or "path:" label in between.
+   * review the diff"), a Read, Write or Edit call's path ("Read
+   * src/app.py"), with no "description:" or "path:" label in between.
    *
    * @param {Element} panelEl The collapsed panel.
    * @returns {string|null} The argument text, or null for a panel whose
@@ -24178,11 +24428,10 @@
         // Folded, a Bash, run_agent, run_parallel or run_commands_parallel
         // panel reads "<Tool> <description>" (those tools' `description`
         // argument is the call's title; a calendar tool's is the event
-        // body, so it keeps the whole-body preview) and a Read or Write
-        // panel "Read <path>" (collapsePreview finds the text by the
-        // `tc-arg-desc` / `tc-arg-path` classes).
-        if (ev.name === 'Read' || ev.name === 'Write')
-          c.classList.add('tc-path');
+        // body, so it keeps the whole-body preview) and a Read, Write or
+        // Edit panel "Read <path>" (collapsePreview finds the text by
+        // the `tc-arg-desc` / `tc-arg-path` classes).
+        if (PATH_TITLED_TOOLS.has(ev.name)) c.classList.add('tc-path');
         if (ev.description && DESCRIPTION_TITLED_TOOLS.has(ev.name))
           c.classList.add('tc-desc');
         c.appendChild(hdr);
@@ -24509,10 +24758,13 @@
         if (ev.step_count) updateStepCount(ev.step_count);
         break;
       }
+      case 'steer_settled':
+        settleSteers(ev, target);
+        break;
       case 'system_prompt':
       case 'prompt': {
         if (ev.steer) {
-          target.appendChild(createUserMessagePanel(ev.text || '', ev.ts));
+          target.appendChild(steerMessagePanel(ev, target, evOwnerTab));
           break;
         }
         const cls = t === 'system_prompt' ? 'system-prompt' : 'prompt';
@@ -26383,85 +26635,122 @@
     player.onpause = null;
   }
 
-  // victory-coverage:start
-  // The victory jingle (media/victory.mp3, rendered by
-  // kiss.scripts.make_victory_sound; its URL rides in the page's voice
-  // config next to the "working on it" ack) plays when a task of this
-  // page finishes -- its `task_done`, see handleEvent -- whether the
-  // task ran on this daemon or on a registered machine: a tab bound to
-  // one gets the remote daemon's frames relayed as they are.  The
-  // Settings checkbox mutes it per browser profile (localStorage, like
-  // the voice auto-submit choice), and same-origin pages follow each
-  // other through the `storage` event.
-  const VICTORY_SOUND_KEY = 'kissVictorySound';
-  const victorySoundToggle = document.getElementById('cfg-victory-sound');
+  // chatsound-coverage:start
+  // The chat sounds, the two a phone makes for a text message
+  // (media/chat-send.mp3 and media/chat-receive.mp3, rendered by
+  // kiss.scripts.make_chat_sounds; their URLs ride in the page's voice
+  // config next to the "working on it" ack).  The "sent" clip plays
+  // when the user sends a message from the composer (sendMessage).
+  // The "received" clip plays when a task of this page finishes -- its
+  // `task_done`, see handleEvent -- or asks a question (`askUser`),
+  // whether the task runs on this daemon or on a registered machine: a
+  // tab bound to one gets the remote daemon's frames relayed as they
+  // are.  The Settings checkbox mutes both per browser profile
+  // (localStorage, like the voice auto-submit choice, under the name
+  // of the one sound there was at first, so that a mute set then still
+  // holds), and same-origin pages follow each other through the
+  // `storage` event.
+  const CHAT_SOUNDS_KEY = 'kissVictorySound';
+  const chatSoundsToggle = document.getElementById('cfg-chat-sounds');
 
-  function victorySoundEnabled() {
+  function chatSoundsEnabled() {
     try {
-      return window.localStorage.getItem(VICTORY_SOUND_KEY) !== 'off';
+      return window.localStorage.getItem(CHAT_SOUNDS_KEY) !== 'off';
     } catch (_e) {
       return true;
     }
   }
 
-  function renderVictorySoundToggle() {
-    if (victorySoundToggle) victorySoundToggle.checked = victorySoundEnabled();
+  function renderChatSoundsToggle() {
+    if (chatSoundsToggle) chatSoundsToggle.checked = chatSoundsEnabled();
   }
 
-  renderVictorySoundToggle();
-  if (victorySoundToggle) {
-    victorySoundToggle.addEventListener('change', () => {
+  renderChatSoundsToggle();
+  if (chatSoundsToggle) {
+    chatSoundsToggle.addEventListener('change', () => {
       try {
         window.localStorage.setItem(
-          VICTORY_SOUND_KEY,
-          victorySoundToggle.checked ? 'on' : 'off',
+          CHAT_SOUNDS_KEY,
+          chatSoundsToggle.checked ? 'on' : 'off',
         );
       } catch (_e) {}
     });
   }
   window.addEventListener('storage', ev => {
-    if (ev && ev.key === VICTORY_SOUND_KEY) renderVictorySoundToggle();
+    if (ev && ev.key === CHAT_SOUNDS_KEY) renderChatSoundsToggle();
   });
 
-  // The finishes the browser would not sound: their players, kept in
-  // order for the next user gesture.  The autoplay policy refuses a
-  // `play()` on a page that has had no gesture yet (a reload, a second
-  // device opened to watch), and the gesture that would have allowed
-  // it is the one the user makes when they come back -- so the jingle
-  // sounds then, once per finish missed, one after the other.
-  let victoryDeferred = [];
-  // The list a player waits in: victoryDeferred, or the `next` of the
-  // player sounding ahead of it.  A player that fails while it waits is
-  // replaced there, so the turn still comes to the ones after it.
-  const victoryWaitingIn = new WeakMap();
-  // The players that already are the second fetch of a clip.
-  const victoryRetried = new WeakSet();
-  // The players a project asked for with its own "Play a sound when a
-  // task finishes" (projectVictorySound): that setting overrides this
-  // browser's mute, which does not silence them.
-  const victoryOfProject = new WeakSet();
-
   /**
-   * Play the victory jingle once, unless the page has none or it is
-   * muted: by the project of the finished task's chat when that has a
-   * say (*ofProject* true or false), else by the user's choice for
-   * this browser.  A `play()` the autoplay policy refuses is kept for
-   * the next gesture (victoryDeferred); a clip whose download or
-   * decoding fails is fetched once more on a fresh player (see
-   * victoryPlayerFailed); any other failure (an engine without
-   * promises, a second failure) is dropped: the finished tab shows
-   * the result either way.
+   * Whether a chat sound may play: the project of the chat decides
+   * when it has a say, else the user's choice for this browser.
    *
    * @param {boolean|undefined} ofProject What the project's own setting
    *     says; undefined when no project has a say.
+   * @returns {boolean} True when the sound is wanted.
    */
-  function playVictorySound(ofProject) {
-    const url = window.__VOICE__ && window.__VOICE__.victoryAudioUrl;
+  function chatSoundsWanted(ofProject) {
+    return ofProject === undefined ? chatSoundsEnabled() : ofProject;
+  }
+
+  /**
+   * Play the "sent" clip once for a message the composer just handed
+   * to the daemon, unless the page has none or chat sounds are muted
+   * (chatSoundsWanted).  A clip that does not play is dropped: the
+   * message is on its way either way, and a "sent" heard later would
+   * be about nothing.
+   *
+   * @param {boolean|undefined} ofProject As for chatSoundsWanted.
+   */
+  function playSendSound(ofProject) {
+    const url = window.__VOICE__ && window.__VOICE__.chatSendAudioUrl;
     if (!url || typeof window.Audio !== 'function') return;
-    if (ofProject === undefined ? !victorySoundEnabled() : !ofProject) return;
+    if (!chatSoundsWanted(ofProject)) return;
+    try {
+      const played = new window.Audio(url).play();
+      if (played && typeof played.catch === 'function') played.catch(() => {});
+    } catch (_e) {}
+  }
+
+  // The finishes and questions the browser would not sound: their
+  // players, kept in order for the next user gesture.  The autoplay
+  // policy refuses a `play()` on a page that has had no gesture yet (a
+  // reload, a second device opened to watch), and the gesture that
+  // would have allowed it is the one the user makes when they come
+  // back -- so the clip sounds then, once per finish or question
+  // missed, one after the other.
+  let receiveDeferred = [];
+  // The list a player waits in: receiveDeferred, or the `next` of the
+  // player sounding ahead of it.  A player that fails while it waits is
+  // replaced there, so the turn still comes to the ones after it.
+  const receiveWaitingIn = new WeakMap();
+  // The players that already are the second fetch of a clip.
+  const receiveRetried = new WeakSet();
+  // The players a project asked for with its own "Play chat
+  // send/receive sounds" (projectChatSounds): that setting overrides
+  // this browser's mute, which does not silence them.
+  const receiveOfProject = new WeakSet();
+
+  /**
+   * Play the "received" clip once, for a task that finished or a
+   * question it asks, unless the page has none or it is muted: by the
+   * project of the task's chat when that has a say (*ofProject* true
+   * or false), else by the user's choice for this browser
+   * (chatSoundsWanted).  A `play()` the autoplay policy refuses is
+   * kept for the next gesture (receiveDeferred); a clip whose download
+   * or decoding fails is fetched once more on a fresh player (see
+   * receivePlayerFailed); any other failure (an engine without
+   * promises, a second failure) is dropped: the tab shows the result
+   * or the question either way.
+   *
+   * @param {boolean|undefined} ofProject As for chatSoundsWanted.
+   */
+  function playReceiveSound(ofProject) {
+    const url = window.__VOICE__ && window.__VOICE__.chatReceiveAudioUrl;
+    if (!url || typeof window.Audio !== 'function') return;
+    if (!chatSoundsWanted(ofProject)) return;
     const player = new window.Audio(url);
-    if (ofProject) victoryOfProject.add(player);
-    startVictoryPlayer(player, []);
+    if (ofProject) receiveOfProject.add(player);
+    startReceivePlayer(player, []);
   }
 
   /**
@@ -26469,24 +26758,24 @@
    * when the one before ends or fails).  A refusal by the autoplay
    * policy puts *player* and *next* back in the deferred queue, in
    * order, for the next gesture; any other failure of *player* goes
-   * to victoryPlayerFailed.
+   * to receivePlayerFailed.
    *
-   * @param {HTMLAudioElement} player The jingle to sound now.
+   * @param {HTMLAudioElement} player The clip to sound now.
    * @param {Array<HTMLAudioElement>} next The ones to sound after it.
    */
-  function startVictoryPlayer(player, next) {
-    victoryWaitingIn.delete(player);
+  function startReceivePlayer(player, next) {
+    receiveWaitingIn.delete(player);
     // Muted since this one was queued (the Settings box here, or on
     // another page of the profile): its turn sounds nothing, and
     // nothing more is heard from it.  The turn goes to the ones after
     // it, each on its own terms: a project's own setting is not that
     // box, and the player it asked for sounds.
-    if (!victorySoundEnabled() && !victoryOfProject.has(player)) {
+    if (!chatSoundsEnabled() && !receiveOfProject.has(player)) {
       clearTalkPlayer(player);
-      soundVictoryInTurn(next);
+      soundReceiveInTurn(next);
       return;
     }
-    next.forEach(waiting => victoryWaitingIn.set(waiting, next));
+    next.forEach(waiting => receiveWaitingIn.set(waiting, next));
     // One outcome per start.  The clip ended, or was interrupted: the
     // user agent paused it (tab backgrounded, audio focus lost) and
     // `ended` never follows, as for playTalkAudio -- so `pause` passes
@@ -26508,16 +26797,16 @@
       if (settled) return;
       settled = true;
       retireTalkPlayer(player);
-      soundVictoryInTurn(next);
+      soundReceiveInTurn(next);
     };
     const failed = err => {
       if (settled) return;
       if (err && err.name === 'NotAllowedError') {
-        deferVictory(player, next);
+        deferReceive(player, next);
         return;
       }
       settled = true;
-      victoryPlayerFailed(player, next);
+      receivePlayerFailed(player, next);
     };
     player.onended = over;
     player.onpause = over;
@@ -26529,10 +26818,10 @@
     } catch (_e) {}
   }
 
-  function deferVictory(player, next) {
-    victoryDeferred.push(player, ...next);
-    victoryWaitingIn.set(player, victoryDeferred);
-    next.forEach(waiting => victoryWaitingIn.set(waiting, victoryDeferred));
+  function deferReceive(player, next) {
+    receiveDeferred.push(player, ...next);
+    receiveWaitingIn.set(player, receiveDeferred);
+    next.forEach(waiting => receiveWaitingIn.set(waiting, receiveDeferred));
   }
 
   /**
@@ -26548,50 +26837,50 @@
    * @param {HTMLAudioElement} player The player that failed.
    * @param {Array<HTMLAudioElement>} next The ones to sound after it.
    */
-  function victoryPlayerFailed(player, next) {
+  function receivePlayerFailed(player, next) {
     // Dealt with: nothing more is heard from it (a waiting player's
     // `onerror` included).
     clearTalkPlayer(player);
     let fresh = null;
-    if (!victoryRetried.has(player)) {
+    if (!receiveRetried.has(player)) {
       fresh = new window.Audio(player.src);
-      victoryRetried.add(fresh);
+      receiveRetried.add(fresh);
       // The second fetch sounds for the same finish.
-      if (victoryOfProject.has(player)) victoryOfProject.add(fresh);
+      if (receiveOfProject.has(player)) receiveOfProject.add(fresh);
     }
-    const waitingIn = victoryWaitingIn.get(player);
+    const waitingIn = receiveWaitingIn.get(player);
     const at = waitingIn ? waitingIn.indexOf(player) : -1;
     if (at >= 0) {
       if (fresh) {
         waitingIn[at] = fresh;
-        victoryWaitingIn.set(fresh, waitingIn);
+        receiveWaitingIn.set(fresh, waitingIn);
         // A failure while it waits, which nothing else would hear,
         // takes it out of the list (its turn re-sets the handler).
-        fresh.onerror = () => victoryPlayerFailed(fresh, []);
+        fresh.onerror = () => receivePlayerFailed(fresh, []);
       } else {
         waitingIn.splice(at, 1);
       }
-      victoryWaitingIn.delete(player);
+      receiveWaitingIn.delete(player);
     } else if (fresh) {
-      startVictoryPlayer(fresh, next);
+      startReceivePlayer(fresh, next);
     } else {
-      soundVictoryInTurn(next);
+      soundReceiveInTurn(next);
     }
   }
 
-  function soundVictoryInTurn(players) {
+  function soundReceiveInTurn(players) {
     const player = players.shift();
-    if (player) startVictoryPlayer(player, players);
+    if (player) startReceivePlayer(player, players);
   }
 
-  function soundDeferredVictory() {
-    const players = victoryDeferred;
-    victoryDeferred = [];
-    soundVictoryInTurn(players);
+  function soundDeferredReceive() {
+    const players = receiveDeferred;
+    receiveDeferred = [];
+    soundReceiveInTurn(players);
   }
 
-  document.addEventListener('pointerdown', soundDeferredVictory, true);
-  document.addEventListener('keydown', soundDeferredVictory, true);
+  document.addEventListener('pointerdown', soundDeferredReceive, true);
+  document.addEventListener('keydown', soundDeferredReceive, true);
 
   /**
    * Whether the tab a task event names (undefined: the visible tab)
@@ -26613,7 +26902,28 @@
     if (tab && tab.isSubagentTab && tab.parentTabId) return false;
     return !String(id || '').includes('__sub_');
   }
-  // victory-coverage:end
+
+  /**
+   * Whether the question just opened in *tab* is open in another tab
+   * of this page already: the daemon sends a question to every tab
+   * that shows the task asking it, and it is one question however many
+   * do.  A question without an id is told from no other.
+   *
+   * @param {object} tab The tab the question was opened in.
+   * @returns {boolean} True when another tab shows the same question.
+   */
+  function askOpenInAnotherTab(tab) {
+    return (
+      !!tab.askQuestionId &&
+      tabs.some(
+        other =>
+          other !== tab &&
+          other.askPendingQuestion !== null &&
+          other.askQuestionId === tab.askQuestionId,
+      )
+    );
+  }
+  // chatsound-coverage:end
 
   // tableak-coverage:start
   // The streaming transcript types. Each one carries a fragment of one
@@ -26634,6 +26944,8 @@
     // Per-call cost, stamped under the open thoughts panel (streamEnd).
     'llm_call',
     'task_settings',
+    // A message typed into the task stopped waiting (settleSteers).
+    'steer_settled',
   ]);
 
   // The whitelist for handleEvent's default branch: the streaming set
@@ -27944,6 +28256,9 @@
         renderMachines(ev);
         break;
       }
+      case 'brandLogos':
+        noteBrandLogos(ev);
+        break;
       case 'machineWorkDirs':
         handleMachineWorkDirs(ev);
         break;
@@ -28153,6 +28468,14 @@
         // and no native notification.  Unlike focusFinishedTab this
         // ignores userInteractedSinceSubmit: the agent is blocked until
         // the user answers, so the question is where they need to be.
+        // chatsound-coverage:start
+        // It also sounds like a message received, once: a question the
+        // daemon sends again (above) or this client was answering
+        // before a reload is not asked anew, and the copy sent to a
+        // further tab of this page was heard with the first.
+        if (!knownQuestion && !askOpenInAnotherTab(askTab))
+          playReceiveSound(tabChatSounds(askTab));
+        // chatsound-coverage:end
         if (!knownQuestion && askTab.id !== activeTabId) switchToTab(askTab.id);
         break;
       }
@@ -28881,15 +29204,15 @@
         break;
       case 'task_done': {
         finishTabTask(ev, endedTaskTime(ev), ev.success === false);
-        // victory-coverage:start
-        // The jingle is for the task: the daemon sends its end to the
-        // tab that launched it, which reaches every page, and a copy,
+        // chatsound-coverage:start
+        // The "received" clip is for the task: the daemon sends its end
+        // to the tab that launched it, which reaches every page, and a copy,
         // marked `viewer`, to each tab showing the task under another
         // id.  A copy ends that tab's task like any end, in silence.
         // A cron-launched run (`cron`) ends in silence as well.
         if (!ev.subagent && !ev.viewer && !ev.cron && isUsersTaskTab(ev.tabId))
-          playVictorySound(projectVictorySound(ev.chatId));
-        // victory-coverage:end
+          playReceiveSound(projectChatSounds(ev.chatId));
+        // chatsound-coverage:end
         // The task may have registered a machine (`/machine add`, on
         // this daemon or on the machine the chat runs on): the report
         // is cached unless the registry changed, and a new machine
@@ -29494,6 +29817,8 @@
       '#welcome, #adjacent-loader, .adjacent-task, :scope > .task-panel',
     );
     for (let i = 0; i < drop.length; i++) drop[i].remove();
+    // An exported page asks the daemon nothing: no Force or Delete.
+    live.querySelectorAll('.steer-waiting').forEach(endSteerWaiting);
     const origPanels = Array.from(
       O.querySelectorAll('.tc-run-parallel'),
     ).filter(p => !p.closest('.adjacent-task'));
@@ -31492,6 +31817,9 @@
     bindStripButton('browser-btn', onBrowserClick);
     bindStripButton('autocommit-btn', triggerManualGitCommit);
     bindStripButton('create-pr-btn', triggerCreatePr);
+    document
+      .querySelectorAll('.sidebar-tool-btn[data-href]')
+      .forEach(btn => btn.addEventListener('click', onViewButtonClick));
     sidebarClose.addEventListener('click', () => closeSidebar(true));
     sidebarOverlay.addEventListener('click', closeSidebar);
     // The mobile task-info drawer (remote < 900px): toggled from the
@@ -32851,6 +33179,7 @@
       setComposerTextOf(tab, '');
       clearGhost();
       submitAskForTab(tab, prompt);
+      playSendSound(tabChatSounds(tab));
       return;
     }
 
@@ -32947,6 +33276,7 @@
       tab.unackedPrompts.push(unacked);
       api.appendUserMessage(ask);
       resetComposerAfterSend();
+      playSendSound(tabChatSounds(tab));
       return;
     }
 
@@ -32974,6 +33304,7 @@
       tab.unackedPrompts.push(unacked);
       api.appendUserMessage(followUp);
       resetComposerAfterSend();
+      playSendSound(tabChatSounds(tab));
       return;
     }
 
@@ -33060,6 +33391,7 @@
     }
     persistTabState();
     resetComposerAfterSend();
+    playSendSound(tabChatSounds(tab));
   }
 
   // The "Question" panel of an ask_user_question call (see the tool_call
@@ -39904,8 +40236,8 @@
     'ANTHROPIC_API_KEY',
     'ANTHROPIC_WORKSPACE_ID',
     'OPENROUTER_API_KEY',
-    // Amazon Bedrock (bedrock/ Claude models): bearer token OR access
-    // key pair, plus the region.  The daemon stores all five in the
+    // Amazon Bedrock (bedrock/ Claude and GPT models): bearer token OR
+    // access key pair, plus the region.  The daemon stores all five in the
     // same key store (``API_KEY_ENV_VARS``).
     'AWS_BEARER_TOKEN_BEDROCK',
     'AWS_ACCESS_KEY_ID',

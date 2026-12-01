@@ -6,6 +6,9 @@
 # main consists of "Release X" commits only (no development commits), that
 # release_needed publishes exactly when the public tip is not that chain with
 # origin's current tree, and that a public repo of another shape is converted.
+# The public tree must also work without what was excluded: its pyproject.toml
+# lists no console script of an excluded module, and a file of it that imports
+# an excluded module stops the release.
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -415,6 +418,94 @@ TREE=$(filtered_tree HEAD)
 verify_no_excluded_paths "$TREE" >/dev/null || fail "verifier rejected clean filtered tree with weird names"
 git rm -q 'wei"rd.txt' && git commit -q -m "drop weird"
 pass "verifier handles git-quoted filenames verbatim (NUL-delimited)"
+
+# --- Test 18: the public pyproject.toml lists no console script of an excluded
+# module; a tree that is already public keeps the one it was published with ---
+mkdir -p src/pkg/private_app projects/tool/src/tool projects/tool/vendor/pkg
+touch src/pkg/__init__.py src/pkg/private_app/__init__.py \
+    projects/tool/src/tool/__init__.py projects/tool/vendor/pkg/__init__.py
+echo "def main(): pass" | tee src/pkg/cli.py src/pkg/private_app/server.py \
+    projects/tool/src/tool/run.py projects/tool/vendor/pkg/cli.py projects/tool/build.py > /dev/null
+cat > pyproject.toml <<'EOF'
+[project]
+name = "pkg"
+
+[project.scripts]  # the commands of the package
+pkg = "pkg.cli:main"
+pkg-private = "pkg.private_app.server:main"  # served by the private app
+tool-run = 'tool.run:main'
+elsewhere = "not_in_this_repo.cli:main"
+
+[tool.other]
+pkg-private = "pkg.private_app.server:main"
+EOF
+cat > "$WORK/public.toml" <<'EOF'
+[project]
+name = "pkg"
+
+[project.scripts]  # the commands of the package
+pkg = "pkg.cli:main"
+elsewhere = "not_in_this_repo.cli:main"
+
+[tool.other]
+pkg-private = "pkg.private_app.server:main"
+EOF
+echo '["src/pkg/private_app", "projects", "foo[1]", "sec ret", "secrets", "private_notes.md", "scripts/exclude.json"]' > scripts/exclude.json
+git add -A && git commit -q -m "console scripts of excluded modules"
+TREE=$(filtered_tree HEAD)
+git show "$TREE:pyproject.toml" | cmp -s - "$WORK/public.toml" ||
+    fail "public pyproject.toml is not the private one minus the console scripts of excluded modules"
+git diff --quiet && git diff --cached --quiet || fail "working tree/index modified by filtered_tree"
+[[ "$(filtered_tree "$TREE")" == "$TREE" ]] || fail "filtering a public tree again changed it"
+# What a release before this rule published: the same tree, the commands still listed.
+PUBLISHED_INDEX=$(mktemp)
+GIT_INDEX_FILE="$PUBLISHED_INDEX" git read-tree "$TREE"
+GIT_INDEX_FILE="$PUBLISHED_INDEX" git update-index \
+    --cacheinfo "100644,$(git rev-parse HEAD:pyproject.toml),pyproject.toml"
+PUBLISHED=$(GIT_INDEX_FILE="$PUBLISHED_INDEX" git write-tree)
+rm -f "$PUBLISHED_INDEX"
+[[ "$(filtered_tree "$PUBLISHED")" == "$PUBLISHED" ]] ||
+    fail "a tree that is already public was changed: its release tag would be re-pointed"
+pass "console scripts of excluded modules are dropped; a published tree is left as it is"
+
+# --- Test 19: a public file that imports an excluded module stops the release ---
+# What public code may do: import public modules (pkg.cli, of which the excluded
+# folder holds a copy), a package called like an excluded script (build), and
+# load an excluded module where it is there (importlib). A file that is not
+# Python that runs is skipped.
+cat > src/pkg/web.py <<'EOF'
+import importlib
+import os
+
+import build
+from pkg import cli
+
+from . import cli as same_cli
+from .cli import main
+
+private = importlib.import_module("pkg.private_app.server")
+EOF
+echo "def broken(:" > src/pkg/sample_of_broken_code.py
+git add -A && git commit -q -m "public code that runs without the private app"
+verify_public_imports "$(git rev-parse HEAD)" "$(filtered_tree HEAD)" >/dev/null ||
+    fail "imports of public modules, of a script's namesake and through importlib were refused"
+while IFS='|' read -r IMPORT FOUND; do
+    printf 'import os\n%s\n' "$IMPORT" > src/pkg/web.py
+    git commit -q -a -m "public code with: $IMPORT"
+    if OUT=$(verify_public_imports "$(git rev-parse HEAD)" "$(filtered_tree HEAD)" 2>&1); then
+        fail "'$IMPORT' in a public file did not stop the release"
+    fi
+    echo "$OUT" | grep -qxF "src/pkg/web.py:2: imports $FOUND" ||
+        fail "'$IMPORT' was not reported as an import of $FOUND: $OUT"
+done <<'EOF'
+from pkg.private_app import server|pkg.private_app (src/pkg/private_app/__init__.py)
+import pkg.private_app.server as app|pkg.private_app (src/pkg/private_app/__init__.py)
+from . import private_app|pkg.private_app (src/pkg/private_app/__init__.py)
+from .private_app.server import main|pkg.private_app (src/pkg/private_app/__init__.py)
+from tool.run import main|tool (projects/tool/src/tool/__init__.py)
+import tool|tool (projects/tool/src/tool/__init__.py)
+EOF
+pass "a public file that imports an excluded module stops the release"
 
 # --- Test 17: broken exclude.json aborts main-style flow before side effects ---
 printf '{bad' > scripts/exclude.json

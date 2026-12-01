@@ -5193,6 +5193,42 @@ def _load_task_tags(task_id: str, active_task_ids: set[str]) -> tuple[list[str],
     return [tag for tag in _safe_str(row["tags"]).split(",") if tag], bool(row["editable"])
 
 
+def _load_task_result(task_id: str) -> tuple[str, str] | None:
+    """Return the result of task row *task_id* and the task it suggested next.  Thread-safe.
+
+    The result is the row's final summary as the agent wrote it (HTML,
+    or the plain text of a failure; ``"Agent Failed Abruptly"`` until
+    the task ends).  The suggestion is the text of the
+    row's last ``followup_suggestion`` event, the
+    ``finish(suggested_next_task=...)`` of its task.
+
+    Args:
+        task_id: Primary key of the ``task_history`` row.
+
+    Returns:
+        ``(result, suggested)``, each ``""`` when the row has none, or
+        ``None`` when no row has the id.
+    """
+    _flush_chat_events(task_id)
+    db = _get_db()
+    with _rw_lock.read_lock():
+        row = db.execute("SELECT result FROM task_history WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return None
+        event = db.execute(
+            "SELECT event_json FROM events WHERE task_id = ? AND "
+            "event_json LIKE '{\"type\": \"followup_suggestion\"%' ORDER BY seq DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    suggested = ""
+    if event is not None:
+        try:
+            suggested = _safe_str(json.loads(event[0]).get("text"))
+        except ValueError:  # a row cut short by a crash mid-write
+            logger.debug("Exception caught", exc_info=True)
+    return _safe_str(row["result"]), suggested
+
+
 def _set_task_tags(task_id: str, tags: list[str], active_task_ids: set[str]) -> bool:
     """Replace the tags of a finished task row with the set the user edited in Task Info.
 
@@ -8124,7 +8160,7 @@ STREAM_EVENT_TYPES = ("thinking_start", "thinking_delta", "thinking_end", "text_
 #: :func:`_scan_task_events`.
 EVENT_SCAN_FIELDS = (
     "name", "steer", "early", "is_error", "command", "manual", "success",
-    "total_steps", "step_count", "ts",
+    "total_steps", "step_count", "ts", "promptIds", "deleted",
 )
 #: SQL counting the ``images`` entries of event ``j`` that embed a
 #: picture (a non-empty ``b64`` string); ``{also}`` narrows the count.

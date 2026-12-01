@@ -1,0 +1,151 @@
+// Author: Koushik Sen (ksen@berkeley.edu)
+// Contributors:
+// Koushik Sen (ksen@berkeley.edu)
+// add your name here
+//
+// Fake-daemon answers of the showcase's panels area: the global
+// sections of the right sidebar (Schedule, Machines, Skills ·
+// Extensions · Plugins, Connectors, Spend, Recommendations).
+//
+// The rows are data_panels.py's.  A reply repeats of its command what
+// the real daemon repeats (src/kiss/server/sorcar.py).
+//
+// The sections show the machine the chat header names, and in the
+// showcase that is always Maya's laptop, which serves the page: the
+// rows are the laptop's, and no command here carries `machine`.
+(function () {
+  'use strict';
+  const daemon = window.__daemon;
+  const data = daemon.data.panels;
+
+  /** The generation a command carries, 0 when it carries none (commands.py: request_generation). */
+  function generationOf(command) {
+    return Number.isInteger(command.generation) ? command.generation : 0;
+  }
+
+  /** Order of a tab's list: by name. */
+  function byName(a, b) {
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  }
+
+  // ---- Schedule ----
+
+  /** Order of the jobs (sidebar_panels.py: cron_jobs_report): enabled first, soonest first. */
+  function jobOrder(a, b) {
+    return (
+      Number(b.enabled) - Number(a.enabled) ||
+      a.nextRunAt - b.nextRunAt ||
+      byName(a, b)
+    );
+  }
+
+  // getCronJobs -> cronJobs.  src/kiss/server/sorcar.py: get_cron_jobs,
+  // rows of sidebar_panels.py: cron_jobs_report; main.js: renderCronJobs.
+  function getCronJobs() {
+    return {type: 'cronJobs', jobs: data.jobs.slice().sort(jobOrder)};
+  }
+
+  // ---- Machines ----
+
+  // getMachines -> machines.  src/kiss/server/sorcar.py: get_machines
+  // (_machines_event: the generation is repeated only when the command
+  // carried one), rows of sidebar_panels.py: machines_report; main.js:
+  // renderMachines (and noteMachines, which fills the chat header's
+  // drop-down).
+  function getMachines(command) {
+    const event = {
+      type: 'machines',
+      machines: data.machines,
+      action: '',
+      name: '',
+      error: '',
+    };
+    const generation = generationOf(command);
+    if (generation) event.generation = generation;
+    return event;
+  }
+
+  // ---- Connectors, Spend, Recommendations ----
+
+  // getAppsStatus -> appsStatus.  src/kiss/server/sorcar.py:
+  // get_apps_status, rows of sidebar_panels.py: apps_status (each one
+  // third_party_agents/auth_status.py: channel_status); main.js:
+  // renderAppsStatus.
+  function getAppsStatus() {
+    return {type: 'appsStatus', apps: data.apps};
+  }
+
+  // getSpendReport -> spendReport.  src/kiss/server/sorcar.py:
+  // get_spend_report, fields of sidebar_panels.py: spend_report;
+  // main.js: renderSpendReport.
+  function getSpendReport() {
+    return Object.assign({type: 'spendReport'}, data.spend);
+  }
+
+  // getRecommendations -> recommendations.  src/kiss/server/sorcar.py:
+  // get_recommendations, fields of sidebar_panels.py:
+  // recommendations_report; main.js: renderRecommendations.
+  function getRecommendations() {
+    return Object.assign({type: 'recommendations'}, data.recommendations);
+  }
+
+  // ---- Skills · Extensions · Plugins ----
+
+  /** The folder a skills command names, '' when it names none. */
+  function workDirOf(command) {
+    return typeof command.workDir === 'string' ? command.workDir : '';
+  }
+
+  /**
+   * Every skill the agent can use in the folder *workDir*: the user's
+   * own, the parts of the added extensions and plugins, and the
+   * folder's.
+   */
+  function skillRows(workDir) {
+    let rows = data.skills.concat(data.projectSkills[workDir] || []);
+    for (const kind of ['extension', 'plugin'])
+      for (const row of data[kind])
+        rows = rows.concat(data.registry[kind][row.name]);
+    return rows.sort(byName);
+  }
+
+  // getSkills -> skills, with the folder of the command.
+  // src/kiss/server/sorcar.py: get_skills, rows of
+  // src/kiss/agents/sorcar/skill_install.py: skills_reply; main.js:
+  // renderPaneList.
+  function getSkills(command) {
+    const workDir = workDirOf(command);
+    return {
+      type: 'skills',
+      skills: skillRows(workDir),
+      error: '',
+      workDir,
+    };
+  }
+
+  // getPackages -> packages of the command's kind (extension, plugin).
+  // src/kiss/server/sorcar.py: get_packages, rows of
+  // src/kiss/agents/sorcar/package_install.py: packages_reply; main.js:
+  // renderPaneList.
+  function getPackages(command) {
+    return {
+      type: 'packages',
+      kind: command.kind,
+      packages: data[command.kind],
+      error: '',
+    };
+  }
+
+  // The commands of the sections, each answered by the function of its name.
+  const HANDLERS = {
+    getCronJobs,
+    getMachines,
+    getAppsStatus,
+    getSpendReport,
+    getRecommendations,
+    getSkills,
+    getPackages,
+  };
+
+  for (const type of Object.keys(HANDLERS)) daemon.on(type, HANDLERS[type]);
+})();

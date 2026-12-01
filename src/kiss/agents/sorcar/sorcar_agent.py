@@ -13,10 +13,12 @@ import functools
 import html
 import logging
 import math
+import mimetypes
 import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -103,6 +105,7 @@ from kiss.core.models.model_info import (
     _match_openai_compatible_provider,
     _native_provider,
     _strip_provider_prefix,
+    bedrock_openai_name,
     custom_model_config,
     get_default_model,
 )
@@ -1254,7 +1257,8 @@ def _model_family(model_name: str) -> str:
     """Return the provider family *model_name* routes to in the factory.
 
     Mirrors the routing order of :func:`kiss.core.models.model_info.model`:
-    OpenAI-compatible providers first, then Gemini, then Anthropic.
+    OpenAI-compatible providers first (a GPT model on Amazon Bedrock runs
+    on such an adapter too), then Gemini, then Anthropic.
 
     Args:
         model_name: A model name, possibly carrying a harbor-style
@@ -1265,7 +1269,7 @@ def _model_family(model_name: str) -> str:
         ``"other"``.
     """
     name = _strip_provider_prefix(model_name)
-    if _match_openai_compatible_provider(name) is not None:
+    if _match_openai_compatible_provider(name) is not None or bedrock_openai_name(name):
         return "openai"
     if name.startswith("gemini-"):
         return "gemini"
@@ -1307,6 +1311,24 @@ def _sanitize_model_config_for_switch(
         for key in keys:
             config.pop(key, None)
     return config
+
+
+def _endpoint_url(model: Any) -> str | None:
+    """Return the URL that identifies the endpoint *model* talks to, when a URL does.
+
+    An OpenAI-compatible adapter's ``base_url``.  ``None`` for a native
+    adapter, the Amazon Bedrock ones included: a GPT model on Bedrock has
+    a ``base_url`` as well, but it follows from the model's own name and
+    the AWS region, so its endpoint is the Bedrock route
+    (:func:`_endpoint_of`) and no other model is sent to that URL.
+
+    Args:
+        model: A model adapter.
+    """
+    if getattr(model, "bedrock", False):
+        return None
+    url: str | None = getattr(model, "base_url", None)
+    return url
 
 
 def _endpoint_of(model_name: str, base_url: str | None) -> str | None:
@@ -1356,6 +1378,35 @@ def _attachment_parts(attachments: list[Attachment]) -> list[str]:
         if count:
             parts.append(f"{count} {label}")
     return parts
+
+
+def save_attachments(attachments: list[Attachment], folder: Path) -> list[Path]:
+    """Write each attachment to its own new file in *folder*.
+
+    A pasted image reaches the model as inline content only; a tool that
+    takes a file path (a messaging channel's ``send_attachment``, an
+    image editor) needs it on disk.  Each file is created exclusively
+    under a name of its own (``attachment-k3x9q2ab.png``, the suffix
+    from the MIME type), so neither a follow-up message's files nor
+    another task saving into the same folder can overwrite one whose
+    path a prompt already names.
+
+    Args:
+        attachments: The files the user attached.
+        folder: The directory to write them to (created if missing).
+
+    Returns:
+        The paths of the written files, in the order of *attachments*.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    for attachment in attachments:
+        suffix = mimetypes.guess_extension(attachment.mime_type) or ".bin"
+        fd, name = tempfile.mkstemp(prefix="attachment-", suffix=suffix, dir=folder)
+        with os.fdopen(fd, "wb") as file:
+            file.write(attachment.data)
+        paths.append(Path(name))
+    return paths
 
 
 class SorcarAgent(RelentlessAgent):
@@ -2000,8 +2051,8 @@ class SorcarAgent(RelentlessAgent):
             Args:
                 model_name: New LLM model name (for example
                     ``"gpt-5.5"``, ``"claude-sonnet-4-8"``,
-                    ``"gemini-3.5-flash"``, or a Claude model on Amazon
-                    Bedrock as ``"bedrock/<Bedrock model id>"``).
+                    ``"gemini-3.5-flash"``, or a Claude or GPT model on
+                    Amazon Bedrock as ``"bedrock/<Bedrock model id>"``).
 
             Returns:
                 A human-readable confirmation string describing the
@@ -2037,7 +2088,7 @@ class SorcarAgent(RelentlessAgent):
             _sanitize_model_config_for_switch(
                 new_config, old_model.model_name, model_name,
             )
-            old_base_url = getattr(old_model, "base_url", None)
+            old_base_url = _endpoint_url(old_model)
             old_api_key = getattr(old_model, "api_key", None)
             custom = custom_model_config(model_name)
             if custom or self._model_owns_endpoint:
@@ -2077,7 +2128,7 @@ class SorcarAgent(RelentlessAgent):
                     new_config["base_url"] = old_base_url
                     if old_api_key is not None:
                         new_config["api_key"] = old_api_key
-            if _endpoint_of(old_model.model_name, getattr(old_model, "base_url", None)) != (
+            if _endpoint_of(old_model.model_name, _endpoint_url(old_model)) != (
                 _endpoint_of(model_name, new_config.get("base_url"))
             ):
                 # Another endpoint.  An explicit ``use_responses_api`` (it
@@ -3125,16 +3176,20 @@ class SorcarAgent(RelentlessAgent):
                     if recalled:
                         prompt += "\n\n" + recalled
                 if attachments:
+                    # Every attachment is saved, also one of a kind the
+                    # count below does not name (a text file).
+                    prompt += "\n\n# Important"
                     parts = _attachment_parts(attachments)
                     if parts:
                         prompt += (
-                            f"\n\n# Important\n - User attached {', '.join(parts)}. "
+                            f"\n - User attached {', '.join(parts)}. "
                             f"The files are included in this message as inline content "
                             f"that you can see directly. "
                             f"Do NOT launch a browser, call screenshot(), go_to_url(), "
                             f"or any other browser tool to view these attachments — "
                             f"you already have them."
                         )
+                    prompt += "\n - " + self._save_attachments_note(attachments)
                 if current_editor_file and not plain:
                     system_instructions += (
                         "\n\n- The path of the file open in the editor is "
@@ -3249,9 +3304,33 @@ class SorcarAgent(RelentlessAgent):
         if attachments:
             model.add_message_to_conversation(
                 "user",
-                "[files the user attached to the message(s) above]",
+                "[files the user attached to the message(s) above] "
+                + self._save_attachments_note(attachments),
                 attachments=attachments,
             )
+
+    def _save_attachments_note(self, attachments: list[Attachment]) -> str:
+        """Save the user's attachments in the scratch dir and name their paths.
+
+        The model sees an attachment inline, but a tool that takes a file
+        (Signal's or another channel's ``send_attachment``) needs a path:
+        without one the agent cannot forward a pasted image at all.  The
+        files go to the ``attachments`` folder of the task's scratch dir
+        on this machine, where the channel tools run.
+
+        Args:
+            attachments: The files the user attached.
+
+        Returns:
+            A sentence listing the saved paths, for the model's prompt.
+        """
+        folder = Path(self._host_scratch_dir()) / "attachments"
+        paths = save_attachments(attachments, folder)
+        listed = ", ".join(p.as_posix() for p in paths)
+        return (
+            f"The attached files are saved at: {listed}. Pass these paths to any "
+            f"tool that needs a file, such as sending an attachment."
+        )
 
     def _block_finish_when_user_message_pending(
         self, name: str, args: dict[str, Any],

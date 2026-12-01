@@ -36,8 +36,8 @@ LLM/coding-assistant indexing") and verified live:
   documents `src/kiss/agents/sorcar/sea_commands.py` and describes the
   34 bundled commands `/ask`, `/autorouter`, `/bestrouter`, `/brbestrouter`,
   `/ccxbestrouter`, `/devtools`, `/discover`, `/discover_viz`,
-  `/forget`, `/gepa`, `/git_extract_knowledge`, `/good_morning`, `/install`, `/machine`, `/memory_consolidate`, `/memory_quiz`, `/merge`,
-  `/orautorouter`, `/orbestrouter`, `/recommendations`, `/remember`,
+  `/forget`, `/gepa`, `/git_extract_knowledge`, `/good_morning`, `/install`, `/ksrouter`, `/machine`, `/memory_consolidate`, `/memory_quiz`, `/merge`,
+  `/orbestrouter`, `/recommendations`, `/remember`,
   `/review_paper`, `/review_patent`, `/revise_and_review_paper`, `/rsi7d`, `/sh`,
   `/skillopt`, `/sync`, `/sync_history_and_memory`, `/task_update`, `/timeline`, `/write`,
   `/write_paper` and `/write_patent`, plus `/cron` and the channel commands; its settings, base-class, channel, precedence, option and

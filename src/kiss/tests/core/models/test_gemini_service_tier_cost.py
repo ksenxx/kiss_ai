@@ -91,11 +91,11 @@ def _billed(
 @pytest.mark.parametrize(
     ("name", "usage", "served", "dollars"),
     [
-        # Gemini 4 Carbon: $2.00 / $0.10 / $10.00; Flex and Priority scale all three.
-        ("gemini-4-carbon", _USAGE, "standard", 2.00 + 0.10 + 10.00),
-        ("gemini-4-carbon", _USAGE, "flex", 1.00 + 0.05 + 5.00),
-        ("gemini-4-carbon", _USAGE, "priority", 3.60 + 0.18 + 18.00),
-        ("gemini-4-carbon-low", _USAGE, "priority", 3.60 + 0.18 + 18.00),
+        # Gemini 4 Carbon: $4.00 / $0.20 / $20.00; Flex and Priority scale all three.
+        ("gemini-4-carbon", _USAGE, "standard", 4.00 + 0.20 + 20.00),
+        ("gemini-4-carbon", _USAGE, "flex", 2.00 + 0.10 + 10.00),
+        ("gemini-4-carbon", _USAGE, "priority", 7.20 + 0.36 + 36.00),
+        ("gemini-4-carbon-low", _USAGE, "priority", 7.20 + 0.36 + 36.00),
         # Gemini 2.5 Pro up to 200K: $1.25 / $0.125 / $10.00; Flex keeps the cached price.
         ("gemini-2.5-pro", _SHORT, "standard", (1.25 + 0.125 + 10.00) / 10),
         ("gemini-2.5-pro", _SHORT, "flex", (0.625 + 0.125 + 5.00) / 10),
@@ -135,7 +135,7 @@ def test_a_priority_request_served_as_standard_bills_standard(
     """Google downgrades Priority traffic over its limit, and says so in the response."""
     usage = dict(_USAGE, serviceTier="standard")
     cost = _billed(monkeypatch, gemini_endpoint, "gemini-4-carbon", usage, asked="priority")
-    assert cost == pytest.approx(2.00 + 0.10 + 10.00)
+    assert cost == pytest.approx(4.00 + 0.20 + 20.00)
 
 
 @pytest.mark.parametrize("newline", ["\r\n", "\n", "\r"])
@@ -147,7 +147,7 @@ def test_the_tier_is_read_however_the_stream_is_framed(
     newline: str,
 ) -> None:
     """An event of several ``data:`` lines, any of the three line ends: the SDK reads them all."""
-    for served, asked, dollars in (("standard", "priority", 12.10), ("flex", None, 6.05)):
+    for served, asked, dollars in (("standard", "priority", 24.20), ("flex", None, 12.10)):
         usage = dict(_USAGE, serviceTier=served)
         cost = _billed(
             monkeypatch, gemini_endpoint, "gemini-4-carbon", usage, asked=asked,
@@ -158,7 +158,7 @@ def test_the_tier_is_read_however_the_stream_is_framed(
 
 @pytest.mark.parametrize(
     ("asked", "dollars"),
-    [("flex", 6.05), ("PRIORITY", 21.78), (types.ServiceTier.FLEX, 6.05), (None, 12.10)],
+    [("flex", 12.10), ("PRIORITY", 43.56), (types.ServiceTier.FLEX, 12.10), (None, 24.20)],
 )
 def test_a_response_naming_no_tier_bills_the_tier_asked_for(
     monkeypatch: pytest.MonkeyPatch,
@@ -188,7 +188,7 @@ def test_a_tool_argument_named_service_tier_is_not_the_served_tier(
         function_call_part("deploy", {"serviceTier": "flex"}),
         text_part('"serviceTier": "flex"'),
     ]
-    for usage, dollars in ((_USAGE, 12.10), (dict(_USAGE, serviceTier="priority"), 21.78)):
+    for usage, dollars in ((_USAGE, 24.20), (dict(_USAGE, serviceTier="priority"), 43.56)):
         cost = _billed(monkeypatch, gemini_endpoint, "gemini-4-carbon", usage, parts=parts)
         assert cost == pytest.approx(dollars)
 

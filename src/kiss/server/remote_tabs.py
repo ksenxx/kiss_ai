@@ -113,6 +113,8 @@ FORWARDED_COMMANDS = frozenset(
         "userAnswer",
         "appendUserMessage",
         "interruptTool",
+        "deleteSteerMessage",
+        "forceSteerMessage",
         "worktreeAction",
         "getAdjacentTask",
     }

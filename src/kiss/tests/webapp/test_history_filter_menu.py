@@ -193,7 +193,7 @@ class _Windows:
 def browser() -> Iterator[Browser]:
     """One headless Chromium for every test of the module."""
     with sync_playwright() as playwright:
-        chromium = playwright.chromium.launch(headless=True)
+        chromium = playwright.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
         try:
             yield chromium
         finally:

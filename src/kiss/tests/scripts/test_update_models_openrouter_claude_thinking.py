@@ -5,7 +5,9 @@ every level for every Claude model, so ``detect_thinking_level`` cannot
 learn the ladder for ``openrouter/anthropic/*`` keys.  The updater
 therefore copies the direct twin's recorded maximum onto them, the way it
 does for ``bedrock/`` ids, and ``apply_updates_to_file`` materializes the
-``-low`` … ``-max`` siblings on the Anthropic ladder.
+``-low`` … ``-max`` siblings on the Anthropic ladder.  OpenRouter Gemini
+slugs (``openrouter/google/gemini-*``) mirror their ``gemini-*`` twin the
+same way, on Google's ``low`` … ``xhigh`` ladder.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from pathlib import Path
 from kiss.scripts import update_models
 from kiss.scripts.update_models import (
     _openrouter_claude_twin_key,
+    _openrouter_gemini_twin_key,
     _sync_openrouter_claude_thinking,
     apply_updates_to_file,
     compute_changes,
@@ -247,3 +250,71 @@ def test_retest_keeps_the_slug_aliases(tmp_path: Path, monkeypatch, capsys) -> N
     assert data[_OR_OPUS]["thinking"] == "high"
     assert {f"{_OR_OPUS}-{level}" for level in _FULL} <= set(data)
     assert data[f"{_OR_OPUS}-max"]["thinking"] == "max"
+
+
+_GEMINI_FULL = ("low", "medium", "high", "xhigh")
+_GEMINI_TOPS = (("gemini-4-argon", _GEMINI_FULL[:3]), ("gemini-4-neon", _GEMINI_FULL))
+
+
+def _gemini_capabilities_stub(name: str, verbose: bool = False, decisions: bool = False) -> dict:
+    """What ``--test-existing`` sees: the twins confirm their tops, the gated slug probe None."""
+    tops = {"gemini-4-neon": "xhigh", "gemini-4-argon": "high"}
+    return {**_capabilities_stub(name), "thinking": tops.get(name)}
+
+
+def _gemini_catalog() -> dict[str, dict]:
+    """Direct Gemini 4 Neon (``xhigh`` top) and Argon (``high`` top), their level-less
+    OpenRouter slugs, and a Gemma slug that has no direct twin."""
+    current: dict[str, dict] = {}
+    for twin, levels in _GEMINI_TOPS:
+        current[twin] = _entry(2.0, 12.0, "high")
+        for level in levels:
+            current[f"{twin}-{level}"] = _entry(2.0, 12.0, level, alias_of=twin)
+        current[f"openrouter/google/{twin}"] = _entry(2.0, 12.0, use_responses_api=True)
+    current["openrouter/google/gemma-4-31b-it"] = _entry(0.1, 0.4)
+    return current
+
+
+def test_openrouter_gemini_slugs_mirror_their_direct_twin(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """OpenRouter answers 200 at ``xhigh`` for every Gemini, so its slugs copy the level of
+    their ``gemini-*`` twin: Neon gets ``-low`` … ``-xhigh``, Argon stops at ``-high``, and
+    Gemma (no twin) gets none; a retest's gated slug verdict never undoes that."""
+    names = set(_gemini_catalog())
+    assert _openrouter_gemini_twin_key("openrouter/google/gemini-4-neon", names) == "gemini-4-neon"
+    assert _openrouter_gemini_twin_key("openrouter/google/gemma-4-31b-it", names) is None
+    assert _openrouter_gemini_twin_key("openrouter/google/gemini-9", names) is None
+    assert _openrouter_gemini_twin_key("gemini-4-neon", names) is None
+
+    updates, new_models = _changes(_gemini_catalog())
+    assert new_models == []
+    assert updates == [
+        {
+            "name": f"openrouter/google/{twin}",
+            "changes": {**_LEVELLED, "thinking": levels[-1]},
+            "source": "openrouter-gemini",
+        }
+        for twin, levels in _GEMINI_TOPS
+    ]
+
+    data = _run_main(tmp_path, monkeypatch, _gemini_catalog(), [])
+    for twin, levels in _GEMINI_TOPS:
+        slug = f"openrouter/google/{twin}"
+        assert data[slug]["thinking"] == "high"
+        assert {k for k in data if k.startswith(f"{slug}-")} == {f"{slug}-{lv}" for lv in levels}
+        assert all(data[f"{slug}-{lv}"]["thinking"] == lv for lv in levels)
+    assert not any(k.startswith("openrouter/google/gemma-4-31b-it-") for k in data)
+    assert "thinking" not in data["openrouter/google/gemma-4-31b-it"]
+
+    current = _gemini_catalog()
+    slug = "openrouter/google/gemini-4-neon"
+    current[slug]["thinking"] = "high"
+    for level in _GEMINI_FULL:
+        current[f"{slug}-{level}"] = _entry(2.0, 12.0, level, alias_of=slug)
+    del current["openrouter/google/gemini-4-argon"]
+    capsys.readouterr()
+    monkeypatch.setattr(update_models, "test_model_capabilities", _gemini_capabilities_stub)
+    data = _run_main(tmp_path, monkeypatch, current, ["--test-existing"])
+    assert "thinking changed" not in capsys.readouterr().out
+    assert data[f"{slug}-xhigh"]["thinking"] == "xhigh"

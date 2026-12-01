@@ -147,12 +147,15 @@ const GIVEN_UP_FRAMES = [...BATCHED_GIVEN_UP, ...HELD_GIVEN_UP];
 
 // Every other command of the page (media/api.js).  A second delivery
 // changes nothing: a read, a setting that names its value, a close or a
-// delete of what is already gone, an open the daemon re-attaches.  These
+// delete of what is already gone, an open the daemon re-attaches, a
+// Delete or a Force of a message the agent has read meanwhile.  These
 // travel in the batch, which is re-sent until a pong confirms it.
 // `stop` is the one open limit (its test is below).
 const REPLAYABLE = [
   'stop',
   'interruptTool',
+  'deleteSteerMessage',
+  'forceSteerMessage',
   'openTab',
   'closeTab',
   'resumeSession',
@@ -196,6 +199,7 @@ const REPLAYABLE = [
   'getCronJobs',
   'getMachines',
   'getMachineWorkDirs',
+  'getBrandLogos',
   'getAppsStatus',
   'getSkills',
   'searchSkills',

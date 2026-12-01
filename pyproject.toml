@@ -40,6 +40,10 @@ dependencies = [
     # [bedrock] pulls boto3/botocore for the SigV4 signing of
     # ``bedrock/<model id>`` requests (kiss.core.models.anthropic_model).
     "anthropic[bedrock]>=1.0.0",
+    # [crt] (awscrt) lets botocore read the credentials ``aws login``
+    # (AWS CLI >= 2.32) caches; without it a profile with a
+    # ``login_session`` raises MissingDependencyException.
+    "botocore[crt]",
     "rich>=14.2.0",
     # Markdown -> HTML conversion for finish()'s HTML summary guarantee
     # (kiss.core.utils.ensure_html).
@@ -137,7 +141,10 @@ dev = [
     "mdformat>=1.0.0",
     "requests>=2.33.0",
     "types-requests>=2.32.4.20260107",
-    "pyright>=1.1.408",
+    # The [nodejs] extra ships node as a wheel; without it pyright installs
+    # node through nodeenv, whose version parser crashes on node's
+    # "-alpha" release tags.
+    "pyright[nodejs]>=1.1.408",
     # 1.3.1 closes the Host-header path confusion, unbounded urlencoded
     # form (DoS) and HTTPEndpoint method-dispatch advisories.
     "starlette>=1.3.1",
@@ -444,4 +451,3 @@ kiss-gdrive = "kiss.agents.third_party_agents.gdrive.gdrive_sea:main"
 kiss-gdocs = "kiss.agents.third_party_agents.gdocs.gdocs_sea:main"
 kiss-gsheets = "kiss.agents.third_party_agents.gsheets.gsheets_sea:main"
 kiss-cron = "kiss.agents.sorcar.cron_agent:main"
-swedefend-eval = "swedefend.evaluate_fable5:main"

@@ -213,7 +213,7 @@ class DaemonStampsCronRuns(DaemonRunApiHarness):
         calls: list[dict[str, Any]] = []
         self._install_executor_stub(calls)
         assert KISSAgent.run is not self._original_executor_run
-        # The end event says ``cron`` so the pages play no finish jingle.
+        # The end event says ``cron`` so the pages play no "received" sound.
         self.assertIs(
             self._run_raw({"prompt": "in-chat job", "cronJob": True})["cron"], True,
         )

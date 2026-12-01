@@ -41,6 +41,15 @@ that asks for that URL is given that very tab, once
 (:meth:`BrowserTabService.take_for_agent`): it completes the page in
 front of the user instead of loading a copy of it elsewhere.
 
+A tab an agent drives in a browser the daemon did not launch (the
+user's own Chrome: ``attach_to_chrome``, ``use_my_chrome``) is shown
+the same way, as a tab of this service with an id from the same
+counter (:meth:`BrowserTabService.mirror`, the
+:class:`~kiss.agents.sorcar.tab_mirror.TabMirrors` of the daemon).  Its
+page is not the service's: it is cast as it is, never fitted to a
+viewer, and closing its Browser tab leaves it open
+(:mod:`kiss.server.browser_mirror`).
+
 Playwright is asyncio-based, so the service owns a private event loop
 thread; the public methods are thread-safe and may be called from the
 daemon's command executor threads or from its server loop.
@@ -88,6 +97,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import quote, urlsplit
 
+from kiss.agents.sorcar import tab_mirror
 from kiss.agents.sorcar.web_stealth import (
     SHIM_DIR_NAME,
     disabled_blink_features,
@@ -100,6 +110,7 @@ from kiss.core.config import kiss_home
 from kiss.core.default_browser import ResolvedBrowser, resolve_browser
 from kiss.core.locked import locked_call
 from kiss.core.tool_interrupt import call_without_injection
+from kiss.server.browser_mirror import MirroredTab
 from kiss.server.cdp_relay import CdpRelay
 from kiss.server.frame_flow import FrameFlow
 
@@ -177,6 +188,10 @@ _CLOSE_TIMEOUT = 2.0
 _TEARDOWN_TIMEOUT = 5.0
 # Longest line kept from a browser's own stderr in a launch-failure summary.
 _FAILURE_LINE_LIMIT = 300
+
+# How the bar of a mirrored tab names its browser: the user's own, which
+# the daemon neither launched nor knows the name of.
+_MIRRORED_BROWSER = ResolvedBrowser("Your Chrome", None, False)
 
 _MODIFIER_BITS = {"alt": 1, "ctrl": 2, "meta": 4, "shift": 8}
 _KEY_TEXT = {"Enter": "\r"}
@@ -651,6 +666,11 @@ class BrowserTabService:
         self._launch_lock = asyncio.Lock()
         # Pages being created by _open (not popups) - see _on_page.
         self._creating = 0
+        # The mirrored tabs by tab id (see ``mirror``), and the keys of
+        # those whose Browser tab the user closed: such a key is not
+        # shown again before its tool has let go of it (``unmirror``).
+        self._mirrors: dict[str, MirroredTab] = {}
+        self._closed_mirrors: set[str] = set()
 
     # ------------------------------------------------------------------
     # Thread-safe public API
@@ -904,14 +924,52 @@ class BrowserTabService:
         """Forget every tab *conn_id* was watching (the client disconnected)."""
         self._submit(self._viewer_gone, conn_id)
 
+    def mirror(
+        self, key: str, session: tab_mirror.MirrorSession, url: str = "", title: str = ""
+    ) -> None:
+        """Show a tab of a browser the daemon did not launch as a Browser tab on every surface.
+
+        What :class:`~kiss.agents.sorcar.tab_mirror.TabMirrors` asks of
+        the daemon.  Returns at once; the tab is announced like the one
+        :meth:`open_for_agent` opens, and *session* is attached only
+        while a surface shows it.  A call arriving after
+        :meth:`shutdown` is dropped.
+
+        Args:
+            key: What names the mirrored tab among all mirrors.  A key
+                that is mirrored keeps its Browser tab, which takes
+                *url* and *title* while nobody watches it; one whose
+                Browser tab the user closed is not shown again before
+                :meth:`unmirror`.
+            session: The DevTools protocol of the tab.
+            url: The page the tab shows, for the Browser tab's address.
+            title: The page's title.
+        """
+        try:
+            future = self._run_threadsafe(functools.partial(self._mirror, key, session, url, title))
+        except RuntimeError as exc:
+            logger.info("browser tab: %s is not mirrored: %s", key, exc)
+            return
+        # Not cut by a Stop: it takes the lock the loop ends the future under.
+        call_without_injection(future.add_done_callback, _log_future_error)
+
+    def unmirror(self, key: str) -> None:
+        """Close the Browser tab that mirrors *key*; the mirrored tab itself stays open.
+
+        Args:
+            key: The key given to :meth:`mirror`; one that is not
+                mirrored is ignored.
+        """
+        self._submit(self._unmirror, key)
+
     def open_events(self) -> list[dict[str, Any]]:
-        """Return one unfocused ``openBrowserTab`` event per live, attached tab."""
+        """Return one unfocused ``openBrowserTab`` event per live, attached tab and per mirror."""
         with self._lock:
-            return [
-                self._open_event(rec, focus=False)
-                for rec in self._pages.values()
-                if rec.cdp is not None
+            tabs: list[_PageRecord | MirroredTab] = [
+                rec for rec in self._pages.values() if rec.cdp is not None
             ]
+            tabs.extend(self._mirrors.values())
+            return [self._open_event(tab, focus=False) for tab in tabs]
 
     def snapshot_event(self) -> dict[str, Any]:
         """The ``browserTabs`` event a connecting client reconciles its tabs against."""
@@ -947,7 +1005,7 @@ class BrowserTabService:
         self._emit(self.snapshot_event(), conn_id)
 
     def shutdown(self) -> None:
-        """Close the browser, stop the private loop and join its thread."""
+        """Close the browser, end every mirror, stop the private loop and join its thread."""
         with self._lock:
             self._closed = True
             loop, thread = self._loop, self._thread
@@ -955,7 +1013,7 @@ class BrowserTabService:
         if loop is None or thread is None:
             return
         try:
-            future = asyncio.run_coroutine_threadsafe(self._teardown(announce=True), loop)
+            future = asyncio.run_coroutine_threadsafe(self._stop(), loop)
             future.result(_CALL_TIMEOUT)
         except Exception as exc:  # noqa: BLE001 — shutdown must not raise
             logger.debug("browser tab: shutdown error: %s", exc)
@@ -976,6 +1034,18 @@ class BrowserTabService:
             logger.warning("browser tab: the loop thread did not stop; leaving it behind")
             return
         loop.close()  # a no-op unless the thread died without closing it
+
+    async def _stop(self) -> None:
+        """End every mirror, then close the browser (what :meth:`shutdown` runs on the loop).
+
+        The sessions get ``_CLOSE_TIMEOUT`` to be detached; one that
+        takes longer is left to its thread.
+        """
+        with self._lock:
+            mirrors = list(self._mirrors.values())
+        if mirrors:
+            await asyncio.wait([self._end_mirror(tab) for tab in mirrors], timeout=_CLOSE_TIMEOUT)
+        await self._teardown(announce=True)
 
     async def _cancel_pending(self) -> None:
         """Cancel outstanding service operations while the private loop still runs."""
@@ -1605,15 +1675,17 @@ class BrowserTabService:
             self._by_page[id(page)] = rec
             return rec, True
 
-    def _open_event(self, rec: _PageRecord, focus: bool, popup: bool = False) -> dict[str, Any]:
-        """The ``openBrowserTab`` announcement of *rec*.
+    def _open_event(
+        self, rec: _PageRecord | MirroredTab, focus: bool, popup: bool = False
+    ) -> dict[str, Any]:
+        """The ``openBrowserTab`` announcement of *rec*, a page of the browser or a mirror.
 
         ``focus`` asks the receiving surface to switch to the tab;
         ``popup`` marks a page the browser opened itself (a client only
         honours ``focus`` for a popup while it is showing a browser tab,
         so a popup never yanks a surface out of its chat).
         """
-        browser = self._browser
+        browser = _MIRRORED_BROWSER if isinstance(rec, MirroredTab) else self._browser
         return {
             "type": "openBrowserTab",
             "tab_id": rec.tab_id,
@@ -1736,6 +1808,89 @@ class BrowserTabService:
                 logger.warning("browser tab: driver stop: %r", exc)
 
     # ------------------------------------------------------------------
+    # Mirrored tabs (private loop)
+    # ------------------------------------------------------------------
+
+    def _mirror_of(self, tab_id: str) -> MirroredTab | None:
+        with self._lock:
+            return self._mirrors.get(tab_id)
+
+    def _mirror_keyed(self, key: str) -> MirroredTab | None:
+        with self._lock:
+            return next((tab for tab in self._mirrors.values() if tab.key == key), None)
+
+    async def _mirror(
+        self, key: str, session: tab_mirror.MirrorSession, url: str, title: str
+    ) -> None:
+        """Announce the mirror of *key* on every surface, focused like an agent's own tab.
+
+        One mirror for a key: a second call gives the tab that has it
+        the address and title to show while nobody watches it.
+        """
+        mirror = self._mirror_keyed(key)
+        if mirror is not None:
+            mirror.describe(url, title)
+            return
+        if key in self._closed_mirrors:
+            return
+        with self._lock:
+            tab_id = f"{TAB_ID_PREFIX}{self._next_id}"
+            self._next_id += 1
+            mirror = self._mirrors[tab_id] = MirroredTab(
+                tab_id,
+                key,
+                session,
+                url,
+                title,
+                self._emit,
+                self._on_mirror_detached,
+                _JPEG_QUALITY,
+                _MIN_FRAME_INTERVAL,
+            )
+        logger.info("browser tab: %s mirrors %s (%s)", tab_id, key, url)
+        self._emit(self._open_event(mirror, focus=True))
+
+    async def _unmirror(self, key: str) -> None:
+        self._closed_mirrors.discard(key)
+        mirror = self._mirror_keyed(key)
+        if mirror is not None:
+            await self._end_mirror(mirror)
+
+    def _on_mirror_detached(self, mirror: MirroredTab, reason: str) -> None:
+        """*mirror*'s session has ended on its own: its tab is gone, so the Browser tab closes."""
+        if self._mirror_of(mirror.tab_id) is mirror:
+            logger.info("browser tab: %s: %s", mirror.tab_id, reason)
+            self._end_mirror(mirror)
+
+    def _end_mirror(self, mirror: MirroredTab) -> asyncio.Future[None]:
+        """Close *mirror*, one the service has, on every surface; its session is detached.
+
+        Returns:
+            What is done once the session is detached.
+        """
+        with self._lock:
+            del self._mirrors[mirror.tab_id]
+        logger.info("browser tab: %s closed (the mirror of %s)", mirror.tab_id, mirror.key)
+        self._emit({"type": "closeBrowserTab", "tab_id": mirror.tab_id})
+        detached = mirror.end()
+        detached.add_done_callback(_log_future_error)
+        return detached
+
+    @staticmethod
+    async def _mirror_input(mirror: MirroredTab, ev: dict[str, Any]) -> None:
+        """Replay the viewer's event *ev* on *mirror*'s page, which is drawn at its own size."""
+        kind = ev.get("kind")
+        if kind == "mouse":
+            mirror.post("Input.dispatchMouseEvent", _mouse_params(ev))
+        elif kind == "key":
+            mirror.post("Input.dispatchKeyEvent", _key_params(ev))
+        elif kind == "text":
+            mirror.post("Input.insertText", {"text": str(ev.get("text", ""))})
+        elif kind == "touch":
+            point = [float(ev.get("x", 0)), float(ev.get("y", 0))]
+            await mirror.answer_touch(ev.get("id"), f"({_SCROLLS_LEFT_JS})({json.dumps(point)})")
+
+    # ------------------------------------------------------------------
     # Navigation and state
     # ------------------------------------------------------------------
 
@@ -1744,6 +1899,12 @@ class BrowserTabService:
             return self._pages.get(tab_id)
 
     async def _close(self, tab_id: str) -> None:
+        mirror = self._mirror_of(tab_id)
+        if mirror is not None:
+            # The user's own close: not undone by the tool that mirrors the tab.
+            self._closed_mirrors.add(mirror.key)
+            await self._end_mirror(mirror)
+            return
         rec = self._record(tab_id)
         if rec is not None:
             await self._close_page(rec)
@@ -1807,6 +1968,10 @@ class BrowserTabService:
             await self._close_page(rec, act)
 
     async def _navigate(self, tab_id: str, action: str, url: str) -> None:
+        mirror = self._mirror_of(tab_id)
+        if mirror is not None:
+            await mirror.navigate(action, normalize_url(url))
+            return
         rec = self._record(tab_id)
         if rec is None:
             return
@@ -1885,6 +2050,15 @@ class BrowserTabService:
     async def _viewport(
         self, tab_id: str, conn_id: str, width: int, height: int, visible: bool, scale: float
     ) -> None:
+        mirror = self._mirror_of(tab_id)
+        if mirror is not None:
+            # A mirrored page keeps its size: the viewer's only bounds its picture.
+            if visible and width > 0 and height > 0:
+                scale = _frame_scale(width, height, scale)
+                await mirror.show(conn_id, int(width * scale), int(height * scale))
+            else:
+                await mirror.hide(conn_id)
+            return
         rec = self._record(tab_id)
         if rec is None:
             return
@@ -1898,6 +2072,10 @@ class BrowserTabService:
         await self._sync_cast(rec)
 
     async def _frame_acked(self, tab_id: str, conn_id: str) -> None:
+        mirror = self._mirror_of(tab_id)
+        if mirror is not None:
+            mirror.acked(conn_id)
+            return
         rec = self._record(tab_id)
         if rec is not None:
             rec.flow.acked(conn_id)
@@ -1905,10 +2083,13 @@ class BrowserTabService:
     async def _viewer_gone(self, conn_id: str) -> None:
         with self._lock:
             records = list(self._pages.values())
+            mirrors = list(self._mirrors.values())
         for rec in records:
             rec.flow.forget(conn_id)
             if rec.viewers.pop(conn_id, None) is not None:
                 await self._sync_cast(rec)
+        for mirror in mirrors:
+            await mirror.hide(conn_id)
 
     async def _sync_cast(
         self,
@@ -2259,6 +2440,10 @@ class BrowserTabService:
     # ------------------------------------------------------------------
 
     async def _input(self, tab_id: str, ev: dict[str, Any]) -> None:
+        mirror = self._mirror_of(tab_id)
+        if mirror is not None:
+            await self._mirror_input(mirror, ev)
+            return
         rec = self._record(tab_id)
         if rec is None or rec.cdp is None or rec.page.is_closed():
             return

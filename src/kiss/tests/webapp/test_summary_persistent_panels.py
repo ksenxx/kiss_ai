@@ -48,7 +48,9 @@ def chat_page(tmp_path: Path) -> Iterator[Page]:
         assert ready.wait(30), "remote server did not start"
         assert "error" not in state, state
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+            browser = playwright.chromium.launch(
+                headless=True, args=["--ignore-certificate-errors"]
+            )
             context = browser.new_context(ignore_https_errors=True)
             try:
                 page = context.new_page()

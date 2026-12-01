@@ -285,7 +285,10 @@ function testReadWriteCollapsedHeaderIsPath() {
     collapsedHeaderText(write),
     'Write /home/u/proj/src/new.py',
   );
-  for (const p of [read, write]) {
+  // An Edit panel reads the same way: its path, not its diff.
+  assert.strictEqual(collapsedHeaderText(edit), 'Edit /home/u/proj/src/old.py');
+  assert.ok(edit.querySelector('.tc-b .diff-old'), 'the body keeps the diff');
+  for (const p of [read, write, edit]) {
     const txt = p.querySelector('.collapse-header').textContent;
     assert.ok(!/path:/i.test(txt), 'no "path:" label in the header: ' + txt);
     assert.ok(
@@ -297,11 +300,21 @@ function testReadWriteCollapsedHeaderIsPath() {
       'the path stays a clickable .tp',
     );
   }
-  // Other tools keep the whole-body preview.
-  const editTxt = collapsedHeaderText(edit);
-  assert.ok(/^Edit path: \/home\/u\/proj\/src\/old\.py/.test(editTxt), editTxt);
+  // Any other tool keeps the whole-body preview, path label included.
+  send(win, {
+    type: 'tool_call',
+    name: 'Patch',
+    path: '/home/u/proj/src/old.py',
+    old_string: 'a',
+    new_string: 'b',
+  });
+  const other = output(win).querySelectorAll('.tc')[3];
+  assert.strictEqual(
+    collapsedHeaderText(other),
+    'Patch path: /home/u/proj/src/old.py - a + b',
+  );
   win.close();
-  console.log('  ok - collapsed Read/Write panels read "<Tool> <path>"');
+  console.log('  ok - collapsed Read/Write/Edit panels read "<Tool> <path>"');
 }
 
 function testSharePagePreviewMatches() {
@@ -330,7 +343,7 @@ function testSharePagePreviewMatches() {
   const sw = shareTranscript(win);
   assert.deepStrictEqual(
     foldedShareHeaders(sw),
-    ['Bash list files', 'Write /tmp/w.txt', 'Edit path: /tmp/e.txt - a + b'],
+    ['Bash list files', 'Write /tmp/w.txt', 'Edit /tmp/e.txt'],
     'shared page headers',
   );
   sw.close();
@@ -351,9 +364,11 @@ function testPreviewSpacesBlocksNotInlineElements() {
     text: '<div>block</div>tail\n\nsee (`code`)x',
   });
   send(win, {type: 'text_end'});
+  // A tool whose folded header is its whole body (an Edit panel's is
+  // its path alone), so the diff's inline element is in the preview.
   send(win, {
     type: 'tool_call',
-    name: 'Edit',
+    name: 'Patch',
     path: '/tmp/e.py',
     old_string: 'x = foo(1)',
     new_string: 'x = foo(2)',
@@ -362,7 +377,7 @@ function testPreviewSpacesBlocksNotInlineElements() {
     collapsedHeaderText(thoughtsPanels(win)[0]),
     'Thinking block tail see (code)x',
   );
-  const edit = 'Edit path: /tmp/e.py - x = foo(1) + x = foo(2)';
+  const edit = 'Patch path: /tmp/e.py - x = foo(1) + x = foo(2)';
   assert.strictEqual(collapsedHeaderText(output(win).querySelector('.tc')), edit);
   const sw = shareTranscript(win);
   assert.deepStrictEqual(foldedShareHeaders(sw), [edit], 'shared page');

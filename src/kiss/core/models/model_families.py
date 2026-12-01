@@ -39,6 +39,7 @@ from kiss.core.models.model_info import (
     _strip_thinking_alias,
     _twin_key,
     bedrock_claude_name,
+    bedrock_openai_name,
     get_fallback_model,
     get_model_provider,
     registered_bedrock_model,
@@ -100,6 +101,8 @@ def family_of(model_name: str) -> str:
     name = model_name.strip().lower()
     if name.startswith("openrouter/"):
         name = name[len("openrouter/"):].lstrip("~")
+    if bedrock_openai_name(name) is not None:
+        return "openai"  # a GPT model on Bedrock; any other ``bedrock/`` id is a Claude model
     for prefix, family in _FAMILY_PREFIXES:
         if name.startswith(prefix):
             return family
@@ -194,9 +197,10 @@ def _model_and_effort(
     (:func:`~kiss.core.models.model_info.model`): a redundant provider
     prefix comes off before the effort alias is looked up
     (``anthropic/claude-opus-5-5-max`` is ``claude-opus-5-5-max``), and a
-    Bedrock model or inference-profile id is the Claude model behind it
-    (``bedrock/us.anthropic.claude-opus-4-6-v1:0`` is
-    ``claude-opus-4-6``; never the catalog key it is merely priced as,
+    Bedrock model or inference-profile id is the Claude or GPT model
+    behind it (``bedrock/us.anthropic.claude-opus-4-6-v1:0`` is
+    ``claude-opus-4-6`` and ``bedrock/us.openai.gpt-6-astra`` is
+    ``gpt-6-astra``; never the catalog key it is merely priced as,
     which for a model the catalog lists under Bedrock alone is another
     Bedrock id).  A ``MY_MODELS.json`` model with an endpoint of
     its own keeps the whole name it is registered under: that name is
@@ -217,7 +221,7 @@ def _model_and_effort(
     registered = _is_registered_endpoint_model(name)
     if not registered:
         name = _strip_provider_prefix(name)
-        name = bedrock_claude_name(name) or name
+        name = bedrock_claude_name(name) or bedrock_openai_name(name) or name
     base = _strip_thinking_alias(name)
     info = _lookup_model_info(name)
     # The factory's order: an endpoint of its own, an OpenAI-compatible vendor, a native route.

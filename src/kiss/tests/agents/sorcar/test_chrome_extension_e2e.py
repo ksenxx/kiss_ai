@@ -17,11 +17,12 @@ frame, stands in its place only for what no bridge does: a listener that
 is none (silent, sending garbage, a wrong proof, or a command ahead of
 its proof), a refusal of the installed extension's own worker, the
 frame of an older KISS, a count of the sockets the
-extension opened, and a deadline shorter than a bridge's own wait (a
-bridge sends its caller's timeout less a reply margin, a tenth of it
-and 0.3 s at least, and drops a connection whose reply is later than
-the timeout, so the reply to a deadline of milliseconds never comes
-back through one).
+extension opened, a tab closed before the handshake is done, a bridge
+that stops reading what it is sent, and a
+deadline shorter than a bridge's own wait (a bridge sends its caller's
+timeout less a reply margin, a tenth of it and 0.3 s at least, and
+drops a connection whose reply is later than the timeout, so the reply
+to a deadline of milliseconds never comes back through one).
 
 The waits are the extension's own constants: its keepalive (25 s), its
 handshake deadline (10 s), its load wait (15 s) and its retry (3 s).
@@ -47,7 +48,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,6 +63,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from websockets.sync.server import ServerConnection, serve
 
+from kiss.agents.sorcar import chrome_mirror, my_chrome
 from kiss.agents.sorcar.chrome_bridge import (
     CONFIG_FILE_NAME,
     MAX_MESSAGE_BYTES,
@@ -72,6 +74,8 @@ from kiss.agents.sorcar.chrome_bridge import (
     extension_version,
     install_extension,
 )
+from kiss.agents.sorcar.chrome_mirror import MAX_BACKLOG, ChromeTabSession
+from kiss.agents.sorcar.tab_mirror import MirrorError, TabGoneError
 from kiss.core.brand import DEFAULT_BRAND, render_brand
 from kiss.tests.agents.sorcar.chrome_extension_harness import (
     BACKGROUND_JS,
@@ -79,6 +83,7 @@ from kiss.tests.agents.sorcar.chrome_extension_harness import (
     start_chromium,
     stop_chromium,
 )
+from kiss.tests.agents.sorcar.test_chrome_bridge_sweep1030 import LinePause
 from kiss.tests.branded_package import SEAMLESS_LOOP, make_branded_package
 from kiss.tests.conftest import posix_only
 
@@ -225,6 +230,9 @@ _PAGES = {
     "/blank": "<!doctype html><title>Blank</title><p>blank</p>",
     "/red": '<!doctype html><title>Red</title><body style="background:#f00">',
     "/blue": '<!doctype html><title>Blue</title><body style="background:#00f">',
+    # Repaints ten times a second: a picture of it is never the last one.
+    "/blink": "<!doctype html><title>Blink</title><script>let n = 0; setInterval(() => {"
+    " document.body.style.background = n++ % 2 ? '#f00' : '#00f'; }, 100);</script>",
     "/controls": _CONTROLS,
     "/many": "<!doctype html><title>Many</title><script>"
     "for (let i = 0; i < 205; i++) document.write('<button>B' + i + '</button>');</script>",
@@ -344,6 +352,7 @@ class _Link:
         self.ws = ws
         self._ids = itertools.count(1)
         self._replies: dict[int, dict[str, Any]] = {}
+        self._told: list[dict[str, Any]] = []  # what the extension said unasked, in order
 
     def send(self, cmd: str, args: dict[str, Any], timeout_ms: float = 15000) -> int:
         """Send a command frame with the deadline *timeout_ms*; return its id."""
@@ -355,10 +364,22 @@ class _Link:
     def reply(self, msg_id: int) -> dict[str, Any]:
         """The reply frame to command *msg_id*, whatever order the replies come in."""
         while msg_id not in self._replies:
-            frame = json.loads(self.ws.recv(timeout=30))
-            if "id" in frame:  # not a ping
-                self._replies[frame["id"]] = frame
+            self._read()
         return self._replies.pop(msg_id)
+
+    def heard(self, kind: str) -> dict[str, Any]:
+        """The next frame of the type *kind* the extension sent unasked."""
+        while not any(frame["type"] == kind for frame in self._told):
+            self._read()
+        return self._told.pop(next(i for i, f in enumerate(self._told) if f["type"] == kind))
+
+    def _read(self) -> None:
+        """Take the extension's next frame: a reply, or what it says unasked (pings left out)."""
+        frame = json.loads(self.ws.recv(timeout=30))
+        if "id" in frame:
+            self._replies[frame["id"]] = frame
+        elif frame["type"] != "ping":
+            self._told.append(frame)
 
     def ask(self, cmd: str, args: dict[str, Any], timeout_ms: float = 15000) -> dict[str, Any]:
         """Send a command frame and return its reply frame."""
@@ -1427,6 +1448,625 @@ def test_a_handle_names_its_element_or_nothing(chrome: _Chrome) -> None:
     untouched, _ = chrome.open("/blank")  # no snapshot was taken of this page
     with pytest.raises(ChromeBridgeError, match=r"element \[1\] no longer exists"):
         chrome.click(untouched, 1)
+
+
+# ------------------------------------------------------- the debugger tunnel
+
+# Megabytes of console events, half a megabyte each.
+_FLOOD = "for (let i = 0; i < 2 * {}; i++) console.log('x'.repeat(1 << 19)); 1"
+# The same of random text, which the socket's compression does not shrink: no stretch of
+# it comes again within the 32 KB that deflate looks back.
+_NOISE = (
+    "{{ const bytes = crypto.getRandomValues(new Uint8Array(49152));"
+    " const noise = btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join('')).repeat(8);"
+    " for (let i = 0; i < 2 * {}; i++) console.log(noise); }} 1"
+)
+
+
+class _Viewer:
+    """What a session tells its viewer: the tab's events in order, and why they ended."""
+
+    def __init__(self) -> None:
+        self.events: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+        self.ended: queue.Queue[str] = queue.Queue()
+        self.looking = threading.Event()  # cleared: the viewer is held up by the event it has
+        self.looking.set()
+        self.fails = False  # every event it is told raises
+        self.leaves: ChromeTabSession | None = None  # detached from within what it is told next
+
+    def on_event(self, method: str, params: dict[str, Any]) -> None:
+        self.events.put((method, params))
+        self.looking.wait(60)
+        self._leave()
+        if self.fails:
+            raise RuntimeError("a viewer that fails on what it is told")
+
+    def on_detached(self, reason: str) -> None:
+        self.ended.put(reason)
+        self._leave()
+
+    def _leave(self) -> None:
+        if self.leaves is not None:
+            self.leaves.detach()
+            self.leaves = None  # it has left
+
+    def next(self, method: str) -> dict[str, Any]:
+        """The next event named *method*; the ones before it are passed over."""
+        while True:
+            name, params = self.events.get(timeout=10)
+            if name == method:
+                return params
+
+
+def _watch(chrome: _Chrome, tab: int) -> tuple[ChromeTabSession, _Viewer]:
+    """A session attached to *tab* through the live bridge, and its viewer."""
+    session, viewer = ChromeTabSession(chrome.live_bridge(), tab), _Viewer()
+    session.attach(viewer.on_event, viewer.on_detached)
+    return session, viewer
+
+
+def _debugger_refusal(chrome: _Chrome, tab: int) -> str:
+    """Why the extension is refused a debugger on *tab*: it has one there ("" when it gets one)."""
+    return str(
+        chrome.browser.worker_eval(
+            f"chrome.debugger.attach({{ tabId: {tab} }}, '1.3')"
+            f".then(() => chrome.debugger.detach({{ tabId: {tab} }}))"
+            ".then(() => '', (e) => e.message)"
+        )
+    )
+
+
+def _value(session: ChromeTabSession, expression: str) -> Any:
+    """What *expression* is worth in the tab, asked through the session."""
+    reply = session.send("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+    return reply["result"].get("value")
+
+
+def _over(session: ChromeTabSession) -> bool:
+    """Whether the session ended by itself: it takes no command any more."""
+    try:
+        session.send("Runtime.evaluate", {"expression": "1"})
+    except MirrorError as e:
+        return "not attached" in str(e)
+    return False
+
+
+def _telling(tab: int) -> bool:
+    """Whether a thread still tells a viewer of *tab*: a session ends its own."""
+    return any(thread.name == f"chrome-tab-{tab}" for thread in threading.enumerate())
+
+
+def test_a_watched_tab_streams_its_picture_until_the_session_detaches(chrome: _Chrome) -> None:
+    """Frames come in order for as long as each is acknowledged, and stop with the session."""
+    tab, _ = chrome.open("/blink")
+    session, viewer = _watch(chrome, tab)
+    with pytest.raises(MirrorError, match="attached already") as refused:
+        session.attach(viewer.on_event, viewer.on_detached)
+    assert refused.type is MirrorError  # refused: only a tab Chrome does not have is gone
+    viewer.fails = True  # a viewer that raises is told the next event all the same
+    with pytest.raises(MirrorError, match="wasn't found"):  # Chrome's refusal, in its words
+        session.send("Page.noSuchCommand", {})
+    assert session.send("Page.startScreencast", {"format": "jpeg", "quality": 60}) == {}
+    stamps = []
+    for _ in range(8):  # more than Chrome sends ahead of an acknowledgement
+        frame = viewer.next("Page.screencastFrame")
+        assert Image.open(io.BytesIO(base64.b64decode(frame["data"]))).format == "JPEG"
+        stamps.append(frame["metadata"]["timestamp"])
+        session.send("Page.screencastFrameAck", {"sessionId": frame["sessionId"]})
+    assert stamps == sorted(stamps)
+    session.detach()
+    assert not _telling(tab)  # it waited for the event the viewer was being told meanwhile
+    seen = viewer.events.qsize()
+    time.sleep(0.5)  # the page repaints ten times a second
+    assert viewer.events.qsize() == seen and viewer.ended.empty()
+    with pytest.raises(MirrorError, match="not attached"):
+        session.send("Page.enable", {})
+    session.detach()  # nothing to detach
+    assert _debugger_refusal(chrome, tab) == ""  # the tab's debugger is free again
+    again = _Viewer()
+    again.leaves = session  # it leaves from the first event it is told, which waits for nothing
+    session.attach(again.on_event, again.on_detached)
+    session.send("Page.startScreencast", {"format": "jpeg", "quality": 60})
+    _until(lambda: not _telling(tab))
+    assert again.leaves is None and again.events.qsize() == 1  # it left, and was told no more
+    assert _debugger_refusal(chrome, tab) == ""
+
+
+def test_a_viewers_pointer_and_keys_act_in_the_watched_tab(chrome: _Chrome) -> None:
+    """Input sent through the session reaches the page as a person's would."""
+    tab, _ = chrome.open("/controls")
+    session, viewer = _watch(chrome, tab)
+    centre = "(({ x, y, width, height }) => [x + width / 2, y + height / 2])"
+    x, y = chrome.evaluate(tab, f"{centre}(document.getElementById('q').getBoundingClientRect())")
+    for kind in ("mousePressed", "mouseReleased"):
+        press = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+        assert session.send("Input.dispatchMouseEvent", press) == {}
+    session.send("Input.insertText", {"text": "hi"})
+    session.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "!", "text": "!"})
+    session.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "!"})
+    state = "[document.activeElement.id, document.activeElement.value, log.includes('click:q')]"
+    assert chrome.evaluate(tab, state) == ["q", "hi!", True]
+    # A detach waits for what the viewer is being told, and the viewer may call the session
+    # from there: a detach of its own, which waits for nothing.
+    viewer.looking.clear()
+    viewer.leaves = session
+    session.send("Runtime.enable", {})  # Chrome tells of the page's script contexts at once
+    _until(lambda: viewer.events.qsize() == 1)
+    leaving = _in_thread(session.detach)
+    time.sleep(0.3)
+    assert not leaving.done()
+    viewer.looking.set()
+    assert leaving.result(10) is None and not _telling(tab)
+    assert viewer.leaves is None and viewer.events.qsize() == 1  # told nothing more
+    assert _debugger_refusal(chrome, tab) == ""
+
+
+def test_a_script_behind_a_policy_and_a_viewer_share_the_tabs_debugger(chrome: _Chrome) -> None:
+    """One attachment serves both: neither waits for the other, and the last to go detaches."""
+    tab, url = chrome.open("/csp/blank?shared")
+    session, viewer = _watch(chrome, tab)
+    assert chrome.evaluate(tab, "6 * 7") == 42  # on the viewer's debugger, which stays
+    assert _value(session, "document.title") == "Blank"
+    # A script past its deadline leaves the viewer its debugger, behind a policy or not.
+    plain, _ = chrome.open("/blank?shared")
+    other, _ = _watch(chrome, plain)
+    for script_tab, watching in ((tab, session), (plain, other)):
+        assert _EXPIRED.search(_fails(chrome, script_tab, "new Promise(() => {})", 1.0))
+        assert _value(watching, "document.title") == "Blank"
+    other.detach()
+    # The viewer goes while a script runs: the script keeps the debugger until it is done.
+    script = "document.title = 'started'; new Promise((done) => { window.finish = done; })"
+    running = _in_thread(chrome.evaluate, tab, script, 30)
+    _until(partial(_started, chrome, url))
+    session.detach()
+    assert "Another debugger is already attached" in _debugger_refusal(chrome, tab)
+    # A viewer that comes while a script runs is attached at once, and stays when it is done.
+    session.attach(viewer.on_event, viewer.on_detached)
+    assert _value(session, "window.finish('done')") is None
+    assert running.result(10) == "done"
+    assert _value(session, "document.title") == "started"
+    session.detach()
+    assert _debugger_refusal(chrome, tab) == ""
+
+
+def test_a_session_that_chrome_ends_tells_its_viewer_once(chrome: _Chrome) -> None:
+    """A closed tab or a debugger Chrome took away ends the session; every closed tab is told."""
+    bridge = chrome.live_bridge()
+    removed: list[int] = []
+    bridge.on_tab_removed = removed.append
+    closing, url = chrome.open("/blank?closing")
+    session, viewer = _watch(chrome, closing)
+    chrome.browser.close_page(chrome.browser.pages()[url])
+    assert viewer.ended.get(timeout=10) == "the tab's debugger was detached: target_closed"
+    _until(lambda: removed == [closing])
+    with pytest.raises(MirrorError, match="not attached"):
+        session.send("Page.enable", {})
+    unwatched, _ = chrome.open("/blank?unwatched")
+    bridge.call("close_tab", {"tabId": unwatched}, 10)
+    _until(lambda: removed == [closing, unwatched])
+    # Chrome takes its debugger off a tab that goes to a page no extension may debug (as it
+    # does when the user cancels the "debugging this browser" bar, which no test can press).
+    moving, _ = chrome.open("/blank?moving")
+    mover, moved = _watch(chrome, moving)
+    bridge.call("navigate", {"tabId": moving, "url": "chrome://version"}, 20)
+    assert moved.ended.get(timeout=10) == "the tab's debugger was detached: target_closed"
+    mover.detach()  # ended already: nothing to detach
+    with pytest.raises(MirrorError, match="Cannot access a chrome:// URL") as refused:
+        mover.attach(moved.on_event, moved.on_detached)
+    assert refused.type is MirrorError  # the tab is there: only its page may not be debugged
+    _until(lambda: not (_telling(closing) or _telling(moving)))
+    assert viewer.ended.empty() and moved.ended.empty()  # each was told once
+    assert removed == [closing, unwatched]  # the tab that moved on is still there
+    # A debugger that is gone before the worker has heard so (taken off behind its back here,
+    # which Chrome tells nobody): commands are refused in Chrome's words, a detach is no error.
+    silent, _ = chrome.open("/blank?silent")
+    leaving, left = _watch(chrome, silent)
+    chrome.browser.worker_eval(f"chrome.debugger.detach({{ tabId: {silent} }}).then(() => 1)")
+    with pytest.raises(MirrorError, match="Debugger is not attached to the tab"):
+        leaving.send("Page.enable", {})
+    leaving.detach()
+    assert _debugger_refusal(chrome, silent) == "" and left.ended.empty()
+
+
+def test_a_second_viewer_takes_the_tab_from_the_first(chrome: _Chrome) -> None:
+    """One viewer per tab: the last to attach has it, and the one before is told."""
+    tab, _ = chrome.open("/blank?taken")
+    bridge = chrome.live_bridge()
+    first, viewer = _watch(chrome, tab)
+    second, other = _watch(chrome, tab)
+    taken = "the tab's debugger was detached: another viewer attached to the tab"
+    assert viewer.ended.get(timeout=10) == taken
+    first.detach()  # not its debugger to detach any more
+    # A detach names its attachment: one that was on its way for another leaves the tab's alone.
+    assert bridge.call("debugger_detach", {"tabId": tab, "watch": 0}, 10) is True
+    assert _value(second, "document.title") == "Blank"
+    # What the extension says of an attachment whose listener is gone reaches nobody.
+    assert bridge.call("debugger_attach", {"tabId": tab, "watch": 0}, 10) is True
+    assert other.ended.get(timeout=10) == taken
+    enable = {"tabId": tab, "watch": 0, "method": "Runtime.enable", "params": {}}
+    bridge.call("debugger_send", enable, 10)
+    assert chrome.evaluate(tab, "console.log('unheard'); 1") == 1
+    bridge.call("navigate", {"tabId": tab, "url": "chrome://version"}, 20)  # Chrome ends it
+    assert bridge.call("list_tabs", timeout=10)  # the connection is as it was
+    assert viewer.events.empty() and other.events.empty()
+
+
+def test_a_command_on_its_way_does_not_run_on_the_tabs_next_attachment(chrome: _Chrome) -> None:
+    """A command names its attachment: one that is over by the time it arrives is refused."""
+    tab, _ = chrome.open("/blink?late-command")
+    session, _ = _watch(chrome, tab)
+    with LinePause(ChromeTabSession.send, "try:") as late:  # held on its way to the bridge
+        stopping = _in_thread(session.send, "Page.stopScreencast", {})
+        assert late.paused.wait(10)
+        session.detach()
+        viewer = _Viewer()
+        session.attach(viewer.on_event, viewer.on_detached)
+        session.send("Page.startScreencast", {"format": "jpeg", "quality": 60})
+        frame = viewer.next("Page.screencastFrame")
+    with pytest.raises(MirrorError, match="debugger is not attached to tab"):
+        stopping.result(10)
+    session.send("Page.screencastFrameAck", {"sessionId": frame["sessionId"]})
+    assert viewer.next("Page.screencastFrame")["data"]  # the picture goes on
+    session.detach()
+
+
+def test_a_viewer_is_told_nothing_once_detach_has_returned(chrome: _Chrome) -> None:
+    """``detach()`` waits for what the viewer is being told: none of it begins afterwards."""
+    tab, url = chrome.open("/blank?told")
+    # The session's thread is held where it is about to tell the viewer that Chrome ended it.
+    with LinePause(chrome_mirror, "_tell(self._on_detached, self._end)") as telling:
+        session, viewer = _watch(chrome, tab)
+        chrome.browser.close_page(chrome.browser.pages()[url])
+        assert telling.paused.wait(10)
+        leaving = _in_thread(session.detach)
+        time.sleep(0.3)
+        assert not leaving.done()  # the viewer is yet to be told
+    assert leaving.result(10) is None and not _telling(tab)
+    assert viewer.ended.get_nowait() == "the tab's debugger was detached: target_closed"
+
+
+def test_the_end_of_an_earlier_session_is_not_taken_for_the_next_ones(chrome: _Chrome) -> None:
+    """Chrome's word that it detached a tab is for the attachment it names.
+
+    Here the bridge has that word in hand, unread, while the tab is
+    attached anew: the answer to the new attach comes behind it.
+    """
+    tab, url = chrome.open("/blank?crossed")
+    session, viewer = _watch(chrome, tab)
+    go = "chrome.tabs.update({}, {{ url: '{}' }}).then(() => 1)"
+    back = f"chrome.tabs.get({tab}).then((t) => t.url === '{url}' && t.status === 'complete')"
+    with LinePause(ChromeBridge._on_tab_message, 'watch = msg.get("watch", 0)') as reader:
+        chrome.browser.worker_eval(go.format(tab, "chrome://version"))  # no page to debug
+        assert reader.paused.wait(10)
+        chrome.browser.worker_eval(go.format(tab, url))
+        _until(partial(chrome.browser.worker_eval, back))
+        watching = _in_thread(_watch, chrome, tab)
+        _until(partial(chrome.browser.worker_eval, f"tunnels.has({tab})"))
+    second, other = watching.result(10)
+    assert viewer.ended.get(timeout=10) == "the tab's debugger was detached: target_closed"
+    assert _over(session)
+    assert _value(second, "document.title") == "Blank"
+    assert other.ended.empty()
+    second.detach()
+    assert _debugger_refusal(chrome, tab) == ""
+
+
+def test_a_debugger_let_go_as_chrome_takes_it_does_not_end_the_next_one(chrome: _Chrome) -> None:
+    """Chrome's word that it took a debugger off is not for the one being attached by then.
+
+    The worker stands still while a viewer leaves, another comes and
+    Chrome takes the debugger off the tab: it hears of the three in
+    that order, as it may of a tab its user cancels the debugging of.
+    """
+    tab, url = chrome.open("/blank?let-go")
+    page = chrome.browser.pages()[url]
+    until = time.monotonic() + 60
+    while True:
+        session, viewer = _watch(chrome, tab)
+        chrome.browser.stop_worker_at("tunnel.watch === args.watch")
+        leaving = _in_thread(session.detach)
+        chrome.browser.await_stopped_worker()
+        watching = _in_thread(_watch, chrome, tab)
+        time.sleep(0.3)  # the attach reaches the worker before Chrome's word does
+        chrome.browser.navigate_page(page, "chrome://version")  # no page to debug
+        chrome.browser.navigate_page(page, url)
+        chrome.browser.let_worker_go()
+        assert leaving.result(10) is None
+        second, other = watching.result(10)
+        assert _value(second, "document.title") == "Blank"
+        assert viewer.ended.empty() and other.ended.empty()
+        second.detach()
+        assert _debugger_refusal(chrome, tab) == ""
+        missing = chrome.browser.uncovered("onDebuggerDetach")
+        if not any("return" in line for line in missing):
+            break
+        assert time.monotonic() < until, f"Chrome's word never came during an attach: {missing}"
+
+
+def test_a_tab_that_is_not_there_cannot_be_watched(chrome: _Chrome) -> None:
+    """A tab Chrome does not have is gone, not merely refused, and leaves nothing behind."""
+    bridge = chrome.live_bridge()
+    session, viewer = ChromeTabSession(bridge, 99999999), _Viewer()
+    with pytest.raises(TabGoneError, match="no tab 99999999"):
+        session.attach(viewer.on_event, viewer.on_detached)
+    assert chrome.browser.worker_eval("tunnels.size + debuggers.size") == 0
+    with pytest.raises(MirrorError, match="not attached"):
+        session.send("Page.enable", {})
+    session.detach()  # nothing to detach
+    # What a command meets that crossed Chrome's own detach of its tab on the wire.
+    command = {"tabId": 99999999, "watch": 1, "method": "Page.enable", "params": {}}
+    with pytest.raises(ChromeBridgeError, match="debugger is not attached to tab 99999999"):
+        bridge.call("debugger_send", command, 10)
+    assert bridge.call("debugger_detach", {"tabId": 99999999, "watch": 1}, 10) is True
+    assert bridge.call("list_tabs", timeout=10)  # the connection is as it was
+
+
+def test_a_session_ends_with_the_connection_it_went_through(chrome: _Chrome) -> None:
+    """Whichever end goes, the viewer is told once and the tab keeps no debugger."""
+    tab, _ = chrome.open("/blank?lost")
+    session, viewer = _watch(chrome, tab)
+    chrome.release()  # the bridge stops: the extension lets go of the tab it watched for it
+    assert viewer.ended.get(timeout=10).endswith("was lost (bridge server stopped)")
+    _until(lambda: _debugger_refusal(chrome, tab) == "")
+    session.detach()  # nothing to detach, and nobody to ask
+    with pytest.raises(MirrorError, match="is not connected") as refused:
+        session.attach(viewer.on_event, viewer.on_detached)
+    assert refused.type is MirrorError  # nobody to ask whether the tab is there
+    # The extension's worker ends: one session is told, one was detaching and is told nothing.
+    cut, _ = chrome.open("/blank?cut")
+    bridge = chrome.live_bridge()
+    session, viewer = _watch(chrome, tab)
+    leaving, left = _watch(chrome, cut)
+    try:
+        chrome.browser.stop_worker_at("tunnel.watch === args.watch")
+        detaching = _in_thread(leaving.detach)
+        chrome.browser.end_stopped_worker()
+        assert detaching.result(10) is None
+        assert viewer.ended.get(timeout=10).endswith("was lost (extension disconnected)")
+        chrome.browser.click_toolbar_icon()  # the next worker drops what the ended one held
+        assert bridge.wait_for_extension(30)
+        assert _debugger_refusal(chrome, tab) == _debugger_refusal(chrome, cut) == ""
+        assert viewer.ended.empty() and left.ended.empty()
+    finally:
+        chrome.fresh_worker()
+
+
+@pytest.mark.parametrize("taken", [False, True], ids=["alone", "taken-meanwhile"])
+def test_a_viewer_that_falls_behind_loses_its_session(chrome: _Chrome, taken: bool) -> None:
+    """More than the backlog holds waits for a viewer held up: its session ends, and says why."""
+    megabytes = (MAX_BACKLOG >> 20) + 4
+    tab, _ = chrome.open(f"/blank?behind={taken}")
+    session, viewer = _watch(chrome, tab)
+    viewer.looking.clear()  # held up by the first event it is told
+    session.send("Runtime.enable", {})
+    # The tab is let go at once, while its viewer is still held up. A viewer that has taken it
+    # by then (the thread that lets go is held for it) keeps it: the debugger is no longer the
+    # first one's, and what reaches the first session meanwhile finds it over.
+    with LinePause(chrome_mirror._Feed._let_go, "try:") if taken else nullcontext():
+        assert chrome.evaluate(tab, _FLOOD.format(megabytes), 60) == 1
+        _until(partial(_over, session), 30)
+        second = _watch(chrome, tab)[0] if taken else None
+    if second is None:
+        _until(lambda: _debugger_refusal(chrome, tab) == "")
+    viewer.looking.set()
+    assert "fell behind" in viewer.ended.get(timeout=20)
+    assert viewer.events.qsize() == 1  # nothing of what waited for it, nor of what came after
+    if second is not None:
+        assert _value(second, "document.title") == "Blank"
+        second.detach()
+    _until(lambda: _debugger_refusal(chrome, tab) == "")
+
+
+def test_a_viewer_that_falls_behind_while_it_attaches_loses_its_session_too(
+    chrome: _Chrome,
+) -> None:
+    """A tab's events can outrun the attach they are for: the tab is let go all the same.
+
+    The viewer takes a tab whose console is told already, and its attach
+    is held where the bridge has the extension's answer in hand.
+    """
+    megabytes = (MAX_BACKLOG >> 20) + 4
+    tab, _ = chrome.open("/blank?behind-attaching")
+    first, _ = _watch(chrome, tab)
+    first.send("Runtime.enable", {})
+    with LinePause(ChromeBridge.attach_debugger, "return watch") as attaching:
+        watching = _in_thread(_watch, chrome, tab)
+        assert attaching.paused.wait(10)
+        assert chrome.evaluate(tab, _FLOOD.format(megabytes), 60) == 1
+        _until(lambda: _debugger_refusal(chrome, tab) == "")
+    session, viewer = watching.result(10)
+    assert "fell behind" in viewer.ended.get(timeout=20) and viewer.events.empty()
+    assert _over(session)
+
+
+def _deaf(msg: dict[str, Any], size: int) -> None:
+    """A listener that makes nothing of what its attachment says."""
+
+
+def test_a_detach_is_asked_for_until_a_busy_connection_takes_it(chrome: _Chrome) -> None:
+    """A detach that cannot be sent in its time is not given up: the tab would keep its debugger.
+
+    Another command is held where it has the connection to itself, for
+    longer than one asking of the detach waits.
+    """
+    tab, _ = chrome.open("/blank?busy")
+    bridge = chrome.live_bridge()
+    watch = bridge.attach_debugger(tab, _deaf, 10)
+    with LinePause(ChromeBridge._send, "budget = max(deadline - time.monotonic(), 0.0)") as sending:
+        listing = _in_thread(bridge.call, "list_tabs", None, 20)
+        assert sending.paused.wait(10)
+        leaving = _in_thread(bridge.detach_debugger, tab, watch, 0.3)
+        time.sleep(1)
+        assert not leaving.done()  # still asking: the connection lives, and the debugger with it
+    assert leaving.result(10) is None and listing.result(10)
+    assert _debugger_refusal(chrome, tab) == ""
+
+
+def test_a_session_attached_anew_tells_nothing_more_of_the_attachment_that_ended(
+    chrome: _Chrome,
+) -> None:
+    """An attach after the session ended waits for what its viewer is being told of the end."""
+    tab, _ = chrome.open("/blank?anew")
+    taken = "the tab's debugger was detached: another viewer attached to the tab"
+    # The session's thread is held where it is about to tell the viewer that the tab was taken.
+    with LinePause(chrome_mirror, "_tell(self._on_detached, self._end)") as telling:
+        session, viewer = _watch(chrome, tab)
+        _watch(chrome, tab)
+        assert telling.paused.wait(10)
+        again = _in_thread(session.attach, viewer.on_event, viewer.on_detached)
+        time.sleep(0.3)
+        assert not again.done()
+    assert again.result(10) is None
+    assert viewer.ended.get_nowait() == taken  # said before the tab was attached anew
+    assert _value(session, "document.title") == "Blank"
+    session.detach()
+    assert viewer.ended.empty()
+    _until(lambda: _debugger_refusal(chrome, tab) == "")
+
+
+def test_a_viewer_that_leaves_at_the_end_it_is_told_does_not_hold_up_the_next_attach(
+    chrome: _Chrome,
+) -> None:
+    """The attach that waits for what a viewer is being told lets that viewer detach meanwhile.
+
+    Two callers attach the ended session at once: one of them gets the tab.
+    """
+    tab, _ = chrome.open("/blank?leaves")
+    # The session's thread is held where it is about to tell the viewer that the tab was taken.
+    with LinePause(chrome_mirror, "_tell(self._on_detached, self._end)") as telling:
+        session, viewer = _watch(chrome, tab)
+        viewer.leaves = session  # from within the end it is told
+        _watch(chrome, tab)
+        assert telling.paused.wait(10)
+        both = [_in_thread(session.attach, viewer.on_event, viewer.on_detached) for _ in range(2)]
+        time.sleep(0.3)
+        assert not (both[0].done() or both[1].done())  # the end is yet to be told
+    # Neither waited for the viewer's detach, which had the session to itself.
+    refusals = sorted(str(attaching.exception(5)) for attaching in both)
+    assert refusals == ["None", f"tab {tab} is attached already"]
+    assert viewer.leaves is None and viewer.ended.qsize() == 1
+    assert _value(session, "document.title") == "Blank"  # it left the attachment that ended
+    session.detach()
+    _until(lambda: _debugger_refusal(chrome, tab) == "")
+
+
+def test_a_bridge_that_stops_reading_loses_its_tunnel(chrome: _Chrome) -> None:
+    """What waits in the extension's socket for its bridge is bounded: past it the tab is let go.
+
+    The bridge is a peer, which reads when the test has it read.
+    """
+    most = MAX_MESSAGE_BYTES + (1 << 20)  # the extension's MAX_UNSENT_BYTES, and an event more
+    unsent = "latest.sock.bufferedAmount"
+    with chrome.peer() as peer:
+        link = peer.login()
+        url = chrome.site + "/blank?unread"
+        tab = link.result("open_tab", {"url": url})["id"]
+        at = {"tabId": tab, "watch": 7}
+        assert link.result("debugger_attach", at) is True
+        assert link.result("debugger_send", {**at, "method": "Runtime.enable", "params": {}}) == {}
+        # More than the bound and what the peer's own buffers take, unread.
+        chrome.browser.page_eval(url, _NOISE.format((most >> 20) + 48))
+        _until(partial(chrome.browser.worker_eval, f"!tunnels.has({tab}) || {unsent} > {most}"), 60)
+        assert chrome.browser.worker_eval(unsent) < most
+        _until(lambda: _debugger_refusal(chrome, tab) == "")
+        told = link.heard("debugger_detached")  # behind all that the peer had not read
+        assert told.items() >= at.items() and "the bridge fell behind" in told["reason"]
+
+
+def test_a_deadline_that_passes_while_the_tunnel_attaches_leaves_the_tab_free(
+    chrome: _Chrome,
+) -> None:
+    """Deadlines of milliseconds, until one has passed in the attach: no debugger stays behind.
+
+    Sent by a peer, as every deadline shorter than a bridge's own wait is.
+    """
+    with chrome.peer() as peer:
+        link = peer.login()
+        tab = link.result("open_tab", {"url": chrome.site + "/blank?late"})["id"]
+        until = time.monotonic() + 60
+        while any("deadlineError" in line for line in chrome.browser.uncovered("debugger_attach")):
+            assert time.monotonic() < until, "no deadline passed during an attach"
+            for ms in (1, 2, 3, 4, 6, 8):
+                reply = link.ask("debugger_attach", {"tabId": tab}, ms)
+                if reply["ok"]:
+                    assert link.result("debugger_detach", {"tabId": tab}) is True
+                else:
+                    assert _EXPIRED.search(reply["error"]), reply
+                free = f"!tunnels.has({tab}) && !debuggers.has({tab})"
+                _until(partial(chrome.browser.worker_eval, free))
+                assert _debugger_refusal(chrome, tab) == ""
+
+
+def test_a_closed_tab_is_told_to_a_bridge_that_proved_itself(chrome: _Chrome) -> None:
+    """Nothing is said on a socket before its handshake is done; after it, every closed tab."""
+    early, early_url = chrome.open("/blank?early")
+    late, late_url = chrome.open("/blank?late-close")
+    # Told after the extension is: its listener was there first.
+    chrome.browser.worker_eval(
+        "globalThis.gone = []; chrome.tabs.onRemoved.addListener((id) => gone.push(id)); 1"
+    )
+    with chrome.peer() as peer:
+        ws = peer.accept()
+        chrome.browser.close_page(chrome.browser.pages()[early_url])
+        _until(partial(chrome.browser.worker_eval, f"gone.includes({early})"))
+        nonce = secrets.token_hex(16)
+        ws.send(json.dumps({"type": "challenge", "nonce": nonce}))
+        assert json.loads(ws.recv(timeout=10)) == _hello(peer.token, nonce)
+        ws.send(json.dumps({"type": "hello_ok", "proof": _sha(f"{nonce}:{peer.token}")}))
+        link = _Link(ws)
+        assert late in [tab["id"] for tab in link.result("list_tabs", {})]
+        chrome.browser.close_page(chrome.browser.pages()[late_url])
+        assert link.heard("tab_removed") == {"type": "tab_removed", "tabId": late}
+
+
+def _answer(call: Callable[..., Any], action: str, args: dict[str, Any]) -> Any:
+    """What *call* answers *action* with: its result, or (in a tuple) the words of its refusal."""
+    try:
+        return call(action, args, 20)
+    except ChromeBridgeError as e:
+        return ("refused", str(e))
+
+
+def test_use_my_chrome_answers_as_before_while_its_tabs_are_shown(chrome: _Chrome) -> None:
+    """Every action hands its tab to what shows tabs (nothing here) and answers as the bridge."""
+    chrome.release()
+    try:
+        bridge = ChromeBridge.instance()  # the bridge of this process: call_here's
+        chrome.browser.click_toolbar_icon()
+        assert bridge.wait_for_extension(30)
+        page = chrome.site + "/controls"
+        opened = my_chrome.call_here("open_tab", {"url": page}, 20)
+        tab = opened["id"]
+        assert (opened["url"], opened["title"]) == (page, "Controls") and _tab_shows(bridge, opened)
+        at = {"tabId": tab}
+        lines = str(my_chrome.call_here("snapshot", at, 20)).split("\n")
+        filled = _uid(lines, '<input type=text> "typed already"')
+        asked = {  # each asked twice: through use_my_chrome's way in, and of the bridge itself
+            "list_tabs": {},
+            "activate_tab": at,
+            "evaluate": {**at, "script": "document.title"},
+            "snapshot": at,
+            "click": {**at, "uid": _uid(lines, '<button> "Save"')},
+            "type_text": {**at, "uid": filled, "text": "typed already"},
+            "navigate": {**at, "url": page},
+        }
+        for action, args in asked.items():
+            answer = _answer(my_chrome.call_here, action, args)
+            assert answer == _answer(bridge.call, action, args), action
+            assert not isinstance(answer, tuple), answer
+        shots = [call("screenshot", at, 20) for call in (my_chrome.call_here, bridge.call)]
+        assert _centre(shots[0]) == _centre(shots[1])
+        # An id that is no integer (a peer's JSON may hold 7.0) is the tab's for Chrome, and
+        # names no tab to show: the answer is the extension's.
+        assert my_chrome.call_here("evaluate", {"tabId": float(tab), "script": "6 * 7"}, 20) == 42
+        assert my_chrome.call_here("close_tab", at, 20) == {"closed": tab}
+        del asked["list_tabs"]  # every other action names the tab, which is gone
+        for action, args in {**asked, "screenshot": at, "close_tab": at}.items():
+            answer = _answer(my_chrome.call_here, action, args)
+            assert answer == _answer(bridge.call, action, args), action
+            assert isinstance(answer, tuple), answer
+    finally:
+        ChromeBridge.shutdown()
 
 
 # ------------------------------------------------------- the product's name

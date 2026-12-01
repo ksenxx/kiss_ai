@@ -1,0 +1,286 @@
+<!doctype html>
+<!-- Author: Koushik Sen (ksen@berkeley.edu) -->
+<!-- A made-up hotel search page, shown in the Browser tab of the showcase.
+     Self-contained: no external resource, no real brand.  The three stays, their
+     prices, walking minutes and extras are the ones the offsite task reports
+     (HOTEL_LIST and the hotels sub-agent's page visits in data_run.py). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lisbon stays near Alfama, Mar 9 to Mar 13</title>
+<style>
+  :root {
+    --ink: #1b2430; --muted: #5d6877; --line: #e3e0d9; --paper: #f7f5f0; --card: #ffffff;
+    --accent: #0d6e6e; --accent-soft: #e2f1ef; --good: #1d7a46; --warm: #b4541c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: var(--ink); background: var(--paper); overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 20px; height: 44px; padding: 0 16px;
+    background: var(--card); border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 17px; }
+  .brand svg { display: block; }
+  nav { margin-left: auto; display: flex; align-items: center; gap: 18px; color: var(--muted); }
+  nav b { color: var(--ink); font-weight: 600; }
+  .avatar {
+    width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: #fff;
+    display: grid; place-items: center; font-size: 12px; font-weight: 700;
+  }
+  main { padding: 10px 16px 0; max-width: 1280px; margin: 0 auto; }
+  /* The narrow layout (the Browser tab beside the chat) keeps the three stays in one
+     screen: the extras marked <i> and the unset filters wait for a wider window. */
+  main i { display: none; font-style: normal; }
+  .search {
+    display: flex; align-items: stretch; background: var(--card); border: 1px solid var(--line);
+    border-radius: 12px; overflow: hidden; box-shadow: 0 1px 2px #1b24300d;
+  }
+  .search div { flex: 1 1 auto; min-width: 0; padding: 8px 12px;
+    border-right: 1px solid var(--line); }
+  .search small {
+    display: block; font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase;
+    color: var(--muted);
+  }
+  .search span { display: block; font-weight: 600; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  .search button {
+    border: 0; background: var(--accent); color: #fff; font: inherit; font-weight: 600;
+    padding: 0 16px;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
+  .chip {
+    padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--card);
+    font-size: 12px; color: var(--muted); white-space: nowrap; display: none;
+  }
+  .chip.on { display: block; background: var(--accent-soft); border-color: #b9dcd8;
+    color: var(--accent); font-weight: 600; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; margin-top: 8px; }
+  .count { display: flex; align-items: baseline; gap: 10px; margin: 0 0 8px; }
+  .count h1 { font-size: 16px; margin: 0; font-weight: 700; }
+  .count span { margin-left: auto; color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+  .stay {
+    display: grid; grid-template-columns: 88px minmax(0, 1fr); background: var(--card);
+    border: 1px solid var(--line); border-radius: 14px; overflow: hidden; margin-bottom: 8px;
+    box-shadow: 0 1px 2px #1b24300d;
+  }
+  .stay svg.photo { width: 100%; height: 100%; display: block; }
+  .info { padding: 8px 12px; display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 10px; align-content: start; }
+  .info h2 { margin: 0; font-size: 15px; font-weight: 700; white-space: nowrap; }
+  .where { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+  .where b { color: var(--warm); font-weight: 600; }
+  .score { display: flex; align-items: center; gap: 7px; margin-top: 5px; font-size: 12.5px;
+    color: var(--muted); white-space: nowrap; }
+  .score em {
+    font-style: normal; font-weight: 700; color: #fff; background: var(--accent);
+    border-radius: 7px 7px 7px 2px; padding: 1px 6px; font-size: 12.5px;
+  }
+  .score b { color: var(--ink); font-weight: 600; }
+  .perks { grid-column: 1 / -1; margin: 5px 0 0; padding: 0; list-style: none; display: flex;
+    flex-wrap: wrap; gap: 2px 12px; font-size: 12px; color: var(--good); white-space: nowrap; }
+  .perks li::before { content: "✓ "; font-weight: 700; }
+  .perks li:nth-child(n+3) { display: none; }
+  .price { text-align: right; white-space: nowrap; }
+  .price strong { font-size: 19px; font-weight: 750; letter-spacing: -0.01em; }
+  .price small { display: block; color: var(--muted); font-size: 11px; }
+  .hold {
+    margin-top: 4px; display: inline-block; padding: 4px 8px; border-radius: 8px;
+    background: var(--ink); color: #fff; font-weight: 600; font-size: 12px;
+  }
+  .note { display: flex; justify-content: space-between; gap: 12px; margin: 4px 2px 0;
+    color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .note b { color: var(--accent); font-weight: 600; }
+  .stay.top { border-color: #9fcfc9; box-shadow: 0 0 0 3px var(--accent-soft); }
+  .tag {
+    display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 700;
+    vertical-align: 2px; white-space: nowrap;
+  }
+  aside { display: none; }
+  @media (min-width: 720px) {
+    header { height: 52px; padding: 0 24px; }
+    main { padding: 16px 24px 0; }
+    main i, .perks li:nth-child(n+3) { display: inline; }
+    .chip { display: block; font-size: 12.5px; padding: 4px 11px; }
+    .stay { grid-template-columns: 190px minmax(0, 1fr); margin-bottom: 10px; }
+    .stay svg.photo { height: 140px; }
+    .info { padding: 14px 18px; }
+    .perks { font-size: 12.5px; margin-top: 8px; }
+    .price strong { font-size: 24px; }
+    .hold { margin-top: 6px; padding: 5px 12px; font-size: 12.5px; }
+  }
+  @media (min-width: 1000px) {
+    .layout { grid-template-columns: minmax(0, 1fr) 400px; }
+    aside {
+      display: block; background: var(--card); border: 1px solid var(--line);
+      border-radius: 14px; overflow: hidden; height: 560px; position: relative;
+    }
+    aside svg { width: 100%; height: 100%; display: block; }
+    .stay { margin-bottom: 14px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
+      <rect width="26" height="26" rx="7" fill="#0d6e6e"/>
+      <path d="M6 14.5 13 8l7 6.5V19H6z" fill="#fff"/>
+      <rect x="11.2" y="14" width="3.6" height="5" rx=".8" fill="#0d6e6e"/>
+    </svg>
+    Stays
+  </div>
+  <nav><span>Trips</span><span><b>Saved</b> · 3</span><span class="avatar">M</span></nav>
+</header>
+<main>
+  <div class="search">
+    <div><small>Where</small><span>Alfama, Lisbon</span></div>
+    <div><small>Dates</small><span>Mar 9 – 13<i> · 4 nights</i></span></div>
+    <div><small>Guests</small><span>12 guests<i> · 12 rooms</i></span></div>
+    <button type="button">Search</button>
+  </div>
+  <div class="chips">
+    <span class="chip on">Under $220 a night</span>
+    <span class="chip on">12 rooms free</span>
+    <span class="chip on">Near Alfama</span>
+    <span class="chip">Free cancellation</span>
+    <span class="chip">Breakfast included</span>
+  </div>
+  <div class="layout">
+    <section>
+      <div class="count">
+        <h1>9 stays with 12 rooms free</h1>
+        <span>Sorted by price, low to high</span>
+      </div>
+
+      <article class="stay top">
+        <svg class="photo" viewBox="0 0 190 150" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+          <rect width="190" height="150" fill="#cfe6f2"/>
+          <circle cx="156" cy="28" r="13" fill="#fff3c4"/>
+          <rect x="18" y="38" width="154" height="112" fill="#e9c46a"/>
+          <path d="M10 40 95 14l85 26z" fill="#b5532a"/>
+          <g fill="#fdf8ec" stroke="#8a6a2f" stroke-width="2">
+            <rect x="36" y="56" width="26" height="34"/><rect x="82" y="56" width="26" height="34"/>
+            <rect x="128" y="56" width="26" height="34"/><rect x="36" y="106" width="26" height="34"/>
+            <rect x="128" y="106" width="26" height="34"/>
+          </g>
+          <path d="M82 150v-40a13 13 0 0 1 26 0v40z" fill="#2f5d62"/>
+          <g stroke="#3b3b3b" stroke-width="2"><path d="M32 92h34M78 92h34M124 92h34"/></g>
+        </svg>
+        <div class="info">
+          <div>
+            <h2>Telhados Alfama Hotel<i> <span class="tag">Best match</span></i></h2>
+            <div class="where"><i>Alfama · </i><b>9 min walk</b> to the riverfront</div>
+            <div class="score"><em>9.1</em><b>Superb</b> 412 reviews</div>
+          </div>
+          <div class="price"><strong>$189</strong><small>a night per room</small>
+            <span class="hold">Hold 48 hours</span></div>
+          <ul class="perks"><li>Rooftop meeting room<i> for 14</i></li>
+            <li>Free cancellation<i> until Feb 23</i></li></ul>
+        </div>
+      </article>
+
+      <article class="stay">
+        <svg class="photo" viewBox="0 0 190 150" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+          <rect width="190" height="150" fill="#d9ecf5"/>
+          <rect x="0" y="30" width="96" height="120" fill="#f2f0ea"/>
+          <rect x="96" y="48" width="94" height="102" fill="#7fb5c9"/>
+          <path d="M-4 32h104l-8-12H4zM92 50h102l-8-12h-86z" fill="#b5532a"/>
+          <g fill="#2f4858">
+            <rect x="14" y="48" width="20" height="30"/><rect x="58" y="48" width="20" height="30"/>
+            <rect x="14" y="100" width="20" height="30"/><rect x="58" y="100" width="20" height="30"/>
+          </g>
+          <g fill="#fdf8ec">
+            <rect x="112" y="66" width="20" height="28"/><rect x="152" y="66" width="20" height="28"/>
+            <rect x="112" y="110" width="20" height="28"/><rect x="152" y="110" width="20" height="28"/>
+          </g>
+          <g fill="none" stroke="#f2f0ea" stroke-width="1.5" opacity=".7">
+            <path d="M96 100h94M96 58h94M142 48v102"/>
+          </g>
+        </svg>
+        <div class="info">
+          <div>
+            <h2>Casa da Andorinha</h2>
+            <div class="where"><i>Alfama · </i><b>5 min walk</b> to the riverfront</div>
+            <div class="score"><em>8.8</em><b>Excellent</b> 268 reviews</div>
+          </div>
+          <div class="price"><strong>$189</strong><small>a night per room</small>
+            <span class="hold">Hold 48 hours</span></div>
+          <ul class="perks"><li>Courtyard rooms</li><li>Quiet after 22:00</li>
+            <li>Free cancellation until Feb 23</li></ul>
+        </div>
+      </article>
+
+      <article class="stay">
+        <svg class="photo" viewBox="0 0 190 150" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+          <rect width="190" height="150" fill="#cfe6f2"/>
+          <rect x="24" y="24" width="142" height="126" fill="#e7a39a"/>
+          <rect x="24" y="24" width="142" height="10" fill="#f6efe6"/>
+          <g fill="#f6efe6" stroke="#9c5a52" stroke-width="2">
+            <path d="M42 80V58a11 11 0 0 1 22 0v22z"/><path d="M84 80V58a11 11 0 0 1 22 0v22z"/>
+            <path d="M126 80V58a11 11 0 0 1 22 0v22z"/>
+            <rect x="42" y="100" width="22" height="30"/><rect x="126" y="100" width="22" height="30"/>
+          </g>
+          <rect x="82" y="98" width="26" height="52" fill="#5b3a2e"/>
+          <path d="M76 98h38l-5-8H81z" fill="#2f5d62"/>
+        </svg>
+        <div class="info">
+          <div>
+            <h2>Azulejo Quarter Inn</h2>
+            <div class="where"><i>Mouraria · </i><b>7 min walk</b> to the riverfront</div>
+            <div class="score"><em>8.6</em><b>Excellent</b> 937 reviews</div>
+          </div>
+          <div class="price"><strong>$204</strong><small>a night per room</small>
+            <span class="hold">Hold 48 hours</span></div>
+          <ul class="perks"><li>Breakfast included</li><li>Tiled reading room</li>
+            <li>Free cancellation until Feb 23</li></ul>
+        </div>
+      </article>
+      <p class="note"><b>Show 6 more stays</b>
+        <span>Prices per room and night, taxes included</span></p>
+    </section>
+
+    <aside aria-label="Map of the three stays">
+      <svg viewBox="0 0 400 560" preserveAspectRatio="xMidYMid slice">
+        <rect width="400" height="560" fill="#efeadf"/>
+        <path d="M0 470c90-26 200-6 400-52v142H0z" fill="#bcdcec"/>
+        <path d="M150 150c60-30 150-10 190 40s20 150-50 190-170 10-190-60 0-140 50-170z"
+          fill="#e6dcc6"/>
+        <g fill="none" stroke="#fff" stroke-linecap="round">
+          <path d="M-10 120 420 60M-10 250l430-40M-10 380l430-70" stroke-width="9"/>
+          <path d="M70-10l40 580M210-10l-10 480M330-10l30 470" stroke-width="7"/>
+          <path d="M120 180l110 60 90-50M150 330l80-60 100 70M110 260l60 40" stroke-width="4"/>
+        </g>
+        <g font-family="system-ui, sans-serif" font-size="12" fill="#8a7f6a" font-weight="600"
+          letter-spacing="1.5">
+          <text x="218" y="290">ALFAMA</text><text x="96" y="92">GRAÇA</text>
+          <text x="30" y="236">MOURARIA</text><text x="150" y="528" fill="#5e8fa8">TAGUS</text>
+        </g>
+        <g font-family="system-ui, sans-serif" font-size="13" font-weight="700" text-anchor="middle">
+          <g transform="translate(250 236)">
+            <path d="M-27-30h54a8 8 0 0 1 8 8v12a8 8 0 0 1-8 8H7L0 6l-7-8h-20a8 8 0 0 1-8-8v-12a8 8 0 0 1 8-8z"
+              fill="#0d6e6e"/>
+            <text y="-11" fill="#fff">$189</text>
+          </g>
+          <g transform="translate(304 338)">
+            <path d="M-27-30h54a8 8 0 0 1 8 8v12a8 8 0 0 1-8 8H7L0 6l-7-8h-20a8 8 0 0 1-8-8v-12a8 8 0 0 1 8-8z"
+              fill="#fff" stroke="#1b2430" stroke-width="1.5"/>
+            <text y="-11" fill="#1b2430">$189</text>
+          </g>
+          <g transform="translate(96 318)">
+            <path d="M-27-30h54a8 8 0 0 1 8 8v12a8 8 0 0 1-8 8H7L0 6l-7-8h-20a8 8 0 0 1-8-8v-12a8 8 0 0 1 8-8z"
+              fill="#fff" stroke="#1b2430" stroke-width="1.5"/>
+            <text y="-11" fill="#1b2430">$204</text>
+          </g>
+        </g>
+      </svg>
+    </aside>
+  </div>
+</main>
+</body>
+</html>

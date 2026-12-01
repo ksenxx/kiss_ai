@@ -35,7 +35,7 @@ from kiss.core.brand import (
     load_brand,
     render_brand,
 )
-from kiss.server import web_server
+from kiss.server import machine_brand, web_server
 
 _PLACEHOLDER = re.compile(
     r"\{\{(PRODUCT_NAME|SHORT_NAME|TAGLINE|IDENTITY|HOME_DIR|CHROME_EXTENSION_DIR|VERSION"
@@ -165,6 +165,7 @@ def test_remote_webapp_page_is_branded() -> None:
         "productName": PRODUCT_NAME,
         "shortName": BRAND["short_name"],
         "homeDir": HOME_DIR,
+        "logos": machine_brand.brand_info()["logos"],
     }
     assert f"Refresh the model catalog in ~/{HOME_DIR}/MODEL_INFO.json" in page
     # The Settings help names the folder to load in Chrome.

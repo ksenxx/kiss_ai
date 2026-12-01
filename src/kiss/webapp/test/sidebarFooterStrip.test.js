@@ -12,7 +12,8 @@
 //   a press switches to, the contrast and auto buttons are pressed
 //   while on;
 // * the task-info strip holds Settings, Terminal, Browser, Git commit
-//   and Create pull request;
+//   and Create pull request; a button the server adds after them for
+//   another view of the daemon leaves the page for its data-href;
 // * a button leaves the task-info drawer that would cover what it
 //   opens (Settings, Terminal, Browser and Git commit), while a docked
 //   desktop panel stays; closing the Settings sheet hands the focus to
@@ -72,17 +73,20 @@ const {test, report} = makeRunner({windows});
  * and Monaco stand-ins (`xterm`, `editors`: what each was given).
  * `desktop` docks the two panels; `fontSize` is the saved text size;
  * `virtualConsole` receives the page's jsdom errors; `userAgent` is
- * the browser the page takes itself to run in.
+ * the browser the page takes itself to run in; `viewButtons` is the
+ * HTML the server put after the buttons of the task-info strip.
  */
 function makeStripPage({
   desktop = false,
   fontSize,
   virtualConsole,
   userAgent,
+  viewButtons,
 } = {}) {
   const made = {};
   const page = makePage({
     bodyClass: 'remote-chat',
+    placeholders: {VIEW_BUTTONS: viewButtons},
     virtualConsole: virtualConsole,
     userAgent: userAgent,
     extraScripts: ['terminalTab.js', 'contentContextMenu.js'],
@@ -280,6 +284,21 @@ async function main() {
       win.document.activeElement,
       byId(win, 'meta-drawer-btn'),
     );
+  });
+
+  await test('a view button leaves the page for its data-href', async () => {
+    const {win} = makeStripPage({
+      viewButtons:
+        '<button type="button" id="view-btn" class="sidebar-tool-btn"' +
+        ' data-href="#other-view"></button>',
+    });
+    assert.deepStrictEqual(
+      stripButtons(win, 'meta-footer').map(buttonName),
+      INFO_STRIP.concat('view-btn'),
+    );
+    // (jsdom follows a link to a place in the page, and no other.)
+    click(win, byId(win, 'view-btn'));
+    assert.strictEqual(win.location.hash, '#other-view');
   });
 
   await test('a phone has no drawer toggle: the closed sheet focuses New chat', async () => {

@@ -132,7 +132,8 @@ def settings_overrides(
 
     Returns:
         The settings to store: a subset of :data:`CONFIG_KEYS`,
-        ``victory_sound`` (a preference of the page, kept as sent) and
+        ``victory_sound`` (the page's "Play chat send/receive sounds", a
+        preference of the page under its first name, kept as sent) and
         ``api_keys`` (name to value) when the project has keys of its own.
     """
     if not isinstance(raw, dict):

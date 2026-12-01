@@ -368,8 +368,8 @@ def test_inference_profile_arn_is_priced_and_sent_verbatim(
         # A geographic prefix the catalog has never seen still names its model.
         ("bedrock/ca.anthropic.claude-sonnet-5-5", "claude-sonnet-5-5", 1.1),
         (
-            "bedrock/us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "claude-sonnet-4-5-20250929",
+            "bedrock/us-gov.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "claude-haiku-4-5-20251001",
             1.1,
         ),
         # A global ARN carries no premium.

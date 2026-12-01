@@ -443,8 +443,12 @@ class TestLoopbackNeedsNoPassword(_ServerCase):
         to the ``X-Forwarded-For`` it is sent, so an earlier hop (and a
         ``Cf-Connecting-Ip`` no Cloudflare edge wrote) is the visitor's
         own text; one naming this machine, or left empty, passed him
-        for the browser on it, which needs no password.  Each case is
-        another visitor: one visitor's wrong guesses add up to a lockout.
+        for the browser on it, which needs no password.  So did a
+        request with ``X-Forwarded-Host`` and ``X-Forwarded-Proto``
+        alone: a Go reverse proxy sets both and drops
+        ``X-Forwarded-For`` when it does not know its peer's
+        address.  Each case is another visitor: one visitor's wrong
+        guesses add up to a lockout.
         """
         for headers in (
             [("Cf-Connecting-Ip", "203.0.113.1")],
@@ -453,6 +457,7 @@ class TestLoopbackNeedsNoPassword(_ServerCase):
             [("X-Forwarded-For", ", 203.0.113.4")],
             [("Cf-Connecting-Ip", "::1")],
             [("X-Forwarded-For", "127.0.0.1"), ("X-Forwarded-For", "203.0.113.5")],
+            [("X-Forwarded-Host", "t1.example.test"), ("X-Forwarded-Proto", "https")],
         ):
             async with connect(
                 f"ws://127.0.0.1:{self._port}/ws",

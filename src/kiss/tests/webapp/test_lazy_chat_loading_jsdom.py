@@ -309,6 +309,40 @@ def _unfolded_twice() -> Transcript:
     return [*so_far, *_end(4)], len(so_far)
 
 
+def _typed() -> Transcript:
+    """Messages typed into the run: one the agent read, one the user deleted after a summary
+    had moved it below itself, one deleted at once; loaded while a fourth still waits, with
+    its Force and Delete buttons."""
+    typed = {"type": "prompt", "steer": True, "queued": True}
+    so_far: list[dict[str, Any]] = [
+        _SETTINGS,
+        {"type": "prompt", "text": "Sort the files."},
+        *_thoughts("Look first."),
+        {**typed, "text": "by date", "promptIds": ["p-1"]},
+        _call("Bash", command="ls", description="look"),
+        _done("Bash", "a.txt"),
+        {"type": "steer_settled", "steer": True, "promptIds": ["p-1"]},
+        *_thoughts("By date, then."),
+        {**typed, "text": "no, by size", "promptIds": ["p-2"]},
+        _call("summary", description="- looked"),
+        _done("summary"),
+        {"type": "steer_settled", "steer": True, "promptIds": ["p-2"], "deleted": True},
+        *_thoughts("Sorting."),
+        {**typed, "text": "and by name", "promptIds": ["p-3"]},
+        {"type": "steer_settled", "steer": True, "promptIds": ["p-3"], "deleted": True},
+        _call("Bash", command="sort", description="sort"),
+        _done("Bash", "sorted"),
+        {**typed, "text": "thanks", "promptIds": ["p-4"]},
+    ]
+    rest = [
+        _call("summary", description="- sorted"),
+        _done("summary"),
+        {"type": "steer_settled", "steer": True, "promptIds": ["p-4"]},
+        *_end(3),
+    ]
+    return [*so_far, *rest], len(so_far)
+
+
 _TRANSCRIPTS = {
     "every kind of event": _rich,
     "stopped inside a command": _stopped,
@@ -320,6 +354,7 @@ _TRANSCRIPTS = {
     "as an agent records it": _recorded,
     "results of lost calls": _lost_calls,
     "two summaries unfolded by pictures": _unfolded_twice,
+    "typed messages read and deleted": _typed,
 }
 
 
