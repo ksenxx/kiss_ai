@@ -3,15 +3,20 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// The victory jingle: the page plays media/victory.mp3 (the URL the
-// daemon puts in window.__VOICE__.victoryAudioUrl) once when a task of
-// its own finishes -- a live `task_done` for a tab it shows, the
+// The chat sounds, the two a phone makes for a text message (their
+// URLs are the ones the daemon puts in window.__VOICE__).  The page
+// plays media/chat-receive.mp3 (chatReceiveAudioUrl) once when a task
+// of its own finishes -- a live `task_done` for a tab it shows, the
 // visible one or a background one, local or relayed from a registered
-// machine -- and stays quiet for a sub-agent child's end, for an error
-// or a stop, for a replayed transcript, for a tab it does not have, and
-// when the Settings checkbox muted it (localStorage `kissVictorySound`).
-// A project's own "Play a sound when a task finishes" overrides that
-// checkbox for the finishes of the project's chats.
+// machine -- or asks a question (a new `askUser`), and stays quiet for
+// a sub-agent child's end, for an error or a stop, for a replayed
+// transcript, for a tab it does not have and for a question sent
+// again.  It plays media/chat-send.mp3 (chatSendAudioUrl) once for
+// each message the composer sends: a task, a message for a running
+// task, an /ask, an answer.  The Settings checkbox mutes both
+// (localStorage `kissVictorySound`, the name of the one sound there
+// was at first), and a project's own "Play chat send/receive sounds"
+// overrides that checkbox for the chats of the project.
 //
 // The real chat.html + panelCopy.js + api.js + main.js run in jsdom;
 // `Audio` is the recording stub of speech_helpers (jsdom's own play()
@@ -25,32 +30,36 @@ const {makeRunner} = require('./ui_antipattern_harness');
 const {installAudio} = require('./speech_helpers');
 const {spawnSubagent} = require('./subagent_tab_helpers');
 
-const {send, readyTabId, stubRaf, flushMicrotasks: settle} = harness;
+const {send, readyTabId, stubRaf, ofType, plain, flushMicrotasks: settle} = harness;
 // Every page a test builds; the runner closes them when the test has ended.
 const openWindows = [];
 const {test, report} = makeRunner({windows: openWindows});
 
-const URL = '/media/victory.mp3?v=abc123';
+const URL = '/media/chat-receive.mp3?v=abc123';
+const SEND_URL = '/media/chat-send.mp3?v=abc123';
 const KEY = 'kissVictorySound';
 
 /**
- * A chat page with the victory clip configured and the Audio stub
- * installed.  `voice: false` leaves __VOICE__ unset, `audio: false`
- * removes the Audio constructor, `playResult` is what the stub's
- * play() returns, `url: null` opens the page on an opaque origin whose
- * localStorage throws.
+ * A chat page with the chat clips configured and the Audio stub
+ * installed, a task running in its tab unless `running: false`.
+ * `voice: false` leaves __VOICE__ unset, `audio: false` removes the
+ * Audio constructor, `playResult` is what the stub's play() returns,
+ * `url: null` opens the page on an opaque origin whose localStorage
+ * throws, `state` is the session state an earlier page persisted.
  */
 function makePage(opts) {
-  const {voice = true, audio = true, playResult, url, stored} = opts || {};
+  const {voice = true, audio = true, playResult, url, stored, state, running = true} =
+    opts || {};
   let played = [];
-  const {win, posted} = harness.makePage({
+  const {win, posted, getState} = harness.makePage({
     bodyClass: 'remote-chat',
     url,
+    initialState: state,
     // Names the main.js instance for the coverage gate.
-    sourceUrl: 'victory-main.js',
+    sourceUrl: 'chatsound-main.js',
     beforeScripts: w => {
       stubRaf(w);
-      if (voice) w.__VOICE__ = {victoryAudioUrl: URL};
+      if (voice) w.__VOICE__ = {chatReceiveAudioUrl: URL, chatSendAudioUrl: SEND_URL};
       if (audio) played = installAudio(w, playResult);
       else w.Audio = undefined;
       if (stored !== undefined) w.localStorage.setItem(KEY, stored);
@@ -58,8 +67,8 @@ function makePage(opts) {
   });
   openWindows.push(win);
   const tabId = readyTabId(posted);
-  send(win, {type: 'status', running: true, tabId, taskId: 'task-1'});
-  return {win, posted, played, tabId};
+  if (running) send(win, {type: 'status', running: true, tabId, taskId: 'task-1'});
+  return {win, posted, played, tabId, getState};
 }
 
 function playedOnce(played, what) {
@@ -68,7 +77,7 @@ function playedOnce(played, what) {
   assert.strictEqual(played[0].playCalls, 1, what + ': play() calls');
 }
 
-test('task_done of the visible tab plays the jingle once', () => {
+test('task_done of the visible tab plays the clip once', () => {
   const {win, played, tabId} = makePage();
   send(win, {type: 'task_done', success: true, tabId});
   playedOnce(played, 'visible tab');
@@ -109,7 +118,7 @@ test('a sub-agent child\'s own task_done is silent; the parent\'s plays', () => 
   playedOnce(played, 'parent after child');
 });
 
-test('task_error, task_stopped and task_interrupted are not a victory', () => {
+test('task_error, task_stopped and task_interrupted are silent', () => {
   const {win, played, tabId} = makePage();
   send(win, {type: 'task_error', tabId});
   send(win, {type: 'task_stopped', tabId});
@@ -164,13 +173,13 @@ test('the copy of a task end sent to a tab viewing the task ends that tab in sil
   playedOnce(played, 'the end of the task');
   assert.strictEqual(viewing().isRunning, true, 'the viewing tab is not told yet');
   send(win, {type: 'task_done', success: true, tabId, viewer: true});
-  playedOnce(played, 'BUG - a second jingle for one task end');
+  playedOnce(played, 'BUG - a second clip for one task end');
   assert.strictEqual(viewing().isRunning, false, 'BUG - the copy does not end the viewing tab');
 });
 
 test('the Settings checkbox mutes and unmutes, and persists', () => {
   const {win, played, tabId} = makePage({stored: 'off'});
-  const box = win.document.getElementById('cfg-victory-sound');
+  const box = win.document.getElementById('cfg-chat-sounds');
   assert.ok(box, 'chat.html has the checkbox');
   assert.strictEqual(box.checked, false, 'a stored "off" unchecks the box');
   send(win, {type: 'task_done', success: true, tabId});
@@ -190,7 +199,7 @@ test('the Settings checkbox mutes and unmutes, and persists', () => {
 
 test('the checkbox starts checked by default and follows other pages', () => {
   const {win} = makePage();
-  const box = win.document.getElementById('cfg-victory-sound');
+  const box = win.document.getElementById('cfg-chat-sounds');
   assert.strictEqual(box.checked, true, 'default on');
   // Another same-origin page unchecked its box.
   win.localStorage.setItem(KEY, 'off');
@@ -203,7 +212,7 @@ test('the checkbox starts checked by default and follows other pages', () => {
 test('an opaque origin (localStorage throws) plays and keeps the box usable', () => {
   const {win, played, tabId} = makePage({url: null});
   assert.throws(() => win.localStorage.getItem(KEY), 'the fixture origin has no storage');
-  const box = win.document.getElementById('cfg-victory-sound');
+  const box = win.document.getElementById('cfg-chat-sounds');
   assert.strictEqual(box.checked, true, 'default on without storage');
   box.checked = false;
   box.dispatchEvent(new win.Event('change', {bubbles: true}));
@@ -280,7 +289,7 @@ const last = test('every play() the autoplay policy refuses sounds at the next g
     gesture(win, 'keydown');
     await settle();
     assert.deepStrictEqual(played.map(p => p.playCalls), [2, 2, 3], 'kept until allowed');
-    // A queued jingle whose clip fails to load (an error) is fetched
+    // A queued player whose clip fails to load (an error) is fetched
     // once more on a fresh player for the same clip, which the next
     // one waits for; a second failure gives up and the next follows.
     allowed = false;
@@ -304,7 +313,7 @@ const last = test('every play() the autoplay policy refuses sounds at the next g
     await settle();
     assert.strictEqual(played.length, 6, 'a second failure is not retried');
     assert.deepStrictEqual(played.map(p => p.playCalls), [2, 2, 3, 2, 2, 1], 'fifth follows');
-    // A retry that plays to its end is that finish's one jingle.
+    // A retry that plays to its end is that finish's one clip.
     send(win, {type: 'status', running: true, tabId, taskId: 'task-6'});
     send(win, {type: 'task_done', success: true, tabId});
     send(win, {type: 'status', running: true, tabId, taskId: 'task-7'});
@@ -443,11 +452,11 @@ const last = test('every play() the autoplay policy refuses sounds at the next g
 });
 
 // A27_fable-4: a finish refused by the autoplay policy waits for the
-// next gesture, but the user may mute the jingle meanwhile (the box
+// next gesture, but the user may mute the clip meanwhile (the box
 // here, or on another same-origin page): the deferred queue sounds
 // nothing then, and is dropped with the ones queued after it, so an
 // old finish never plays against the current setting.
-const mutedLate = test('a deferred jingle muted before the gesture stays silent', async () => {
+const mutedLate = test('a deferred clip muted before the gesture stays silent', async () => {
   await last;
   let allowed = false;
   const page = makePage({
@@ -463,14 +472,14 @@ const mutedLate = test('a deferred jingle muted before the gesture stays silent'
   // Muted on another page of this browser profile.
   win.localStorage.setItem(KEY, 'off');
   win.dispatchEvent(new win.StorageEvent('storage', {key: KEY, newValue: 'off'}));
-  assert.strictEqual(win.document.getElementById('cfg-victory-sound').checked, false);
+  assert.strictEqual(win.document.getElementById('cfg-chat-sounds').checked, false);
   allowed = true;
   gesture(win, 'pointerdown');
   await settle();
   assert.deepStrictEqual(
     played.map(p => p.playCalls),
     [1, 1],
-    'BUG - the gesture sounded a jingle the user had muted',
+    'BUG - the gesture sounded a clip the user had muted',
   );
   // Unmuted again: the old finishes are gone, a new one plays.
   win.localStorage.setItem(KEY, 'on');
@@ -511,7 +520,7 @@ const mutedLate = test('a deferred jingle muted before the gesture stays silent'
 // Audit 2026-11-08 (W6 F3): the user agent paused the clip sounding
 // (tab backgrounded, audio focus lost) and no `ended` follows -- the
 // ones queued after it must still sound, as for playTalkAudio.
-const interrupted = test('an interrupted jingle passes its turn; a natural end passes it once', async () => {
+const interrupted = test('an interrupted clip passes its turn; a natural end passes it once', async () => {
   await mutedLate;
   let allowed = false;
   const page = makePage({
@@ -535,7 +544,7 @@ const interrupted = test('an interrupted jingle passes its turn; a natural end p
   assert.deepStrictEqual(
     played.map(p => p.playCalls),
     [2, 2, 1],
-    'BUG - the finishes queued behind an interrupted jingle never sound',
+    'BUG - the finishes queued behind an interrupted clip never sound',
   );
   assert.strictEqual(played[0].src, '', 'the interrupted player is retired');
   // A resume of the interrupted clip, or its late `ended`, is nothing.
@@ -559,7 +568,7 @@ const interrupted = test('an interrupted jingle passes its turn; a natural end p
 // that promise with AbortError.  The `pause` passed the turn already:
 // the rejection must not fail the retired player a second time, which
 // fetched its emptied source again and passed the turn once more --
-// the third jingle sounding over the second.  A rejection of an
+// the third clip sounding over the second.  A rejection of an
 // attempt that is still sounding is a failure as before.
 const pendingPlay = test('the rejection of a retired player\'s pending play() changes nothing', async () => {
   await interrupted;
@@ -617,7 +626,7 @@ const pendingPlay = test('the rejection of a retired player\'s pending play() ch
   assert.deepStrictEqual(played.map(p => p.playCalls), [2, 2, 2, 1], 'the retry sounds');
 });
 
-// ---- A project's own "Play a sound when a task finishes" ----------------
+// ---- A project's own "Play chat send/receive sounds" ---------------------
 
 /** A project of the daemon's list whose own settings are `settings`. */
 function project(id, settings) {
@@ -693,7 +702,7 @@ const ofProject = test('a project\u2019s own setting overrides this browser\u201
   await settle();
   assert.deepStrictEqual(played.map(p => p.playCalls), [1, 1], 'this browser\u2019s choice');
 
-  // Muted here again.  A project's jingle the autoplay policy refused
+  // Muted here again.  A project's clip the autoplay policy refused
   // sounds at the next gesture all the same...
   win.localStorage.setItem(KEY, 'off');
   putChatInProject(win, 'loud');
@@ -750,14 +759,14 @@ const mixedQueue = test('a muted deferred finish does not silence a project\u201
   assert.deepStrictEqual(
     played.map(p => p.playCalls),
     [1, 2, 1, 1],
-    'BUG - the muted finish ahead of it took the project\u2019s jingle with it',
+    'BUG - the muted finish ahead of it took the project\u2019s clip with it',
   );
   played[1].fire('ended');
   await settle();
   assert.deepStrictEqual(
     played.map(p => p.playCalls),
     [1, 2, 1, 2],
-    'BUG - the muted finish between them took the project\u2019s second jingle',
+    'BUG - the muted finish between them took the project\u2019s second clip',
   );
   played[3].fire('ended');
   // The muted ones are gone for good: neither an unmute nor a failed
@@ -771,6 +780,208 @@ const mixedQueue = test('a muted deferred finish does not silence a project\u201
   assert.deepStrictEqual(played.map(p => p.playCalls), [1, 2, 1, 2], 'each forced finish once');
 });
 
-Promise.all([last, mutedLate, interrupted, pendingPlay, ofProject, mixedQueue]).then(() => {
-  report('victorySound');
+// ---- A question: the "received" clip --------------------------------------
+
+/** The daemon's word that the tab's task asks *question* under *id*. */
+function ask(win, tabId, question, id) {
+  send(win, {type: 'askUser', question, questionId: id, tabId});
+}
+
+test('a new question sounds the "received" clip once; sent again it is silent', () => {
+  const page = makePage();
+  const {win, posted, played, tabId} = page;
+  ask(win, tabId, 'Which branch?', 'q-1');
+  playedOnce(played, 'a new question');
+  // The daemon sends a pending question again on every replay.
+  ask(win, tabId, 'Which branch?', 'q-1');
+  playedOnce(played, 'BUG - the same question sounded twice');
+  // The same words under another id are the next question.
+  send(win, {type: 'askUserDone', tabId});
+  ask(win, tabId, 'Which branch?', 'q-2');
+  assert.deepStrictEqual(played.map(p => p.src), [URL, URL], 'the next question');
+  // A sub-agent's question waits for the user like any other.
+  const subTabId = spawnSubagent(page, tabId, 'child-task', 'sub 1', 0);
+  ask(win, subTabId, 'Overwrite?', 'q-3');
+  assert.strictEqual(played.length, 3, 'a sub-agent\u2019s question: ' + JSON.stringify(played));
+  // A question for a tab this page does not show has no panel here.
+  ask(win, 'not-a-tab-here', 'Elsewhere?', 'q-4');
+  assert.strictEqual(played.length, 3, 'a tab not shown: ' + JSON.stringify(played));
+  // The daemon sends a question to every tab that shows the task
+  // asking it: two tabs of this page do, and it is asked once.
+  win._testApi.createNewTab();
+  const alsoShowing = posted.filter(m => m.type === 'newChat').pop().tabId;
+  ask(win, tabId, 'Deploy now?', 'q-5');
+  ask(win, alsoShowing, 'Deploy now?', 'q-5');
+  assert.strictEqual(
+    played.length,
+    4,
+    'BUG - one question sounded once per tab showing it: ' + JSON.stringify(played),
+  );
+  // A question without an id is told from no other: it sounds.
+  send(win, {type: 'askUserDone', tabId});
+  send(win, {type: 'askUserDone', tabId: alsoShowing});
+  send(win, {type: 'askUser', question: 'Really?', tabId});
+  send(win, {type: 'askUser', question: 'Really?', tabId: alsoShowing});
+  assert.strictEqual(played.length, 6, 'no id: ' + JSON.stringify(played));
+});
+
+test('a question this client was answering before a reload, and a muted one, are silent', () => {
+  const first = makePage();
+  ask(first.win, first.tabId, 'Go on?', 'q-1');
+  playedOnce(first.played, 'asked');
+  first.win.document.getElementById('task-input').value = 'yes';
+  first.win.dispatchEvent(new first.win.Event('pagehide'));
+  // The page comes back with its session state; the daemon's registry
+  // names its tab, and the question that is still open is sent again.
+  const again = makePage({state: plain(first.getState()), running: false});
+  send(again.win, {
+    type: 'tabs_state',
+    tabs: [{tabId: first.tabId, chatId: 'c1', title: 'a chat', workDir: ''}],
+  });
+  ask(again.win, first.tabId, 'Go on?', 'q-1');
+  assert.strictEqual(
+    again.win.document.getElementById('task-input').value,
+    'yes',
+    'the answer in progress is back',
+  );
+  assert.strictEqual(
+    again.played.length,
+    0,
+    'BUG - a question seen before the reload sounded again: ' + JSON.stringify(again.played),
+  );
+  const muted = makePage({stored: 'off'});
+  ask(muted.win, muted.tabId, 'Go on?', 'q-1');
+  assert.strictEqual(muted.played.length, 0, 'muted: ' + JSON.stringify(muted.played));
+});
+
+// ---- A message sent from the composer: the "sent" clip --------------------
+
+/** Type *text* into the composer and click Send (the send itself is async). */
+async function typeAndSend(win, text) {
+  win.document.getElementById('task-input').value = text;
+  win.document.getElementById('send-btn').click();
+  await settle();
+}
+
+/** A task of chat "c1" starts in the tab. */
+function startTask(win, tabId) {
+  send(win, {type: 'clear', chat_id: 'c1', tabId});
+  send(win, {type: 'status', running: true, tabId, taskId: 'task-1'});
+}
+
+const sent = test('each message the composer sends sounds the "sent" clip once', async () => {
+  await mixedQueue;
+  const {win, posted, played, tabId} = makePage({running: false});
+  const srcs = () => played.map(p => p.src);
+  // Nothing to send, nothing to hear.
+  await typeAndSend(win, '   ');
+  assert.deepStrictEqual(srcs(), [], 'an empty composer');
+  await typeAndSend(win, 'fix the build');
+  assert.strictEqual(ofType(posted, 'submit').length, 1, 'the task is submitted');
+  assert.deepStrictEqual(srcs(), [SEND_URL], 'a task');
+  startTask(win, tabId);
+  await typeAndSend(win, 'and mind the tests');
+  assert.strictEqual(ofType(posted, 'appendUserMessage').length, 1, 'the message is queued');
+  assert.deepStrictEqual(srcs(), [SEND_URL, SEND_URL], 'a message for a running task');
+  // A question sounds as a message received, its answer as one sent.
+  ask(win, tabId, 'Which branch?', 'q-1');
+  await typeAndSend(win, 'main');
+  assert.strictEqual(ofType(posted, 'userAnswer').length, 1, 'the answer is sent');
+  assert.deepStrictEqual(srcs(), [SEND_URL, SEND_URL, URL, SEND_URL], 'an answer');
+  // The task ends, which sounds too; an /ask is then about that task.
+  send(win, {type: 'askUserDone', tabId});
+  send(win, {type: 'task_done', success: true, tabId});
+  await typeAndSend(win, '/ask what changed?');
+  assert.strictEqual(ofType(posted, 'appendUserMessage').length, 2, 'the /ask is sent');
+  assert.deepStrictEqual(
+    played.map(p => [p.src, p.playCalls]),
+    [SEND_URL, SEND_URL, URL, SEND_URL, URL, SEND_URL].map(src => [src, 1]),
+    'an /ask; each clip once',
+  );
+  // The daemon is unreachable: the prompt stays in the composer.
+  send(win, {type: 'daemonStatus', connected: false});
+  await typeAndSend(win, 'one more');
+  assert.strictEqual(played.length, 6, 'not sent, not heard');
+});
+
+const sentMuted = test('a muted browser sends in silence unless the chat\u2019s project asks for the sounds', async () => {
+  await sent;
+  const {win, played, tabId} = makePage({stored: 'off', running: false});
+  startTask(win, tabId);
+  await typeAndSend(win, 'a message');
+  assert.strictEqual(played.length, 0, 'muted here: ' + JSON.stringify(played));
+  putChatInProject(win, 'loud');
+  await typeAndSend(win, 'another');
+  assert.deepStrictEqual(played.map(p => p.src), [SEND_URL], 'the project asks for them');
+  ask(win, tabId, 'Go on?', 'q-1');
+  assert.deepStrictEqual(played.map(p => p.src), [SEND_URL, URL], 'the project\u2019s question');
+  // Unmuted here: a project that turns the sounds off keeps its chats silent.
+  win.localStorage.setItem(KEY, 'on');
+  putChatInProject(win, 'quiet');
+  await typeAndSend(win, 'yes');
+  send(win, {type: 'askUserDone', tabId});
+  ask(win, tabId, 'And then?', 'q-2');
+  assert.strictEqual(played.length, 2, 'the project turned them off: ' + JSON.stringify(played));
+});
+
+const sentUnplayable = test('a "sent" clip that cannot play is dropped, without an error', async () => {
+  await sentMuted;
+  const rejections = [];
+  const onRejection = e => rejections.push(e);
+  process.on('unhandledRejection', onRejection);
+  const errors = [];
+  const sendOn = async opts => {
+    const page = makePage(opts);
+    page.win.addEventListener('error', e => {
+      errors.push(String(e.error));
+      e.preventDefault();
+    });
+    await typeAndSend(page.win, 'a message');
+    assert.strictEqual(ofType(page.posted, 'appendUserMessage').length, 1, 'the message is sent');
+    return page;
+  };
+  try {
+    // Refused by the autoplay policy: not kept for the next gesture,
+    // when it would be about nothing.
+    const refused = await sendOn({
+      playResult: () => Promise.reject(domError('NotAllowedError')),
+    });
+    gesture(refused.win, 'pointerdown');
+    await settle();
+    assert.deepStrictEqual(
+      refused.played.map(p => [p.src, p.playCalls]),
+      [[SEND_URL, 1]],
+      'BUG - a refused "sent" clip sounded later',
+    );
+    // An engine whose play() returns nothing, and one whose play() throws.
+    const silent = await sendOn({playResult: null});
+    const throwing = await sendOn({
+      playResult: () => {
+        throw domError('NotSupportedError');
+      },
+    });
+    assert.deepStrictEqual([silent.played.length, throwing.played.length], [1, 1], 'tried once');
+    // No Audio constructor, and no clip configured.
+    await sendOn({audio: false});
+    const noVoice = await sendOn({voice: false});
+    assert.strictEqual(noVoice.played.length, 0, JSON.stringify(noVoice.played));
+    assert.deepStrictEqual(errors, [], 'no error');
+    assert.deepStrictEqual(rejections, [], 'no unhandled rejection');
+  } finally {
+    process.off('unhandledRejection', onRejection);
+  }
+});
+
+Promise.all([
+  last,
+  mutedLate,
+  interrupted,
+  pendingPlay,
+  ofProject,
+  mixedQueue,
+  sent,
+  sentMuted,
+  sentUnplayable,
+]).then(() => {
+  report('chatSounds');
 });

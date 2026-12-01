@@ -99,41 +99,35 @@ def test_thinking_probe_runs_for_claude_models(monkeypatch):
 
 
 def test_gemini_probe_creates_thinking_level_aliases(monkeypatch):
-    """A direct ``gemini-*`` model is probed on the low/medium/high scale
-    and a ``high`` verdict materializes the ``-low``/``-medium``/``-high``
-    aliases, each pointing back at the base model."""
-    seen: list[str] = []
+    """A direct ``gemini-*`` model is probed on the low … xhigh scale through a local
+    Gemini endpoint.  A model that refuses ``XHIGH`` (``gemini-4-argon``) gets the
+    ``-low``/``-medium``/``-high`` aliases; one that accepts it (``gemini-4-neon``)
+    gets ``-xhigh`` too, its base staying at ``high``.  The level goes out as the
+    native ``thinking_level`` even for a model the catalog lists without an
+    ``-xhigh`` alias, which ``reasoning_effort`` would have lowered to ``HIGH``."""
+    monkeypatch.setattr(DEFAULT_CONFIG, "GEMINI_API_KEY", "test-key")
+    for base_url, script in serve():
+        monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
+        script.play([chunk([text_part("Hello.")], finish_reason="STOP")])
+        script.refuse_levels = {"xhigh"}
+        assert _probe("gemini-4-argon") == "high"
+        script.refuse_levels = set()
+        assert _probe("gemini-4-neon") == "xhigh"
+        asked = [sent["generationConfig"]["thinkingConfig"] for sent in script.requests]
+        assert [config["thinking_level"] for config in asked] == ["xhigh", "HIGH", "xhigh"]
 
-    class _Stub:
-        def __init__(self, name, model_config=None, **kw):
-            assert model_config is not None
-            seen.append(model_config["reasoning_effort"])
-
-        def initialize(self, *a, **kw):
-            pass
-
-        def generate(self):
-            return "hi", None
-
-    monkeypatch.setattr("kiss.core.models.model_info.model", _Stub)
-    level = _probe("gemini-4-argon")
-    assert level == "high"
-    assert seen == ["high"]
-
-    data: dict[str, dict] = {}
-    entry = _build_entry(ctx=1048576, inp=2.0, out=12.0, thinking=level)
-    _write_entry_with_thinking_split(data, "gemini-4-argon", entry)
-    assert sorted(data) == [
-        "gemini-4-argon",
-        "gemini-4-argon-high",
-        "gemini-4-argon-low",
-        "gemini-4-argon-medium",
-    ]
-    assert data["gemini-4-argon"]["thinking"] == "high"
-    assert "alias_of" not in data["gemini-4-argon"]
-    for alias_level in ("low", "medium", "high"):
-        alias = data[f"gemini-4-argon-{alias_level}"]
-        assert alias == {**entry, "thinking": alias_level, "alias_of": "gemini-4-argon"}
+    for name, level, expected in (
+        ("gemini-4-argon", "high", ("low", "medium", "high")),
+        ("gemini-4-neon", "xhigh", ("low", "medium", "high", "xhigh")),
+    ):
+        data: dict[str, dict] = {}
+        entry = _build_entry(ctx=1048576, inp=2.0, out=12.0, thinking=level)
+        _write_entry_with_thinking_split(data, name, entry)
+        assert sorted(data) == sorted([name, *(f"{name}-{lvl}" for lvl in expected)])
+        assert data[name] == {**entry, "thinking": "high"}
+        for alias_level in expected:
+            alias = data[f"{name}-{alias_level}"]
+            assert alias == {**entry, "thinking": alias_level, "alias_of": name}
 
 
 def test_thinking_probe_runs_for_gemini_pro_models(monkeypatch):
@@ -141,15 +135,17 @@ def test_thinking_probe_runs_for_gemini_pro_models(monkeypatch):
 
     Gemini 3.1 Pro takes the thinking levels low, medium and high, yet no ``-pro`` name of
     any vendor was probed, so the catalog never got its level or its aliases.  The probe
-    is answered by a local Gemini endpoint: the one request it gets asks for ``high``.
+    is answered by a local Gemini endpoint, which refuses ``xhigh`` as Google does for
+    this model; the second request asks for ``high``.
     """
     monkeypatch.setattr(DEFAULT_CONFIG, "GEMINI_API_KEY", "test-key")
     for base_url, script in serve():
         monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
         script.play([chunk([text_part("Hello.")], finish_reason="STOP")])
+        script.refuse_levels = {"xhigh"}
         assert _probe("gemini-3.1-pro-preview") == "high"
         asked = [sent["generationConfig"]["thinkingConfig"] for sent in script.requests]
-        assert [config["thinking_level"] for config in asked] == ["HIGH"]
+        assert [config["thinking_level"] for config in asked] == ["xhigh", "HIGH"]
         assert "/models/gemini-3.1-pro-preview:" in script.paths[-1]
 
 

@@ -972,7 +972,7 @@ class OpenAICompatibleBase(Model):
         self.base_url = base_url
         self.api_key = api_key
         self._api_model_name = _provider_model_name(model_name)
-        thinking_level = _model_thinking_level(self.model_name)
+        thinking_level = self._catalog_thinking_level()
         # The effort defaulted below, ``None`` when the caller's own stands or
         # the model has none.  Sorcar's ``set_model`` leaves a default behind
         # (the next model gets its own) by this record: the registry it came
@@ -982,6 +982,10 @@ class OpenAICompatibleBase(Model):
             self.model_config = dict(self.model_config)
             self.model_config["reasoning_effort"] = thinking_level
             self.default_reasoning_effort = thinking_level
+
+    def _catalog_thinking_level(self) -> str | None:
+        """Return the reasoning effort the catalog registers for this model, if any."""
+        return _model_thinking_level(self.model_name)
 
     def _asks_for_effort(self) -> bool:
         """Whether ``model_config`` names a reasoning effort, in either spelling.

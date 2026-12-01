@@ -9,6 +9,7 @@ from kiss.core.models.model import Attachment, Model, import_provider_module
 
 _LAZY_IMPORTS = {
     "AnthropicModel": "kiss.core.models.anthropic_model",
+    "BedrockOpenAIModel": "kiss.core.models.bedrock_openai_model",
     "ClaudeCodeModel": "kiss.core.models.claude_code_model",
     "CodexModel": "kiss.core.models.codex_model",
     "DecisionsModel": "kiss.core.models.decisions_model",

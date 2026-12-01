@@ -64,10 +64,10 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
     - 514 through OpenRouter.
     - 144 Claude models through Amazon Bedrock.
     - 79 `cc/` (Claude Code) and 13 `codex/` CLI-backed entries, driven as plain models with the KISS system prompt and tools and billed to the Claude or ChatGPT subscription by default.
-  - **Routers**: Six router entries (`autorouter`, `bestrouter`, `orautorouter`, `orbestrouter`, `ccxbestrouter`, `brbestrouter`) appear in the model picker and are implemented as SEAs.
-- **36 bundled Sorcar Extension Agents** **CHANGED** in `src/kiss/agents/seas/` (37 folders with the shared `base`; section 9):
-  - 34 slash commands, 2 hidden (`coding`, `sorcar`) and 6 model-picker entries; 20 were added since 2026-09-30.
-  - `src/kiss/agents/third_party_agents/` adds 44 SEA folders (43 commands, 42 of them channel SEAs), and `/cron` is built in, so a registry with an empty `SEAS.md` lists 78 commands.
+  - **Routers**: Six router entries (`autorouter`, `bestrouter`, `orbestrouter`, `ksrouter`, `ccxbestrouter`, `brbestrouter`) appear in the model picker and are implemented as SEAs.
+- **37 bundled Sorcar Extension Agents** **CHANGED** in `src/kiss/agents/seas/` (38 folders with the shared `base`; section 9):
+  - 35 slash commands, 2 hidden (`coding`, `sorcar`) and 6 model-picker entries; 19 were added since 2026-09-30.
+  - `src/kiss/agents/third_party_agents/` adds 44 SEA folders (43 commands, 42 of them channel SEAs), and `/cron` is built in, so a registry with an empty `SEAS.md` lists 79 commands.
   - Every SEA defines exactly one `BaseSea` subclass, a bundled one in `<name>/<name>_sea.py`, and every registered command defines `description()`.
 - **44 built-in tool functions** **CHANGED** in a full-profile top-level run on the host, in parallel mode with web tools and memory on and the decisions model available, before skill, MCP-server and SEA-supplied tools (section 7):
   - **Tool counts by category**: shell 3, files 3, checkpoints 2, worktree 2, browser 15, memory 7, dispatch 4, MCP sign-in 2, interaction 6 including `finish` and, when the decisions model is available, `decide`.
@@ -227,9 +227,9 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 
 ### Bundled SEAs added and updated
 
-- **Thirteen SEAs added** to `src/kiss/agents/seas/` (17 to 30, not counting the shared `base` folder):
+- **Twelve SEAs added** to `src/kiss/agents/seas/` (17 to 29, not counting the shared `base` folder):
   - Slash commands: `/discover` (AI discovery loop, section 3), `/devtools`, `/machine`, `/sync`, `/sync_history_and_memory`, `/install`, `/recommendations`, `/good_morning`, `/write_patent` and `/review_patent`.
-  - Model-picker routers: `orautorouter`, `orbestrouter` and `ccxbestrouter`.
+  - Model-picker routers: `orbestrouter` and `ccxbestrouter`.
 - `examples/rl_episode/` holds an RL-style example SEA.
 - **Updates to existing SEAs**:
   - `/write`, `/review_paper` and `/revise_and_review_paper` moved to `bestrouter` (10-26), where `/discover` and `/review_patent` ran too until all five went back to the caller's model (11-16).
@@ -239,8 +239,8 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 ### Routers
 
 - `bestrouter` answers simple questions on `claude-opus-5-5-medium`, works on `claude-fable-5-2-max` and reviews with `gpt-6-astra-xhigh` (simple-question split 11-03; the three best-routers' reviewers at `xhigh` effort 11-10, in `9878ef72f1`, which is later than `d522176885`).
-- `autorouter` routes with `claude-opus-5-5-medium` over the tiers `small`, `medium` and `frontier` (its router model and `orautorouter`'s went from max to medium effort on 11-03).
-- `orautorouter` and `orbestrouter` use OpenRouter models only (10-18).
+- `autorouter` routes with `claude-opus-5-5-medium` over the tiers `small`, `medium` and `frontier` (its router model went from max to medium effort on 11-03).
+- `orbestrouter` uses OpenRouter models only (10-18).
 - `ccxbestrouter` uses `cc/` models with a `codex/` reviewer (11-10).
 - **Commits**: `fb53e9245d` `d78350221e` `ffe9e86f40` `4790f56261` `84b9cace06` `619e551468` `d0bb8e5047`
 
@@ -514,30 +514,6 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
   - **Agent effort**:
     - 3 tasks, 2.4 h, $90, 475 steps.
     - Development: 1.3 h, 162 steps, $43, zero steering.
-- **LZ4** v1.10.0 CLI:
-  - **Target**: Multithreaded file mode, 16 cores / 32 threads, 1.7 GB corpus in tmpfs.
-  - **Baseline → result**:
-    - Level -1 at 32 threads: 1,519 → **3,810 MB/s (2.51×)**, 2.57× at 64, 1.88× at 8.
-    - With 16 to 64 threads: 1.21–1.27× at level -3 and 7–16% at -6 and -9.
-    - Scaling: 3.6× → 9.1×.
-    - Faster than pzstd (2,788–2,888) and pigz (1,314) at 32 threads.
-  - **Held-out and correctness gates**:
-    - Compressed output byte-identical to stock at every tested level (-1, -3, -6, -9).
-    - 712-case oracle matrix; stock binary decodes patched output.
-    - Breaker campaign found 2 bugs (a >300 s hang on a 1-byte file, a SIGBUS on mid-run truncation); reviewer found 4 more.
-  - **Agent effort**: ~7.5 h, under $600.
-- **DuckDB** development tree:
-  - **Target**: Upstream commit `e500d7786`, 32-core VM, five suites.
-  - **Baseline → result**:
-    - Geometric means: TPC-H 1.152×, TPC-DS 1.184×, IMDB/JOB 1.215×, h2oai 1.234×, ClickBench 1.237×.
-    - Largest single query: ClickBench q28 ~1.73× (1.76× re-measured after the review fix).
-  - **Held-out and correctness gates**:
-    - IMDB/JOB, h2oai and ClickBench held out of all PGO training.
-    - Interleaved A/B because run-to-run drift reached 30%.
-    - 6,377-test suite with zero attributable failures.
-    - ~15,500 differential hardening statements plus a 43,162-row fuzz corpus and a 6,000-statement randomised corpus byte-identical to stock.
-    - Reviewer found 5 issues including a NULL-handling regression.
-  - **Agent effort**: Not stated.
 - **SQLite** 3.54.0 trunk:
   - **Target**: 32-core GCP VM, four benchmarks.
   - **Baseline → result**:
@@ -621,15 +597,6 @@ The loop's value shows in the ideas it measured and threw away as much as in the
     - The profile-driven removal of a serial 60-million-row scan in Q19.
     - The 265-case audit.
   - **Q2 and Q10**: Q2 was left alone because its parameters admit no small prefix structure and is the one query slower than baseline (by 0.3 ms); Q10 is 43% of the final total.
-- **Blog projects (rejected ideas and build fixes)**:
-  - **Rejected ideas**:
-    - **LZ4**: `--no-frame-crc` reached 6.4–8.1 GB/s and was rejected as cheating because it changes the output bytes (sequential XXH32 caps the honest path near 3.7 GB/s).
-    - **DuckDB**:
-      - Row-based aggregate `Combine` rewrite won individual queries (TPC-DS q32 1.088×, q18 1.142×) but moved suite geomeans only 1.006–1.011×, under the pre-registered 1.05× keep bar, and was kept as a patch file.
-      - gcc `-march=native` alone gave 0.91–1.16× with regressions on TPC-DS and IMDB, and gcc with PGO and LTO lost to the clang equivalent on every suite.
-  - **LZ4 build fixes** (two of the LZ4 gains were build fixes, not algorithm changes):
-    - PGO had silently never applied (the object cache was keyed on the compiler flags, leaving an LTO-only "PGO" binary).
-    - Training on level 1 alone cost the HC levels 5–6% until retraining on levels 1, 3 and 9 turned that into +7%.
 
 ### What the developer model's own tests missed
 
@@ -671,13 +638,11 @@ Findings by project:
     - Throughput that falls from 1.58 Mops/s at 4 threads to 0.82 at 16.
 - **TPC-H engine and blog projects**:
   - **TPC-H engine**: The DuckDB oracle passed while Q20 had a data race (both racing stores wrote 1) and Q1 accumulated in a narrowed type.
-  - **LZ4 reviewer**: Found silent corruption when stdin arrived at a non-zero offset.
-  - **DuckDB reviewer**: Found a NULL-handling change from a hoisted rewrite validation.
   - **SQLite reviewer**: Found the engine changes clean and the benchmark harness at fault:
     - Failures passed silently through shell pipelines.
     - Checksums were printed but not enforced.
     - One fixture was nondeterministic.
-  - **Blog breaker campaigns**: Found two real bugs each in LZ4, SQLite and Tuso and none in DuckDB.
+  - **Blog breaker campaigns**: Found two real bugs each in SQLite and Tuso.
 - **KISS Sorcar paper summary**: Its summary of the list ("a delete-durability regression, an aliasing fingerprint, an OpenMP race, a narrowed accumulator") is also its argument for review by a model from another vendor.
 
 ### Where the agent went wrong
@@ -814,14 +779,14 @@ Findings by project:
 
 ### Website
 
-- **Checked-in copy contents** (`website/kisssorcar.github.io/`, 49 tracked files; figures from the checked-in copy, the live site was not read):
+- **Checked-in copy contents** (`website/kisssorcar.github.io/`, 47 tracked files; figures from the checked-in copy, the live site was not read):
   - Home page (`website/kisssorcar.github.io/index.html`, 3,917 lines, with the Terminal-Bench 2.0 table and the paired-Pi numbers) and its Markdown twin.
   - 12 docs pages (`docs/benchmarks.md` **NEW**, the Terminal-Bench 2.0 comparison).
-  - 8 blog pages:
-    - The six posts used above, and
+  - 6 blog pages:
+    - The four posts used above, and
     - Two **NEW** pages on the 10-14 removal of the VS Code extension: a 23.5 MB shared-chat export and its trajectory analysis of 48 agents over 4 h 45 min.
   - Six paper PDFs under `assets/`.
-  - `privacy.html`, `llms.txt` / `llms-full.txt` and a 25-URL `sitemap.xml`.
+  - `privacy.html`, `llms.txt` / `llms-full.txt` and a 23-URL `sitemap.xml`.
 - **Where the copy lags the repository**:
   - `llms.txt` and the home page list the same six PDFs (`kiss_sorcar`, `se_kiss_sorcar`, `writing_paper`, `hydra_kv`, `swedefend`, `cleverest_plus`) and none of `fable_sol`, `ks_assistant`, `sesorcar`, Collective Algebra, the SEA paper or the ICML paper.
   - `website/kisssorcar.github.io/assets/hydra_kv.pdf` is still the July paper.
@@ -1605,6 +1570,7 @@ Every tool call passes through two stages in order:
     - `screenshot` (saved to `<scratch dir>/chrome-shot-<ns>.png` **CHANGED** (11-18)).
     - `snapshot` of interactive elements with uids.
     - `click` and `type_text` by uid.
+  - Both routes show the tabs they work in as streamed Browser tabs on every surface **NEW** (11-30; section 17).
 
 ### Memory (7)
 
@@ -1992,15 +1958,15 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
   - With a registered machine selected, the picker shows that machine's list **NEW** (10-30).
   - When a `cc/` model is selected, hovering over or focusing the model pill queries the `claude` CLI (`getClaudeCodeUsage` / `claudeCodeUsage`, via `claude_code_usage.claude_usage`) on the picker's machine and displays the Claude plan's session, weekly, per-model, and usage-credit bars with reset countdowns **NEW** (11-26).
 - **Picker routers**:
-  - Five SEAs register as models (`register_as_model`); a picked router is the first-applied layer of every run of its tab, and the tab runs on the router's starting model:
+  - Six SEAs register as models (`register_as_model`); a picked router is the first-applied layer of every run of its tab, and the tab runs on the router's starting model:
 
     | Router | Starts on | Main model or tiers | Reviewer | |
     |---|---|---|---|---|
     | `bestrouter` | `claude-opus-5-5-medium` | `claude-fable-5-2-max` | `gpt-6-astra-xhigh` | **CHANGED** |
     | `orbestrouter` | `openrouter/anthropic/claude-opus-5.5-medium` | `openrouter/anthropic/claude-fable-5.2-max` | `openrouter/openai/gpt-6-astra-xhigh` | **NEW** |
+    | `ksrouter` | `openrouter/anthropic/claude-opus-5.5-medium` | `openrouter/anthropic/claude-fable-5.2-max` | `openrouter/openai/gpt-6-astra-xhigh` | **NEW** (12-01) |
     | `ccxbestrouter` | `cc/claude-opus-5-5-medium` | `cc/claude-fable-5-2-max` | `codex/gpt-6-astra-xhigh` | **NEW** (11-10) |
     | `autorouter` | `claude-opus-5-5-medium` | 10 small, 11 medium, 6 frontier candidates | chosen by tier | **CHANGED** |
-    | `orautorouter` | `openrouter/anthropic/claude-opus-5.5-medium` | 6 small, 8 medium, 3 frontier, all `openrouter/` | chosen by tier | **NEW** |
 
   - **The three best-routers**: Share one prompt:
     - **Model roles**:
@@ -2287,7 +2253,7 @@ Console script `sea` (added 10-05) **NEW**:
 
 ### Bundled SEAs
 
-`src/kiss/agents/seas/` holds 37 folders: `base` and 36 SEAs, of which 34 are commands, 2 are hidden and 6 are model-picker entries:
+`src/kiss/agents/seas/` holds 36 folders: `base` and 35 SEAs, of which 33 are commands, 2 are hidden and 5 are model-picker entries:
 
 - Below, "caller's" means the setting is left to the tab or the calling task.
 - W marks a `WorkerSea`; all others derive from `BaseSea`.
@@ -2471,19 +2437,19 @@ Console script `sea` (added 10-05) **NEW**:
 - **Budget**: $5.
 - **Timeout**: 3,600 s.
 
-#### `/orautorouter` **NEW**
-
-- **Purpose** (picker entry): The autorouter with every tier candidate an `openrouter/` entry, so one OpenRouter key serves the session.
-- **Profile and own tools**: caller's, web and memory on: 5 routing tools.
-- **Model**: `openrouter/anthropic/claude-opus-5.5-medium`.
-- **Budget**: caller's.
-- **Timeout**: 3,600 s.
-
 #### `/orbestrouter` **NEW**
 
 - **Purpose** (picker entry): The bestrouter on OpenRouter:
   - `openrouter/anthropic/claude-fable-5.2-max` main.
   - `openrouter/openai/gpt-6-astra-xhigh` reviewer.
+- **Profile and own tools**: caller's.
+- **Model**: `openrouter/anthropic/claude-opus-5.5-medium`.
+- **Budget**: caller's.
+- **Timeout**: 3,600 s.
+
+#### `/ksrouter` **NEW** (12-01)
+
+- **Purpose** (picker entry): A separate copy of `/orbestrouter` with the same four OpenRouter models, so its models can change without touching `/orbestrouter`.
 - **Profile and own tools**: caller's.
 - **Model**: `openrouter/anthropic/claude-opus-5.5-medium`.
 - **Budget**: caller's.
@@ -3118,7 +3084,7 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
     2. A non-empty `KISS_USE_MEMORY` (`0`, `false`, `no`, `off` disable; anything else enables).
     3. "Use persistent memory" in the settings panel (config key `use_memory`, default on).
   - SEA and sub-agent defaults:
-    - Worker SEAs default to off; the `rsi7d`, `autorouter` and `orautorouter` SEAs turn it on, and `/recommendations` adds read-only `memory_search`, `memory_pull` and `memory_read` over the general memory alone while the switch is on **NEW** (10-12; section 9).
+    - Worker SEAs default to off; the `rsi7d` and `autorouter` SEAs turn it on, and `/recommendations` adds read-only `memory_search`, `memory_pull` and `memory_read` over the general memory alone while the switch is on **NEW** (10-12; section 9).
     - Sub-agents inherit the parent's override unless `options.use_memory` is given, and a sandboxed task may not start a sub-task with it on (section 10).
   - Four hard gates beat every switch **CHANGED**:
     - No basic tools.
@@ -3658,7 +3624,7 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
     - Prompt and System Prompt panels start folded, and panels carry a copy button and a timestamp.
   - **Tool-call panels**:
     - Each tool call is a panel named after the tool.
-    - It starts folded to a one-line preview (the description of a Bash, `run_agent`, `run_parallel` or `run_commands_parallel` call, the path of a Read or Write) **CHANGED** (10-08; before, it started open), except that a Question starts open. A `run_agent` or `run_parallel` panel starts folded like the others **CHANGED** (11-20; before, it started open and folding or unfolding it closed or opened its sub-agent tabs).
+    - It starts folded to a one-line preview (the description of a Bash, `run_agent`, `run_parallel` or `run_commands_parallel` call, the path of a Read, a Write or, since 11-30, an Edit) **CHANGED** (10-08; before, it started open), except that a Question starts open. A `run_agent` or `run_parallel` panel starts folded like the others **CHANGED** (11-20; before, it started open and folding or unfolding it closed or opened its sub-agent tabs).
     - It has a Stop button that interrupts that one call, except that a `finish` panel has no Stop button.
     - Bash output streams into the panel and a failed result is marked Failed.
     - **NEW** (10-08): The panel of the call in flight pulses and counts the elapsed time.
@@ -3717,6 +3683,7 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
     - A picture the browser cannot decode (HEIC anywhere but Safari 17 or later, by the code's note) is dropped with an error chip.
   - **Running-task controls and voice overlay**:
     - While a task runs, a sent message goes to the running agent as a steering message, with its attachments since 10-20 **CHANGED**; a prompt the daemon refuses comes back into the composer.
+    - Until the agent has read such a message, its panel has two buttons **NEW** (11-30): **Delete** takes the message out of the queue (`deleteSteerMessage`), and **Force** ends the model call or the tool call the agent is in, leaves the remaining tool calls of that reply unrun, and the agent's next step reads the message (`forceSteerMessage`, `kiss.core.step_interrupt`). The daemon tells the page when a message stops waiting (`steer_settled`).
     - A Stop agent button sits next to Send for as long as the task runs: it stops the whole task, where a tool panel's Stop interrupts one call, and once pressed it pulses until the agent has stopped.
     - A "Listening ..." overlay covers the box during voice capture (section 18).
 - **Promptlets and tips**:
@@ -3748,7 +3715,7 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
     1. **Recently Used**: up to three most recently picked models (`RECENT_MODELS = 3`, sorted by `last_used` descending).
     2. **Frequently Used**: remaining models with `uses > 0`, most used first.
     3. One group per vendor for the remaining models.
-  - Each row shows its input and output price per million tokens; the five router entries are SEAs and show a cost label.
+  - Each row shows its input and output price per million tokens; the six router entries are SEAs and show a cost label.
   - The pick overrides project and global defaults for that chat's tasks (stored on the tab in `TabRegistry`) on the machine in the chat header, whose list this is, without changing the global default model in Settings (**CHANGED** 11-28).
   - When the agent calls `set_model`, the pill shows the new model until the task ends.
   - When the pill shows a `cc/` model, hovering over or focusing it displays a fixed-width tooltip with the Claude plan's session, weekly, per-model, and usage-credit bars and reset countdowns, refreshed at most once per minute per machine **NEW** (11-26).
@@ -3987,7 +3954,7 @@ The left sidebar, a drawer on a phone:
 ### Sounds, phone layout, appearance, updates and sign-in
 
 - **Sounds** **NEW** (11-04):
-  - `victory.mp3` plays when a task of the page finishes, on this machine or another one, and not for a sub-agent; a play that the browser's autoplay rule refuses waits for the next click or key press.
+  - `chat-receive.mp3` **CHANGED** (11-30, was `victory.mp3`) plays when a task of the page finishes, on this machine or another one, and not for a sub-agent, and when the agent asks a question; a play that the browser's autoplay rule refuses waits for the next click or key press. `chat-send.mp3` **NEW** (11-30) plays when the user sends a message from the chat box.
   - A spoken task is acknowledged with `working-on-it.mp3` when it is submitted.
   - Speech from the `talk` tool plays in the page (section 18).
 - **Phone layout**:
@@ -4024,7 +3991,7 @@ The left sidebar, a drawer on a phone:
   - A click opens the provider's page in a new tab; when the sign-in completes, the dialog closes in every window.
   - A paste row takes the address of the final page for a browser on another computer than the daemon.
   - Not now dismisses the dialog.
-- **Welcome page**: A new chat shows the product logo in a light or dark variant, "Welcome to KISS Sorcar" and the tagline from `brand.json` ("Your SI assistant. Ask me anything!" in the stock build). The logo is 560px wide **CHANGED** (11-22; 280px before), and narrower in a narrow pane or a short window.
+- **Welcome page**: A new chat shows the product logo in a light or dark variant, "Welcome to KISS Sorcar" and the tagline from `brand.json` ("Your SI assistant. Ask me anything!" in the stock build). The logo is 560px wide **CHANGED** (11-22; 280px before), and narrower in a narrow pane or a short window. A chat bound to a registered machine (section 15) is greeted with the brand installed on that machine: its name, tagline and logos **NEW** (11-30; `src/kiss/server/machine_brand.py`, command `getBrandLogos`).
 
 ## 17. Browser, web research and sign-in hand-off
 
@@ -4110,6 +4077,16 @@ The left sidebar, a drawer on a phone:
       - The daemon serves the bridge from start-up when the Settings checkbox "Drive my Chrome" (`chrome_bridge`, on by default) is ticked (ticking it starts the bridge on save; unticking it leaves a running bridge up until the daemon stops).
       - Otherwise the first `use_my_chrome` call starts it, waits up to 5 s for the extension, and defers to a bridge another KISS process already serves.
     - Tests: `test_chrome_bridge.py` (a scripted extension peer over a real socket), `test_chrome_extension_js.py` (the page-side JavaScript of `snapshot`, `click` and `type_text`, extracted from the shipped `background.js`), `test_web_devtools_tools.py`.
+  - Both routes show their tabs in the streamed Browser tab (section 14) **NEW** (11-30; before, only `show_browser` put a page there, and a tab of the user's Chrome could be seen on that computer's screen alone):
+    - Shown are the tab `attach_to_chrome` adopts, every tab the agent goes on to in that Chrome (`tab:N`, a popup), and the tab of every `use_my_chrome` action except `list_tabs`. Each gets a Browser tab of its own on every surface, focused like the one `show_browser` opens.
+    - Such a tab is a mirrored tab (`server/browser_mirror.py`, `MirroredTab`): the user's page as it is. The user watches it, clicks, types, scrolls and uses the address bar there; the mirror never resizes or zooms the page and never closes or navigates it on its own.
+    - Closing the Browser tab leaves the Chrome tab open, and the tool does not bring it back. A tab that closes in Chrome closes its Browser tab, as do `close_tab`, `close_browser()` and a lost attachment.
+    - The picture is the tab's DevTools screencast, read over a session that is attached only while a surface has the tab on screen:
+      - For `attach_to_chrome`, a second DevTools connection to the endpoint the tool attached to (`_DevToolsTab` in `web_use_tool.py`).
+      - For `use_my_chrome`, the extension's `chrome.debugger`, tunnelled over the bridge (`debugger_attach`, `debugger_send`, `debugger_detach`; `chrome_mirror.py`). Chrome shows its "started debugging this browser" bar for as long, that is, only while somebody watches.
+      - A viewer or a bridge that stops reading loses the session instead of growing a backlog (16 MB of events per viewer, 64 MB in the extension's socket).
+    - `agents/sorcar/tab_mirror.py` is the seam between the tools and the daemon: a daemon registers its Browser tab service while it serves (`set_mirrors`, `unset_mirrors`), and the tools call `mirror` and `unmirror`, which do nothing in a process without a daemon and never fail the tool call.
+    - Tests: `test_browser_mirror.py` (a Chromium with a debugging port), `test_chrome_extension_e2e.py` (the shipped extension in Chromium), `test_use_my_chrome_mirror.py` (a `use_my_chrome` action shown by the service).
 - **`show_browser`**:
   - Under the daemon the page moves into the streamed Browser tab (section 14) on every surface together with its URL, cookies and the origin's `localStorage`; the user clicks and types there while the agent keeps driving the same page over a second CDP connection.
   - Out of a Chrome reached with `attach_to_chrome` only the URL moves: that Chrome's cookies and `localStorage` stay in it.
@@ -4196,8 +4173,8 @@ The left sidebar, a drawer on a phone:
   - The synthesis spend is added to the task's.
 - **Sounds**:
   - `working-on-it.mp3` plays when a spoken message is submitted.
-  - `victory.mp3` **NEW** (11-04), a half-second synthesised flourish rendered by `kiss.scripts.make_victory_sound`, plays when a top-level task ends with `task_done`, whether it succeeded or not and whether it ran on this daemon or on a registered machine (section 15); sub-agents, errors, stops and replayed transcripts are silent.
-  - The Settings checkbox "Play a sound when a task finishes", on by default and kept per browser, mutes it; a play the browser's autoplay policy refuses is kept for the next click or keypress.
+  - The chat sounds **CHANGED** (11-30, they replace `victory.mp3` of 11-04), the pair a phone makes for a text message, both rendered by `kiss.scripts.make_chat_sounds`: `chat-send.mp3` (a short rising tone) plays when the user sends a task, a message for a running task, an `/ask` or an answer from the chat box; `chat-receive.mp3` (two bell notes) plays when a top-level task ends with `task_done`, whether it succeeded or not and whether it ran on this daemon or on a registered machine (section 15), and when the agent asks a new question; sub-agents, errors, stops, replayed transcripts and a question sent again are silent.
+  - The Settings checkbox "Play chat send/receive sounds", on by default and kept per browser, mutes both; a "received" play the browser's autoplay policy refuses is kept for the next click or keypress.
 - **Debug captures** **NEW** (11-07):
   - Every capture the daemon can decode is saved before transcription as a WAV plus a JSON note (the wake flags, then the transcript, its language and whether it was accepted) under `~/.kiss/voice-debug/`, newest 200 kept.
   - In the page, `localStorage.kissVoiceDebug = '1'` logs recognizer results and partials, the microphone track and RMS levels to the console.
@@ -4381,7 +4358,7 @@ The left sidebar, a drawer on a phone:
     - A finished job stays finished.
   - Only a home that is a direct child of the user's home directory takes part: a `KISS_HOME` anywhere else records no marker and adopts nothing.
 - **Auto-scheduled jobs**:
-  - Picking `autorouter` or `orautorouter` in the model picker ensures "Weekly rsi7d: autorouter evidence and prompt (Sat 1am PT)" (`0 1 * * 6`, `claude-fable-5-2-max` when runnable, since 11-09 **CHANGED**, $25 + $5 relay, 2 h nested run inside a 2 h 10 min job).
+  - Picking `autorouter` in the model picker ensures "Weekly rsi7d: autorouter evidence and prompt (Sat 1am PT)" (`0 1 * * 6`, `claude-fable-5-2-max` when runnable, since 11-09 **CHANGED**, $25 + $5 relay, 2 h nested run inside a 2 h 10 min job).
   - `/git_extract_knowledge` registers "git-knowledge daily update: <memory slug>" at 04:00 PT (`claude-fable-5-1`, $25 + $2 relay, 4 h) and replaces an outdated job for the same repository rather than adding a second.
 - **Schedule subpanel and history**:
   - `getCronJobs` returns the rows of `cron_jobs_report()` (enabled jobs first, soonest next run first, each with a `running` flag).
@@ -4680,6 +4657,7 @@ The left sidebar, a drawer on a phone:
   - The trajectory visualiser also runs standalone, `python -m kiss.viz_trajectory.server <artifact_dir> [--host 127.0.0.1] [--port 5050]`: a Flask page over the `trajectory_*.yaml` files of the `job_*` directories that merges the jobs of every `.kiss.artifacts/jobs` under the project root, worktrees included, and opens the browser (the daemon serves the same page at `/trajectories`, section 14).
   - `scripts/ui_theme_screenshots.py` captures six scenes of the web app's chat page at desktop and phone width and the shared-chat page, each in the dark and light themes, and one screenshot of the trajectory visualiser.
   - `scripts/ui_style_probe.py` writes one line of computed style per distinct control of the same chat scenes and of the shared-chat page, each in its default theme only, so a control can be compared across surfaces and across a CSS change.
+  - `scripts/sorcar_showcase.py [OUT_DIR] [--scale N] [--scenes N] [--rehearse]` **NEW** (12-01) renders the marketing pictures of the web app: the welcome page as a 2880x1800 still in the dark and in the light theme, and a tour of about 70 seconds in ten captioned scenes (asking with ghost completion and the model picker, a live run with three sub-agents, the Browser tab, a question to the user, a bug fix with its diffs and test runs, the Explorer, editor, Source Control and Terminal, the Schedule, Machines, Skills, Connectors and Spend sections, both themes) as a 1280x800 GIF and an MP4. The product's real chat page runs in Playwright over a fake daemon that answers its commands from made-up data (`scripts/showcase/`), so no daemon, account or model is needed; the clock is fixed, a pointer drawn into the frames moves and clicks as a user would, and `--rehearse` plays everything without writing a picture and exits 1 when the page reported an error. The committed results are `assets/KISS-Sorcar-showcase.png`, `assets/KISS-Sorcar-showcase-light.png`, `assets/KISS-Sorcar-tour.gif` and `assets/KISS-Sorcar-tour.mp4`.
 - **Benchmark harnesses**:
   - **Terminal-Bench under Harbor** **NEW** (10-25; `src/kiss/benchmarks/terminal_bench/`, 7 Python files, 1,182 lines; `harbor>=0.24.0`):
     - `python -m kiss.benchmarks.terminal_bench.daemon` starts a private `kiss-web` daemon with its own home (`~/.kiss-tb`, port 8797) in which the web tools, memory, task classification and the cron scheduler are switched off (the `is_worktree` and `auto_commit_mode` keys of its config template are read by nothing, section 24) and a trial cannot switch models (section 10).
@@ -4713,7 +4691,7 @@ The left sidebar, a drawer on a phone:
   - `backfill_subtask_costs` re-adds sub-task spend that was never folded into its parent (it only reports unless `--apply` is given), and `backfill_task_metadata` fills missing tags, SEA names and chat summaries (section 11).
   - `sync_db`, `carry_over_tables`, `db_fingerprint`, `relocate_work_dir`, `running_tasks`, `remote_config` and `legacy_task_db` serve the installer and `rsorcar` (section 21).
   - `sync_kiss_notes` and `merge_memory_pages` serve the memory sync (section 13).
-  - `webclip` builds the iOS Web Clip profile (section 21), and `make_victory_sound` renders `media/victory.mp3` (section 18).
+  - `webclip` builds the iOS Web Clip profile (section 21), and `make_chat_sounds` renders `media/chat-send.mp3` and `media/chat-receive.mp3` (section 18).
 - **Continuous integration**:
   - One GitHub workflow remains, `.github/workflows/check.yml` ("Code Quality", on pushes and pull requests to `main`, Python 3.13 with uv).
   - Its only command is `uv run check --clean`, which `argparse` resolves to `--clean-only`, so the job deletes build artefacts and runs no stage (section 24).

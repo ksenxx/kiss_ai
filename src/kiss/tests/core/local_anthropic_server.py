@@ -13,7 +13,11 @@ test can check what the client sent.  Point the SDK at it with the
 
 A scripted turn may carry ``thinking``, the text of its thinking block, and
 ``output_tokens``, what the reply is billed for (30 by default).  A turn that
-carries ``error`` is answered with a 400 of that message instead.
+carries ``error`` is answered with a 400 of that message instead.  A turn
+that carries ``then`` (more turns from :func:`tool_use_message`) makes their
+calls in the same reply, after its own.  A turn that carries ``hold`` (a
+``threading.Event``) is a reply the model takes its time over: its
+``message_start`` is sent at once and the rest when the event is set.
 
 Served ``as_provider``, the stand-in also does what the provider does where
 the cost of a session depends on it (:mod:`kiss.tests.core.local_anthropic_provider`):
@@ -116,7 +120,25 @@ def _stream_body(turn: dict[str, Any]) -> bytes:
         "stop_sequence": None,
         "usage": usage,
     }
-    block = {"type": "tool_use", "id": turn["id"], "name": turn["name"], "input": {}}
+    calls: list[bytes] = []
+    for at, call in enumerate([turn, *turn.get("then", [])], start=index):
+        block = {"type": "tool_use", "id": call["id"], "name": call["name"], "input": {}}
+        partial_json = call.get("raw_json") or json.dumps(call["arguments"])
+        calls += [
+            _sse(
+                "content_block_start",
+                {"type": "content_block_start", "index": at, "content_block": block},
+            ),
+            _sse(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": at,
+                    "delta": {"type": "input_json_delta", "partial_json": partial_json},
+                },
+            ),
+            _sse("content_block_stop", {"type": "content_block_stop", "index": at}),
+        ]
     delta: dict[str, Any] = {
         "type": "message_delta",
         "delta": {"stop_reason": "tool_use", "stop_sequence": None},
@@ -134,22 +156,7 @@ def _stream_body(turn: dict[str, Any]) -> bytes:
                 if index
                 else []
             ),
-            _sse(
-                "content_block_start",
-                {"type": "content_block_start", "index": index, "content_block": block},
-            ),
-            _sse(
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": turn.get("raw_json") or json.dumps(turn["arguments"]),
-                    },
-                },
-            ),
-            _sse("content_block_stop", {"type": "content_block_stop", "index": index}),
+            *calls,
             _sse("message_delta", delta),
             _sse("message_stop", {"type": "message_stop"}),
         ]
@@ -211,7 +218,28 @@ class ScriptedHandler(BaseHTTPRequestHandler):
                 turn = {**turn, "usage": self.cache.usage(read), "applied_edits": applied}
             if (body.get("thinking") or {}).get("type") in ("enabled", "adaptive"):
                 turn["signature"] = provider.signatures(body)[-1]
+        if "hold" in turn:
+            self._reply_held(turn)
+            return
         self._reply(200, "text/event-stream", _stream_body(turn))
+
+    def _reply_held(self, turn: dict[str, Any]) -> None:
+        """Send the start of *turn*'s reply, and the rest once its ``hold`` event is set.
+
+        The reply has no ``Content-Length``: it ends as the connection closes.
+        A client that ended the call meanwhile is not written to.
+        """
+        start, rest = _stream_body(turn).split(b"\n\n", 1)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(start + b"\n\n")
+        self.wfile.flush()
+        turn["hold"].wait(60)
+        try:
+            self.wfile.write(rest)
+        except OSError:
+            pass
 
     def _reply(self, status: int, content_type: str, payload: bytes) -> None:
         self.send_response(status)

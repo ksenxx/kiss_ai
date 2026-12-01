@@ -53,8 +53,8 @@ from kiss.core.tool_interrupt import call_without_injection, wait_interruptible
 
 logger = logging.getLogger(__name__)
 
-# Portable effort levels above Gemini's top ``thinking_level``.
-_GEMINI_TOP_LEVEL = {"xhigh": "high", "max": "high"}
+# Portable effort levels at or above Gemini's top ``thinking_level``.
+_GEMINI_TOP_EFFORTS = ("xhigh", "max")
 
 # Whole-request deadline of an embeddings call, which answers in seconds:
 # the read timeout only bounds the silence between two reads, so a peer
@@ -129,8 +129,8 @@ _GEMINI_FLEX_MULTIPLIER = 0.5
 # - Flex leaves it at the Standard price on the older models
 #   (gemini-2.5-pro: $0.125 in both tabs; gemini-3.1-pro-preview and
 #   gemini-3-flash-preview: "Same as Standard").  Every model since
-#   gemini-3.1-flash-lite halves it like the rest (gemini-4-carbon: $0.10
-#   -> $0.05), so that is what a name not listed here gets.
+#   gemini-3.1-flash-lite halves it like the rest (gemini-4-carbon: $0.20
+#   -> $0.10), so that is what a name not listed here gets.
 # - gemini-3.5-flash-lite: $0.03 Standard, $0.02 Flex, $0.05 Priority
 #   (not $0.015 and $0.054 rounded: its Batch tab prints $0.015).
 _TIER_CACHED_INPUT: tuple[tuple[str, dict[str, float]], ...] = (
@@ -1087,7 +1087,8 @@ class GeminiModel(Model):
         configures only a level or a budget.  ``thinking_level`` comes
         from ``reasoning_effort`` when given (it replaces any configured
         level or budget, so KISSAgent can lower the effort of a retry;
-        ``xhigh`` and ``max``, which Gemini lacks, become ``high``);
+        ``xhigh`` and ``max`` become the model's top level, see
+        :meth:`_top_thinking_level`);
         otherwise from the catalog ``thinking`` level of this model
         (e.g. ``high`` for ``gemini-4-argon-high``) when the caller set
         neither a level nor a budget, since Gemini rejects both at once.
@@ -1105,12 +1106,25 @@ class GeminiModel(Model):
         fields.setdefault("include_thoughts", True)
         if effort:
             fields.pop("thinking_budget", None)
-            fields["thinking_level"] = _GEMINI_TOP_LEVEL.get(effort, effort)
+            fields["thinking_level"] = (
+                self._top_thinking_level() if effort in _GEMINI_TOP_EFFORTS else effort
+            )
         elif "thinking_level" not in fields and "thinking_budget" not in fields:
             info = MODEL_INFO.get(self.model_name)
             if info is not None and info.thinking:
                 fields["thinking_level"] = info.thinking
         return types.ThinkingConfig(**fields)
+
+    def _top_thinking_level(self) -> str:
+        """Return the highest ``thinking_level`` this model accepts.
+
+        ``xhigh`` when the catalog lists an ``-xhigh`` alias of the model
+        (``update_models.py`` writes one for a model that answered at
+        ``xhigh``, e.g. ``gemini-4-neon``), else ``high``: Gemini refuses
+        ``xhigh`` with HTTP 400 on the models that lack it.
+        """
+        base = _strip_thinking_alias(self.model_name)
+        return "xhigh" if f"{base}-xhigh" in MODEL_INFO else "high"
 
     def _stream_parts(self, parts: list[Any]) -> None:
         """Stream parts, routing thinking tokens through the thinking callback.

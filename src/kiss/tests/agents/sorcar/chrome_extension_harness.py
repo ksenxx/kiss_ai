@@ -322,6 +322,7 @@ class ExtensionChromium:
         self._script_sources: dict[tuple[str, str], str] = {}
         self._worker_started = threading.Event()
         self._worker_stopped = threading.Event()  # at the line stop_worker_at named
+        self._worker_stop = ""  # DevTools' id of that stop
         self.extension_id = ""  # known once chrome://extensions has been asked
         self._process = start_chromium(binary, profile, extension)
         try:
@@ -424,13 +425,14 @@ class ExtensionChromium:
         For a line that ends the worker (the extension reloading itself):
         what the worker ran is gone with it, so :meth:`let_worker_go`
         records it while the worker stands still, and nothing of what
-        the line does is replaced.
+        the line does is replaced.  And for what a worker must hear of
+        in an order of the test's (:meth:`await_stopped_worker`).
         """
         line = next(n for n, text in enumerate(self._source.split("\n")) if code in text)
         session = self._worker()[0]
         self._worker_stopped.clear()
         self._cdp.call("Debugger.enable", session=session)
-        self._cdp.call(
+        stop = self._cdp.call(
             "Debugger.setBreakpointByUrl",
             {  # the worker's file is named after its build
                 "lineNumber": line,
@@ -438,13 +440,30 @@ class ExtensionChromium:
             },
             session=session,
         )
+        self._worker_stop = stop["breakpointId"]
+
+    def await_stopped_worker(self) -> None:
+        """Wait until the worker stands at the line :meth:`stop_worker_at` named.
+
+        What reaches it from then on (a command, a word of Chrome's)
+        waits, in the order it came, until :meth:`let_worker_go`.
+        """
+        assert self._worker_stopped.wait(60), "the service worker never reached the line"
 
     def let_worker_go(self) -> None:
         """Wait for the stop :meth:`stop_worker_at` set up, record the coverage, let it run on."""
-        assert self._worker_stopped.wait(60), "the service worker never reached the line"
+        self.await_stopped_worker()
         session = self._worker()[0]
         self._collect_worker(session)
-        self._cdp.call("Debugger.disable", session=session)  # it runs on, with no stop left in it
+        # It runs on with no stop left in it, and with its debugger on: V8 counts
+        # nothing of what a worker runs once Debugger.disable has let it go.
+        self._cdp.call("Debugger.removeBreakpoint", {"breakpointId": self._worker_stop}, session)
+        self._cdp.call("Debugger.resume", session=session)
+
+    def end_stopped_worker(self) -> None:
+        """Wait for the stop :meth:`stop_worker_at` set up, then end the worker where it stands."""
+        self.await_stopped_worker()
+        self.kill_worker()
 
     def click_toolbar_icon(self, times: int = 1) -> None:
         """Click the extension's toolbar icon, the user's way to wake the bridge.
@@ -497,6 +516,24 @@ class ExtensionChromium:
     def close_page(self, target_id: str) -> None:
         """Close a tab the way its close button does."""
         self._cdp.call("Target.closeTarget", {"targetId": target_id})
+
+    def navigate_page(self, target_id: str, url: str) -> None:
+        """Point a tab at *url* as its address bar does, past the extension; back once it is there.
+
+        Navigating away costs the page's coverage counts, hence the collect.
+        """
+        self.collect()
+        session = self._session_of(target_id)
+        reply = self._cdp.call("Page.navigate", {"url": url}, session=session)
+        assert "errorText" not in reply, reply
+        deadline = time.monotonic() + 15
+        shown = ""
+        while not shown.startswith(url):  # Chrome answers before the page is the tab's
+            assert time.monotonic() < deadline, f"the tab never showed {url}"
+            time.sleep(0.02)
+            with suppress(RuntimeError):  # no page is the tab's while it changes processes
+                history = self._cdp.call("Page.getNavigationHistory", session=session)
+                shown = history["entries"][history["currentIndex"]]["url"]
 
     def crash_page(self, target_id: str) -> None:
         """End the process of a tab's page, as a crash does: the tab stays, with no page in it."""

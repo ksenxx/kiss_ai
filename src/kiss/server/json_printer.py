@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Self, TypeVar
 
 from kiss.agents.sorcar.persistence import _queue_chat_event, usage_totals_event
-from kiss.core import stop_signal
+from kiss.core import step_interrupt, stop_signal
 from kiss.core.locked import locked_call
 from kiss.core.models.model import Attachment
 from kiss.core.printer import (
@@ -109,6 +109,12 @@ _DISPLAY_EVENT_TYPES = frozenset(
         "compaction",
         "context_edits",
         "gate_stage",
+        # A message typed into the running task stopped waiting for the
+        # agent: it was read (``drain_pending_user_messages``) or the
+        # user deleted it (``commands._cmd_delete_steer_message``).
+        # Persisted so a replay leaves the message's panel as the live
+        # page did: without its buttons, or gone.
+        "steer_settled",
     }
 )
 
@@ -730,20 +736,29 @@ def name_prompts(event: dict[str, Any], prompt: object) -> dict[str, Any]:
 
 def _take_pending_messages(
     state: agent_state.AgentState,
-) -> tuple[list[str], list[Attachment], list[str]]:
+) -> tuple[list[str], list[Attachment], list[str], list[str]]:
     """Under ``STATE_LOCK``: pop *state*'s queued prompts, their files and its deferred echoes.
 
     The files of every queued message are flattened into one list:
     the live agent shows them as one user message after the texts,
-    which it gets as plain text (see :class:`IdentifiedPrompt`).
+    which it gets as plain text (see :class:`IdentifiedPrompt`).  The
+    last list names the popped prompts (:func:`prompt_ids_of`): the
+    messages that stop waiting here.
+
+    A request to end the calling agent's step so that it reads a message
+    now (``commands._cmd_force_steer_message``) is withdrawn: the step
+    that reads the queue is not the one to end, and the request is made
+    under this lock only while its message waits, so none follows.
     """
+    step_interrupt.withdraw()
     queued = [str(message) for message in state.pending_user_messages]
+    read = [i for message in state.pending_user_messages for i in prompt_ids_of(message)]
     state.pending_user_messages.clear()
     attachments = [att for files in state.pending_user_attachments for att in files]
     state.pending_user_attachments.clear()
     deferred = list(state.unattributed_prompt_echoes)
     state.unattributed_prompt_echoes.clear()
-    return queued, attachments, deferred
+    return queued, attachments, deferred, read
 
 
 class _BashState:
@@ -1323,7 +1338,9 @@ class JsonPrinter(Printer):
         Duck-typed bridge called by the agent's pre-step hook.  Also
         emits a durable ``recordOnly`` prompt echo for every message
         whose live echo could not be attributed to a task id at
-        queueing time, so the echo lands in the correct trajectory.
+        queueing time, so the echo lands in the correct trajectory,
+        and a ``steer_settled`` event naming the messages read: the
+        chat page takes the Delete and Force buttons off them.
 
         Returns:
             The queued user messages, oldest first, and the files
@@ -1333,7 +1350,7 @@ class JsonPrinter(Printer):
         state = agent_state.get(self._task_key())
         if state is None:
             return [], []
-        queued, attachments, deferred = locked_call(
+        queued, attachments, deferred, read = locked_call(
             agent_state.STATE_LOCK, _take_pending_messages, state,
         )
         for msg in deferred:
@@ -1354,6 +1371,14 @@ class JsonPrinter(Printer):
                 locked_call(
                     agent_state.STATE_LOCK, state.unattributed_prompt_echoes.append, msg,
                 )
+        if read:
+            try:
+                self.broadcast({"type": "steer_settled", "steer": True, "promptIds": read})
+            except Exception:
+                # The messages are on their way to the model whatever
+                # happens here: raising would lose them.  Their buttons
+                # then stay until the task ends, and do nothing.
+                logger.debug("steer_settled broadcast failed", exc_info=True)
         return queued, attachments
 
     def has_pending_user_messages(self) -> bool:

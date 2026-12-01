@@ -12,6 +12,9 @@ that every path in ``scripts/exclude.json`` stays out of every public commit,
 that ``release_needed`` publishes exactly when the public tip is not that
 release chain holding origin's current tree, and that a public repo of
 another shape is converted by one leased atomic push that re-points its tags.
+The public tree must work without what was excluded: its ``pyproject.toml``
+lists no console script of an excluded module, and a file of it that imports
+an excluded module stops the release.
 """
 
 import subprocess

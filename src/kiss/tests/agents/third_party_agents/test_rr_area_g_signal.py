@@ -14,11 +14,23 @@ a mock.
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
+from typing import Any
 
+from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.agents.third_party_agents.signal.signal_sea import SignalChannelBackend
+from kiss.core.models.model import Attachment
 from kiss.tests.agents.third_party_agents.conftest import install_cli_on_path
+from kiss.tests.agents.third_party_agents.recording_http import (
+    RecordingHandler,
+    recording_server,
+)
 from kiss.tests.agents.third_party_agents.signal_cli import FAKE_SIGNAL_CLI
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
 class TestSendSignalMessage(unittest.TestCase):
@@ -59,3 +71,101 @@ class TestSendSignalMessage(unittest.TestCase):
         result = json.loads(self._backend.send_signal_message("+1AAA", "hi"))
         self.assertFalse(result["ok"])
         self.assertTrue(result["error"])
+
+
+# A signal-cli stand-in that keeps a copy of the file a ``send -a`` attaches,
+# under the attached file's own extension (``sent.png``).
+_COPYING_SIGNAL_CLI = """#!/usr/bin/env python3
+import os
+import shutil
+import sys
+args = sys.argv[1:]
+if "-a" in args:
+    attached = args[args.index("-a") + 1]
+    here = os.path.dirname(os.path.abspath(__file__))
+    shutil.copy(attached, os.path.join(here, "sent" + os.path.splitext(attached)[1]))
+sys.exit(0)
+"""
+
+_PNG = bytes([137, 80, 78, 71, 13, 10, 26, 10]) + b"pasted-image"
+_SAVED = re.compile(r"files are saved at: (\S+)\. Pass these paths")
+
+
+def _chat_reply(request: str) -> dict[str, Any]:
+    """Send the saved attachment over Signal, then finish once the tool has answered."""
+    if '"role": "tool"' not in request:
+        match = _SAVED.search(request)
+        name, args = "send_attachment", {
+            "recipient": "+1AAA",
+            "message": "here it is",
+            "file_path": match.group(1) if match else "",
+        }
+    else:
+        name, args = "finish", {"success": True, "summary_in_html": "sent"}
+    message = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": f"call_{name}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }],
+    }
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+
+
+class _ChatHandler(RecordingHandler):
+    """An OpenAI chat-completions endpoint driven by :func:`_chat_reply`."""
+
+    def do_POST(self) -> None:  # noqa: N802
+        """Answer one chat-completions request."""
+        self._json(200, _chat_reply(json.dumps(self._read_body())))
+
+
+class TestSendPastedImage(unittest.TestCase):
+    """A file pasted into the chat can be sent as a Signal attachment.
+
+    It reaches the model as inline content only; the agent saves it as a
+    file and names the path in the prompt, which ``send_attachment``
+    then takes.  Real ``SorcarAgent.run`` against a local
+    chat-completions server and a real ``signal-cli`` stand-in program.
+    """
+
+    def test_pasted_image_is_saved_and_sent(self) -> None:
+        """The file signal-cli attaches is a .png holding the pasted image's bytes."""
+        self._assert_sent(Attachment(data=_PNG, mime_type="image/png"), ".png")
+
+    def test_file_of_an_unnamed_kind_is_saved_and_sent(self) -> None:
+        """A file of a type neither the prompt's count nor ``mimetypes`` knows is saved too."""
+        unknown = Attachment(data=b"raw bytes", mime_type="application/x-kiss-unknown")
+        self._assert_sent(unknown, ".bin")
+
+    def _assert_sent(self, attachment: Attachment, suffix: str) -> None:
+        """Run the task with *attachment* pasted; signal-cli must attach it as a *suffix* file."""
+        cli_dir = install_cli_on_path(self, "signal-cli", _COPYING_SIGNAL_CLI)
+        tmp = Path(tempfile.mkdtemp(prefix="kiss-signal-paste-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        saved = redirect_persistence(tmp)
+        self.addCleanup(restore_persistence, saved)
+        backend = SignalChannelBackend()
+        backend._phone_number = "+1BOT"
+
+        with recording_server(_ChatHandler) as server:
+            result = SorcarAgent("signal-paste").run(
+                prompt_template="send the attached image to +1AAA via Signal",
+                model_name="gpt-4o-mini",
+                model_config={"base_url": f"{server.base_url}/v1", "api_key": "test-key"},
+                work_dir=str(tmp),
+                web_tools=False,
+                max_steps=5,
+                tools=[backend.send_attachment],
+                attachments=[attachment],
+            )
+
+        self.assertIn("success: true", result)
+        self.assertEqual((cli_dir / f"sent{suffix}").read_bytes(), attachment.data)

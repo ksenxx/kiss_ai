@@ -1,0 +1,144 @@
+# Author: Koushik Sen (ksen@berkeley.edu)
+# Contributors:
+# Koushik Sen (ksen@berkeley.edu)
+# add your name here
+"""The chat page of the showcase: the real page over a fake daemon.
+
+``app_html`` is the product's chat page (``web_server._build_html``)
+with ``daemon.js`` and the ``daemon_<area>.js`` handlers in place of
+``media/transport.js``; the handlers answer the page's commands from the
+data that the ``data_<area>.py`` modules build.  ``new_context`` opens
+the browser context it is shown in, whose clock, time zone and language
+are fixed, so every run shows the same times and dates.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import ui_theme_screenshots as shots
+from playwright.sync_api import Browser, BrowserContext, Frame, Route
+from showcase import data_composer, data_content, data_history, data_panels, data_run, world
+
+HERE = Path(__file__).resolve().parent
+
+# The areas of the page, each with a data module and a handler script.
+AREAS = ("history", "composer", "panels", "content", "run")
+
+
+def showcase_data() -> dict[str, Any]:
+    """Return the made-up data of every area, keyed by area name.
+
+    The handler scripts read it as ``window.__daemon.data.<area>``.
+    """
+    return {
+        "history": data_history.build(),
+        "composer": data_composer.build(),
+        "panels": data_panels.build(),
+        "content": data_content.build(),
+        "run": data_run.build(),
+    }
+
+
+def app_html() -> str:
+    """Return the chat page with the fake daemon in place of its transport."""
+    # "</" would end the inline script element.
+    data = json.dumps(showcase_data()).replace("</", "<\\/")
+    scripts = [f"window.__SHOWCASE_DATA__ = {data};", (HERE / "daemon.js").read_text()]
+    scripts += [(HERE / f"daemon_{area}.js").read_text() for area in AREAS]
+    return shots.remote_page_html("\n".join(scripts))
+
+
+def new_context(browser: Browser, width: int, height: int, scale: float) -> BrowserContext:
+    """Open a browser context with the showcase's clock, time zone and language.
+
+    Args:
+        browser: The Playwright browser.
+        width: Viewport width in CSS pixels.
+        height: Viewport height in CSS pixels.
+        scale: Device pixels per CSS pixel (2 for a print-quality capture).
+
+    Returns:
+        The context; its clock stands at ``world.NOW`` until a film
+        moves it on (``stage.Film``).
+    """
+    context = browser.new_context(
+        viewport={"width": width, "height": height},
+        device_scale_factor=scale,
+        timezone_id=world.TIMEZONE,
+        locale="en-US",
+    )
+    context.clock.install(time=world.NOW)
+    # The clock stands still while a page loads, however long that takes:
+    # every timer the page starts at load counts from world.NOW.
+    context.clock.pause_at(world.NOW)
+    return context
+
+
+def route_html(context: BrowserContext, url: str, html: str) -> None:
+    """Serve ``html`` at ``url`` to every page and frame of ``context``."""
+    context.route(url, _HtmlAnswer(html).fulfil)
+
+
+class _HtmlAnswer:
+    """A routed request's answer: one HTML document."""
+
+    def __init__(self, html: str) -> None:
+        self.html = html
+
+    def fulfil(self, route: Route) -> None:
+        """Answer ``route`` with the document."""
+        route.fulfill(status=200, content_type="text/html", body=self.html)
+
+
+def app_url(base: str) -> str:
+    """Return the chat page's address on the media server at ``base``."""
+    return f"{base}/__showcase__/app"
+
+
+def prepare_context(
+    context: BrowserContext, base: str, theme: str, sidebar_w: int, meta_w: int
+) -> None:
+    """Make ``context`` serve the chat page at ``app_url(base)`` as its user left it.
+
+    What a user's browser remembers of the page is put into its
+    ``localStorage``: the theme (``applyRemoteTheme`` in ``main.js``),
+    "Don't show tips automatically", and the widths the user dragged
+    the two side panels to (``setupPanelResizer``).
+
+    Args:
+        context: A context of ``new_context``.
+        base: The media server's base URL (``shots.start_media_server``).
+        theme: ``"dark"`` or ``"light"``.
+        sidebar_w: Width of the Chats panel in CSS pixels.
+        meta_w: The same for the panel on the right.
+    """
+    stored = {
+        "kissTipsOptOut": "1",
+        "kissRemoteTheme": theme,
+        "kiss-sidebar-w": str(sidebar_w),
+        "kiss-meta-w": str(meta_w),
+    }
+    # The script runs in every document of the context; the blank one a
+    # frame starts with has no storage and throws on the attempt.
+    context.add_init_script(
+        f"try {{ for (const [key, value] of Object.entries({json.dumps(stored)}))"
+        " localStorage.setItem(key, value); } catch {}"
+    )
+    route_html(context, app_url(base), app_html())
+
+
+def wait_until_ready(frame: Frame) -> None:
+    """Wait until the chat page in ``frame`` shows its app, at rest.
+
+    The page un-hides ``#app`` when the daemon reports itself connected,
+    which the fake daemon does in its answer to ``ready``.  It is at rest
+    once it has handled the answers to everything it asked at load.
+    """
+    frame.wait_for_function(
+        "() => !!window._testApi && document.getElementById('app').style.display !== 'none'",
+        timeout=15000,
+    )
+    frame.evaluate("() => window.__daemon.idle()")

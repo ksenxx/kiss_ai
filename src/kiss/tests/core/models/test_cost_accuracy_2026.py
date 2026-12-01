@@ -41,13 +41,13 @@ from kiss.core.models.model_info import (
 
 class TestOpenAIGpt56CacheWritePricing:
     def test_gpt56_models_bill_cache_writes_at_1_25x_input(self):
-        """gpt-5.6-* cache writes are 1.25x input ($5.00/$2.50/$0.25 per MTok).
+        """gpt-5.6-* cache writes are 1.25x input ($6.25/$2.50/$0.25 per MTok).
 
-        Promotional prices from the Sep 2026 pricing page (sol $4, terra $2,
-        luna $0.20 per MTok input; promo runs through at least Nov 21, 2026).
+        developers.openai.com pricing 2026-12-01: sol $5, terra $2, luna $0.20
+        per MTok input (sol's $4 promotional price of Sep 2026 has ended).
         """
         expected = {
-            "gpt-5.6-sol": 5.00,
+            "gpt-5.6-sol": 6.25,
             "gpt-5.6-terra": 2.50,
             "gpt-5.6-luna": 0.25,
         }
@@ -80,7 +80,7 @@ class TestOpenAIGpt56CacheWritePricing:
 
     def test_gpt56_short_context_cost_matches_published_rates(self):
         cost = calculate_cost("gpt-5.6-sol", 100_000, 10_000, 20_000, 30_000)
-        expected = (100_000 * 4.0 + 10_000 * 20.0 + 20_000 * 0.40 + 30_000 * 5.0) / 1e6
+        expected = (100_000 * 5.0 + 10_000 * 30.0 + 20_000 * 0.50 + 30_000 * 6.25) / 1e6
         assert cost == pytest.approx(expected)
 
 
@@ -92,7 +92,7 @@ class TestOpenAIGpt56LongContextPricing:
 
     def test_gpt56_sol_long_context_cost(self):
         cost = calculate_cost("gpt-5.6-sol", 300_000, 5_000, 0, 0)
-        assert cost == pytest.approx((300_000 * 8.0 + 5_000 * 30.0) / 1e6)
+        assert cost == pytest.approx((300_000 * 10.0 + 5_000 * 45.0) / 1e6)
 
     def test_gpt56_luna_long_context_cost(self):
         cost = calculate_cost("gpt-5.6-luna", 300_000, 5_000, 10_000, 10_000)
@@ -133,7 +133,7 @@ class TestOpenAIGpt56LongContextPricing:
 
     def test_openai_threshold_is_272k_not_200k(self):
         cost = calculate_cost("gpt-5.6-sol", 250_000, 5_000)
-        assert cost == pytest.approx((250_000 * 4.0 + 5_000 * 20.0) / 1e6)
+        assert cost == pytest.approx((250_000 * 5.0 + 5_000 * 30.0) / 1e6)
         assert calculate_cost("gpt-5.5", 272_000, 0) == pytest.approx(272_000 * 5.0 / 1e6)
         assert calculate_cost("gpt-5.5", 272_001, 0) == pytest.approx(272_001 * 10.0 / 1e6)
 
@@ -337,37 +337,37 @@ class TestDirectCatalogPricesMatchProviderPages:
         assert calculate_cost("gemini-embedding-2-preview", 1_000_000, 0) == pytest.approx(0.20)
 
     def test_gemini_4_argon_cache_read_is_five_percent_of_input(self):
-        """ai.google.dev pricing 2026-10-13: Gemini 4 Argon is $2 / $10 with implicit
-        caching discounting cached input by 95% to $0.10 (0.05x), unlike the 0.1x the
-        generic Gemini rule derives; it has no >200K tier.  OpenRouter's
-        ``google/gemini-4-argon`` endpoints publish the same $0.10 read and a
-        $0.1875 cache write.
+        """ai.google.dev pricing 2026-12-01: Gemini 4 Argon is $4 / $20 ($2 / $10 through
+        2026-11-30) with implicit caching discounting cached input by 95% to $0.20
+        (0.05x), unlike the 0.1x the generic Gemini rule derives; it has no >200K tier.
+        OpenRouter's ``google/gemini-4-argon`` endpoints publish the same $0.20 read
+        and a $0.375 cache write.
         """
         for name in ("gemini-4-argon", "openrouter/google/gemini-4-argon"):
             info = MODEL_INFO[name]
-            assert info.input_price_per_1M == pytest.approx(2.0), name
-            assert info.output_price_per_1M == pytest.approx(10.0), name
-            assert info.cache_read_price_per_1M == pytest.approx(0.10), name
-            assert calculate_cost(name, 300_000, 0, 0, 0) == pytest.approx(0.60), name
+            assert info.input_price_per_1M == pytest.approx(4.0), name
+            assert info.output_price_per_1M == pytest.approx(20.0), name
+            assert info.cache_read_price_per_1M == pytest.approx(0.20), name
+            assert calculate_cost(name, 300_000, 0, 0, 0) == pytest.approx(1.20), name
         assert calculate_cost("gemini-4-argon", 1_000, 2_000, 500_000, 0) == pytest.approx(
-            (1_000 * 2.0 + 2_000 * 10.0 + 500_000 * 0.10) / 1e6
+            (1_000 * 4.0 + 2_000 * 20.0 + 500_000 * 0.20) / 1e6
         )
         assert calculate_cost("openrouter/google/gemini-4-argon", 0, 0, 0, 1_000_000) == (
-            pytest.approx(0.1875)
+            pytest.approx(0.375)
         )
 
     @pytest.mark.parametrize(
         ("name", "inp", "read"),
         [
-            ("gemini-4-carbon", 2.0, 0.10),
-            ("gemini-4-carbon-high", 2.0, 0.10),
+            ("gemini-4-carbon", 4.0, 0.20),
+            ("gemini-4-carbon-high", 4.0, 0.20),
             ("gemini-4-hydrogen", 1.5, 0.075),
             ("gemini-4-hydrogen-low", 1.5, 0.075),
             ("openrouter/google/gemini-4-hydrogen", 1.5, 0.075),
         ],
     )
     def test_every_gemini_4_cache_read_is_five_percent_of_input(self, name, inp, read):
-        """ai.google.dev pricing 2026-11-13: Carbon $2 / $0.10 cached, Hydrogen $1.50 / $0.075.
+        """ai.google.dev pricing 2026-12-01: Carbon $4 / $0.20 cached, Hydrogen $1.50 / $0.075.
 
         Both direct entries carry no cache price (the updater adds Gemini models
         without one), and the generic 0.1x Gemini rule billed every cached token
@@ -402,11 +402,11 @@ class TestDirectCatalogPricesMatchProviderPages:
 class TestLongContextTierUsesPromptTokens:
     def test_large_output_does_not_trigger_long_context_tier(self):
         cost = calculate_cost("gpt-5.6-sol", 250_000, 100_000)
-        assert cost == pytest.approx((250_000 * 4.0 + 100_000 * 20.0) / 1e6)
+        assert cost == pytest.approx((250_000 * 5.0 + 100_000 * 30.0) / 1e6)
 
     def test_prompt_side_cache_tokens_count_toward_tier(self):
         cost = calculate_cost("gpt-5.6-sol", 250_000, 1_000, 60_000, 0)
-        expected = (250_000 * 8.0 + 1_000 * 30.0 + 60_000 * 0.80) / 1e6
+        expected = (250_000 * 10.0 + 1_000 * 45.0 + 60_000 * 1.00) / 1e6
         assert cost == pytest.approx(expected)
 
     def test_gemini_output_excluded_from_tier_decision(self):
@@ -748,9 +748,9 @@ class TestDirectGpt56AndGpt6RulesMatchOpenRouterTwins:
 
     def test_pairs_exist(self):
         names = {n for n, _ in self._pairs()}
-        # gpt-5.6-sol left the set on 2026-11-12: openrouter.ai's API now
-        # lists its twin at $4.40/$22 (the in-region endpoints) against
-        # OpenAI's $4/$20, so the two no longer agree on base prices.
+        # gpt-5.6-sol is not required: it leaves the set whenever openrouter.ai
+        # lists its twin at another base price than OpenAI's (2026-11-12:
+        # $4.40/$22, the in-region endpoints, against $4/$20).
         assert {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra"} <= names
 
     def test_cache_read_and_write_rates_match(self):
@@ -795,8 +795,8 @@ class TestGptProLongContextTier:
 
 class TestGeminiProLatestIsFlatPriced:
     """OpenRouter's rolling ``~google/gemini-pro-latest`` tracks Gemini 4
-    Argon since the 2026-10-21 catalog refresh: $2/$0.10/$10 over the whole
-    1M window with no ``overrides`` in its listing
+    Argon since the 2026-10-21 catalog refresh: $4/$0.20/$20 (2026-12-01)
+    over the whole 1M window with no ``overrides`` in its listing
     (https://openrouter.ai/api/v1/models), like direct ``gemini-4-argon``
     (https://ai.google.dev/gemini-api/docs/pricing).  The token-priced
     fallback must not reprice a long prompt at the old 2x/1.5x tier that
@@ -806,9 +806,9 @@ class TestGeminiProLatestIsFlatPriced:
     def test_no_uplift_above_200k(self, name: str):
         info = MODEL_INFO[name]
         listed = (info.input_price_per_1M, info.cache_read_price_per_1M, info.output_price_per_1M)
-        assert listed == (2.0, 0.1, 10.0)
+        assert listed == (4.0, 0.2, 20.0)
         assert _long_context_uplift(name) is None
-        flat = (150_000 * 2.0 + 60_000 * 0.10 + 10_000 * 10.0) / 1e6
+        flat = (150_000 * 4.0 + 60_000 * 0.20 + 10_000 * 20.0) / 1e6
         assert calculate_cost(name, 150_000, 10_000, 60_000) == pytest.approx(flat)
 
     def test_gemini_3_1_pro_keeps_its_tier(self):

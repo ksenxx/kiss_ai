@@ -27,7 +27,6 @@ from kiss.agents.seas.autorouter import autorouter_sea
 from kiss.agents.seas.bestrouter import bestrouter_sea
 from kiss.agents.seas.ccxbestrouter import ccxbestrouter_sea
 from kiss.agents.seas.coding import coding_sea, gate_readers, shell_changes
-from kiss.agents.seas.orautorouter import orautorouter_sea
 from kiss.agents.seas.orbestrouter import orbestrouter_sea
 from kiss.agents.sorcar import shell_scan, sorcar_agent, useful_tools
 from kiss.benchmarks.terminal_bench import run as tb_run
@@ -76,7 +75,6 @@ def test_readmes_name_the_router_models() -> None:
             ccxbestrouter_sea.SIMPLE_MODEL,
             ccxbestrouter_sea.PRIMARY_MODEL,
             ccxbestrouter_sea.REVIEW_MODEL,
-            orautorouter_sea.ROUTER_MODEL,
             orbestrouter_sea.SIMPLE_MODEL,
             orbestrouter_sea.PRIMARY_MODEL,
             orbestrouter_sea.REVIEW_MODEL,

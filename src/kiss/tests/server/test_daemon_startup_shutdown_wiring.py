@@ -386,19 +386,31 @@ class TestAutocompleteWorkerStop(unittest.TestCase):
 
 
 class TestBrowserTabHandoffRegistration(_DaemonHarness):
-    """Connector sign-in pages reach the daemon's Browser tab only while it serves."""
+    """Sign-in pages and the user's Chrome tabs reach the Browser tab only while it serves."""
 
     config: dict[str, Any] = {}
 
     async def test_opener_is_registered_while_serving_and_cleared_on_stop(self) -> None:
-        """start_async registers the Browser-tab opener; stop_async clears it."""
+        """start_async registers the Browser-tab opener and the mirror service; stop_async
+        clears them, the mirror service only when no later daemon has registered its own."""
+        from kiss.agents.sorcar import tab_mirror
         from kiss.core import browser_handoff
+        from kiss.server.browser_tab import BrowserTabService
 
+        browser_tabs = self.server._agent_server.browser_tabs
+        self.assertIsNot(
+            tab_mirror._mirrors, browser_tabs, "a daemon that was only made shows no tabs"
+        )
         # Process-global: a daemon an earlier test of this process left
         # serving (or still stopping) may have registered its opener.
         # What is asserted is this daemon's own registration and clearing.
         browser_handoff._browser_tab_opener = None
         await self.server.start_async()
+        self.assertIs(
+            tab_mirror._mirrors,
+            browser_tabs,
+            "a served daemon shows the tabs its tools drive in the user's Chrome",
+        )
         opener = browser_handoff._browser_tab_opener
         self.assertIsNotNone(opener, "a served daemon must hand sign-in pages to its tab")
         assert opener is not None
@@ -415,15 +427,21 @@ class TestBrowserTabHandoffRegistration(_DaemonHarness):
             self.server._agent_server.browser_tabs.waits_for_user,
             "and must say when the tab of a page it opened no longer waits",
         )
+        later = BrowserTabService(MemoryPrinter(), self.tmpdir / "later-profile")
+        tab_mirror.set_mirrors(later)
         await self._stop()
         self.assertIsNone(
             browser_handoff._browser_tab_opener,
             "a stopped daemon's tab has no surfaces: hand-offs must fall back",
         )
         self.assertIsNone(browser_handoff._browser_tab_waits)
+        self.assertIs(tab_mirror._mirrors, later, "a stopping daemon unregisters itself alone")
+        tab_mirror.unset_mirrors(later)
+        self.assertIsNone(tab_mirror._mirrors)
 
     async def test_failed_setup_leaves_no_opener_behind(self) -> None:
-        """A setup that fails after registering rolls the registration back too."""
+        """A setup that fails after registering rolls the registrations back too."""
+        from kiss.agents.sorcar import tab_mirror
         from kiss.core import browser_handoff
 
         # Occupy the daemon's port so binding the WSS listener fails at once.
@@ -440,6 +458,7 @@ class TestBrowserTabHandoffRegistration(_DaemonHarness):
         self.assertIsNone(self.server._ws_server)
         self.assertIsNone(browser_handoff._browser_tab_opener)
         self.assertIsNone(browser_handoff._browser_tab_waits)
+        self.assertIsNot(tab_mirror._mirrors, self.server._agent_server.browser_tabs)
 
 
 if __name__ == "__main__":  # pragma: no cover — manual runs

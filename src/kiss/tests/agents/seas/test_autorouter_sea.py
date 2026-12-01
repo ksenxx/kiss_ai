@@ -155,18 +155,35 @@ def test_agent_file_loader_stages_the_sea_tools() -> None:
     assert {tool.__name__ for tool in cmd["toolsHook"]([])} == _TOOL_NAMES
 
 
-def test_tier_candidates_are_distinct_catalog_models() -> None:
-    """Every candidate is priced by the catalog and belongs to exactly one tier."""
-    assert tuple(autorouter_sea.TIERS) == autorouter_sea.TIER_NAMES
+def test_candidates_are_one_list_tiered_by_catalog_cost() -> None:
+    """One list of distinct catalog models; each model's tier is its reference-unit cost band."""
     assert autorouter_sea.TIER_NAMES == ("small", "medium", "frontier")
-    seen: set[str] = set()
-    for tier, candidates in autorouter_sea.TIERS.items():
-        assert candidates, tier
-        for model, note in candidates:
-            assert model in MODEL_INFO, f"{tier}: {model} is not in the model catalog"
-            assert note
-            assert model not in seen, f"{model} appears in two tiers"
-            seen.add(model)
+    models = [model for model, _ in autorouter_sea.MODELS]
+    assert len(models) == len(set(models))
+    for model, note in autorouter_sea.MODELS:
+        assert model in MODEL_INFO, f"{model} is not in the model catalog"
+        assert note
+        info = MODEL_INFO[model]
+        usd = round(info.input_price_per_1M * 0.2 + info.output_price_per_1M * 0.02, 4)
+        tier = autorouter_sea.model_tier(model)
+        assert usd <= autorouter_sea.TIER_MAX_USD[tier], (model, tier)
+        cheaper = autorouter_sea.TIER_NAMES[: autorouter_sea.TIER_NAMES.index(tier)]
+        assert all(usd > autorouter_sea.TIER_MAX_USD[t] for t in cheaper), (model, tier)
+    assert autorouter_sea.model_tier("no-such-model") == ""
+    tiers = autorouter_sea.tiers_by_cost(autorouter_sea.MODELS + (("no-such-model", "x"),))
+    assert tuple(tiers) == autorouter_sea.TIER_NAMES
+    assert all(tiers.values())
+    # Every priced candidate lands in exactly one tier, in list order; the unpriced in none.
+    assert sorted(m for c in tiers.values() for m, _ in c) == sorted(models)
+    for candidates in tiers.values():
+        assert list(candidates) == [c for c in autorouter_sea.MODELS if c in candidates]
+    # Cost, not a hand-made table, decides: the cheapest flash model is small, Opus frontier.
+    assert autorouter_sea.model_tier("openrouter/deepseek/deepseek-v4.1-flash") == "small"
+    assert autorouter_sea.model_tier("openrouter/anthropic/claude-opus-5.5-max") == "frontier"
+    # Every model the autorouter names is an OpenRouter one, so one OpenRouter key runs it.
+    named = [m for m, _ in autorouter_sea.MODELS]
+    named += [autorouter_sea.ROUTER_MODEL, autorouter_sea.RSI7D_JOB_MODEL]
+    assert all(m.startswith("openrouter/") and m in MODEL_INFO for m in named), named
 
 
 def test_model_menu_prices_every_candidate_from_the_catalog() -> None:
@@ -175,9 +192,10 @@ def test_model_menu_prices_every_candidate_from_the_catalog() -> None:
     menu = json.loads(autorouter_sea.model_menu(tokens_in, tokens_out))
     available = set(get_available_models())
     assert list(menu) == list(autorouter_sea.TIER_NAMES)
+    tiers = autorouter_sea.tiers_by_cost(autorouter_sea.MODELS)
     for tier, records in menu.items():
-        assert [r["model"] for r in records] == [m for m, _ in autorouter_sea.TIERS[tier]]
-        for record, (model, note) in zip(records, autorouter_sea.TIERS[tier], strict=True):
+        assert [r["model"] for r in records] == [m for m, _ in tiers[tier]]
+        for record, (model, note) in zip(records, tiers[tier], strict=True):
             info = MODEL_INFO[model]
             assert record["input_per_1M"] == info.input_price_per_1M
             assert record["output_per_1M"] == info.output_price_per_1M
@@ -204,7 +222,7 @@ def test_pick_model_returns_the_first_runnable_candidate_and_honours_exclude() -
         "Error: unknown tier 'huge'; use one of small, medium, frontier."
     )
     for tier in autorouter_sea.TIER_NAMES:
-        runnable = runnable_candidates(autorouter_sea.TIERS, tier)
+        runnable = runnable_candidates(autorouter_sea.MODELS, tier)
         picked = autorouter_sea.pick_model(tier, 1_000_000, 100_000)
         if not runnable:
             assert picked.startswith(f"Error: no runnable model in tier {tier!r}"), picked
@@ -230,7 +248,7 @@ def test_pick_model_returns_the_first_runnable_candidate_and_honours_exclude() -
 
 def test_estimate_cost_uses_catalog_prices_and_rejects_unknown_models() -> None:
     """The estimate is (input price * tokens_in + output price * tokens_out) / 1M."""
-    model = autorouter_sea.TIERS["medium"][0][0]
+    model = autorouter_sea.MODELS[0][0]
     info = MODEL_INFO[model]
     estimate = json.loads(autorouter_sea.estimate_cost(model, 2_000_000, 500_000))
     assert estimate == {
@@ -393,8 +411,9 @@ def test_agent_run_offers_routing_and_dispatch_tools_and_logs_with_the_task_id(
     """
     home = tmp_path / "home"
     monkeypatch.setenv("KISS_HOME", str(home))
-    runnable = runnable_candidates(autorouter_sea.TIERS, "medium")
-    model = runnable[0] if runnable else autorouter_sea.TIERS["medium"][0][0]
+    medium = autorouter_sea.tiers_by_cost(autorouter_sea.MODELS)["medium"]
+    runnable = runnable_candidates(autorouter_sea.MODELS, "medium")
+    model = runnable[0] if runnable else medium[0][0]
     run = sea_commands.evaluate_sea([AutorouterSea()], "add a --json flag to the export command")
     script = [
         tool_call_body("pick_model", {"tier": "medium"}, prompt_tokens=500),

@@ -84,7 +84,7 @@
    * expanded panel and a summary panel show no preview; a collapsed
    * panel with a description argument (Bash, run_agent, run_parallel,
    * run_commands_parallel) previews its description and a collapsed
-   * Read or Write panel its path (no "description:" / "path:" label);
+   * Read, Write or Edit panel its path (no "description:" / "path:" label);
    * any other collapsed panel previews its content text.
    *
    * @param {Element} panelEl The collapsible panel.

@@ -618,7 +618,9 @@ class SignalChannelBackend(ToolMethodBackend):
         Args:
             recipient: Recipient phone number.
             message: Message text.
-            file_path: Local path to the file to attach.
+            file_path: Local path to the file to attach.  An image or
+                file the user attached to the chat is saved in the task's
+                scratch dir, and the prompt names its path: pass that.
 
         Returns:
             JSON string with ok status.

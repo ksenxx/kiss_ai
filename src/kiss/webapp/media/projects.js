@@ -60,7 +60,8 @@
     ['use_memory', 'Use persistent memory'],
     ['compaction', 'Compaction'],
     ['chrome_bridge', 'Drive my Chrome'],
-    ['victory_sound', 'Play a sound when a task finishes'],
+    // Stored under the name of the one sound there was at first.
+    ['victory_sound', 'Play chat send/receive sounds'],
     [
       'claude_code_use_subscription',
       'Bill my Claude subscription for cc/ models (hide ANTHROPIC_API_KEY from the claude CLI)',
@@ -442,8 +443,8 @@
     for (const box of panel.el.querySelectorAll('input[data-setting]')) {
       if (panel.edited.has(box)) settings[box.dataset.setting] = box.checked;
     }
-    // The sound is a preference of this browser, not a setting of the
-    // product: the project keeps it only while it differs.
+    // The chat sounds are a preference of this browser, not a setting
+    // of the product: the project keeps it only while it differs.
     if (settings.victory_sound === !!page.config.victory_sound)
       delete settings.victory_sound;
     for (const input of panel.el.querySelectorAll('input[data-key]')) {

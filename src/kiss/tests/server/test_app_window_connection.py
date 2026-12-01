@@ -42,7 +42,7 @@ import pytest
 from websockets.asyncio.client import ClientConnection, connect
 
 import kiss.core.user_config as vc
-from kiss.server import standalone_app
+from kiss.server import standalone_app, web_server
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import (
     nproc_limit_lowered_to_one,
@@ -104,9 +104,9 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
             os.environ["HOME"] = self._orig_home
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    async def _connect(self, query: str = "") -> ClientConnection:
-        """Open and authenticate a WebSocket connection to ``/ws`` + *query*."""
-        ws = await connect(f"wss://127.0.0.1:{self.port}/ws{query}", ssl=self.ctx)
+    async def _connect(self, query: str = "", path: str = "/ws") -> ClientConnection:
+        """Open and authenticate a WebSocket connection to *path* + *query*."""
+        ws = await connect(f"wss://127.0.0.1:{self.port}{path}{query}", ssl=self.ctx)
         self._sockets.append(ws)
         await ws.send(json.dumps({"type": "auth", "password": ""}))
         resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
@@ -168,6 +168,28 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
         self.server._close_ws_listeners()
         await self._popups(0)
         self.assertEqual(standalone_app._quit_armings, armed, "the daemon closed it: a drop")
+
+    @unittest.skipUnless(web_server.simpleapp, "this release has no Baby TV app")
+    async def test_the_popup_showing_baby_tv_is_counted_too(self) -> None:
+        """The popup that moved to the Baby TV page holds ``/simpleapp/ws?appWindow=1``."""
+        popup = await self._connect("?appWindow=1", "/simpleapp/ws")
+        await self._popups(1)
+        # What the page sends on it is dropped: it is no call, and gets no answer.
+        await popup.send(json.dumps({"method": "screens", "params": {}}))
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(popup.recv(), timeout=0.5)
+        self.assertIs(await self._open(), True)
+        armed = standalone_app._quit_armings
+        await popup.close(code=standalone_app.APP_WINDOW_GONE_CLOSE_CODE)
+        await self._popups(0)
+        self.assertEqual(standalone_app._quit_armings, armed + 1, "the page went away")
+        # A connection that breaks leaves the page there, connecting again.
+        popup = await self._connect("?appWindow=1", "/simpleapp/ws")
+        await self._popups(1)
+        armed = standalone_app._quit_armings
+        popup.transport.abort()
+        await self._popups(0)
+        self.assertEqual(standalone_app._quit_armings, armed, "a drop")
 
     async def test_a_failed_service_teardown_still_releases_the_popup(self) -> None:
         """A teardown step that raises (remote views cannot start their thread)

@@ -67,7 +67,7 @@ _ACTIVE_CONTENT_TAB = "#content-tab-list .chat-tab.content-tab.active"
 def browser():
     """One shared headless Chromium for every test in this module."""
     with sync_playwright() as p:
-        b = p.chromium.launch(headless=True)
+        b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
         yield b
         b.close()
 

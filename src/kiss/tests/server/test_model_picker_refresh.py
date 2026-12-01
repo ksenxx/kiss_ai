@@ -176,15 +176,15 @@ class TestModelPickerRefresh(TestCase):
 
             server.printer.broadcast = capture  # type: ignore[assignment]
 
-            assert server._default_model != "claude-sonnet-4-5"
-            vc.save_config({"default_model": "claude-sonnet-4-5"})
+            assert server._default_model != "claude-sonnet-4-6"
+            vc.save_config({"default_model": "claude-sonnet-4-6"})
             server._get_models()
 
             with lock:
                 model_events = [e for e in events if e.get("type") == "models"]
             assert model_events
             ev = model_events[-1]
-            assert ev["selected"] == "claude-sonnet-4-5", (
+            assert ev["selected"] == "claude-sonnet-4-6", (
                 f"valid user selection overridden: {ev['selected']!r}"
             )
         finally:

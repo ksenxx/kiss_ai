@@ -71,13 +71,14 @@ class TestPageMediaCacheBust(unittest.TestCase):
         # The runtime theme swap must fetch a versioned dark sheet too.
         dark = "highlight-dark.css"
         self.assertIn(f'"dark": "/media/{dark}?v={_asset_hash(dark)}"', html)
-        # The clips the page plays at runtime (the voice ack, the victory
-        # jingle of a finished task) ride versioned in the voice config
-        # and are precached with the app shell.
+        # The clips the page plays at runtime (the voice ack, the chat
+        # sounds of a message sent and one received) ride versioned in
+        # the voice config and are precached with the app shell.
         shell = web_server._app_shell_urls(web_server._brand_css_asset_names())
         for key, name in (
             ("ackAudioUrl", "working-on-it.mp3"),
-            ("victoryAudioUrl", "victory.mp3"),
+            ("chatSendAudioUrl", "chat-send.mp3"),
+            ("chatReceiveAudioUrl", "chat-receive.mp3"),
         ):
             url = f"/media/{name}?v={_asset_hash(name)}"
             self.assertIn(f'"{key}": "{url}"', html)
@@ -104,22 +105,23 @@ class TestPageMediaCacheBust(unittest.TestCase):
             response.headers["Cache-Control"],
             "no-cache, no-store, must-revalidate",
         )
-        # The victory jingle is served as audio under its versioned URL.
-        clip = Request(
-            path=f"/media/victory.mp3?v={_asset_hash('victory.mp3')}",
-            headers=Headers(),
-        )
-        clip_response = asyncio.run(
-            server._process_request(cast(ServerConnection, conn), clip),
-        )
-        assert clip_response is not None
-        self.assertEqual(clip_response.status_code, 200)
-        self.assertEqual(clip_response.headers["Content-Type"], "audio/mpeg")
-        self.assertEqual(
-            clip_response.body,
-            (web_server.MEDIA_DIR / "victory.mp3").read_bytes(),
-        )
-        self.assertTrue(clip_response.body.startswith(b"\xff\xfb"), "an mp3 frame")
+        # The chat sounds are served as audio under their versioned URLs.
+        for name in ("chat-send.mp3", "chat-receive.mp3"):
+            clip = Request(
+                path=f"/media/{name}?v={_asset_hash(name)}",
+                headers=Headers(),
+            )
+            clip_response = asyncio.run(
+                server._process_request(cast(ServerConnection, conn), clip),
+            )
+            assert clip_response is not None
+            self.assertEqual(clip_response.status_code, 200)
+            self.assertEqual(clip_response.headers["Content-Type"], "audio/mpeg")
+            self.assertEqual(
+                clip_response.body,
+                (web_server.MEDIA_DIR / name).read_bytes(),
+            )
+            self.assertTrue(clip_response.body.startswith(b"\xff\xfb"), "an mp3 frame")
 
 
 class TestMediaVersionFollowsFileChanges(unittest.TestCase):

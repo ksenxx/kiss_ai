@@ -8,7 +8,8 @@ The catalog's ``thinking`` field is the reasoning effort an entry runs at
 (a base entry: the highest accepted level capped at ``high``; a generated
 ``-{level}`` alias: its suffix level).  The adapters have to turn it into
 the vendor's request parameter — ``output_config.effort`` for Claude
-(direct and through Bedrock), ``reasoning.effort`` on the Responses API,
+(direct and through Bedrock), ``reasoning.effort`` on the Responses API
+(OpenAI's own and Bedrock's, for a GPT model there),
 ``reasoning_effort`` on Chat Completions, ``thinking_config.thinking_level``
 for Gemini, ``--effort`` for the Claude Code CLI (``cc/*``) — unless ``model_config`` says
 otherwise.  The bare ``claude-opus-5-5`` used to be the exception: its
@@ -51,7 +52,7 @@ def _wire_level(m: Model) -> Any:
     if cls == "AnthropicModel":
         kw = m._build_create_kwargs()  # type: ignore[attr-defined]
         return (kw.get("output_config") or {}).get("effort")
-    if cls == "OpenAICompatibleModel2":
+    if cls in ("OpenAICompatibleModel2", "BedrockOpenAIModel"):
         kw = m._build_request_kwargs(tools=None)  # type: ignore[attr-defined]
         return (kw.get("reasoning") or {}).get("effort")
     if cls == "OpenAICompatibleModel":
@@ -103,6 +104,7 @@ def test_every_catalog_thinking_level_is_sent() -> None:
     [
         "claude-opus-5-5",
         "bedrock/us.anthropic.claude-opus-5-5",
+        "bedrock/us.openai.gpt-6-astra",
         "gpt-5.5",
         "claude-fable-5-1",
         "gemini-4-argon",

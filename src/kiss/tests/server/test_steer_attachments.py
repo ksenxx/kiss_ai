@@ -29,7 +29,7 @@ from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.agents.sorcar.sorcar_agent import SorcarAgent, save_attachments
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.core.models.model import Attachment
 from kiss.server import agent_state
@@ -108,7 +108,16 @@ class TestQueueAndDrain:
         ]
         assert all("attachments" not in m for m in model.conversation[:4])
         files = model.conversation[4]
-        assert files["content"] == "[files the user attached to the message(s) above]"
+        head, _, listed = files["content"].partition(" The attached files are saved at: ")
+        assert head == "[files the user attached to the message(s) above]"
+        # The files are on disk too, so a tool that takes a path can send them.
+        saved = [Path(p) for p in listed.split(". Pass these paths")[0].split(", ")]
+        assert [(p.suffix, p.read_bytes()) for p in saved] == [(".png", PNG), (".pdf", PDF)]
+        # A later save never reuses a name, whatever was deleted in between
+        # (numbering by file count gave this PDF the surviving one's name).
+        saved[0].unlink()
+        later = save_attachments([Attachment(b"later", "application/pdf")], saved[1].parent)
+        assert later[0] not in saved and saved[1].read_bytes() == PDF
         assert [(a.mime_type, a.data) for a in files["attachments"]] == [
             ("image/png", PNG), ("application/pdf", PDF),
         ]

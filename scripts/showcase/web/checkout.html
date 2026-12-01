@@ -1,0 +1,172 @@
+<!doctype html>
+<!-- Author: Koushik Sen (ksen@berkeley.edu) -->
+<!-- The made-up store's checkout page.
+     Self-contained: no external resource, no real brand.  The amounts follow
+     docs/pricing.md of the made-up storefront repository (data_content.py). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkout · Storefront</title>
+<style>
+  :root {
+    --ink: #1c1b19; --muted: #6b665e; --line: #e6e1d8; --paper: #faf8f4; --card: #ffffff;
+    --accent: #2f5d50; --accent-soft: #e4efe9; --good: #1d7a46;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: var(--ink); background: var(--paper); overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; height: 44px; padding: 0 16px; background: var(--card);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 17px;
+    letter-spacing: -0.01em; }
+  .steps { margin-left: auto; display: flex; gap: 8px; color: var(--muted); font-size: 12.5px;
+    white-space: nowrap; }
+  .steps b { color: var(--ink); }
+  /* Narrow screens first: the cart, the coupon and the order total fit one screen. */
+  main { max-width: 1040px; margin: 0 auto; padding: 10px 16px 0; display: grid;
+    grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  h1 { font-size: 17px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h1 small { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 6px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    box-shadow: 0 1px 2px #1c1b190d; }
+  .item { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto auto; gap: 10px;
+    align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); }
+  .item:last-child { border-bottom: 0; }
+  .thumb { width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center; }
+  .thumb svg { width: 24px; height: 24px; }
+  .item b { display: block; font-weight: 600; }
+  .item small { color: var(--muted); font-size: 12.5px; }
+  .qty { display: inline-flex; align-items: center; border: 1px solid var(--line);
+    border-radius: 8px; color: var(--muted); font-size: 13px; }
+  .qty span { padding: 2px 9px; }
+  .qty b { display: inline; color: var(--ink); padding: 2px 4px; }
+  .amount { min-width: 62px; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .coupon { margin-top: 8px; padding: 9px 12px; }
+  .coupon label { display: block; font-size: 12.5px; color: var(--muted); margin-bottom: 5px; }
+  .field { display: flex; gap: 8px; }
+  .field .input {
+    flex: 1; min-width: 0; padding: 6px 10px; border: 1.5px solid var(--good); border-radius: 9px;
+    font: 600 14px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: .06em; background: #f4fbf7; display: flex; align-items: center; gap: 8px;
+  }
+  .field .input svg { margin-left: auto; flex: none; }
+  .field .remove { padding: 6px 12px; border: 1px solid var(--line); border-radius: 9px;
+    color: var(--muted); font-weight: 600; background: var(--card); }
+  .applied { margin-top: 6px; font-size: 12.5px; color: var(--good); }
+  .applied b { font-weight: 700; }
+  .lastday { display: inline-block; margin-left: 6px; padding: 0 8px; border-radius: 999px;
+    background: #fff1d6; color: #8a5a00; font-weight: 700; font-size: 11.5px; white-space: nowrap; }
+  .summary { padding: 10px 14px; align-self: start; }
+  .summary h2 { margin: 0 0 8px; font-size: 15px; display: none; }
+  .row { display: flex; justify-content: space-between; padding: 2px 0; color: var(--muted);
+    font-variant-numeric: tabular-nums; }
+  .row.off { color: var(--good); font-weight: 600; }
+  .row.total { margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line);
+    color: var(--ink); font-size: 17px; font-weight: 750; }
+  .pay { margin-top: 8px; display: block; text-align: center; padding: 8px; border-radius: 10px;
+    background: var(--accent); color: #fff; font-weight: 700; }
+  .note { margin-top: 8px; text-align: center; color: var(--muted); font-size: 12px;
+    display: none; }
+  @media (min-width: 860px) {
+    header { height: 52px; padding: 0 24px; }
+    main { grid-template-columns: minmax(0, 1fr) 340px; gap: 24px; padding: 28px 24px 0; }
+    h1 { font-size: 20px; margin-bottom: 10px; }
+    .item { grid-template-columns: 52px minmax(0, 1fr) auto auto; gap: 12px; padding: 14px 18px; }
+    .thumb { width: 52px; height: 52px; border-radius: 10px; }
+    .thumb svg { width: 30px; height: 30px; }
+    .coupon { margin-top: 12px; padding: 12px 14px; }
+    .summary { margin-top: 38px; padding: 18px 20px; }
+    .summary h2, .note { display: block; }
+    .row { padding: 3px 0; }
+    .row.total { margin-top: 8px; padding-top: 10px; }
+    .pay { margin-top: 12px; padding: 10px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
+      <rect width="26" height="26" rx="7" fill="#2f5d50"/>
+      <path d="M7 10h12l-1.2 8.2a1.5 1.5 0 0 1-1.5 1.3H9.7a1.5 1.5 0 0 1-1.5-1.3z" fill="#fff"/>
+      <path d="M10 10V9a3 3 0 0 1 6 0v1" fill="none" stroke="#fff" stroke-width="1.6"/>
+    </svg>
+    Storefront
+  </div>
+  <div class="steps"><span>Cart</span><span>›</span><b>Checkout</b><span>›</span><span>Payment</span></div>
+</header>
+<main>
+  <section>
+    <h1>Checkout <small>3 items</small></h1>
+    <div class="card">
+      <div class="item">
+        <span class="thumb" style="background:#e9e4da">
+          <svg width="30" height="30" viewBox="0 0 30 30" fill="none" stroke="#3a3530" stroke-width="1.8"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 11h10l1.5 12h-13z" fill="#3a3530"/><path d="M11 11V8h6v3"/>
+            <path d="M19.5 14c4 0 4.5 5 0.8 6.5"/><path d="M8.5 13 4 9.5"/>
+          </svg>
+        </span>
+        <div><b>Pour-over kettle</b><small>34 oz · matte black</small></div>
+        <span class="qty"><span>−</span><b>1</b><span>+</span></span>
+        <span class="amount">$64.00</span>
+      </div>
+      <div class="item">
+        <span class="thumb" style="background:#f0e3d2">
+          <svg width="30" height="30" viewBox="0 0 30 30" fill="none" stroke="#8a5a2b" stroke-width="1.8"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 9h18l-6 10h-6z" fill="#d9b48a"/><path d="M10 23h10M12 19v4M18 19v4"/>
+          </svg>
+        </span>
+        <div><b>Ceramic dripper</b><small>Size 02 · sand</small></div>
+        <span class="qty"><span>−</span><b>1</b><span>+</span></span>
+        <span class="amount">$28.00</span>
+      </div>
+      <div class="item">
+        <span class="thumb" style="background:#e4efe9">
+          <svg width="30" height="30" viewBox="0 0 30 30" fill="none" stroke="#2f5d50" stroke-width="1.8"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 8h12v15a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 9 23z" fill="#bcd8cb"/>
+            <path d="M9 8l2-3h8l2 3M12.5 15.5h5"/>
+          </svg>
+        </span>
+        <div><b>House blend, whole bean</b><small>12 oz bag · $16.50 each</small></div>
+        <span class="qty"><span>−</span><b>2</b><span>+</span></span>
+        <span class="amount">$33.00</span>
+      </div>
+    </div>
+    <div class="card coupon">
+      <label>Coupon code</label>
+      <div class="field">
+        <span class="input">WINTER15
+          <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+            <circle cx="9" cy="9" r="9" fill="#1d7a46"/>
+            <path d="M5 9.3 7.8 12 13 6.5" fill="none" stroke="#fff" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="remove">Remove</span>
+      </div>
+      <div class="applied"><b>15% off applied.</b> Valid through today, Dec 1
+        <span class="lastday">Last day</span></div>
+    </div>
+  </section>
+  <section class="card summary">
+    <h2>Order summary</h2>
+    <div class="row"><span>Subtotal</span><span>$125.00</span></div>
+    <div class="row off"><span>Coupon WINTER15</span><span>−$18.75</span></div>
+    <div class="row"><span>Shipping</span><span>$6.00</span></div>
+    <div class="row"><span>Estimated tax (8.5%)</span><span>$9.03</span></div>
+    <div class="row total"><span>Total</span><span>$121.28</span></div>
+    <span class="pay">Continue to payment</span>
+    <div class="note">Free shipping on orders of $150 or more after discounts</div>
+  </section>
+</main>
+</body>
+</html>

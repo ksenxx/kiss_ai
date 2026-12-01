@@ -1975,7 +1975,7 @@ class _TaskRunnerMixin:
         answer nobody waits for; without one of a ``task_done`` it
         never opened the reports the task wrote and left its last
         panel's time running.  The copy is marked ``viewer``: a page
-        sounds its jingle for the launcher's event, which reaches every
+        sounds its "received" clip for the launcher's event, which reaches every
         page, and for no copy.
         """
         if task_key not in self.printer.tasks_for_tab(viewer_tab_id):
@@ -3343,7 +3343,7 @@ class _TaskRunnerMixin:
                 # ``subagent`` tells the pages a dispatched child's end
                 # (its synthetic ``api-…`` tab reaches every remote
                 # page) from the user's own task finishing: only the
-                # latter plays the victory sound, and ``cron`` keeps a
+                # latter plays the "received" sound, and ``cron`` keeps a
                 # scheduled run's end silent too.  ``chatId`` is the
                 # run's chat: a page that does not have the launching
                 # tab finds the chat's project with it, whose sound
@@ -4103,35 +4103,10 @@ class _TaskRunnerMixin:
             return
         with self._state_lock:
             owner_state = self._resolve_running_state(tab_id)
-            task_thread = owner_state.task_thread if owner_state is not None else None
-            pending_ask = owner_state is not None and owner_state.ask_pending()
             owner_task_id = owner_state.task_id if owner_state is not None else ""
-            # A finished thread's ident may already name another
-            # thread running another task's tool: only a live thread
-            # is a target.
-            tid = task_thread.ident if task_thread is not None and task_thread.is_alive() else None
-            accepted = tid is not None and tool_interrupt.interrupt_tool_call(
-                tid,
-                tool_name,
-                call_id,
+            accepted = owner_state is not None and self._interrupt_tool_of_locked(
+                owner_state, tab_id, tool_name, call_id,
             )
-            if accepted and pending_ask and owner_state is not None:
-                # The interrupted tool is a pending ask_user_question:
-                # its answer wait is aborted, so the question closes on
-                # every tab showing it, as an answer closes it
-                # (``_deliver_user_answer``).  Cleared and closed in
-                # this hold, the one the task thread publishes its next
-                # question under: a close names no question, and one
-                # sent after the release could follow that question to
-                # the clients and dismiss it, leaving the task waiting
-                # on a prompt no surface shows.  A session replay cannot
-                # re-emit the question after its close either.
-                owner_state.clear_pending_ask()
-                self.printer.broadcast_transient(
-                    {"type": "askUserDone"},
-                    owner_task_id,
-                    tab_id,
-                )
         logger.info(
             "Tool interrupt for tab %s (task %s, tool %r, call %s): %s",
             tab_id,
@@ -4143,6 +4118,61 @@ class _TaskRunnerMixin:
         self.printer.broadcast(
             {"type": "tool_interrupt_ack", "accepted": accepted, "tabId": tab_id},
         )
+
+    def _interrupt_tool_of_locked(
+        self,
+        owner_state: AgentState,
+        tab_id: str,
+        tool_name: str = "",
+        call_id: int | None = None,
+    ) -> bool:
+        """Interrupt the tool call the thread of *owner_state*'s task runs.
+
+        The step both the per-panel Stop (:meth:`_interrupt_tool_call`)
+        and a forced message (``_cmd_force_steer_message``) take.  A
+        pending ``ask_user_question`` that the interrupt ends is closed
+        on every tab showing it.
+
+        MUST be called while holding ``self._state_lock``.
+
+        Args:
+            owner_state: The running task's state.
+            tab_id: The tab the command names.
+            tool_name: When non-empty, the only tool to interrupt.
+            call_id: When given, the only call to interrupt.
+
+        Returns:
+            Whether a matching tool call was (or already is) interrupted.
+        """
+        task_thread = owner_state.task_thread
+        pending_ask = owner_state.ask_pending()
+        # A finished thread's ident may already name another
+        # thread running another task's tool: only a live thread
+        # is a target.
+        tid = task_thread.ident if task_thread is not None and task_thread.is_alive() else None
+        accepted = tid is not None and tool_interrupt.interrupt_tool_call(
+            tid,
+            tool_name,
+            call_id,
+        )
+        if accepted and pending_ask:
+            # The interrupted tool is a pending ask_user_question:
+            # its answer wait is aborted, so the question closes on
+            # every tab showing it, as an answer closes it
+            # (``_deliver_user_answer``).  Cleared and closed in
+            # this hold, the one the task thread publishes its next
+            # question under: a close names no question, and one
+            # sent after the release could follow that question to
+            # the clients and dismiss it, leaving the task waiting
+            # on a prompt no surface shows.  A session replay cannot
+            # re-emit the question after its close either.
+            owner_state.clear_pending_ask()
+            self.printer.broadcast_transient(
+                {"type": "askUserDone"},
+                owner_state.task_id,
+                tab_id,
+            )
+        return accepted
 
     def _stop_task(self, tab_id: str = "", run_token: str = "") -> None:
         """Signal the agent to stop.

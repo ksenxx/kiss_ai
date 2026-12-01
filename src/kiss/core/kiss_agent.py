@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from kiss.core import stop_signal
+from kiss.core import step_interrupt, stop_signal
 from kiss.core.base import Base
 from kiss.core.config import DEFAULT_CONFIG, current_run_overlay
 from kiss.core.context_compaction import (
@@ -415,6 +415,13 @@ UNANSWERED_CALL_NOTE = (
     "completed. The call may not have run: check its effect before you repeat it."
 )
 """The result of a tool call left without one by a step that failed after the model's reply."""
+
+STEP_INTERRUPTED_NOTE = (
+    "Not run: the user sent a message and asked for it to be read at once, so the rest "
+    "of this step was skipped. The message follows; make this call again afterwards if "
+    "it is still needed."
+)
+"""The result of a tool call a step did not run (:mod:`kiss.core.step_interrupt`)."""
 
 ATTACHMENTS_LEFT_OUT_NOTE = (
     "[Harness: handing this step's results to you failed ({error}), so the {count} "
@@ -1100,7 +1107,8 @@ class KISSAgent(Base):
             # reach this run's event log through the thread's printer.
             previous_printer = bind_printer(self.printer)
             try:
-                return self._run_agentic_loop()
+                with step_interrupt.scope():
+                    return self._run_agentic_loop()
             finally:
                 bind_printer(previous_printer)
 
@@ -1442,6 +1450,10 @@ class KISSAgent(Base):
                     self._bill_helper_usage()  # the result event carries the final totals
                     self._print_result(result)
                     return result
+            except step_interrupt.StepInterrupted:
+                # The user wants a message read now: the model call was
+                # dropped where it stood, and the next step reads the message.
+                logger.info("Step %d ended by a request: agent=%s", self.step_count, self.name)
             except KISSError as e:  # pragma: no cover – requires model to fail mid-step
                 logger.debug("Exception caught", exc_info=True)
                 if isinstance(e, OutputCapError) and self._retry_at_low_effort(e):
@@ -1571,6 +1583,8 @@ class KISSAgent(Base):
         )
         raise_if_interrupted()
 
+        # A request to end the step before this one has done its work.
+        step_interrupt.withdraw()
         if self.pre_step_hook is not None:
             self.pre_step_hook(self.model)
         self._maybe_compact_conversation()
@@ -1586,9 +1600,10 @@ class KISSAgent(Base):
         self._native_turn = turn = NativeTurn(self.printer)
         self.model.last_context_edits = []
         try:
-            function_calls, response_text, _response = self._billed_model_call(
-                self._generate_with_tools
-            )
+            with step_interrupt.model_call():
+                function_calls, response_text, _response = self._billed_model_call(
+                    self._generate_with_tools
+                )
         except Exception as e:
             if turn.error is not None:
                 raise turn.error
@@ -1807,6 +1822,13 @@ class KISSAgent(Base):
         limit_error: KISSError | None = None
 
         for fc in function_calls:
+            if step_interrupt.requested():
+                # The user wants a message read now: the calls not made
+                # yet are answered instead, and the step ends here.
+                for skipped in function_calls[len(function_results) :]:
+                    call_reprs.append(render_tool_call(skipped["name"], _call_args(skipped)))
+                    function_results.append((skipped["name"], {"result": STEP_INTERRUPTED_NOTE}))
+                break
             try:
                 name, response_str, blocked = self._guarded_execute_tool(fc)
             except BudgetExceededError as e:
@@ -2990,6 +3012,13 @@ class KISSAgent(Base):
         try:
             if function_name != "finish":
                 register_tool_call(token)
+                if step_interrupt.requested():
+                    # The step was asked to end after the loop looked
+                    # for a request (``_act_on_reply``), while the hook
+                    # and the guard of this call ran: the call is not
+                    # run.  Read once the call is registered: a request
+                    # made from here on finds the call and interrupts it.
+                    return function_name, STEP_INTERRUPTED_NOTE
             function_map = self._turn_step(turn, self._tools_for_call, token, turn)
             if function_map is None:
                 # The turn closed after the call was admitted: the tools

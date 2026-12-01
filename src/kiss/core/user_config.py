@@ -218,8 +218,8 @@ API_KEY_ENV_VARS: frozenset[str] = frozenset(
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_WORKSPACE_ID",
         "OPENROUTER_API_KEY",
-        # Amazon Bedrock credentials (``bedrock/`` Claude models); AWS_REGION
-        # is not a secret but is stored and edited alongside them.
+        # Amazon Bedrock credentials (``bedrock/`` Claude and GPT models);
+        # AWS_REGION is not a secret but is stored and edited alongside them.
         "AWS_BEARER_TOKEN_BEDROCK",
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",

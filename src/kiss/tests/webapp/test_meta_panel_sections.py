@@ -486,9 +486,10 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
         assert page.evaluate("localStorage.getItem('kiss-meta-sections-version')")
         # The header is right under the separator (whose 2px margin
         # parts them), its chevron at its left end: the top left of the
-        # section.  The body is its card, 4px under the header and 8px
-        # over the strip, in the panel's column: the step buttons stand
-        # in the panel's padding beside it, as tall as the card.  The
+        # section.  The body is its card, 4px under the header and right
+        # over the strip (no gap under the card), in the panel's column:
+        # the step buttons stand in the panel's padding beside it, as
+        # tall as the card.  The
         # panel is empty from the folded headers down to the separator,
         # and that counts as free height.
         assert [fresh["headerGap"], fresh["toggleLeft"]] == pytest.approx([2, 0], abs=0.5), fresh
@@ -500,7 +501,7 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
         assert fresh["bodyHeight"] == pytest.approx(fresh["cardHeight"], abs=0.5), fresh
         assert 20 < fresh["cardHeight"] < 60, fresh
         assert fresh["gapAbove"] == pytest.approx(4, abs=0.5), fresh
-        assert fresh["gapBelow"] == pytest.approx(8, abs=0.5), fresh
+        assert fresh["gapBelow"] == pytest.approx(0, abs=0.5), fresh
         assert fresh["freeAbove"] > 300, fresh
         assert fresh["share"] == pytest.approx(fresh["bodyHeight"] + fresh["freeAbove"], abs=0.5)
         # With Spend out of the panel the separator over the card is
@@ -508,31 +509,32 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
         page.evaluate("document.getElementById('meta-spend').hidden = true")
         _deliver(page, _TWO_TASKS)
         moved = page.evaluate(_OPEN_SECTIONS_JS, "meta-apps")
-        assert [moved["headerGap"], moved["gapBelow"]] == pytest.approx([2, 8], abs=0.5), moved
+        assert [moved["headerGap"], moved["gapBelow"]] == pytest.approx([2, 0], abs=0.5), moved
         assert moved["freeAbove"] > 300, moved
         page.evaluate("document.getElementById('meta-spend').hidden = false")
         _deliver(page, _TWO_TASKS)
         # The user opens Task Info: it fills the panel down to the
-        # card, which stays, 8px over the strip, its separator as far
+        # card, which stays right over the strip, its separator as far
         # under the Spend header as any other is under its own ...
         _toggle(page, "meta-section-info")
         opened = page.evaluate(_OPEN_SECTIONS_JS, "meta-spend")
         assert opened["open"] == ["meta-section-info", "meta-recommendations"], opened
         assert opened["bodyHeight"] == pytest.approx(fresh["bodyHeight"], abs=0.5), opened
-        assert [opened["headerGap"], opened["gapBelow"]] == pytest.approx([2, 8], abs=0.5), opened
+        assert [opened["headerGap"], opened["gapBelow"]] == pytest.approx([2, 0], abs=0.5), opened
         assert opened["freeAbove"] == pytest.approx(0, abs=0.5), opened
         assert opened["separatorUnder"] == pytest.approx([11, 11], abs=0.5), opened
         assert opened["infoHeight"] > 300 and not opened["panelOverflows"], opened
         # The chevron of Recommendations folds it alone: its header
         # stays, as far over the strip's line (6px) as a folded header
-        # is over a separator's, and Task Info takes the card's room.
+        # is over a separator's, and Task Info takes the card's room
+        # (the card and the 4px over it, less those 6px).
         _toggle(page, "meta-recommendations")
         folded = page.evaluate(_OPEN_SECTIONS_JS, "meta-spend")
         assert [folded["open"], folded["stored"]] == [["meta-section-info"], "1"], folded
         assert [folded["bodyHeight"], folded["text"]] == [0, ["Recommendations"]], folded
         assert folded["headerOverStrip"] == pytest.approx(6, abs=0.5), folded
         assert folded["infoHeight"] == pytest.approx(
-            opened["infoHeight"] + opened["bodyHeight"] + 6, abs=1,
+            opened["infoHeight"] + opened["bodyHeight"] - 2, abs=1,
         ), folded
         assert not folded["panelOverflows"], folded
         open_ids = (
@@ -1633,7 +1635,7 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
         ], geo
         # The six bodies that share are equally tall and Apps scrolls;
         # the pinned Recommendations body, last, is its card (cut at an
-        # equal share on this crowded panel), 8px over the strip.
+        # equal share on this crowded panel), right over the strip.
         assert geo["scheduleTop"] < geo["machinesTop"] < geo["skillsTop"] < geo["appsTop"], geo
         assert geo["scheduleHeight"] == pytest.approx(geo["appsHeight"], abs=1), geo
         assert geo["machinesHeight"] == pytest.approx(geo["appsHeight"], abs=1), geo
@@ -1646,9 +1648,7 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
         assert geo["recommendations"] == ["Fix the parser", "Run the tests"], geo
         assert geo["machines"] == ["laptop", "gpu-box"], geo
         assert geo["spendBottom"] < geo["recommendationsBottom"], geo
-        assert geo["recommendationsBottom"] == pytest.approx(
-            geo["sectionsBottom"] - 8, abs=1,
-        ), geo
+        assert geo["recommendationsBottom"] == pytest.approx(geo["sectionsBottom"], abs=1), geo
         assert geo["appsScrolls"], geo
         assert geo["appsStatus"] == "1 of 40 connected"
         assert geo["firstApp"] == "app07", "connected apps are listed first"

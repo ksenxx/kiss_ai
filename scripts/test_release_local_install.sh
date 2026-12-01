@@ -14,6 +14,8 @@
 #     runs),
 #   * also on the "nothing to release" exit,
 #   * and a failing install.sh aborts the release with the stash restored.
+# The same harness shows that a release whose public code imports an excluded
+# module stops before it changes anything.
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -133,6 +135,32 @@ echo "$OUT" | grep -q "Release completed successfully" \
 [[ -f "$WORK/bad/repo/wip.txt" ]] \
     || fail "stash was not restored after the failed install (EXIT trap broken)"
 pass "a failing install.sh aborts the release and the stash is restored"
+
+# --- Test 4: public code that imports an excluded module stops the release --
+make_fixture "$WORK/imports" 0
+mkdir -p src/kiss/private
+touch src/kiss/__init__.py src/kiss/private/__init__.py
+echo "import kiss.private" > src/kiss/app.py
+echo '["src/kiss/private"]' > scripts/exclude.json
+git add scripts src
+git commit -q -m "public code imports private code"
+git push -q origin main
+if OUT=$(bash "$WORK/driver.sh" "$WORK/imports" 2>&1); then
+    fail "release succeeded although public code imports an excluded module"
+fi
+echo "$OUT" | grep -qxF "src/kiss/app.py:1: imports kiss.private (src/kiss/private/__init__.py)" \
+    || fail "the refusal does not name the import:
+$OUT"
+[[ ! -e "$WORK/imports/events.log" ]] \
+    || fail "the refused release published or installed: $(tr '\n' ' ' < "$WORK/imports/events.log")"
+[[ "$(git show HEAD:src/kiss/core/_version.py)" == '__version__ = "2020.1.0"' ]] \
+    || fail "the refused release bumped the version"
+[[ "$(git -C "$WORK/imports/origin.git" rev-parse main)" == "$(git rev-parse HEAD)" ]] \
+    || fail "the refused release pushed to origin"
+[[ -z "$(git -C "$WORK/imports/public.git" for-each-ref)" ]] \
+    || fail "the refused release pushed to the public repo"
+[[ -f wip.txt ]] || fail "stash was not restored after the refused release"
+pass "public code that imports an excluded module stops the release before any change"
 
 echo
 echo "ALL TESTS PASSED"
