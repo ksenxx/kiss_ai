@@ -2,13 +2,14 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Tests that ``update_models.py`` onboards Amazon Bedrock's Claude ids.
+"""Tests that ``update_models.py`` onboards Amazon Bedrock's Claude and OpenAI GPT ids.
 
 ``fetch_bedrock`` lists the Claude ids the configured region serves (the
 ``ON_DEMAND`` foundation ids plus the system-defined cross-region inference
-profiles) and ``compute_changes`` mirrors each as a ``bedrock/<id>`` entry
-copied from its ``claude-*`` twin: same context and capabilities, prices
-scaled by the Bedrock regional premium, and the twin's effort ladder.
+profiles) and its OpenAI GPT inference profiles, and ``compute_changes``
+mirrors each as a ``bedrock/<id>`` entry copied from its ``claude-*`` or
+``gpt-*`` twin: same context and capabilities, prices scaled by the
+Bedrock regional premium, and the twin's effort ladder.
 ``find_deprecated_models`` retires a ``bedrock/`` entry the region no
 longer lists, but only when the listing succeeded.
 
@@ -46,6 +47,9 @@ _GLOBAL_OPUS = "bedrock/global.anthropic.claude-opus-4-6-v1"
 _US_HAIKU = "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"
 _US_SONNET_4 = "bedrock/us.anthropic.claude-sonnet-4-20250514-v1:0"
 _US_CLAUDE_3 = "bedrock/us.anthropic.claude-3-haiku-20240307-v1:0"
+_US_ASTRA = "bedrock/us.openai.gpt-6-astra"
+_GLOBAL_ASTRA = "bedrock/global.openai.gpt-6-astra"
+_US_NOVA = "bedrock/us.openai.gpt-9-nova"
 
 _AWS_FIELDS = (
     "AWS_BEARER_TOKEN_BEDROCK",
@@ -98,11 +102,27 @@ def _catalog_with_opus() -> dict[str, dict]:
     return current
 
 
-def _listing(*names: str) -> dict[str, dict]:
-    """A ``fetch_bedrock`` result for *names*."""
-    from kiss.core.models.model_info import bedrock_claude_name
+def _catalog_with_astra() -> dict[str, dict]:
+    """A catalog holding GPT-6 Astra at $10/$50 with its ``-low`` … ``-xhigh`` aliases."""
+    astra = {"context_length": 500000, "use_responses_api": True}
+    current = {"gpt-6-astra": _claude_entry(10.0, 50.0, "high", **astra)}
+    for level in ("low", "medium", "high", "xhigh"):
+        current[f"gpt-6-astra-{level}"] = _claude_entry(
+            10.0, 50.0, level, alias_of="gpt-6-astra", **astra
+        )
+    return current
 
-    return {name: {"source": "bedrock", "claude": bedrock_claude_name(name)} for name in names}
+
+def _listing(*names: str) -> dict[str, dict]:
+    """A ``fetch_bedrock`` result for *names*: Claude ids and OpenAI GPT ids."""
+    from kiss.core.models.model_info import bedrock_claude_name, bedrock_openai_name
+
+    listing = {}
+    for name in names:
+        gpt = bedrock_openai_name(name)
+        direct = {"openai": gpt} if gpt else {"claude": bedrock_claude_name(name)}
+        listing[name] = {"source": "bedrock", **direct}
+    return listing
 
 
 def _by_name(new_models: list[dict]) -> dict[str, dict]:
@@ -173,6 +193,55 @@ def test_unknown_claude_model_is_added_unpriced() -> None:
     assert (entry["input_price_per_1M"], entry["output_price_per_1M"]) == (0.0, 0.0)
     assert entry["context_length"] == 200000
     assert (entry["fc"], entry["emb"], entry["gen"]) == (True, False, True)
+
+
+def test_gpt_ids_mirror_their_gpt_twin_on_the_openai_ladder(tmp_path: Path, monkeypatch) -> None:
+    """A GPT profile copies its ``gpt-*`` twin: premium prices, ``-low`` … ``-xhigh`` aliases.
+
+    The twin's ``use_responses_api`` flag stays behind: the Bedrock
+    adapter has the one transport, whatever the entry says.
+    """
+    current = _catalog_with_astra()
+    updates, new_models = _changes(current, _listing(_US_ASTRA, _GLOBAL_ASTRA))
+    assert updates == []
+    by_name = _by_name(new_models)
+    us, glob = by_name[_US_ASTRA], by_name[_GLOBAL_ASTRA]
+    assert (us["input_price_per_1M"], us["output_price_per_1M"]) == (11.0, 55.0)
+    assert (glob["input_price_per_1M"], glob["output_price_per_1M"]) == (10.0, 50.0)
+    for entry in (us, glob):
+        assert (entry["openai"], entry["context_length"]) == ("gpt-6-astra", 500000)
+        assert (entry["thinking"], entry["needs_pricing"]) == ("xhigh", False)
+        assert "use_responses_api" not in entry
+
+    target = tmp_path / "MODEL_INFO.json"
+    target.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(update_models, "MODEL_INFO_PATH", target)
+    apply_updates_to_file([], new_models, [], current)
+    data = json.loads(target.read_text(encoding="utf-8"))
+    base = data[_US_ASTRA]
+    assert base["thinking"] == "high" and "use_responses_api" not in base
+    suffixes = {name.removeprefix(_US_ASTRA) for name in data if name.startswith(_US_ASTRA)}
+    assert suffixes == {"", "-low", "-medium", "-high", "-xhigh"}
+    assert data[f"{_US_ASTRA}-xhigh"] == {**base, "thinking": "xhigh", "alias_of": _US_ASTRA}
+
+
+def test_gpt_id_without_a_twin_is_priced_by_openrouter_or_added_unpriced() -> None:
+    """Without a ``gpt-*`` entry OpenRouter's OpenAI namespace prices the id, else nothing does."""
+    openrouter = {
+        "openrouter/openai/gpt-6-astra": {
+            "context_length": 1050000,
+            "input_price_per_1M": 10.0,
+            "output_price_per_1M": 50.0,
+        }
+    }
+    _, new_models = _changes({}, _listing(_US_ASTRA, _US_NOVA), openrouter)
+    by_name = _by_name(new_models)
+    astra, nova = by_name[_US_ASTRA], by_name[_US_NOVA]
+    assert (astra["input_price_per_1M"], astra["output_price_per_1M"]) == (11.0, 55.0)
+    assert (astra["context_length"], astra["needs_pricing"]) == (500000, False)
+    # An OpenAI model nobody prices starts at OpenAI's default window, not Anthropic's.
+    assert (nova["input_price_per_1M"], nova["output_price_per_1M"]) == (0.0, 0.0)
+    assert (nova["context_length"], nova["needs_pricing"]) == (400000, True)
 
 
 def test_existing_entry_follows_a_twin_price_change() -> None:
@@ -276,10 +345,13 @@ def test_deprecation_needs_a_successful_listing() -> None:
         ("bedrock/global.anthropic.claude-opus-4-5-20251101-v1:0", ("low", "medium", "high")),
         ("bedrock/us.anthropic.claude-fable-5-1", ("low", "medium", "high", "xhigh", "max")),
         ("bedrock/amazon.nova-pro-v1:0", ("low", "medium", "high", "xhigh", "max")),
+        (_US_ASTRA, ("low", "medium", "high", "xhigh")),
     ],
 )
-def test_bedrock_names_use_the_anthropic_effort_ladder(name: str, scale: tuple[str, ...]) -> None:
-    """The ladder is the one of the Claude model behind the id, not the OpenAI ladder."""
+def test_bedrock_names_use_the_effort_ladder_of_their_model(
+    name: str, scale: tuple[str, ...]
+) -> None:
+    """The ladder is the one of the model behind the id: a Claude model's, or OpenAI's for a GPT."""
     assert _thinking_scale_for(name) == scale
 
 
@@ -386,6 +458,39 @@ def test_fetch_is_skipped_without_credentials(monkeypatch, tmp_path: Path, capsy
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     assert fetch_bedrock(verbose=True) == {}
     assert "skipping Bedrock" in capsys.readouterr().out
+
+
+def test_fetch_lists_gpt_profiles_beside_claude_ones(monkeypatch, capsys) -> None:
+    """boto3 against a local control plane: active Claude and closed-weight GPT profiles only."""
+    from kiss.tests.scripts.test_update_models_responses_api import _http_status_server
+
+    profiles = [
+        {"inferenceProfileId": _US_OPUS[len("bedrock/") :], "status": "ACTIVE"},
+        {"inferenceProfileId": _US_ASTRA[len("bedrock/") :], "status": "ACTIVE"},
+        {"inferenceProfileId": _GLOBAL_ASTRA[len("bedrock/") :]},
+        {"inferenceProfileId": "us.openai.gpt-6-sol", "status": "INACTIVE"},
+        {"inferenceProfileId": "us.openai.gpt-oss-120b-1:0", "status": "ACTIVE"},
+        {"inferenceProfileId": "us.amazon.nova-pro-v1:0", "status": "ACTIVE"},
+    ]
+    replies = {
+        "/foundation-models?byProvider=Anthropic": (200, b'{"modelSummaries": []}'),
+        "/inference-profiles?type=SYSTEM_DEFINED&maxResults=1000": (
+            200,
+            json.dumps({"inferenceProfileSummaries": profiles}).encode(),
+        ),
+    }
+    key_pair = {
+        "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
+        "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    }
+    for field in _AWS_FIELDS:
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, field, key_pair.get(field, ""))
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    with _http_status_server(404, replies) as endpoint:
+        monkeypatch.setenv("AWS_ENDPOINT_URL_BEDROCK", endpoint)
+        listing = fetch_bedrock(verbose=True)
+    assert listing == _listing(_US_OPUS, _US_ASTRA, _GLOBAL_ASTRA)
+    assert "Found 1 Claude ids and 2 OpenAI GPT ids" in capsys.readouterr().out
 
 
 def test_bad_credentials_skip_the_listing_without_raising(monkeypatch, capsys) -> None:
@@ -592,15 +697,13 @@ def test_main_carries_a_retested_twin_to_its_mirror_in_the_same_run(tmp_path: Pa
 def test_live_listing_returns_claude_profiles(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The real listing yields ``bedrock/`` Claude ids, cross-region profiles among them.
+    """The real listing yields ``bedrock/`` Claude and GPT ids, cross-region profiles among them.
 
     Credentials whose IAM policy lacks ``bedrock:ListFoundationModels`` make
     ``fetch_bedrock`` warn and return ``{}`` (its documented behaviour, covered
     by the offline tests); that environment cannot exercise the live listing,
     so the test skips rather than fail.
     """
-    from kiss.core.models.model_info import bedrock_claude_name
-
     for name, value in _AMBIENT_AWS.items():
         monkeypatch.setenv(name, value)
     listing = fetch_bedrock(verbose=True)
@@ -609,8 +712,8 @@ def test_live_listing_returns_claude_profiles(
     assert listing
     for name, info in listing.items():
         assert name.startswith("bedrock/")
-        assert info == {"source": "bedrock", "claude": bedrock_claude_name(name)}
-        assert info["claude"].startswith("claude-")
+        assert info == _listing(name)[name]
+        assert (info.get("claude") or info["openai"]).startswith(("claude-", "gpt-"))
     assert any(
         name.startswith(("bedrock/us.", "bedrock/global.", "bedrock/eu.")) for name in listing
     )

@@ -2,38 +2,42 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""The victory jingle, end to end: a real page, a real daemon, a registered machine.
+"""The chat sounds, end to end: a real page, a real daemon, a registered machine.
 
 The webapp served by a local ``RemoteAccessServer`` is opened in a
 real headless Chromium under its normal autoplay policy (no flag): the
 user picks the registered machine "box" in the chat header, types a
-task and presses Enter, as they would.  "box" is a second daemon with
+task and presses Enter, as they would.  The page plays
+``media/chat-send.mp3`` for the message it just sent
+(``playSendSound`` in ``main.js``).  "box" is a second daemon with
 a fake model whose every answer is a ``finish`` call (see
 :mod:`kiss.tests.server.test_remote_tabs`); its ``task_done`` is
-relayed to the page, which then plays ``media/victory.mp3``
-(``playVictorySound`` in ``main.js``), the typing having been the
-gesture the policy wants.
+relayed to the page, which then plays ``media/chat-receive.mp3``
+(``playReceiveSound``), the typing having been the gesture the policy
+wants.
 
 Nothing in the page is replaced.  The proof of playback is Chromium's
 own media log (what ``chrome://media-internals`` shows), read over the
 DevTools protocol's ``Media`` domain: the player the page created for
-the clip's URL goes through ``kPlay`` and reaches ``kEnded``.  A player
+a clip's URL goes through ``kPlay`` and reaches ``kEnded``.  A player
 that was only created (``new Audio(url)`` preloads the clip) logs its
 ``kLoad`` but never ``kPlay``, so a fetch alone would not pass.
 
 A second page opened to watch (tabs are the same on every surface, so
-it shows the same chat) sounds the next finish too, on its own player.
-Last, the jingle muted through the first page's Settings checkbox (the
-"..." menu > Settings): no player there for the next task, while the
-watching page, unmuted, still sounds it.
+it shows the same chat) sounds the next finish too, on its own player,
+and no "sent" clip: it sent nothing.  Last, the sounds muted through
+the first page's Settings checkbox (the "..." menu > Settings): no
+player there for the next task, while the watching page, unmuted,
+still sounds its finish.
 
 The autoplay refusal itself (a ``play()`` rejected with
 ``NotAllowedError`` on a page without a gesture, sounded at the next
 one) is not reachable here: headless Chromium resolves ``play()`` on
 an untouched page whatever ``--autoplay-policy`` says (measured on
 1243), so that path is exercised by the jsdom suite
-``test/victorySound.test.js`` with the rejection the browser would
-give.
+``test/chatSounds.test.js`` with the rejection the browser would
+give, as is the "received" clip of a question (the fake model asks
+none).
 
 Under full-suite load Chromium drops requests in flight with
 ``net::ERR_NETWORK_CHANGED`` whenever a host interface appears or
@@ -41,9 +45,11 @@ goes away (other jobs' Docker containers add and remove veth links
 all the time).  A navigation that dies that way is retried as the
 sync tests do with ``conftest.goto_retrying_network_change``; a
 clip download cut short that way is the page's own business: it
-fetches the clip again on a fresh player (``startVictoryPlayer``),
-so a finish may leave a second clip player that never started
-beside the one that played.
+fetches the "received" clip again on a fresh player
+(``startReceivePlayer``), so a finish may leave a second clip player
+that never started beside the one that played, and it drops the
+"sent" clip, which is then one that was made and never played
+(``MediaLog.cut_short``).
 """
 
 from __future__ import annotations
@@ -59,7 +65,8 @@ from playwright.async_api import Error as PlaywrightError
 
 from kiss.tests.server.test_remote_tabs import RemoteTabsHarness
 
-CLIP = "/media/victory.mp3?v="
+CLIP = "/media/chat-receive.mp3?v="
+SEND_CLIP = "/media/chat-send.mp3?v="
 
 
 class MediaLog:
@@ -67,6 +74,8 @@ class MediaLog:
 
     def __init__(self) -> None:
         self.events: dict[str, list[dict[str, Any]]] = {}
+        # The URLs of the requests the host's network cut short.
+        self.failed_urls: list[str] = []
 
     @classmethod
     async def attach(cls, context: BrowserContext, page: Page) -> MediaLog:
@@ -75,12 +84,22 @@ class MediaLog:
         cdp = await context.new_cdp_session(page)
         cdp.on("Media.playerEventsAdded", log.on_events)
         await cdp.send("Media.enable")
+        page.on("requestfailed", log.on_request_failed)
         return log
 
     def on_events(self, msg: dict[str, Any]) -> None:
         """Record a ``Media.playerEventsAdded`` notification."""
         player = self.events.setdefault(str(msg["playerId"]), [])
         player.extend(json.loads(ev["value"]) for ev in msg["events"])
+
+    def on_request_failed(self, request: Any) -> None:
+        """Record a request that died of ``net::ERR_NETWORK_CHANGED``."""
+        if "net::ERR_NETWORK_CHANGED" in str(request.failure):
+            self.failed_urls.append(str(request.url))
+
+    def cut_short(self, clip: str) -> list[str]:
+        """The downloads of *clip* the host's network cut short."""
+        return [url for url in self.failed_urls if clip in url]
 
     def players_of(self, url_part: str) -> list[str]:
         """The ids of the players that loaded a URL containing *url_part*."""
@@ -93,8 +112,8 @@ class MediaLog:
         """The event names of *player_id*, in order."""
         return [str(ev.get("event")) for ev in self.events[player_id]]
 
-    def played_to_the_end(self) -> list[str]:
-        """The clip players that logged both ``kPlay`` and ``kEnded``.
+    def played_to_the_end(self, clip: str = CLIP) -> list[str]:
+        """The players of *clip* that logged both ``kPlay`` and ``kEnded``.
 
         Not "``kEnded`` after ``kPlay``": the media pipeline and the
         player report through separate batches, and for the ~0.5 s clip
@@ -103,9 +122,26 @@ class MediaLog:
         was never played logs neither.
         """
         return [
-            pid for pid in self.players_of(CLIP)
+            pid for pid in self.players_of(clip)
             if {"kPlay", "kEnded"} <= set(self.names(pid))
         ]
+
+    async def wait_sent(self, count: int, timeout: float = 15.0) -> None:
+        """Wait until *count* "sent" players are logged, played to their end or cut short.
+
+        Chromium sends a player's first events a second after it made
+        the player, so a player is known here later than it sounded.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            sounded = len(self.played_to_the_end(SEND_CLIP))
+            if (
+                len(self.players_of(SEND_CLIP)) >= count
+                and sounded + len(self.cut_short(SEND_CLIP)) >= count
+            ):
+                return
+            await asyncio.sleep(0.1)
+        raise AssertionError(f"{count} \"sent\" clip(s) never played: {self.events}")
 
     async def wait_played(self, count: int, timeout: float = 15.0) -> None:
         """Wait until *count* clip players have played to their end."""
@@ -117,8 +153,8 @@ class MediaLog:
         raise AssertionError(f"{count} clip(s) never played to the end: {self.events}")
 
 
-class TestVictorySoundLive(RemoteTabsHarness):
-    """The served page plays the jingle to its end when its remote task finishes."""
+class TestChatSoundsLive(RemoteTabsHarness):
+    """The served page plays "sent" for a typed task and "received" when it finishes."""
 
     async def _open_page(self, browser: Browser, init_script: str = "") -> tuple[Page, MediaLog]:
         """A fresh, untouched page on the served webapp and its media log.
@@ -203,44 +239,67 @@ class TestVictorySoundLive(RemoteTabsHarness):
             if pid not in played:
                 self.assertNotIn("kPlay", log.names(pid), log.events)
 
-    async def test_remote_task_finish_plays_the_jingle(self) -> None:
-        """Typed task on "box": one clip player, played to its end under the
-        browser's own autoplay policy; a second surface sounds it too;
-        muted in Settings, no player on that page."""
+    def _assert_sent(self, log: MediaLog, count: int, url: str) -> None:
+        """*count* messages sent from *log*'s page sounded, each once.
+
+        One "sent" player per message, created for the clip's *url*,
+        and each played to its end unless the host's network cut its
+        download short (see the module docstring).
+        """
+        players = log.players_of(SEND_CLIP)
+        self.assertEqual(len(players), count, log.events)
+        for pid in players:
+            loaded = next(ev for ev in log.events[pid] if ev.get("event") == "kLoad")
+            self.assertEqual(loaded["url"], f"https://127.0.0.1:{self.server.port}{url}")
+        sounded = len(log.played_to_the_end(SEND_CLIP))
+        self.assertLessEqual(count - len(log.cut_short(SEND_CLIP)), sounded, log.events)
+
+    async def test_typed_task_sounds_sent_and_its_finish_received(self) -> None:
+        """Typed task on "box": one "sent" player and one "received" player,
+        each played to its end under the browser's own autoplay policy;
+        a second surface sounds the finish too; muted in Settings, no
+        player on that page."""
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
             try:
                 page, log = await self._open_page(browser)
                 tab = str(await page.evaluate("window._testApi.getActiveTabId()"))
                 self.assertTrue(tab)
-                url = str(await page.evaluate("window.__VOICE__.victoryAudioUrl"))
+                url = str(await page.evaluate("window.__VOICE__.chatReceiveAudioUrl"))
                 self.assertTrue(url.startswith(CLIP), url)
+                send_url = str(await page.evaluate("window.__VOICE__.chatSendAudioUrl"))
+                self.assertTrue(send_url.startswith(SEND_CLIP), send_url)
                 self.assertTrue(
-                    await page.evaluate("document.getElementById('cfg-victory-sound').checked"),
-                    "the jingle is on by default",
+                    await page.evaluate("document.getElementById('cfg-chat-sounds').checked"),
+                    "the chat sounds are on by default",
                 )
 
                 # 1. The typed task: the typing is the gesture the policy wants.
                 await self._type_task_for_box(page, tab, "Say hello")
+                await log.wait_sent(1)
                 await log.wait_played(1)
+                self._assert_sent(log, 1, send_url)
                 self._assert_sounded(log, 1, url)
 
                 # 2. A page opened to watch shows the same chat (tabs are
                 #    shared across surfaces) and sounds the next finish
-                #    on its own player, once.
+                #    on its own player, once.  It sent nothing.
                 watcher, watch_log = await self._open_page(browser)
                 await self._type_task_for_box(page, tab, "Say hello again")
+                await log.wait_sent(2)
                 await log.wait_played(2)
                 await watch_log.wait_played(1)
+                self._assert_sent(log, 2, send_url)
                 self._assert_sounded(log, 2, url)
                 self._assert_sounded(watch_log, 1, url)
+                self.assertEqual(watch_log.players_of(SEND_CLIP), [], watch_log.events)
 
                 # 3. Muted on the first page, the way the user does it:
                 #    "..." > Settings > the box.  Per page: the watcher
                 #    still sounds the finish.
                 await page.click("#more-btn")
                 await page.click("#settings-btn")
-                await page.get_by_label("Play a sound when a task finishes", exact=True).uncheck()
+                await page.get_by_label("Play chat send/receive sounds", exact=True).uncheck()
                 self.assertEqual(
                     await page.evaluate("localStorage.getItem('kissVictorySound')"), "off",
                 )
@@ -250,6 +309,7 @@ class TestVictorySoundLive(RemoteTabsHarness):
                 await watch_log.wait_played(2)
                 self._assert_sounded(watch_log, 2, url)
                 self.assertEqual(len(log.players_of(CLIP)), muted_players, "muted: no new player")
+                self._assert_sent(log, 2, send_url)
             finally:
                 await browser.close()
 
@@ -271,9 +331,11 @@ class TestVictorySoundLive(RemoteTabsHarness):
             try:
                 page, log = await self._open_page(browser, _REMEMBER_AUDIO_ELEMENTS_JS)
                 tab = str(await page.evaluate("window._testApi.getActiveTabId()"))
-                url = str(await page.evaluate("window.__VOICE__.victoryAudioUrl"))
+                url = str(await page.evaluate("window.__VOICE__.chatReceiveAudioUrl"))
                 self.assertTrue(url.startswith(CLIP), url)
-                clip_url = f"https://127.0.0.1:{self.server.port}{url}"
+                origin = f"https://127.0.0.1:{self.server.port}"
+                clip_url = origin + url
+                send_url = origin + str(await page.evaluate("window.__VOICE__.chatSendAudioUrl"))
                 # The clip's download is held back: play() stays pending.
                 held: list[Any] = []
                 await page.route(f"**{CLIP}*", lambda route: held.append(route))
@@ -302,19 +364,15 @@ class TestVictorySoundLive(RemoteTabsHarness):
                     for ev in evs
                     if ev.get("event") == "kLoad"
                 ]
-                self.assertEqual(set(loaded), {clip_url}, log.events)
+                # (The "sent" player of the typed task is logged a second
+                # after it was made, which may be later than this.)
+                self.assertLessEqual(set(loaded), {clip_url, send_url}, log.events)
+                self.assertIn(clip_url, loaded, log.events)
                 # The clip reachable again, the next finish sounds, once.
                 await page.unroute(f"**{CLIP}*")
                 for route in held:
                     with contextlib.suppress(PlaywrightError):
                         await route.abort()
-                cut_short: list[str] = []
-
-                def note_cut_short(request: Any) -> None:
-                    if CLIP in request.url and "net::ERR_NETWORK_CHANGED" in str(request.failure):
-                        cut_short.append(request.url)
-
-                page.on("requestfailed", note_cut_short)
                 await self._type_task_for_box(page, tab, "Say hello again")
                 await log.wait_played(1)
                 self._assert_sounded(log, 1, url)
@@ -322,13 +380,15 @@ class TestVictorySoundLive(RemoteTabsHarness):
                 # the clip again on when the host's network cut its first
                 # download short (see the module docstring).
                 made = await page.evaluate("window.__audioElements.length") - 1
+                cut_short = log.cut_short(CLIP)
                 self.assertIn(made, (1, 2) if cut_short else (1,), cut_short)
             finally:
                 await browser.close()
 
 
 # Wraps the page's Audio constructor to remember the elements it makes
-# (`window.__audioElements`); the elements themselves are the browser's.
+# for the "received" clip (`window.__audioElements`); the elements
+# themselves are the browser's.
 _REMEMBER_AUDIO_ELEMENTS_JS = """
 (() => {
   const RealAudio = window.Audio;
@@ -336,7 +396,7 @@ _REMEMBER_AUDIO_ELEMENTS_JS = """
   window.__audioElements = made;
   window.Audio = function Audio(src) {
     const element = new RealAudio(src);
-    made.push(element);
+    if (String(src).includes('/media/chat-receive.mp3')) made.push(element);
     return element;
   };
 })();

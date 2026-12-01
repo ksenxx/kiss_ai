@@ -228,11 +228,18 @@ class TestGeminiThinkingLevel:
             {"reasoning_effort": "low", "thinking_config": {"thinking_budget": 512}},
         )
         assert sent == {"include_thoughts": True, "thinking_level": "LOW"}
-        for effort in ("xhigh", "max"):
-            sent, _, _ = _sent_thinking_config(
-                gemini_endpoint, "gemini-4-argon", {"reasoning_effort": effort}
-            )
-            assert sent == {"include_thoughts": True, "thinking_level": "HIGH"}
+        # xhigh and max become the model's top level: xhigh for a model the
+        # catalog lists with an -xhigh alias (gemini-4-neon), else high.
+        for model_name, top in (
+            ("gemini-4-argon", "HIGH"),
+            ("gemini-4-neon", "xhigh"),
+            ("gemini-4-neon-low", "xhigh"),
+        ):
+            for effort in ("xhigh", "max"):
+                sent, _, _ = _sent_thinking_config(
+                    gemini_endpoint, model_name, {"reasoning_effort": effort}
+                )
+                assert sent == {"include_thoughts": True, "thinking_level": top}
 
     @pytest.mark.parametrize(
         ("thinking_config", "retries"),
@@ -292,13 +299,23 @@ class TestGeminiThinkingLevel:
             info = MODEL_INFO[f"gemini-4-argon-{level}"]
             assert (info.alias_of, info.thinking) == ("gemini-4-argon", level)
         assert MODEL_INFO["gemini-4-argon"].thinking == "high"
+        assert "gemini-4-argon-xhigh" not in MODEL_INFO
+        for name in ("gemini-4-neon", "openrouter/google/gemini-4-neon"):
+            info = MODEL_INFO[f"{name}-xhigh"]
+            assert (info.alias_of, info.thinking) == (name, "xhigh")
         assert MODEL_INFO["gemini-2.5-flash"].thinking is None
 
     def test_update_models_probes_gemini_on_its_own_ladder(
         self, gemini_endpoint: GeminiScript, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(DEFAULT_CONFIG, "GEMINI_API_KEY", "test-key")
-        assert update_models._thinking_scale_for("gemini-4-argon") == ("low", "medium", "high")
+        ladder = ("low", "medium", "high", "xhigh")
+        assert update_models._thinking_scale_for("gemini-4-argon") == ladder
+        assert update_models._thinking_scale_for("openrouter/google/gemini-4-argon") == ladder
+        gemini_endpoint.refuse_levels = {"xhigh"}
         assert update_models.detect_thinking_level("gemini-4-argon") == "high"
-        sent = gemini_endpoint.requests[-1]["generationConfig"]["thinkingConfig"]
-        assert sent == {"include_thoughts": True, "thinking_level": "HIGH"}
+        sent = [r["generationConfig"]["thinkingConfig"] for r in gemini_endpoint.requests]
+        assert sent == [
+            {"include_thoughts": True, "thinking_level": "xhigh"},
+            {"include_thoughts": True, "thinking_level": "HIGH"},
+        ]

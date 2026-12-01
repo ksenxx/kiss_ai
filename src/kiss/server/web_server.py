@@ -87,7 +87,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO, Protocol, cast
 from urllib.parse import unquote, urlsplit
 
 import websockets
@@ -96,7 +96,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
 
-from kiss.agents.sorcar import chrome_bridge, cron_agent, local_endpoint, machines
+from kiss.agents.sorcar import chrome_bridge, cron_agent, local_endpoint, machines, tab_mirror
 from kiss.agents.sorcar.git_worktree import (
     GitWorktreeOps,
     inside_kiss_worktree,
@@ -137,9 +137,10 @@ from kiss.core.user_config import (
 from kiss.core.utils import (
     atomic_write_text,
     default_route_ip,
+    optional_module,
     read_bytes_waiting_for_writer,
 )
-from kiss.server import agent_state, deferred_restart, html_views, standalone_app
+from kiss.server import agent_state, deferred_restart, html_views, machine_brand, standalone_app
 from kiss.server import sorcar as sorcar_api
 from kiss.server.commands import (
     broadcast_to_conn,
@@ -180,6 +181,43 @@ from kiss.server.vscode_retired import vscode_retired_notice
 from kiss.viz_trajectory.server import list_jobs as list_jobs
 
 __all__ = ["RemoteAccessServer", "WebPrinter"]
+
+simpleapp = optional_module("kiss.simpleapp.hosted")
+"""The Baby TV app, served under ``/simpleapp``; None in a release without it."""
+
+
+class TunnelBackend(Protocol):
+    """A tunnel that something other than this module's ``cloudflared`` code keeps up.
+
+    A :class:`RemoteAccessServer` that is given one starts, watches and
+    stops it in place of ``cloudflared``.
+
+    Attributes:
+        provider: Who runs the tunnel; it labels the logs.
+        notify: Set by the server.  Called with a notice for the user's
+            message board when the tunnel waits for its user to log in;
+            the board is not private, so the notice names no credential.
+    """
+
+    provider: str
+    notify: Callable[[str], None] | None
+
+    def start(self, local_port: int) -> str | None:
+        """Forward a public ``https://`` URL to ``127.0.0.1:<local_port>``.
+
+        Returns:
+            The URL, or None when the tunnel did not come up.
+        """
+        ...
+
+    def is_alive(self) -> bool:
+        """Return whether the tunnel is running."""
+        ...
+
+    def stop(self) -> None:
+        """Stop the tunnel."""
+        ...
+
 
 logger = logging.getLogger(__name__)
 
@@ -912,11 +950,14 @@ def _forwarded_client_ip(websocket: ServerConnection) -> str:
     a proxy that is not Cloudflare passes the visitor's own through.
 
     A request that carries either header was relayed, whatever the
-    header says.  One whose headers name no address but this
-    machine's reads as ``"?"``, never as no header and never as a
-    loopback address: either would pass the visitor for a client on
-    this machine, which needs no password.  Several lines of one
-    header are read as one comma-separated list.
+    header says.  So was one that carries ``X-Forwarded-Host`` or
+    ``X-Forwarded-Proto``: a Go reverse proxy sets both and drops
+    ``X-Forwarded-For`` when it does not know its peer's address.  A
+    relayed request whose headers name no address but this machine's
+    reads as ``"?"``, never as no header and never as a loopback
+    address: either would pass the visitor for a client on this
+    machine, which needs no password.  Several lines of one header are
+    read as one comma-separated list.
 
     Args:
         websocket: The server connection whose upgrade request headers
@@ -925,7 +966,7 @@ def _forwarded_client_ip(websocket: ServerConnection) -> str:
     Returns:
         The forwarded client IP as a string, ``"?"`` when the headers
         name none that can be believed, or ``""`` when the request
-        carries neither header.
+        carries none of these headers.
     """
     request = getattr(websocket, "request", None)
     headers = getattr(request, "headers", None)
@@ -938,7 +979,13 @@ def _forwarded_client_ip(websocket: ServerConnection) -> str:
         address = _hop_address(hop)
         if address and not sorcar_api.is_loopback_ip(address):
             return address
-    return "?" if forwarded_for or cloudflare else ""
+    relayed = (
+        forwarded_for
+        or cloudflare
+        or "X-Forwarded-Host" in headers
+        or "X-Forwarded-Proto" in headers
+    )
+    return "?" if relayed else ""
 
 
 def _names_this_machine(request: Request) -> bool:
@@ -1085,6 +1132,14 @@ _SNIFF_EXECUTOR = ThreadPoolExecutor(
     max_workers=_EXECUTOR_WORKERS, thread_name_prefix="kiss-web-sniff",
 )
 """Workers isolated from blocking daemon work for Windows' socket peeks."""
+
+_SIMPLEAPP_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="kiss-web-simpleapp")
+"""Workers of the Baby TV page's API calls (:meth:`RemoteAccessServer._serve_simpleapp`).
+
+Each call waits for this daemon's own answers on a connection of its
+own, and such an answer may need a worker of the default executor: the
+calls must never be what holds those workers.
+"""
 
 _PLAIN_HTTP_REFUSAL = (
     b"HTTP/1.1 400 Bad Request\r\n"
@@ -2108,7 +2163,9 @@ def _terminate_stray_cloudflared(local_port: int, keep_pid: int | None) -> None:
         _terminate_cloudflared_pid(pid)
 
 
-def _terminate_orphan_cloudflared(local_port: int | None = None) -> None:
+def _terminate_orphan_cloudflared(
+    local_port: int | None = None, reason: str = "no remote password is set",
+) -> None:
     """Kill a previous kiss-web's surviving cloudflared, if any.
 
     Called at startup when the ``remote_password`` is EMPTY: a tunnel
@@ -2116,7 +2173,9 @@ def _terminate_orphan_cloudflared(local_port: int | None = None) -> None:
     URL survives restarts) would keep forwarding internet traffic to
     this server over loopback, where the empty password authenticates.
     With no password configured there must be no public tunnel at all,
-    so instead of adopting the orphan it is terminated.
+    so instead of adopting the orphan it is terminated.  Called as well
+    when another provider runs the tunnel (*reason* then says so in the
+    log): that provider's client takes the orphan's place.
 
     The signalling (identity check before EVERY signal, SIGTERM,
     bounded wait, re-verified SIGKILL escalation, pidfile unlink) is
@@ -2132,9 +2191,9 @@ def _terminate_orphan_cloudflared(local_port: int | None = None) -> None:
         pid = int(data["pid"])
         if _is_pid_alive(pid):
             logger.warning(
-                "no remote password is set; terminating the cloudflared "
+                "%s; terminating the cloudflared "
                 "tunnel (pid=%d) left by a previous kiss-web so its "
-                "public URL stops reaching this server.", pid,
+                "public URL stops reaching this server.", reason, pid,
             )
             # No ``ps`` here: ``_terminate_cloudflared_pid`` verifies the
             # identity itself (and logs a recycled pid) before signalling.
@@ -2633,7 +2692,7 @@ def _save_url_file(
     Args:
         url_file: Path to the JSON file to write.
         local_url: The local ``http://localhost:PORT`` URL.
-        tunnel_url: The Cloudflare tunnel URL, or None.
+        tunnel_url: The tunnel's public URL, or None.
         loopback_url: The ``http://127.0.0.1:PORT`` URL, or None.
         lan_urls: ``https://<lan-ip>:PORT`` URLs for the host's
             routable LAN addresses, or None.
@@ -2883,6 +2942,40 @@ def _post_url_to_message_board(
     except Exception:
         logger.debug("Failed to post URL to ntfy.sh", exc_info=True)
         return False
+
+
+def _post_login_to_message_board(
+    notice: str, base_url: str = _NTFY_BASE_URL,
+) -> None:
+    """Post *notice*: the tunnel waits for its user to log in.
+
+    The ntfy topic is a notification channel, not an authenticated one:
+    whoever reads it could act on a login code or an approval link
+    before the user does.  So *notice* carries neither and says where
+    on this machine to find them (:attr:`TunnelBackend.notify`).
+    Failures are logged but never raised.
+
+    Args:
+        notice: What the subscribers of this machine's topic are told.
+        base_url: Override the ntfy server URL (used by tests).
+    """
+    try:
+        topic = _get_machine_topic()
+        req = urllib.request.Request(
+            f"{base_url}/{topic}",
+            data=_ntfy_message(notice).encode("utf-8"),
+            method="POST",
+            headers={
+                "Title": f"{PRODUCT_NAME} tunnel login",
+                "Tags": "key,kiss-sorcar",
+                "User-Agent": "kiss-web",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+        logger.info("Posted the tunnel login notice to ntfy.sh/%s", topic)
+    except Exception:
+        logger.debug("Failed to post the tunnel login notice to ntfy.sh", exc_info=True)
 
 
 def _describe_port_listeners(port: int) -> str:
@@ -5448,6 +5541,9 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
         "ICON_PNG_HREF": _media_url("kiss-icon.png"),
         "WELCOME_LOGO_SRC": _media_url("welcome-logo.png"),
         "WELCOME_LOGO_DARK_SRC": _media_url("welcome-logo-dark.png"),
+        # The buttons that switch to another view of this daemon: the
+        # Baby TV app's, in a release that has the app.
+        "VIEW_BUTTONS": simpleapp.button_html(_media_url) if simpleapp else "",
         # The light palette is the remote page's default theme: the body
         # is rendered with ``light-theme`` (and the light highlight
         # sheet) so the first paint is already light; main.js drops the
@@ -5467,6 +5563,9 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
                 "productName": PRODUCT_NAME,
                 "shortName": BRAND["short_name"],
                 "homeDir": HOME_DIR,
+                # The version of this daemon's welcome logos: the page
+                # fetches a registered machine's only when they differ.
+                "logos": machine_brand.brand_info()["logos"],
             },
         ).replace("</", "<\\/"),
         "INPUT_PLACEHOLDER": "Ask anything... (@ for files)",
@@ -5499,7 +5598,8 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
             "voskSrc": _media_url("vosk.js"),
             "modelUrl": "/voice-model.tar.gz",
             "ackAudioUrl": _media_url("working-on-it.mp3"),
-            "victoryAudioUrl": _media_url("victory.mp3"),
+            "chatSendAudioUrl": _media_url("chat-send.mp3"),
+            "chatReceiveAudioUrl": _media_url("chat-receive.mp3"),
         }),
     }
     return subs
@@ -6028,7 +6128,8 @@ class RemoteAccessServer:
     Args:
         host: Bind address (default ``"0.0.0.0"`` for all interfaces).
         port: TCP port for both HTTPS and WSS (default ``8787``).
-        use_tunnel: If True, start a ``cloudflared`` tunnel on launch.
+        use_tunnel: If True, start a tunnel on launch: ``cloudflared``
+            unless *tunnel_backend* is given.
         tunnel_token: Cloudflare named-tunnel token for a fixed URL.
             When set, ``cloudflared tunnel run --token <TOKEN>`` is
             used instead of a quick-tunnel.
@@ -6045,6 +6146,9 @@ class RemoteAccessServer:
             URL is posted to (default the real ``https://ntfy.sh``).
             Tests inject a local emulator here so they never post to
             the production discovery topic.
+        tunnel_backend: The tunnel to run in place of ``cloudflared``;
+            None (the default) for the ``cloudflared`` tunnels
+            described above.
     """
 
     def __init__(
@@ -6061,6 +6165,7 @@ class RemoteAccessServer:
         local_endpoint_file: str | Path | None = None,
         ntfy_base_url: str = _NTFY_BASE_URL,
         scheduler: bool = True,
+        tunnel_backend: TunnelBackend | None = None,
     ) -> None:
         load_api_keys()
         # ``saveConfig`` was the only caller of apply_config_to_env, so
@@ -6076,6 +6181,11 @@ class RemoteAccessServer:
         self.use_tunnel = use_tunnel
         self.tunnel_token = tunnel_token
         self.tunnel_url = tunnel_url
+        # The tunnel of a provider other than cloudflared; None for
+        # cloudflared, which this class runs itself.
+        self._tunnel_backend = tunnel_backend
+        if tunnel_backend is not None:
+            tunnel_backend.notify = self._post_tunnel_login
         self._ssl_certfile: str | None = certfile
         self._ssl_keyfile: str | None = keyfile
         self._ssl_context: ssl.SSLContext | None = None
@@ -6329,6 +6439,14 @@ class RemoteAccessServer:
             )
         if path == "/ws":
             return None
+        if simpleapp is not None and (
+            path == simpleapp.PREFIX or path.startswith(simpleapp.PREFIX + "/")
+        ):
+            # The Baby TV app (kiss.simpleapp): its socket, the page the
+            # web app's baby button switches to, and the page's files.
+            if path == simpleapp.WS_PATH:
+                return None
+            return _http_response(*await asyncio.to_thread(simpleapp.http_reply, path))
         if path == "/sw.js":
             # The offline app-shell service worker (media/sw.js with
             # the precache manifest filled in).  Served from the site
@@ -6750,6 +6868,17 @@ class RemoteAccessServer:
         auth = await self._server_api.authenticate(websocket)
         if auth is None:
             return
+        # (``request`` is None only before the handshake, done by now.)
+        ws_path = websocket.request.path if websocket.request is not None else ""
+        # The standalone app's popup window (kiss-app on macOS) marks
+        # its connection; the daemon quits a browser whose popup closed.
+        app_window = urlsplit(ws_path).query == standalone_app.APP_WINDOW_WS_QUERY
+        if simpleapp is not None and urlsplit(ws_path).path == simpleapp.WS_PATH:
+            if app_window:
+                await self._hold_app_window(websocket)
+            else:
+                await self._serve_simpleapp(websocket, auth)
+            return
         is_local = auth.kind == "local" and not auth.link
 
         self._printer.add_client(websocket, local=is_local, link=auth.link, parts=auth.parts)
@@ -6767,11 +6896,6 @@ class RemoteAccessServer:
         self._printer.bind_conn(conn_state["conn_id"], websocket)
         if not auth.link:
             self.user_browser.connected(conn_state["conn_id"], auth.kind, auth.user_browser)
-        # The standalone app's popup window (kiss-app on macOS) marks
-        # its connection; the daemon quits a browser whose popup closed.
-        # (``request`` is None only before the handshake, done by now.)
-        ws_path = websocket.request.path if websocket.request is not None else ""
-        app_window = urlsplit(ws_path).query == standalone_app.APP_WINDOW_WS_QUERY
         if app_window:
             standalone_app.app_window_event("open")
         # A password session ends with its password, whether it sends
@@ -6845,17 +6969,45 @@ class RemoteAccessServer:
                 self._printer.unbind_conn(conn_id)
                 self._printer.remove_client(websocket)
                 if app_window:
-                    # The browser closes with "going away" when the page
-                    # is gone (window closed, reload); any other code
-                    # (our keepalive timed out, the connection broke)
-                    # leaves the page there, connecting again.  So does
-                    # a close this daemon started (its listeners
-                    # closing), which the page answers with our code.
-                    gone = (
-                        websocket.close_code == standalone_app.APP_WINDOW_GONE_CLOSE_CODE
-                        and websocket.protocol.close_rcvd_then_sent
-                    )
-                    standalone_app.app_window_event("closing" if gone else "dropped")
+                    self._app_window_ended(websocket)
+
+    @staticmethod
+    def _app_window_ended(websocket: ServerConnection) -> None:
+        """Count the end of *websocket*, a connection of the standalone app's popup window.
+
+        The browser closes with "going away" when the page is gone
+        (window closed, reload, a move to another page); any other code
+        (our keepalive timed out, the connection broke) leaves the page
+        there, connecting again.  So does a close this daemon started
+        (its listeners closing), which the page answers with our code.
+        """
+        gone = (
+            websocket.close_code == standalone_app.APP_WINDOW_GONE_CLOSE_CODE
+            and websocket.protocol.close_rcvd_then_sent
+        )
+        standalone_app.app_window_event("closing" if gone else "dropped")
+
+    async def _hold_app_window(self, websocket: ServerConnection) -> None:
+        """Count the popup window for as long as its Baby TV page holds *websocket*.
+
+        The popup that moved from the web app to the Baby TV page
+        (``/simpleapp/ws?appWindow=1``) has no other connection that
+        lasts: its API calls are sockets of their own.  Without this
+        one the daemon would take the popup for closed and quit its
+        browser once the window is minimized.  The page is sent
+        nothing, and what it sends is dropped.
+
+        Args:
+            websocket: The page's connection, past its handshake.
+        """
+        standalone_app.app_window_event("open")
+        try:
+            async for _ in websocket:
+                pass
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        finally:
+            self._app_window_ended(websocket)
 
     def _stored_remote_password(self) -> str:
         """Return the ``remote_password`` of ``config.json`` as of now.
@@ -6887,6 +7039,44 @@ class RemoteAccessServer:
             password = str(load_config().get("remote_password", "") or "")
             self._remote_password_cache = (stamp, password)
         return password
+
+    async def _serve_simpleapp(self, websocket: ServerConnection, auth: sorcar_api.Auth) -> None:
+        """Answer the one API call a Baby TV page opened its socket for (``/simpleapp/ws``).
+
+        The page (:mod:`kiss.simpleapp.hosted`) passed the web app's
+        ``auth`` handshake and now sends ``{"method", "params"}``, with
+        the password again when it was admitted by one, as every frame
+        of the web app carries it.  It is answered with ``{"result"}``
+        or ``{"error"}`` and the socket ends with this handler.  Such a
+        socket never joins the printer's clients: it is sent no events.
+        A password that stopped being in force while the call ran
+        (changed, or cleared) is answered like a wrong one instead: the
+        answer is no longer that page's to read, as on ``/ws``
+        (:meth:`_password_session_stale`).
+
+        Args:
+            websocket: The page's connection.
+            auth: What its handshake admitted it as.
+        """
+        try:
+            frame = json.loads(await websocket.recv())
+        except (ValueError, websockets.exceptions.ConnectionClosed):
+            return
+        if not isinstance(frame, dict):
+            return
+        conn_state: dict[str, Any] = {"password": auth.password}
+        if not self._frame_password_accepted(frame, auth.kind, conn_state):
+            await self._shut_out(websocket)
+            return
+        reply = await asyncio.get_running_loop().run_in_executor(
+            _SIMPLEAPP_EXECUTOR, simpleapp.answer, self._local_endpoint_file, frame,
+        )
+        if auth.kind == "remote" and not self._password_in_force(
+            conn_state["password"], self._stored_remote_password(), conn_state,
+        ):
+            await self._shut_out(websocket)
+            return
+        await self._printer._timed_send(websocket, json.dumps(reply))
 
     def _frame_password_accepted(
         self, cmd: dict[str, Any], kind: sorcar_api.AuthKind, conn_state: dict[str, Any],
@@ -9754,7 +9944,7 @@ class RemoteAccessServer:
         ))
 
     def _current_tunnel_url(self) -> str | None:
-        """Return the active Cloudflare tunnel URL, or None when only the local URL is active."""
+        """Return the active tunnel URL, or None when only the local URL is active."""
         if self._active_url and self._active_url != self._local_url:
             return self._active_url
         return None
@@ -10742,9 +10932,11 @@ class RemoteAccessServer:
             self._tunnel_started_at = time.monotonic()
 
     def _start_tunnel(self) -> str | None:
-        """Start a ``cloudflared`` tunnel and return the public URL.
+        """Start the tunnel and return the public URL.
 
-        When :attr:`tunnel_token` is set, a **named tunnel** is started
+        A provider other than cloudflared starts its own client
+        (:meth:`_start_backend_tunnel`).  Otherwise ``cloudflared``:
+        when :attr:`tunnel_token` is set, a **named tunnel** is started
         (fixed URL configured in the Cloudflare Zero Trust dashboard).
         Otherwise a **quick-tunnel** is started with a random
         ``*.trycloudflare.com`` URL.  The subprocess is stored in
@@ -10757,6 +10949,8 @@ class RemoteAccessServer:
             before registering).
         """
         try:
+            if self._tunnel_backend is not None:
+                return self._start_backend_tunnel(self._tunnel_backend)
             if self.tunnel_token:
                 return self._start_named_tunnel()
             return self._start_quick_tunnel()
@@ -10765,6 +10959,44 @@ class RemoteAccessServer:
         except Exception:
             logger.debug("Failed to start tunnel", exc_info=True)
         return None
+
+    def _start_backend_tunnel(self, backend: TunnelBackend) -> str | None:
+        """Start the client of a provider other than cloudflared.
+
+        The counterpart of :meth:`_spawn_cloudflared`'s publish
+        handshake: nothing is started once :meth:`_stop_tunnel` or
+        :meth:`_detach_tunnel` ran, and a client that came up while one
+        of them ran (each stops the client it finds) is stopped here.
+
+        Args:
+            backend: The tunnel this server was given.
+
+        Returns:
+            The public ``https://`` URL, or ``None`` when the client
+            did not come up (*backend* logs why).
+        """
+        with self._tunnel_lock:
+            if self._tunnel_stopped or self._tunnel_detached:
+                return None
+        url = backend.start(self.port)
+        with self._tunnel_lock:
+            if self._tunnel_stopped or self._tunnel_detached:
+                backend.stop()
+                return None
+        return url
+
+    def _post_tunnel_login(self, notice: str) -> None:
+        """Tell the ntfy message board that the tunnel's client asks for a login.
+
+        The ``notify`` of :attr:`_tunnel_backend`.  Blocking, on the
+        thread that reads the client's output: one request of ten
+        seconds at most, while the client waits for its user.
+
+        Args:
+            notice: What the board is told
+                (:func:`_post_login_to_message_board`).
+        """
+        _post_login_to_message_board(notice, self._ntfy_base_url)
 
     def _start_quick_tunnel(self) -> str | None:
         """Start a quick-tunnel (random ``*.trycloudflare.com`` URL).
@@ -10927,7 +11159,16 @@ class RemoteAccessServer:
             # would wrongly withdraw the URL of a deliberately
             # surviving tunnel.
             return
+        backend = self._tunnel_backend
         if not cfg.get("remote_password", ""):
+            if backend is not None and backend.is_alive():
+                # The same reasoning as for cloudflared below.
+                logger.warning(
+                    "the remote password was cleared; stopping the %s "
+                    "tunnel so the public URL stops reaching this server.",
+                    backend.provider,
+                )
+                await asyncio.to_thread(backend.stop)
             if (
                 self._tunnel_proc is not None
                 or self._tunnel_adopted_pid is not None
@@ -10955,7 +11196,10 @@ class RemoteAccessServer:
         # Taken after the awaits above so the backoff, grace and cooldown
         # arithmetic does not use a clock reading that is seconds old.
         now = time.monotonic()
-        if proc is None and adopted_pid is None:
+        # Another provider's tunnel is its client process: restarted
+        # when that is not running, and none of the cloudflared probes
+        # below apply to it (it has no metrics port).
+        if proc is None and adopted_pid is None and (backend is None or not backend.is_alive()):
             if now >= self._tunnel_next_retry:
                 await self._restart_tunnel_url()
             return
@@ -11631,11 +11875,14 @@ class RemoteAccessServer:
         Sets :attr:`_tunnel_stopped` under :attr:`_tunnel_lock` so an
         in-flight executor :meth:`_start_tunnel` (whose watchdog task
         was cancelled, not stopped) kills its own cloudflared instead
-        of publishing it after this method has already returned.
+        of publishing it after this method has already returned.  The
+        client of another provider is stopped the same way.
         """
         with self._tunnel_lock:
             self._tunnel_stopped = True
             self._terminate_tunnel_proc()
+            if self._tunnel_backend is not None:
+                self._tunnel_backend.stop()
         self._reset_tunnel_backoff_state()
 
     def _detach_tunnel(self) -> None:
@@ -11688,6 +11935,9 @@ class RemoteAccessServer:
         thread then hands its child to the pidfile and a drain shim
         itself instead of publishing it into this dying daemon, where
         no later detach would find it.
+
+        Only cloudflared is left running.  The client of another
+        provider is stopped: the next daemon starts its own.
         """
         with self._tunnel_lock:
             self._tunnel_detached = True
@@ -11695,6 +11945,8 @@ class RemoteAccessServer:
             if proc is not None and proc.poll() is None:
                 self._spawn_stderr_drain_shim(proc)
             self._reset_tunnel_proc_state()
+            if self._tunnel_backend is not None:
+                self._tunnel_backend.stop()
         self._reset_tunnel_backoff_state()
 
     @staticmethod
@@ -11811,12 +12063,15 @@ class RemoteAccessServer:
             # which the agent then drives (kiss.server.user_browser);
             # else the machine's default browser; and as the last resort
             # the streamed Browser tab, focused on every surface
-            # (kiss.core.browser_handoff.open_for_user).  Inside the
+            # (kiss.core.browser_handoff.open_for_user).  The Browser tab
+            # service also shows the tabs an agent drives in the user's
+            # own Chrome (attach_to_chrome, use_my_chrome).  Inside the
             # rollback scope: a setup that fails or is cancelled
             # unregisters them again in _close_partial_setup.
             self.user_browser.install()
             browser_tabs = self._agent_server.browser_tabs
             set_browser_tab_opener(browser_tabs.open_for_user, browser_tabs.waits_for_user)
+            tab_mirror.set_mirrors(browser_tabs)
             await self._bind_listeners()
         except BaseException:
             # Rollback (F4-04): a TLS/WSS/tunnel failure or a
@@ -11833,10 +12088,11 @@ class RemoteAccessServer:
 
     def _close_partial_setup(self) -> None:
         """Tear down listeners and loops armed by a failed/cancelled ``_setup_server``."""
-        # No surfaces will ever attach to this server: sign-in pages
-        # must not be sent to its Browser tab.
+        # No surfaces will ever attach to this server: neither sign-in
+        # pages nor the user's Chrome tabs must be sent to its Browser tab.
         self.user_browser.uninstall()
         set_browser_tab_opener(None)
+        tab_mirror.unset_mirrors(self._agent_server.browser_tabs)
         # Every loop _bind_listeners armed before it failed (a failure
         # after the four watchdog-era loops are created — the SEA
         # watcher's thread start, the reset flag's claim — used to
@@ -12158,7 +12414,7 @@ class RemoteAccessServer:
                 )
             password = await _wait_for_remote_password(30.0)
             own_tunnel_pid: int | None = None
-            if password:
+            if password and self._tunnel_backend is None:
                 adopted = await asyncio.to_thread(
                     _try_adopt_existing_cloudflared, self.port, self.tunnel_token,
                 )
@@ -12178,20 +12434,28 @@ class RemoteAccessServer:
                 )
                 logger.warning(
                     "remote_password is not set in ~/%s/config.json; "
-                    "refusing to start the cloudflared tunnel and "
+                    "refusing to start the tunnel and "
                     "refusing non-localhost connections.  Set a "
                     "password in Settings > Remote password (or run "
                     "install.sh) to enable remote access.",
                     HOME_DIR,
                 )
                 print(
-                    "Warning: no remote password is set; cloudflared "
+                    "Warning: no remote password is set; "
                     "tunnel disabled and non-localhost connections "
                     "refused.  Set one in Settings > Remote password "
                     "or run install.sh.",
                     file=sys.stderr,
                 )
             elif tunnel_url is None:
+                if self._tunnel_backend is not None:
+                    # Another provider's client replaces cloudflared:
+                    # one left by an earlier daemon is not adopted, and
+                    # must not keep relaying visitors unsupervised.
+                    await asyncio.to_thread(
+                        _terminate_orphan_cloudflared, self.port,
+                        f"the tunnel provider is {self._tunnel_backend.provider}",
+                    )
                 tunnel_url = await asyncio.to_thread(
                     self._start_tunnel,
                 )
@@ -12970,6 +13234,7 @@ class RemoteAccessServer:
         self._agent_server.tab_registry.flush()
         self.user_browser.uninstall()
         set_browser_tab_opener(None)
+        tab_mirror.unset_mirrors(self._agent_server.browser_tabs)
         self._agent_server.browser_tabs.shutdown()
         self._agent_server.terminals.shutdown()
         self._server_api.remote_tabs.close_all()
@@ -13239,6 +13504,21 @@ def _resolve_tunnel_settings() -> tuple[str | None, str | None]:
     return token, url
 
 
+def _configured_tunnel_backend() -> TunnelBackend | None:
+    """Return the tunnel the user's settings put in place of ``cloudflared``.
+
+    Returns:
+        None, for ``cloudflared``, unless this installation has other
+        tunnel providers (:mod:`kiss.server.tunnel_backends`) and the
+        settings name one of them.
+    """
+    backends = optional_module("kiss.server.tunnel_backends")
+    if backends is None:
+        return None
+    backend: TunnelBackend | None = backends.create(backends.resolve_provider())
+    return backend
+
+
 def main() -> None:  # pragma: no cover — CLI entry point
     """CLI entry point for the remote access server."""
     import argparse
@@ -13272,6 +13552,7 @@ def main() -> None:  # pragma: no cover — CLI entry point
         tunnel_token=tunnel_token,
         tunnel_url=tunnel_url,
         work_dir=args.workdir,
+        tunnel_backend=_configured_tunnel_backend(),
     )
     server.start()
 

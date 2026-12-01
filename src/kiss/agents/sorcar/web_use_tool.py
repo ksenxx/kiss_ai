@@ -36,9 +36,11 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import weakref
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import partial
@@ -47,7 +49,11 @@ from types import SimpleNamespace
 from typing import Any, TypeGuard
 from urllib.parse import urlparse
 
-from kiss.agents.sorcar import my_chrome, web_stealth
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect
+
+from kiss.agents.sorcar import my_chrome, tab_mirror, web_stealth
+from kiss.agents.sorcar.tab_mirror import MirrorError, TabGoneError
 from kiss.agents.sorcar.useful_tools import resolve_tool_path
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
@@ -113,6 +119,14 @@ _HANDOFF_NOTE = (
 # a pending request of a CDP session only on the session's own detach
 # event, never when the browser stops answering or exits under it).
 _CDP_CALL_TIMEOUT_SECS = 3.0
+
+# How long the attached Chrome gets to answer the Browser tab that
+# shows one of its tabs (``_DevToolsLink``): to take the connection,
+# and to answer each command.  Far more than a round trip: a press is
+# answered once the page has handled it, an address once its page
+# starts to load, and the first picture of a tab its window does not
+# show took three seconds.
+_DEVTOOLS_TAB_TIMEOUT_SECS = 30.0
 
 # Longest numbered accessibility tree a tool result carries; longer
 # trees are cut with a ``[truncated]`` marker.
@@ -1158,6 +1172,224 @@ def _is_browser_ui(page: Any) -> bool:
     return str(page.url).startswith(("chrome://", "devtools://", "chrome-extension://"))
 
 
+def _devtools_endpoint(cdp_url: str) -> str:
+    """The address of the DevTools websocket of the browser at *cdp_url*.
+
+    *cdp_url* is what ``attach_to_chrome`` was given: that address
+    itself, or the HTTP address of the browser's debugging port, which
+    names it under ``/json/version`` (asked directly: no proxy stands
+    between this machine and a debugging port).
+    """
+    if cdp_url.startswith(("ws://", "wss://")):
+        return cdp_url
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    version_url = cdp_url.rstrip("/") + "/json/version"
+    with opener.open(version_url, timeout=_DEVTOOLS_TAB_TIMEOUT_SECS) as reply:
+        return str(json.loads(reply.read())["webSocketDebuggerUrl"])
+
+
+class _DevToolsLink:
+    """A DevTools session on one tab of a browser, over a connection of its own to that browser.
+
+    What a :class:`_DevToolsTab` has while it is attached.  A thread of
+    the link's reads what the browser sends: the answer to a command
+    goes to the thread that waits for it, an event of the tab to
+    *on_event*, and an end of the session that :meth:`close` did not
+    bring about (the tab closed, the browser exited) to *on_detached*.
+    """
+
+    def __init__(
+        self,
+        cdp_url: str,
+        target_id: str,
+        on_event: Callable[[str, dict[str, Any]], None],
+        on_detached: Callable[[str], None],
+    ) -> None:
+        """Connect to the browser at *cdp_url* and attach to its tab *target_id*.
+
+        Raises:
+            TabGoneError: The browser has no such tab any more.
+            MirrorError: The browser cannot be reached, or does not attach the tab.
+        """
+        self._on_event = on_event
+        self._on_detached = on_detached
+        self._lock = threading.Lock()
+        self._answers: dict[int, Future[dict[str, Any]]] = {}
+        self._last_id = 0
+        self._session_id = ""
+        self._closed = False
+        self._over = ""  # why the session is over, once it is
+        try:
+            self._socket = connect(
+                _devtools_endpoint(cdp_url),
+                max_size=None,
+                proxy=None,
+                open_timeout=_DEVTOOLS_TAB_TIMEOUT_SECS,
+            )
+        except Exception as exc:  # noqa: BLE001 - whatever keeps the browser out of reach
+            raise MirrorError(f"The browser at {cdp_url} cannot be reached: {exc}") from exc
+        self._reader = threading.Thread(target=self._read, name="kiss-devtools-tab", daemon=True)
+        self._reader.start()
+        try:
+            tabs = self._ask("Target.getTargets", {})["targetInfos"]
+            if all(tab["targetId"] != target_id for tab in tabs):
+                raise TabGoneError("The tab was closed.")
+            attached = self._ask("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+        except MirrorError:
+            self.close()
+            raise
+        self._session_id = attached["sessionId"]
+
+    def send(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Run one DevTools command on the tab.
+
+        Args:
+            method: The command, e.g. ``"Page.startScreencast"``.
+            params: Its parameters.
+
+        Returns:
+            The command's result.
+
+        Raises:
+            MirrorError: The session is over, or the browser refused
+                the command or did not answer it.
+        """
+        return self._ask(method, params, self._session_id)
+
+    def close(self) -> None:
+        """End the session and the connection; *on_detached* is not told."""
+        self._closed = True
+        self._socket.close()
+        self._reader.join(_DEVTOOLS_TAB_TIMEOUT_SECS)
+
+    def _ask(self, method: str, params: dict[str, Any], session_id: str = "") -> dict[str, Any]:
+        """Send a command to the browser, or to its session *session_id*, and await the answer."""
+        answer: Future[dict[str, Any]] = Future()
+        with self._lock:
+            if self._over:
+                raise MirrorError(self._over)
+            self._last_id += 1
+            self._answers[self._last_id] = answer
+            message = {"id": self._last_id, "method": method, "params": params}
+            if session_id:
+                message["sessionId"] = session_id
+            # A connection that has just dropped takes nothing: the
+            # reader, which sees it drop, then answers for the browser.
+            with suppress(ConnectionClosed):
+                self._socket.send(json.dumps(message))
+        try:
+            reply = answer.result(_DEVTOOLS_TAB_TIMEOUT_SECS)
+        except TimeoutError:
+            raise MirrorError(f"The browser did not answer {method}.") from None
+        if "error" in reply:
+            raise MirrorError(str(reply["error"]["message"]))
+        result: dict[str, Any] = reply.get("result", {})
+        return result
+
+    def _read(self) -> None:
+        """Hand on what the browser sends, until the session or the connection ends.
+
+        *on_detached* is told before the commands still waiting are
+        answered with the reason: who hears of a failed command then
+        knows the session is over.
+        """
+        reason = "The connection to the browser was lost."
+        try:
+            with suppress(ConnectionClosed):
+                for text in self._socket:
+                    message = json.loads(text)
+                    if "id" in message:
+                        self._answers.pop(message["id"]).set_result(message)
+                    elif message.get("sessionId") == self._session_id:
+                        self._on_event(message["method"], message.get("params", {}))
+                    elif (
+                        message["method"] == "Target.detachedFromTarget"
+                        and message["params"]["sessionId"] == self._session_id
+                    ):
+                        reason = "The tab was closed."
+                        break
+        finally:
+            with self._lock:
+                self._over = reason
+                unanswered = list(self._answers.values())
+                self._answers.clear()
+            if not self._closed:
+                self._on_detached(reason)
+            for answer in unanswered:
+                answer.set_result({"error": {"message": reason}})
+            self._socket.close()
+
+
+class _DevToolsTab:
+    """One tab of the Chrome the tool is attached to, for the Browser tab that shows it.
+
+    A :class:`~kiss.agents.sorcar.tab_mirror.MirrorSession` over a
+    connection of its own to the DevTools endpoint the tool attached
+    to, made when the session is attached and closed when it is
+    detached: the tool's connection is Playwright's, and is used on
+    the tool's thread alone.
+    """
+
+    def __init__(self, cdp_url: str, target_id: str) -> None:
+        """Name the tab; nothing is connected before :meth:`attach`.
+
+        Args:
+            cdp_url: The DevTools endpoint ``attach_to_chrome`` was given.
+            target_id: The tab's target id in that browser.
+        """
+        self._cdp_url = cdp_url
+        self._target_id = target_id
+        self._lock = threading.Lock()
+        self._link: _DevToolsLink | None = None
+
+    def attach(
+        self,
+        on_event: Callable[[str, dict[str, Any]], None],
+        on_detached: Callable[[str], None],
+    ) -> None:
+        """Start a DevTools session on the tab; a session that is attached stays as it is.
+
+        Args:
+            on_event: Called with the method and the params of every
+                DevTools event of the tab, on a thread of the session's.
+            on_detached: Called once with the reason, on that thread,
+                when the tab closes or its browser goes away.
+
+        Raises:
+            TabGoneError: The browser has no such tab any more.
+            MirrorError: The browser cannot be reached, or does not attach the tab.
+        """
+        with self._lock:
+            if self._link is None:
+                self._link = _DevToolsLink(self._cdp_url, self._target_id, on_event, on_detached)
+
+    def send(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Run one DevTools command on the tab.
+
+        Args:
+            method: The command, e.g. ``"Page.startScreencast"``.
+            params: Its parameters.
+
+        Returns:
+            The command's result.
+
+        Raises:
+            MirrorError: The session is not attached, or the browser
+                refused the command or did not answer it.
+        """
+        link = self._link
+        if link is None:
+            raise MirrorError("The tab is not attached.")
+        return link.send(method, params)
+
+    def detach(self) -> None:
+        """End the session and leave the tab as it is; a no-op when not attached."""
+        with self._lock:
+            link, self._link = self._link, None
+        if link is not None:
+            link.close()
+
+
 def _rmtree_logged(path: str) -> None:
     """Remove *path* recursively, logging a WARNING if it survives.
 
@@ -1567,6 +1799,9 @@ class WebUseTool:
         # attached to (``attach_to_chrome``); ``None`` while driving the
         # tool's own stealth Chromium.
         self._attached_url: str | None = None
+        # The tabs of that browser shown as Browser tabs (_mirror_page):
+        # the key each is mirrored under -> its page, whose close ends it.
+        self._mirrored: dict[str, Any] = {}
         atexit.register(self.close)
 
     def _context_args(self) -> dict[str, Any]:
@@ -1665,7 +1900,9 @@ class WebUseTool:
         has no tab id at this point, and a driver that dies before the
         next call could not be asked for anything, yet the tab must
         still be identifiable to be closed (:meth:`_discard_dead_driver`).
-        Adopting the current page again changes nothing.
+        A tab of a Chrome the tool is attached to is shown in a Browser
+        tab (:meth:`_mirror_page`).  Adopting the current page again
+        changes nothing.
         """
         if page is self._page:
             return
@@ -1685,6 +1922,53 @@ class WebUseTool:
             except Exception:  # noqa: BLE001 - the page closed under us
                 logger.debug("Exception caught", exc_info=True)
         self._observe_page(page)
+        if self._attached_url is not None:
+            self._mirror_page(page, self._attached_url)
+
+    def _mirror_page(self, page: Any, cdp_url: str) -> None:
+        """Show *page*, a tab of the Chrome attached at *cdp_url*, as a Browser tab.
+
+        On every KISS surface (:mod:`kiss.agents.sorcar.tab_mirror`),
+        until the tab closes or the tool lets go of that Chrome
+        (:meth:`_unmirror_tabs`).  The key names the tab and this tool:
+        of two tools attached to one Chrome, each has its Browser tabs,
+        which end with its own attachment.  Best effort: a tab that
+        does not say what it is (it closed, the browser does not
+        answer) is driven all the same, unseen.  Nothing is asked of
+        the browser in a process that shows no tabs (no daemon serves).
+        """
+        if not tab_mirror.mirroring():
+            return
+        try:
+            reply = _cdp_call(page, self._page_session(page).send("Target.getTargetInfo"))
+        except Exception:  # noqa: BLE001 - the tab closed under us
+            logger.debug("Exception caught", exc_info=True)
+            return
+        info = reply["targetInfo"]
+        key = f"attach_to_chrome:{id(self):x}:{info['targetId']}"
+        if self._mirrored.get(key) is not page:
+            self._mirrored[key] = page
+            page.once("close", partial(self._on_mirrored_page_closed, key))
+        session = _DevToolsTab(cdp_url, info["targetId"])
+        tab_mirror.mirror(key, session, info["url"], info["title"])
+
+    def _on_mirrored_page_closed(self, key: str, page: Any) -> None:
+        """A tab shown as a Browser tab closed in its Chrome: the Browser tab closes with it."""
+        if self._mirrored.get(key) is page:
+            del self._mirrored[key]
+            tab_mirror.unmirror(key)
+
+    def _unmirror_tabs(self, keep: Any = None) -> None:
+        """Close the Browser tabs of the Chrome the tool has let go of; its tabs stay open.
+
+        Args:
+            keep: The page whose Browser tab stays, if any: the one the
+                tool has adopted again from that Chrome.
+        """
+        mirrored = self._mirrored
+        self._mirrored = {key: page for key, page in mirrored.items() if page is keep}
+        for key in mirrored.keys() - self._mirrored.keys():
+            tab_mirror.unmirror(key)
 
     def _observe_page(self, page: Any) -> None:
         """Attach network capture to *page* once, for the DevTools tools.
@@ -1900,7 +2184,9 @@ class WebUseTool:
         or the Browser tab's connection drops (``browser.on("disconnected")``).
         The Playwright driver (``self._playwright``) is kept running so that the
         next tool call can launch a fresh browser without paying the driver
-        start-up again (:meth:`close` is what stops it).
+        start-up again (:meth:`close` is what stops it).  The Browser tabs
+        that showed the tabs of an attached Chrome close: the tool has let
+        go of that Chrome, or lost it.
 
         The listeners stay armed on every context and browser ever
         attached, so the event of a replaced one must not clear the
@@ -1909,6 +2195,7 @@ class WebUseTool:
         """
         if _obj is not None and _obj is not self._browser and _obj is not self._context:
             return
+        self._unmirror_tabs()
         self._page = None
         self._context = None
         self._browser = None
@@ -4715,6 +5002,12 @@ class WebUseTool:
         closing the user's Chrome; the built-in stealth Chromium takes
         over on the next call.
 
+        The adopted tab, and every tab you go on to in that Chrome, is
+        also shown live in a Browser tab on every KISS surface, where
+        the user can watch, click and type, also from a device that
+        cannot see that Chrome.  Closing the Browser tab leaves the
+        Chrome tab open.
+
         WARNING: this acts with the full authority of the user's logged-in
         sessions.  Only attach when the user asked for it, and prefer
         reading over acting.
@@ -4735,7 +5028,16 @@ class WebUseTool:
             # taken over from a hand-off is closed, as wherever it is left.
             self._close_browser_only(keep_live_tab=True)
             self._live, self._handoff = False, None
+        # Attached again to the Chrome it is attached to, the tool keeps
+        # the Browser tab of the tab it adopts again: the detach below is
+        # not a leave-taking for that one.  The Browser tabs of the other
+        # tabs close once it is adopted: they hang on the pages of the
+        # connection that ends here, which never hear of their tabs again.
+        kept: dict[str, Any] = {}
+        if cdp_url == self._attached_url:
+            kept, self._mirrored = self._mirrored, kept
         self._close_browser_only()
+        self._mirrored = kept
         try:
             playwright = self._ensure_playwright()
             browser = self._driver_call(
@@ -4745,6 +5047,7 @@ class WebUseTool:
             )
         except Exception as e:
             logger.debug("Exception caught", exc_info=True)
+            self._unmirror_tabs()
             return f"Error attaching to Chrome at {cdp_url}: {e}"
         try:
             pages = [
@@ -4761,6 +5064,7 @@ class WebUseTool:
                 _cdp_call(browser, browser._impl_obj.close())
             except Exception:  # noqa: BLE001 - already gone
                 logger.debug("Exception caught", exc_info=True)
+            self._unmirror_tabs()
             return f"Error attaching to Chrome at {cdp_url}: {e}"
         browser.on("disconnected", self._on_browser_lost)
         self._browser = browser
@@ -4775,6 +5079,7 @@ class WebUseTool:
         self._stranded_session = self._parked_session = None
         try:
             self._adopt_page(pages[-1])
+            self._unmirror_tabs(keep=pages[-1])
             return self._get_ax_tree()
         except Exception as e:  # a tab that cannot be adopted or read (wedged, no <body>)
             logger.debug("Exception caught", exc_info=True)

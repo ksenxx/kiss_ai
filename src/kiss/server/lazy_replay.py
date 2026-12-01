@@ -68,7 +68,7 @@ DROPPED = -4
 #: The version of the layout: a first piece kept by another one is laid
 #: out again (:func:`first_piece`).  Raised with every change to what
 #: :func:`plan_transcript` or :meth:`Plan.finished` make of a transcript.
-LAYOUT = 2
+LAYOUT = 3
 
 _STREAM_TYPES = frozenset(persistence.STREAM_EVENT_TYPES)
 #: The banners: one plain panel each.
@@ -104,6 +104,10 @@ class Light(NamedTuple):
     media: bool = False
     #: The event's time in epoch milliseconds, when it has one.
     ts: object = None
+    #: The ids a typed message was sent under, or those a ``steer_settled`` names.
+    ids: tuple[str, ...] = ()
+    #: A ``steer_settled`` of messages the user deleted.
+    deleted: bool = False
 
 
 def _js_truthy(value: object) -> bool:
@@ -162,6 +166,7 @@ def _light(
     if kind in _STREAM_LIGHTS:
         return Light(kind, images=images) if images else _STREAM_LIGHTS[kind]
     name = facts.get("name")
+    ids = facts.get("promptIds")
     ts = facts.get("ts")
     if (ts is None and isinstance(legacy, (int, float)) and math.isfinite(legacy)
             and 0 < legacy <= 8.64e12):
@@ -179,6 +184,8 @@ def _light(
         images=images,
         media=media,
         ts=ts,
+        ids=tuple(i for i in ids if isinstance(i, str)) if isinstance(ids, list) else (),
+        deleted=_js_truthy(facts.get("deleted")),
     )
 
 
@@ -244,6 +251,8 @@ class _Layout:
         self.sys: tuple[int, _Panel, bool] | None = None
         #: The Prompt panels awaiting their authoritative text, by event type.
         self.early: dict[str, list[_Panel]] = {"prompt": [], "system_prompt": []}
+        #: The panel of each message typed into the run, by the ids it was sent under.
+        self.typed: dict[str, _Panel] = {}
         #: Each ``summary`` call, in order: its position and whether it folded a panel.
         self.summary_at: list[int] = []
         self.folded: list[bool] = []
@@ -373,13 +382,30 @@ class _Layout:
         """A prompt: a user message when typed into the run, else a Prompt panel."""
         pending = self.early[light.type]
         if light.steer:
-            self.add(position, _KEPT)
+            self.typed.update(dict.fromkeys(light.ids, self.add(position, _KEPT)))
         elif not light.early and pending:
             pending.pop().events.append(position)
         else:
             panel = self.add(position)
             if light.early:
                 pending.append(panel)
+
+    def settle(self, position: int, light: Light) -> None:
+        """A ``steer_settled``: the typed messages it names stopped waiting (``settleSteers``).
+
+        One the agent read keeps its panel, and the event is sent with
+        it: the page takes the panel's buttons off.  One the user
+        deleted leaves the page: neither it nor the event is sent.
+        """
+        named = [self.typed[name] for name in light.ids if name in self.typed]
+        if not light.deleted:
+            if named:
+                named[0].events.append(position)
+            return
+        for panel in named:
+            if panel.part != DROPPED:
+                panel.part = DROPPED
+                self.top.remove(panel)
 
     def result(self, position: int, light: Light) -> None:
         """A result card: it ends a summary's reach and stays out of the trajectory."""
@@ -417,6 +443,8 @@ class _Layout:
             self.add(position, _STOP, RESULT)
         elif kind == "ask_answer":
             self.add(position, _KEPT)
+        elif kind == "steer_settled":
+            self.settle(position, light)
         elif kind in _BANNER_TYPES or (kind == "autocommit_done" and not light.quiet):
             self.add(position)
 
@@ -459,9 +487,10 @@ class Plan(NamedTuple):
     stub_after: int
 
     def messages(self) -> list[int]:
-        """The messages the user typed into the task while it ran."""
+        """The messages the user typed into the task while it ran, but for those deleted."""
         return [
-            at for at, light in enumerate(self.lights) if light.type == "prompt" and light.steer
+            at for at, light in enumerate(self.lights)
+            if light.type == "prompt" and light.steer and self.parts[at] != DROPPED
         ]
 
     def finished(self, task_id: str, upto: int) -> Piece:

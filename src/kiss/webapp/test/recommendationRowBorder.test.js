@@ -76,6 +76,15 @@ function checkSurface() {
     assert.strictEqual(cs.borderLeftWidth, '1px', '1px border');
     assert.notStrictEqual(cs.borderRadius, '0px', 'rounded corners');
     assert.notStrictEqual(cs.borderRadius, '', 'rounded corners');
+    assert.strictEqual(cs.marginBottom, '0px', 'a card has no bottom margin');
+  }
+  // The card ends where its sub panel does: nothing between the box
+  // and the strip under the section (the section's lower boundary).
+  const body = win.document.getElementById('meta-recommendations-body');
+  for (const el of [body, body.querySelector('#meta-recommendations-list')]) {
+    const cs = win.getComputedStyle(el);
+    assert.strictEqual(cs.marginBottom, '0px', el.id + ' bottom margin');
+    assert.strictEqual(cs.paddingBottom, '0px', el.id + ' bottom padding');
   }
   const machine = win.document.querySelector(
     '#meta-machines-list .machine-row',

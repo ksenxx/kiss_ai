@@ -603,9 +603,14 @@ def test_agentic_codex_run_calls_kiss_tools_over_mcp(
     assert [c for t, c, _ in tool_events[2:] if t == "tool_call"] == ["finish"]
     assert tool_events[0][2]["tool_input"] == {"text": "hi"}
     assert tool_events[1][2]["is_error"] is False
-    # ... on a bridge thread, yet under the task's binding and stop event ...
+    # ... on a bridge thread, yet under the task's binding and the stop event of
+    # the model call it was made in, which reports the task's Stop (and a Force
+    # of the step, kiss.core.step_interrupt) ...
     assert [k["bound_to"] for _, _, k in tool_events[:2]] == ["task-42", "task-42"]
-    assert SEEN_STOP_EVENTS == [stop_event]
+    (seen,) = SEEN_STOP_EVENTS
+    assert seen is not None and not seen.is_set()
+    stop_event.set()
+    assert seen.is_set()
     # ... and the fake saw the tool list and the result.
     assert "tools=['shout'] shout=HI!" in second["prompt"]
 

@@ -75,6 +75,9 @@ class TestDisplayEventTypes(unittest.TestCase):
             # finish-gate stage are shown (and persisted) like any event;
             # so are the provider's applied context edits.
             "compaction", "context_edits", "gate_stage",
+            # The end of a typed message's wait (the agent read it, or the
+            # user deleted it): a replay settles the message's panel by it.
+            "steer_settled",
         }
         assert _DISPLAY_EVENT_TYPES == expected
 

@@ -37,6 +37,7 @@ from kiss.agents.sorcar.persistence import (
     _delete_task,
     _get_project,
     _load_slash_command_usage,
+    _load_task_result,
     _load_task_tags,
     _next_task_parent,
     _record_file_usage,
@@ -64,6 +65,7 @@ from kiss.agents.sorcar.sea_commands import (
 )
 from kiss.agents.sorcar.sorcar_agent import _persisted_task_id
 from kiss.agents.sorcar.task_metadata import ALL_TAGS
+from kiss.core import step_interrupt
 from kiss.core.brand import HOME_DIR
 from kiss.core.browser_handoff import is_headless_environment, open_in_default_browser
 from kiss.core.models.model import Attachment
@@ -215,6 +217,53 @@ def _ask_question_of(prompt: str) -> str:
     """
     command = _split_slash_command(prompt)
     return command[1] if command is not None and command[0] == "ask" else ""
+
+
+def _waiting_steers(owner: AgentState, prompt_ids: list[str]) -> list[int]:
+    """Return where the messages sent under *prompt_ids* wait in *owner*'s queue.
+
+    A message typed into a running task waits in
+    ``pending_user_messages`` until the agent's next model step reads
+    it; the page names it by the ids it was sent under.  A message sent
+    without an id is never named.
+
+    MUST be called while holding :data:`agent_state.STATE_LOCK`.
+
+    Args:
+        owner: The running task's state.
+        prompt_ids: The ids a command or an echo names.
+
+    Returns:
+        The indexes into ``pending_user_messages`` (and the
+        index-aligned ``pending_user_attachments``), ascending.
+    """
+    named = set(prompt_ids)
+    return [
+        index
+        for index, message in enumerate(owner.pending_user_messages)
+        if named.intersection(prompt_ids_of(message))
+    ]
+
+
+def _flag_waiting(echo: dict[str, Any], owner: AgentState | None, prompt: object) -> None:
+    """Flag *echo*, the steering echo of *prompt*, ``queued`` while the message waits.
+
+    ``queued`` tells the chat page that the agent has not read the
+    message yet, so it can still be deleted or forced (a
+    ``steer_settled`` event ends that).  Decided when the echo is sent,
+    under the lock it is broadcast under: a message the agent read
+    since it was admitted is not flagged.
+
+    MUST be called while holding :data:`agent_state.STATE_LOCK`.
+
+    Args:
+        echo: The ``prompt`` event about to be broadcast.
+        owner: The running task the message was typed into, if it
+            still runs.
+        prompt: The message, which carries the ids it was sent under.
+    """
+    if owner is not None and _waiting_steers(owner, prompt_ids_of(prompt)):
+        echo["queued"] = True
 
 
 def _parse_int(value: Any) -> int | None:
@@ -607,6 +656,13 @@ class _CommandsMixin:
         def _interrupt_tool_call(
             self, tab_id: str, tool_name: str = "", call_id: int | None = None,
         ) -> None: ...
+        def _interrupt_tool_of_locked(
+            self,
+            owner_state: AgentState,
+            tab_id: str,
+            tool_name: str = "",
+            call_id: int | None = None,
+        ) -> bool: ...
         def _find_viewer_task_states(
             self, viewer_tab_id: str,
         ) -> list[AgentState]: ...
@@ -1359,11 +1415,11 @@ class _CommandsMixin:
         self._broadcast_run_notice(cmd, tab_id)
         for text in state.unattributed_prompt_echoes:
             self._note_prompts_taken(tab_id, text)
-            self.printer.broadcast(
-                name_prompts(
-                    {"type": "prompt", "text": str(text), "tabId": tab_id, "steer": True}, text,
-                ),
+            echo = name_prompts(
+                {"type": "prompt", "text": str(text), "tabId": tab_id, "steer": True}, text,
             )
+            _flag_waiting(echo, state, text)
+            self.printer.broadcast(echo)
 
     def _report_run_start_failure(
         self, tab_id: str, cmd: dict[str, Any], exc: BaseException,
@@ -1798,6 +1854,29 @@ class _CommandsMixin:
         with _TASK_TAGS_PUBLISH_LOCK:
             answer = _read_task_tags(task_id, running)
             self._answer_task_tags(cmd, _task_tags_event(task_id, *answer))
+
+    def _cmd_get_task_result(self, cmd: dict[str, Any]) -> None:
+        """Tell the requesting client the result of a task and the task it suggested next.
+
+        Asked by a client that shows a task's outcome on a screen of
+        its own.  Answered to the sender alone with a
+        ``taskResult``: ``result`` is the final summary as the agent
+        wrote it (HTML, or the plain text of a failure) and ``suggested``
+        its ``finish(suggested_next_task=...)``, both ``""`` for a task
+        that has none or does not exist.  A history that cannot be read
+        is answered too, with the failure as ``error``: the asker would
+        otherwise wait out its timeout.
+        """
+        task_id = str(cmd.get("taskId") or "")
+        event: dict[str, Any] = {
+            "type": "taskResult", "taskId": task_id, "result": "", "suggested": "",
+        }
+        try:
+            event["result"], event["suggested"] = _load_task_result(task_id) or ("", "")
+        except (sqlite3.Error, OSError) as e:
+            logger.warning("Could not read the result of task %s", task_id, exc_info=True)
+            event["error"] = f"Could not read the task's result: {e}."
+        self._broadcast_to_conn(event, cmd.get("connId", ""))
 
     def _cmd_set_task_tags(self, cmd: dict[str, Any]) -> None:
         """Store the tags the user edited in the Task Info panel on a finished task's row.
@@ -2468,6 +2547,7 @@ class _CommandsMixin:
             with self._state_lock:
                 self._note_prompts_taken(tab_id, prompt)
                 owner = agent_state.get(owner_task)
+                _flag_waiting(echo, owner, prompt)
                 if owner is not None and owner.running():
                     # Task routing records the echo and only delivers it
                     # to viewers still subscribed after any concurrent
@@ -2484,6 +2564,7 @@ class _CommandsMixin:
             with self._state_lock:
                 if self.tab_registry.generation(tab_id) == publication:
                     self._note_prompts_taken(tab_id, prompt)
+                    _flag_waiting(echo, self._running_owner_locked(tab_id), prompt)
                     self.printer.broadcast(echo)
 
     def _dispatch_ask_side_channel(
@@ -2788,18 +2869,8 @@ class _CommandsMixin:
         attachments = pending_attachments(cmd.get("attachments", []))
         chat_id = pin = ""
         publication = 0
-        # ``running()`` (not a raw ``is_alive()``) so a follow-up typed
-        # while ``_cmd_run`` has installed but not yet started the
-        # worker thread is queued instead of silently dropped.
         with self._state_lock:
-            owner = self._shown_own_state_locked(tab_id)
-            if owner is not None and not owner.running():
-                owner = None
-            if owner is None:
-                for candidate in self._find_viewer_task_states(tab_id):
-                    if candidate.running():
-                        owner = candidate
-                        break
+            owner = self._running_owner_locked(tab_id)
             if owner is not None:
                 admitted = self._admit_steer(
                     owner, prompt, tab_id, attachments, _continued_task_named(cmd),
@@ -2823,6 +2894,107 @@ class _CommandsMixin:
             )
         elif admitted is not None:
             self._deliver_steer(admitted, cmd, prompt, tab_id)
+
+    def _running_owner_locked(self, tab_id: str) -> AgentState | None:
+        """Return the running task a message typed into *tab_id* is for, else ``None``.
+
+        The tab's own live task, else the running task the tab views
+        (see :meth:`_cmd_append_user_message`).  ``running()`` (not a
+        raw ``is_alive()``) so a follow-up typed while ``_cmd_run`` has
+        installed but not yet started the worker thread is queued
+        instead of silently dropped.
+
+        MUST be called while holding :data:`agent_state.STATE_LOCK`.
+        """
+        owner = self._shown_own_state_locked(tab_id)
+        if owner is not None and owner.running():
+            return owner
+        for candidate in self._find_viewer_task_states(tab_id):
+            if candidate.running():
+                return candidate
+        return None
+
+    def _cmd_delete_steer_message(self, cmd: dict[str, Any]) -> None:
+        """Take a message the running agent has not read yet out of its queue.
+
+        The Delete button of a waiting message (an echo flagged
+        ``queued``, see :meth:`_echo_injected_prompt`) names the
+        message by the ids it was sent under (``promptIds``).  Every
+        queued message sent under one of them leaves
+        ``pending_user_messages`` with its files, and a
+        ``steer_settled`` event flagged ``deleted`` tells every viewer
+        of the task, and a later replay, to drop the message's panel.
+        A message the agent has read meanwhile, or whose task is over,
+        is not in the queue and nothing happens: the drain's own
+        ``steer_settled`` or the task's end has settled its panel.
+
+        A task without a row yet has recorded no echo (see
+        :meth:`_queue_prompt_on_owner`): the durable copy it owes is
+        dropped with the message, and only the asking tab is told.
+        """
+        tab_id = cmd.get("tabId", "")
+        named = prompt_ids_of(_prompt_of({**cmd, "prompt": ""}))
+        with self._state_lock:
+            owner = self._running_owner_locked(tab_id)
+            indexes = _waiting_steers(owner, named) if owner is not None else []
+            if owner is None or not indexes:
+                return
+            deleted = [
+                i for index in indexes for i in prompt_ids_of(owner.pending_user_messages[index])
+            ]
+            for index in reversed(indexes):
+                del owner.pending_user_messages[index]
+                del owner.pending_user_attachments[index]
+            owner.unattributed_prompt_echoes[:] = [
+                echo for echo in owner.unattributed_prompt_echoes
+                if not set(deleted).intersection(prompt_ids_of(echo))
+            ]
+            event: dict[str, Any] = {
+                "type": "steer_settled", "steer": True, "promptIds": deleted, "deleted": True,
+            }
+            if _persisted_task_id(owner.agent) == owner.task_id:
+                event["taskId"] = owner.task_id
+            else:
+                event["tabId"] = tab_id
+            self.printer.broadcast(event)
+
+    def _cmd_force_steer_message(self, cmd: dict[str, Any]) -> None:
+        """Have the running agent read a message it has not read yet, now.
+
+        The Force button of a waiting message names the message as the
+        Delete button does (``promptIds``).  While it is still in the
+        queue, the agent is made to end the step it is in: the tool
+        call in progress is interrupted like one stopped from its panel
+        (the model reads ``"User interrupted the tool call."``), then
+        the agent's thread is asked to end its step
+        (:func:`kiss.core.step_interrupt.request`), which drops a model
+        call in flight and leaves the calls not made yet of the model's
+        reply unrun.  The agent's next step begins by reading its queue,
+        every waiting message of it, and the drain's ``steer_settled``
+        takes the buttons off.  The tool call comes first: an agent a
+        tool runs inline ends its own step on the request and must then
+        find its call interrupted.  It is interrupted once more after
+        the request, for a call that began between the two: the agent
+        looks for the request as each call registers itself
+        (``KISSAgent._execute_tool``), so a call that missed the request
+        is registered by then and found here.
+
+        A message the agent has read meanwhile, or whose task is over,
+        is not in the queue and nothing happens.  Decided under the
+        lock the drain takes the queue under, where it also withdraws
+        the request: none outlives the message it was made for.
+        """
+        tab_id = cmd.get("tabId", "")
+        named = prompt_ids_of(_prompt_of({**cmd, "prompt": ""}))
+        with self._state_lock:
+            owner = self._running_owner_locked(tab_id)
+            if owner is None or not _waiting_steers(owner, named):
+                return
+            thread = owner.task_thread
+            if thread is not None and thread.ident is not None and thread.is_alive():
+                self._interrupt_tool_of_locked(owner, tab_id)
+                step_interrupt.request(thread.ident)
+                self._interrupt_tool_of_locked(owner, tab_id)
 
     def _deliver_idle_ask(
         self,
@@ -4236,6 +4408,8 @@ class _CommandsMixin:
         "run": _cmd_run,
         "stop": _cmd_stop,
         "interruptTool": _cmd_interrupt_tool,
+        "deleteSteerMessage": _cmd_delete_steer_message,
+        "forceSteerMessage": _cmd_force_steer_message,
         "getModels": _cmd_get_models,
         "selectModel": _cmd_select_model,
         "getHistory": _cmd_get_history,
@@ -4247,6 +4421,7 @@ class _CommandsMixin:
         "setChatPinned": _cmd_set_chat_pinned,
         "getTaskTags": _cmd_get_task_tags,
         "setTaskTags": _cmd_set_task_tags,
+        "getTaskResult": _cmd_get_task_result,
         "deleteTask": _cmd_delete_task,
         "deleteChat": _cmd_delete_chat,
         "getProjects": _cmd_get_projects,

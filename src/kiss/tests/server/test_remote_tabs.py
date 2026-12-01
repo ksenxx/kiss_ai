@@ -185,6 +185,9 @@ def _release_model() -> None:
 class RemoteTabsHarness(IsolatedAsyncioTestCase):
     """One local daemon, one remote daemon ("box") with a fake model, one client."""
 
+    remote_env: dict[str, str] | None = None
+    """Environment variables of the remote daemon's process, on top of this one's."""
+
     async def asyncSetUp(self) -> None:
         # Cleanups, each registered as its resource starts, not asyncTearDown:
         # unittest skips the tear-down when the set-up fails, and the model
@@ -209,6 +212,7 @@ class RemoteTabsHarness(IsolatedAsyncioTestCase):
         self.remote = await asyncio.to_thread(
             start_remote_daemon, Path(self.tmpdir) / "remote-home", password="pw-remote",
             config={"custom_endpoint": endpoint, "custom_api_key": "k", "max_budget": 100},
+            env=self.remote_env,
         )
         self.addCleanup(self.remote.stop)
         certfile = Path(self.tmpdir) / "cert.pem"
@@ -390,7 +394,7 @@ class TestRemoteTabs(RemoteTabsHarness):
         result = next(f for f in frames if f["type"] == "result")
         self.assertIn(SUMMARY, json.dumps(result))
         # The remote run's own terminal event reaches the surfaces under
-        # the tab's id: the page's finish handling (the victory sound
+        # the tab's id: the page's finish handling (the "received" sound
         # among it) keys on exactly that frame.
         done = next(f for f in frames if f["type"] == "task_done")
         self.assertEqual(done["tabId"], tab)

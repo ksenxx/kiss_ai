@@ -1657,7 +1657,7 @@ def _openai_charges_cache_writes(bare: str) -> bool:
     ``prompt_tokens_details.cache_write_tokens`` (Chat Completions) /
     ``input_tokens_details.cache_write_tokens`` (Responses).  Verified at
     https://developers.openai.com/api/docs/guides/prompt-caching and the
-    OpenAI pricing page (gpt-6-astra $12.50, gpt-5.6-sol $5.00, -terra
+    OpenAI pricing page (gpt-6-astra $12.50, gpt-5.6-sol $6.25, -terra
     $2.50, -luna $0.25 per MTok cache write = exactly 1.25x their input
     prices).  ``-pro`` variants publish no cache pricing, so they stay on
     free writes.  The rolling :data:`_OPENAI_ROLLING_LATEST` aliases track
@@ -1735,9 +1735,15 @@ def _openai_cache_read_multiplier(bare: str) -> float:
 def _openai_bare_name(name: str) -> str | None:
     """Return the bare OpenAI model name for cache pricing, or ``None``.
 
-    Recognizes both directly-routed OpenAI models (``gpt-*``, ``o1``/``o3``/
-    ``o4``, ``computer-use``) and OpenRouter passthrough OpenAI models
-    (``openrouter/openai/*`` and ``openrouter/~openai/*``). Embeddings, the
+    Recognizes directly-routed OpenAI models (``gpt-*``, ``o1``/``o3``/
+    ``o4``, ``computer-use``), OpenRouter passthrough OpenAI models
+    (``openrouter/openai/*`` and ``openrouter/~openai/*``) and the GPT
+    models on Amazon Bedrock (``bedrock/us.openai.gpt-*``, which bill
+    OpenAI's cache rule on the profile's own input price: GPT-6 Astra
+    reads at $1.00 and writes at $12.50 on the ``global.`` profile, $1.10
+    and $13.75 on a geographic one, and GPT-5.5 and older have no write
+    fee: https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html).
+    Embeddings, the
     open-weight ``gpt-oss`` models, and subscription ``codex/`` models are
     excluded (they have no per-token cache discount in this table).
 
@@ -1749,6 +1755,8 @@ def _openai_bare_name(name: str) -> str | None:
         is not an OpenAI cache-eligible model.
     """
     name = _strip_thinking_alias(name)
+    if name.startswith(BEDROCK_PREFIX):
+        return bedrock_openai_name(name)
     if name.startswith(_OPENAI_OPENROUTER_PREFIXES):
         bare = name.split("/", 2)[2]
         if bare.startswith("gpt-oss"):
@@ -1760,12 +1768,17 @@ def _openai_bare_name(name: str) -> str | None:
 
 
 BEDROCK_PREFIX = "bedrock/"
-"""Model-name prefix that routes a Claude model through Amazon Bedrock."""
+"""Model-name prefix that routes a Claude or OpenAI GPT model through Amazon Bedrock."""
 
 # The vendor segment of a Bedrock Claude id; a cross-region inference
 # profile prefix (``global.``, ``us.``, ``eu.``, ``apac.``, ``jp.``,
 # ``au.``, ...) may precede it.
 _BEDROCK_VENDOR_SEGMENT = "anthropic."
+# The vendor segment of a Bedrock OpenAI id (``us.openai.gpt-6-astra``).
+_BEDROCK_OPENAI_SEGMENT = "openai."
+# The effort alias suffixes of an OpenAI id: OpenAI's scale tops out at
+# ``-xhigh``, and ``-max`` ends real OpenAI model names (``gpt-5.1-codex-max``).
+_BEDROCK_OPENAI_LEVEL_SUFFIXES = (_XHIGH_SUFFIX, "-high", "-medium", "-low")
 # Bedrock version suffixes: ``-v1:0`` (dated ids) or ``-v1`` (undated ids).
 _BEDROCK_VERSION_SUFFIX_RE = re.compile(r"-v\d+(?::\d+)?$")
 # The ``-<date>`` snapshot segment of a dated Claude id.
@@ -1782,6 +1795,21 @@ def _bedrock_profile_id(bedrock_id: str) -> str:
     return bedrock_id.rsplit("/", 1)[-1]
 
 
+def _split_bedrock_id(model_name: str, level_suffixes: tuple[str, ...]) -> tuple[str, str] | None:
+    """Split ``bedrock/<id>[-<level>]`` into ``(<id>, <level>)``.
+
+    The optional effort alias suffix, one of *level_suffixes*, comes off
+    the id.  Returns None when the name is not a Bedrock name.
+    """
+    if not model_name.startswith(BEDROCK_PREFIX):
+        return None
+    bedrock_id = model_name[len(BEDROCK_PREFIX) :]
+    for suffix in level_suffixes:
+        if bedrock_id.endswith(suffix):
+            return bedrock_id[: -len(suffix)], suffix
+    return bedrock_id, ""
+
+
 def _split_bedrock_name(model_name: str) -> tuple[str, str, str] | None:
     """Split ``bedrock/<id>[-<level>]`` into ``(<id>, <claude name>, <level>)``.
 
@@ -1793,20 +1821,42 @@ def _split_bedrock_name(model_name: str) -> tuple[str, str, str] | None:
     Returns None when the name is not a Bedrock name or its id is not a
     Claude id.
     """
-    if not model_name.startswith(BEDROCK_PREFIX):
+    split = _split_bedrock_id(model_name, (_XHIGH_SUFFIX, *_LEVEL_ALIAS_SUFFIXES))
+    if split is None:
         return None
-    bedrock_id = model_name[len(BEDROCK_PREFIX) :]
-    level = ""
-    for suffix in (_XHIGH_SUFFIX, *_LEVEL_ALIAS_SUFFIXES):
-        if bedrock_id.endswith(suffix):
-            bedrock_id, level = bedrock_id[: -len(suffix)], suffix
-            break
+    bedrock_id, level = split
     profile_id = _bedrock_profile_id(bedrock_id)
     vendor = profile_id.find(_BEDROCK_VENDOR_SEGMENT + "claude-")
     if vendor < 0:
         return None
     claude = _BEDROCK_VERSION_SUFFIX_RE.sub("", profile_id[vendor + len(_BEDROCK_VENDOR_SEGMENT) :])
     return bedrock_id, claude, level
+
+
+def _split_bedrock_openai_name(model_name: str) -> tuple[str, str, str] | None:
+    """Split ``bedrock/<id>[-<level>]`` into ``(<id>, <gpt name>, <level>)``.
+
+    The optional effort alias suffix comes off the id; the ARN envelope,
+    the cross-region prefix and the ``openai.`` vendor segment come off
+    the GPT name, so ``bedrock/us.openai.gpt-6-astra-xhigh`` gives
+    ``("us.openai.gpt-6-astra", "gpt-6-astra", "-xhigh")``.  Returns None
+    when the name is not a Bedrock name or its id is not an OpenAI GPT id.
+    The open-weight ``openai.gpt-oss-*`` ids are not: Bedrock serves them
+    no Responses API, and OpenAI's own API (hence the ``gpt-*`` catalog)
+    does not serve them at all.
+    """
+    split = _split_bedrock_id(model_name, _BEDROCK_OPENAI_LEVEL_SUFFIXES)
+    if split is None:
+        return None
+    bedrock_id, level = split
+    profile_id = _bedrock_profile_id(bedrock_id)
+    vendor = profile_id.find(_BEDROCK_OPENAI_SEGMENT + "gpt-")
+    if vendor < 0:
+        return None
+    gpt = profile_id[vendor + len(_BEDROCK_OPENAI_SEGMENT) :]
+    if gpt.startswith("gpt-oss"):
+        return None
+    return bedrock_id, gpt, level
 
 
 def _claude_catalog_key(claude: str, level: str) -> str | None:
@@ -1846,10 +1896,32 @@ def bedrock_claude_name(model_name: str) -> str | None:
     return _claude_catalog_key(claude, level) or claude + level
 
 
+def bedrock_openai_name(model_name: str) -> str | None:
+    """Return the ``gpt-*`` name behind a ``bedrock/`` name.
+
+    A Bedrock OpenAI id is the name OpenAI's own API uses behind a
+    cross-region prefix and the ``openai.`` vendor segment: the name
+    behind ``bedrock/us.openai.gpt-6-astra`` is ``gpt-6-astra`` and behind
+    ``bedrock/global.openai.gpt-5.6-sol-high`` it is the effort alias
+    ``gpt-5.6-sol-high``.
+
+    Args:
+        model_name: Any model name.
+
+    Returns:
+        The ``gpt-*`` name, or None when *model_name* is not a
+        ``bedrock/`` name or its id is not an OpenAI GPT id.
+    """
+    split = _split_bedrock_openai_name(model_name)
+    return None if split is None else split[1] + split[2]
+
+
 def bedrock_catalog_name(model_name: str) -> str | None:
     """Return the catalog key a ``bedrock/`` name is priced as.
 
-    The ``claude-*`` key when the catalog has one (see
+    For an OpenAI GPT id, the ``gpt-*`` key (see
+    :func:`bedrock_openai_name`).  For a Claude id, the ``claude-*`` key
+    when the catalog has one (see
     :func:`bedrock_claude_name`); otherwise the OpenRouter twin of the
     undated name, which lists Claude models the direct catalog has
     dropped (Opus 4.1 exists only as ``openrouter/anthropic/claude-opus-4.1``,
@@ -1862,8 +1934,11 @@ def bedrock_catalog_name(model_name: str) -> str | None:
 
     Returns:
         The catalog key, or None when *model_name* is not a ``bedrock/``
-        name or names a Claude model no catalog entry describes.
+        name or names a model no catalog entry describes.
     """
+    gpt = bedrock_openai_name(model_name)
+    if gpt is not None:
+        return gpt if gpt in MODEL_INFO else None
     split = _split_bedrock_name(model_name)
     if split is None:
         return None
@@ -1922,7 +1997,7 @@ def bedrock_model_id(model_name: str) -> str:
     Returns:
         The Bedrock model or inference-profile id.
     """
-    split = _split_bedrock_name(model_name)
+    split = _split_bedrock_name(model_name) or _split_bedrock_openai_name(model_name)
     if split is not None:
         return split[0]
     return model_name[len(BEDROCK_PREFIX) :]
@@ -1935,7 +2010,11 @@ def bedrock_model_id(model_name: str) -> str:
 # Cross-region Inference" table at https://aws.amazon.com/bedrock/pricing/
 # is exactly 1.1x the global one (Opus 4.6 $5.50/$27.50, cache read
 # $0.55; Haiku 5.5 long context $0.55/$2.75).  Opus 4.1 and older cost
-# the same on every profile.
+# the same on every profile.  OpenAI GPT models carry the same premium
+# over OpenAI's list rates, which their ``gpt-*`` entries and ``global.``
+# profiles hold (GPT-6 Astra $10/$50 global, $11/$55 geo and in-region,
+# cache read $1.10, cache write $13.75:
+# https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html).
 _BEDROCK_GEO_PRICE_FACTOR = 1.1
 _BEDROCK_GEO_MIN_GENERATION = (4, 5)
 
@@ -1956,12 +2035,12 @@ def _claude_generation(claude: str) -> tuple[int, int]:
 
 
 def bedrock_price_factor(model_name: str) -> float:
-    """Return the factor a ``bedrock/`` name's prices carry over its Claude entry.
+    """Return the factor a ``bedrock/`` name's prices carry over its direct entry.
 
     1.1 for a geographic or in-region profile of a Claude 4.5-or-later
-    model (see :data:`_BEDROCK_GEO_PRICE_FACTOR`); 1.0 for a ``global.``
-    profile, an older Claude model, and any name that is not a Bedrock
-    Claude id.
+    model or of an OpenAI GPT model (see
+    :data:`_BEDROCK_GEO_PRICE_FACTOR`); 1.0 for a ``global.`` profile, an
+    older Claude model, and any name that is not a Bedrock Claude or GPT id.
 
     Args:
         model_name: Any model name.
@@ -1969,9 +2048,12 @@ def bedrock_price_factor(model_name: str) -> float:
     Returns:
         The multiplier to apply to every per-1M price of the catalog entry.
     """
-    split = _split_bedrock_name(model_name)
+    openai = _split_bedrock_openai_name(model_name)
+    split = openai or _split_bedrock_name(model_name)
     if split is None or _bedrock_profile_id(split[0]).startswith("global."):
         return 1.0
+    if openai is not None:
+        return _BEDROCK_GEO_PRICE_FACTOR
     generation = _claude_generation(_CLAUDE_DATE_SUFFIX_RE.sub("", split[1]))
     return _BEDROCK_GEO_PRICE_FACTOR if generation >= _BEDROCK_GEO_MIN_GENERATION else 1.0
 
@@ -2022,7 +2104,7 @@ def _provider_cache_defaults(name: str, inp: float) -> tuple[float, float, float
         name: The MODEL_INFO key.
         inp: The model's input price per 1M tokens.
     """
-    if name.startswith(_ANTHROPIC_CACHE_PREFIXES):
+    if name.startswith(_ANTHROPIC_CACHE_PREFIXES) and bedrock_openai_name(name) is None:
         claude = bedrock_claude_name(name) or name.rsplit("/", 1)[-1]
         read_mult = 0.1
         for families, multiplier in _ANTHROPIC_CACHE_READ_MULTIPLIERS:
@@ -2036,6 +2118,8 @@ def _provider_cache_defaults(name: str, inp: float) -> tuple[float, float, float
             return read, 0.0, None
         # 30-minute writes (the default) cost 1.25x input, 12-hour writes
         # 2.5x: https://developers.openai.com/api/docs/guides/prompt-caching
+        # (Bedrock has the 30-minute lifetime only, so a ``bedrock/`` entry
+        # never bills the 12-hour rate.)
         return read, _derived_price(inp, 1.25), _derived_price(inp, 2.5)
     if name.startswith("gemini-") or (
         name.startswith(_GOOGLE_OPENROUTER_PREFIXES)
@@ -2046,7 +2130,7 @@ def _provider_cache_defaults(name: str, inp: float) -> tuple[float, float, float
         # Only Gemini: Google's open-weight Gemma models on OpenRouter are
         # served by third parties that publish no cache discount.  Gemini 4
         # discounts cached input by 95% instead (ai.google.dev/gemini-api/
-        # docs/pricing, 2026-11-13: Carbon and Argon $2.00 -> $0.10, Hydrogen
+        # docs/pricing, 2026-12-01: Carbon and Argon $4.00 -> $0.20, Hydrogen
         # $1.50 -> $0.075); the updater adds new Gemini models without a
         # cache price, so the rule has to know it.
         read_mult = 0.05 if name.rsplit("/", 1)[-1].startswith("gemini-4-") else 0.1
@@ -2530,8 +2614,9 @@ def model(
             custom model such as ``openai/gpt-5-custom``) and the
             stripped one is not.
             ``bedrock/<Bedrock model or inference-profile id>`` (e.g.
-            ``bedrock/us.anthropic.claude-opus-4-6-v1:0``) runs the
-            Claude model through Amazon Bedrock.
+            ``bedrock/us.anthropic.claude-opus-4-6-v1:0``,
+            ``bedrock/us.openai.gpt-6-astra``) runs the Claude or
+            OpenAI GPT model through Amazon Bedrock.
         model_config: Optional dictionary of model configuration parameters.
             If it contains "base_url", routing is bypassed and an
             OpenAI-compatible adapter is built with that base_url and
@@ -2688,8 +2773,23 @@ def _build_model(
             token_callback=token_callback,
             thinking_callback=thinking_callback,
         )
+    if native == "Bedrock" and bedrock_openai_name(model_name) is not None:
+        # An OpenAI GPT id (``bedrock/us.openai.gpt-6-astra``) speaks
+        # OpenAI's Responses API on Bedrock's runtime endpoint, with the
+        # credentials of the Claude route below.
+        cls = _load_model_class(
+            "BedrockOpenAIModel",
+            "OpenAI SDK not installed. Install 'openai' to use GPT models on Amazon Bedrock.",
+        )
+        return cls(  # type: ignore[no-any-return]
+            model_name=model_name,
+            api_key=keys.AWS_BEARER_TOKEN_BEDROCK,
+            model_config=model_config,
+            token_callback=token_callback,
+            thinking_callback=thinking_callback,
+        )
     if native in ("Anthropic", "Bedrock"):
-        # ``bedrock/<id>`` is the same Claude adapter over the Anthropic
+        # Any other ``bedrock/<id>`` is the same Claude adapter over the Anthropic
         # SDK's Bedrock client: a bearer token (``AWS_BEARER_TOKEN_BEDROCK``)
         # takes the api_key slot; without one the adapter signs with the
         # AWS access key pair (or the ambient boto3 credential chain).
@@ -2941,14 +3041,14 @@ def _long_context_uplift(model_name: str) -> tuple[int, float, float] | None:
     $2/$0.10/$2.50/$10 -> $4/$0.20/$5/$15 (page of 2026-11-18; every
     GPT-6 point release, :data:`_GPT6_POINT_RELEASE`),
     gpt-6-luna $0.10/$0.01/$0.125/$0.50 ->
-    $0.20/$0.02/$0.25/$0.75, gpt-5.6-sol $4/$0.40/$5/$20 ->
-    $8/$0.80/$10/$30, and likewise terra/luna/5.5/5.4 at exactly
+    $0.20/$0.02/$0.25/$0.75, gpt-5.6-sol $5/$0.50/$6.25/$30 ->
+    $10/$1/$12.50/$45, and likewise terra/luna/5.5/5.4 at exactly
     2x/1.5x, including gpt-5.5-pro and gpt-5.4-pro $30/$180 ->
     $60/$270; gpt-5.4-mini/nano have no long-context tier) and https://ai.google.dev/gemini-api/docs/pricing
     (gemini-3.1-pro-preview $2/$12/$0.20 -> $4/$18/$0.40 over 200K
     prompt tokens, gemini-2.5-pro $1.25/$10 -> $2.50/$15; OpenRouter
     publishes the same ``min_prompt_tokens: 200000`` overrides).  Gemini 4
-    Argon prices its whole 1M window flat ($2/$10/$0.10), and so does
+    Argon prices its whole 1M window flat ($4/$20/$0.20), and so does
     OpenRouter's rolling ``~google/gemini-pro-latest`` now that it tracks
     Argon (no ``overrides`` in its listing), so neither carries an
     uplift; nor do the per-image-priced ``gemini-3-pro-image`` models,
@@ -2984,7 +3084,9 @@ def _long_context_uplift(model_name: str) -> tuple[int, float, float] | None:
         tier.
     """
     bare = _strip_thinking_alias(
-        bedrock_claude_name(model_name) or _strip_provider_prefix(model_name)
+        bedrock_claude_name(model_name)
+        or bedrock_openai_name(model_name)
+        or _strip_provider_prefix(model_name)
     )
     if bare.startswith(
         _OPENAI_OPENROUTER_PREFIXES + _GOOGLE_OPENROUTER_PREFIXES + _ANTHROPIC_OPENROUTER_PREFIXES

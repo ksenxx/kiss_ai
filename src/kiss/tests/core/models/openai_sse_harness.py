@@ -48,12 +48,15 @@ class Request:
         headers: The request headers, keys lower-cased — how a test
             asserts which credentials (``authorization``) and extra
             headers actually reached the endpoint.
+        raw: The request body as received, byte for byte — what a
+            signature over the payload (SigV4) has to be checked against.
     """
 
     path: str
     body: dict[str, Any]
     connection_key: str
     headers: dict[str, str] = field(default_factory=dict)
+    raw: bytes = b""
 
 
 @dataclass
@@ -203,6 +206,7 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
             body=json.loads(raw or b"{}"),
             connection_key=f"{peer[0]}:{peer[1]}",
             headers={k.lower(): v for k, v in self.headers.items()},
+            raw=raw,
         )
         with server.lock:
             server.requests.append(request)

@@ -836,7 +836,7 @@ own model at the caller's own reasoning effort
 (`model_families.same_model_and_effort`: the route does not make a
 model another one, so `openrouter/anthropic/claude-fable-5.2-max` is
 `claude-fable-5-2-max` and a Bedrock model or inference-profile id is
-the Claude model behind it; the effort does: a `reasoning_effort` in
+the Claude or GPT model behind it; the effort does: a `reasoning_effort` in
 the model configuration, else the catalog effort of the name, else
 the one its suffix names) is the same model with less context (the benchmark
 trials of 2026-10-31 that fanned out passed 29% against 37% without),
@@ -1515,8 +1515,8 @@ becomes a run of the SEA on the model its
 commands and runs that already carry an `seaPath` keep their agent,
 with the picker's methods folded in first (see
 [Extending a SEA](#extending-a-sea-python-inheritance)).  The bundled
-`autorouter`, `bestrouter`, their OpenRouter-only twins `orautorouter` and
-`orbestrouter`, `ccxbestrouter` (the bestrouter on `cc/` and `codex/`
+`autorouter`, `bestrouter`, its OpenRouter-only twin
+`orbestrouter` and its copy `ksrouter`, `ccxbestrouter` (the bestrouter on `cc/` and `codex/`
 models) and `brbestrouter` (the bestrouter on Amazon Bedrock models) are
 such SEAs; `bestrouter` is three methods besides `description()`:
 
@@ -1737,11 +1737,11 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   row of its Filter and group menu is set to Shown.  The run's end
   event carries it too, as `cron` (true as well
   for a prompt job recognised by its preamble): the web app plays no
-  victory sound for a `task_done` marked `cron`, as for a sub-agent's
+  "received" sound for a `task_done` marked `cron`, as for a sub-agent's
   (`subagent`).  The end event also names the run's chat as `chatId`:
   a page finds the chat's project with it, whether or not it holds the
-  launching tab, and that project's own "Play a sound when a task
-  finishes" setting, when the project has one, decides instead of the
+  launching tab, and that project's own "Play chat send/receive
+  sounds" setting, when the project has one, decides instead of the
   browser's.  The
   unattended verdict is decided on the text as submitted
   (plus `appendToPrompt`), before the SEA a `/xxx` prompt turns into
@@ -4894,7 +4894,7 @@ parameter.  The OpenRouter Claude twins
 (`openrouter/anthropic/claude-*`) carry the same ladder: OpenRouter
 forwards `reasoning.effort` to Anthropic unchanged, so the catalog
 updater (`update_models._thinking_scale_for`) gives such a slug, like
-a `bedrock/` id, the ladder of the Claude model behind it and
+a `bedrock/` Claude id, the ladder of the Claude model behind it and
 generates the same effort aliases as the direct twin, up to that
 family's top level (`_anthropic_effort_scale`: Opus 4.5 stops at
 `-high`, Opus 4.6 and Sonnet 4.6 at `-max` without `-xhigh`, Fable
@@ -5119,8 +5119,8 @@ the cache-price derivation — is skipped with a warning at load,
 guards hand-edited files).  A brand-new entry is seeded
 (`_seed_new_custom_entry`) from the catalog model its name resolves
 to — the exact name, a harbor-prefixed form such as
-`openai/gpt-6.1-sol`, or a `bedrock/<id>` profile of a `claude-*`
-entry, the one rule of `_lookup_model_info` — copying that model's
+`openai/gpt-6.1-sol`, or a `bedrock/<id>` profile of a `claude-*` or
+`gpt-*` entry, the one rule of `_lookup_model_info` — copying that model's
 context length, its `thinking` level (without it the row would stop
 requesting the model's reasoning effort after the next start), its
 capability flags (`fc`, `emb`, `gen`, `dec`: a dropped flag would turn
@@ -5794,21 +5794,17 @@ which the daemon then never answered.
   and the task and its other children keep running),
   `/autorouter` (runs a task on the cheapest model tier
   that will finish it; its `settings()` fixes the routing session's model to
-  `autorouter_sea.ROUTER_MODEL`, `claude-opus-5-5-medium`, with
+  `autorouter_sea.ROUTER_MODEL`, `openrouter/anthropic/claude-opus-5.5-medium`, with
   `auto_classify` off and `use_web_tools` and `use_memory` on; the
-  candidates of each tier are the ordered `(model, note)` pairs of
-  `autorouter_sea.TIERS` (small: `openrouter/z-ai/glm-5.3-flash`,
-  `gpt-6-luna-xhigh`, `openrouter/deepseek/deepseek-v4.1-flash`,
-  `openrouter/xiaomi/mimo-v2.6-flash`, `openrouter/qwen/qwen3.8-flash`,
-  `claude-haiku-5-5-max`; medium: `openrouter/meta/muse-wonder`,
-  `gemini-4-argon`, `openrouter/~z-ai/glm-latest`,
-  `openrouter/deepseek/deepseek-v4.1-flash-1017`, `openrouter/x-ai/grok-4.7`,
-  `gpt-6.1-sol-high`, `claude-sonnet-5-5-max`,
-  `openrouter/moonshotai/kimi-k3.1-pro`; frontier: `gpt-6-astra`,
-  `claude-fable-5-2-max`, `claude-opus-5-5-max`; most direct entries are
-  followed by their `openrouter/...` twin), and `pick_model` returns the
-  first candidate whose provider key is configured, skipping the models
-  named in its `exclude` argument; its
+  candidates are one ordered list of `(model, note)` pairs,
+  `autorouter_sea.MODELS`, all `openrouter/...` models so one OpenRouter
+  key runs every tier, and a candidate's tier is its catalog cost band
+  (`model_tier`, `tiers_by_cost`): the cost of a 200k-input, 20k-output
+  unit against `TIER_MAX_USD`, small up to $0.10, medium up to $1.00,
+  frontier above, so a price change moves a model to another tier by
+  itself; `pick_model` returns the first candidate of the asked tier
+  whose provider key is configured, skipping the models named in its
+  `exclude` argument; its
   `log_decision` tool appends every dispatch and outcome as one row of
   the installation-wide ledger `$KISS_HOME/MODEL_DECISIONS.md`, created
   whole once and appended under an exclusive file lock held for that
@@ -5826,11 +5822,9 @@ which the daemon then never answered.
   `gpt-6-astra-xhigh` (`REVIEW_MODEL`) review the work of both read-only, dispatched
   with a non-blocking `run_agent(model=..., tool_profile="review",
   wait="false")` on at most 75% of the budget and collected with
-  `agent_job`), `/orautorouter` and `/orbestrouter`
-  (the same two routers with every candidate taken from the OpenRouter vendor:
-  `orautorouter_sea.ROUTER_MODEL` is `openrouter/anthropic/claude-opus-5.5-medium`
-  and its `TIERS` hold the `openrouter/...` twins in the autorouter's
-  order, and `orbestrouter` starts on
+  `agent_job`), `/orbestrouter` and its copy `/ksrouter`
+  (the bestrouter with every candidate taken from the OpenRouter vendor:
+  it starts on
   `openrouter/anthropic/claude-opus-5.5-medium`, works on
   `openrouter/anthropic/claude-fable-5.2-max`, writes on
   `openrouter/google/gemini-4-neon` and is reviewed by

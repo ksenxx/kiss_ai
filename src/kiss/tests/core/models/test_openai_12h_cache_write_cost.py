@@ -135,7 +135,7 @@ def test_extractor_splits_and_caps_the_12h_share() -> None:
         ("gpt-6-astra", 25.0),
         ("gpt-6.1-sol", 5.0),
         ("gpt-6-luna", 0.25),
-        ("gpt-5.6-sol", 10.0),
+        ("gpt-5.6-sol", 12.5),
         ("gpt-6-astra-high", 25.0),
         ("openrouter/openai/gpt-6-astra", 25.0),
     ],

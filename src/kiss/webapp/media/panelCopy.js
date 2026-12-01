@@ -31,6 +31,7 @@
   const SKIP_CLASSES = [
     'panel-copy-btn',
     'panel-stop-btn',
+    'steer-actions',
     'collapse-preview',
     'panel-ts',
     'panel-time',
@@ -38,8 +39,9 @@
 
   /**
    * Whether *el* is panel chrome every text walker leaves out: the copy
-   * and stop buttons, the collapsed preview, the timestamp and elapsed
-   * labels (SKIP_CLASSES).  Shared with main.js's collapsed-preview text.
+   * and stop buttons, a waiting message's Force and Delete buttons, the
+   * collapsed preview, the timestamp and elapsed labels (SKIP_CLASSES).
+   * Shared with main.js's collapsed-preview text.
    *
    * @param {?Node} el A node; anything without a classList is content.
    * @returns {boolean} True for chrome.

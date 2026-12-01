@@ -141,6 +141,26 @@ def rich_transcript() -> list[dict[str, Any]]:
     ]
 
 
+def typed_transcript() -> list[dict[str, Any]]:
+    """A task two messages were typed into: the user deleted one, then the agent read the other."""
+    typed = {"type": "prompt", "steer": True, "queued": True}
+    return [
+        {"type": "prompt", "text": "Go."},
+        *_thoughts("Working."),
+        {**typed, "text": "read me", "promptIds": ["p-1"]},
+        {**typed, "text": "drop me", "promptIds": ["p-2"]},
+        _call("Bash", command="ls", description="look"),
+        _done("Bash", "a.txt"),
+        {"type": "steer_settled", "steer": True, "promptIds": ["p-2", "p-0"], "deleted": True},
+        {"type": "steer_settled", "steer": True, "promptIds": ["p-1"]},
+        *_thoughts("Done."),
+        _call("finish", extras={"success": "True"}),
+        _done("finish", "finished"),
+        {"type": "result", "text": "success: true", "summary": "<p>Done.</p>", "success": True,
+         "step_count": 2},
+    ]
+
+
 def kinds(events: list[dict[str, Any]]) -> list[str]:
     """What each of *events* is: its type, a tool call's tool, a stand-in's event."""
     out = []
@@ -434,6 +454,44 @@ class TestLazyReplay(_DatabaseCase):
         # The two commands and the one panel of the words.
         self.assertEqual(own(first, "trajectory")[0]["count"], 3)
         self.assertEqual(own(first, "lazy_steps"), [{"type": "lazy_steps", "steps": 1}])
+
+    def test_typed_message_is_sent_with_what_settled_it_and_not_at_all_once_deleted(self) -> None:
+        stream = typed_transcript()
+        task_id, chat_id = self._persist("typed", stream)
+        stub = own(self._resume(chat_id, task_id), "trajectory")[0]
+        # The deleted message is no panel of the trajectory and no message of the task.
+        self.assertEqual(stub["count"], 6)
+        self.assertEqual([message["promptIds"] for message in stub["steers"]], [["p-1"]])
+        # The message read comes with the event that takes its buttons off;
+        # of the deleted one neither the message nor its deletion is sent.
+        outline = self.server.task_events_piece(task_id, -1)
+        self.assertEqual(
+            kinds(outline),
+            ["prompt", "thinking_start", "thinking_delta", "thinking_end", "prompt", "Bash",
+             "Bash=", "steer_settled", "thinking_start", "thinking_delta", "thinking_end",
+             "finish", "finish=", "~result"],
+        )
+        self.assertEqual(
+            [ev["promptIds"] for ev in outline if ev.get("steer")], [["p-1"], ["p-1"]],
+        )
+        # A page that loads the task while the first message still waits is
+        # sent that message, waiting, from the recording.
+        printer = self.server.printer
+        live_id, _chat_id = th._add_task("typed, running")
+        session = th._load_chat_events_by_task_id(live_id, with_events=False)
+        assert session is not None
+        printer.ensure_recording_for_task(live_id)
+        try:
+            for ev in stream[:10]:
+                printer.broadcast({**ev, "taskId": live_id})
+            recording = printer.peek_recording_for_task(live_id)
+            live = _replay_events(session, recording, live_id, lazy=True, live=True)
+            self.assertEqual(
+                [(ev["type"], ev["promptIds"], ev["queued"]) for ev in live if ev.get("steer")],
+                [("prompt", ["p-1"], True)],
+            )
+        finally:
+            printer.cleanup_task(live_id)
 
     def test_trajectory_is_filled_from_the_transcript_its_stub_was_made_of(self) -> None:
         task_id, chat_id = self._persist("rich", rich_transcript())

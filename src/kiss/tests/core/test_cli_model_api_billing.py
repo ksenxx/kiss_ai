@@ -212,12 +212,12 @@ def test_cc_api_key_turn_prices_a_dated_snapshot_from_model_usage(
         json.dumps(
             _claude_turn(
                 init_model="claude-opus-5-5",
-                model_usage={"claude-sonnet-4-5-20250929": {"inputTokens": 1000}},
+                model_usage={"claude-haiku-5-5-20261001": {"inputTokens": 1000}},
             )
         )
     )
     agent = _run_agent("cc/sonnet", tmp_path)
-    assert agent.budget_used == pytest.approx(calculate_cost("claude-sonnet-4-5", *_CLAUDE_COUNTS))
+    assert agent.budget_used == pytest.approx(calculate_cost("claude-haiku-5-5", *_CLAUDE_COUNTS))
 
 
 def test_cc_api_key_turn_on_an_uncatalogued_model_uses_the_cli_estimate(

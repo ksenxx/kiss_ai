@@ -140,7 +140,7 @@ def test_bundled_catalog_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
         if "openrouter_fallback" in entry
     }
     assert twins["claude-fable-5"] == "openrouter/anthropic/claude-fable-5"
-    assert twins["gemini-2.5-pro"] == "openrouter/google/gemini-2.5-pro"
+    assert twins["gemini-3.1-pro-preview"] == "openrouter/google/gemini-3.1-pro-preview"
     assert twins["gpt-4.1-mini-2025-04-14"] == "openrouter/openai/gpt-4.1-mini"
     for name, twin in twins.items():
         assert "/" not in name and twin in data and "fallback" not in data[name], name

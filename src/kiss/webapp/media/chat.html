@@ -656,7 +656,9 @@
            folder of the chat on screen.  #terminal-btn and
            #browser-btn open a tab there; #autocommit-btn commits the
            folder's changes and #create-pr-btn pushes its branch and
-           opens a pull request, each disabled while its request runs. -->
+           opens a pull request, each disabled while its request runs.
+           Last come the buttons that leave this page for another view
+           of the same daemon (data-href), in a release that has one. -->
       <div id="meta-footer">
         <div id="meta-tools" class="strip-tools" role="group" aria-label="Settings, machine and repository actions">
           <button type="button" id="settings-btn" class="sidebar-tool-btn" data-tooltip="Settings" aria-label="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
@@ -664,6 +666,7 @@
           <button type="button" id="browser-btn" class="sidebar-tool-btn" data-tooltip="Open the browser of the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open browser"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></button>
           <button type="button" id="autocommit-btn" class="sidebar-tool-btn" data-tooltip="Git commit" aria-label="Git commit"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><line x1="1.05" y1="12" x2="7" y2="12"/><line x1="17.01" y1="12" x2="22.96" y2="12"/><line x1="12" y1="1.05" x2="12" y2="7"/><line x1="12" y1="17.01" x2="12" y2="22.96"/></svg></button>
           <button type="button" id="create-pr-btn" class="sidebar-tool-btn" data-tooltip="Create pull request" aria-label="Create pull request"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg></button>
+          {{VIEW_BUTTONS}}
         </div>
       </div>
       <div id="meta-resizer" role="separator" aria-orientation="vertical" aria-label="Resize task info panel" aria-controls="meta-panel" tabindex="0"></div>
@@ -800,8 +803,8 @@
             </div>
           </div>
           <label class="config-label config-checkbox">
-            <input type="checkbox" id="cfg-victory-sound" checked>
-            Play a sound when a task finishes
+            <input type="checkbox" id="cfg-chat-sounds" checked>
+            Play chat send/receive sounds
           </label>
           <label class="config-label">Auto submit spoken task
             <select id="cfg-voice-auto-submit">
@@ -885,7 +888,7 @@
           <div class="config-subpanel">
             <button type="button" id="bedrock-toggle" class="config-subpanel-toggle" aria-expanded="false" aria-controls="bedrock-body"><svg class="config-subpanel-chevron" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Bedrock</span></button>
             <div id="bedrock-body" class="config-subpanel-body" hidden>
-          <!-- Amazon Bedrock (bedrock/ Claude models): a bearer token
+          <!-- Amazon Bedrock (bedrock/ Claude and GPT models): a bearer token
                OR an access key pair; the region picks the endpoint. -->
           <label class="config-label">Amazon Bedrock API Key (bearer token)
             <input type="password" autocomplete="off" id="cfg-key-AWS_BEARER_TOKEN_BEDROCK" placeholder="Enter Bedrock API key (AWS_BEARER_TOKEN_BEDROCK)">

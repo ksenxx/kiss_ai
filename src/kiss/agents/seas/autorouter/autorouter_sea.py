@@ -9,8 +9,9 @@ most agent tokens go to exploration, file reads, test output and mechanical
 edits that a small model handles as well.  This SEA takes a task, splits it
 into units of work that each have a mechanical acceptance check, classifies
 every unit into a tier (``small``, ``medium``, ``frontier``) with the
-non-generative ``decide`` tool, picks the cheapest runnable model of that
-tier from the local catalog, dispatches the unit to that model through the
+non-generative ``decide`` tool, picks the preferred runnable model of that
+tier from the single candidate list :data:`MODELS` (a model's tier is its
+catalog cost band, :func:`model_tier`), dispatches the unit to that model through the
 built-in ``run_agent`` tool (or switches its own model with ``set_model`` at
 a phase boundary), verifies the result through the
 acceptance check, escalates one tier up on a verified failure, and logs every
@@ -32,10 +33,10 @@ The routing protocol (:data:`SYSTEM_PROMPT`) is added to the default Sorcar
 system prompt by the ``system_prompt`` method; the
 deterministic parts — the priced candidate menu, the pick, the cost estimate
 and the decision ledger — are the tools this module exposes through
-``tools()``.  Candidate order per tier is :data:`TIERS`, ranked by measured
-coding quality per dollar (researched 2026-09-24); prices and availability
-come from :mod:`kiss.core.models.model_info` at call time, so the menu is
-always the one this installation can run.  The prompt's "Observed model
+``tools()``.  Candidate order is :data:`MODELS`, ranked by measured coding
+quality per dollar (researched 2026-09-24); prices, availability and so the
+tier of every candidate come from :mod:`kiss.core.models.model_info` at call
+time, so the menu is always the one this installation can run.  The prompt's "Observed model
 evidence" section is read from ``$KISS_HOME/AUTOROUTER.md`` (:func:`evidence_path`)
 when this file loads: a dated table plus bullets on what this installation's
 own task history shows about each model's cost, speed and reliability, at
@@ -58,6 +59,7 @@ runs ``/rsi7d autorouter`` exists, creating or resuming it when it does not.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import statistics
 import time
@@ -85,10 +87,10 @@ RSI7D_JOB_SCHEDULE = "0 1 * * 6"
 """Saturday 01:00 America/Los_Angeles (cron expressions are Pacific-evaluated), a day
 before the hand-scheduled full ``/rsi7d all`` sweep so the two never share the checkout."""
 
-RSI7D_JOB_MODEL = "claude-fable-5-2-max"
+RSI7D_JOB_MODEL = "openrouter/anthropic/claude-fable-5.2-max"
 """Model of the job and of the rsi7d run when runnable, else :func:`orchestrator_model`."""
 
-ROUTER_MODEL = "claude-opus-5-5-medium"
+ROUTER_MODEL = "openrouter/anthropic/claude-opus-5.5-medium"
 """Model every routed session runs on (the ``model`` of :meth:`AutorouterSea.settings`)."""
 
 RSI7D_JOB_BUDGET_USD = 25.0
@@ -140,110 +142,83 @@ relay calls ``run_agent`` on the rsi7d file next to this one instead, in
 the job's own work directory.
 """
 
-TIER_NAMES = ("small", "medium", "frontier")
-"""The routing tiers, cheapest first."""
-
-Tiers = dict[str, tuple[tuple[str, str], ...]]
-"""A tier table: tier name -> ordered ``(model, note)`` candidates, preferred first."""
-
-TIERS: Tiers = {
-    "small": (
-        ("openrouter/z-ai/glm-5.3-flash", "Z.ai flash; #1 on OpenRouter by weekly tokens"),
-        ("gpt-6-luna-xhigh", "OpenAI small model, 1M context; cheapest cost per task"),
-        (
-            "openrouter/openai/gpt-6-luna-xhigh",
-            "OpenAI small model, 1M context; cheapest cost per task",
-        ),
-        ("openrouter/deepseek/deepseek-v4.1-flash", "DeepSeek flash"),
-        ("openrouter/xiaomi/mimo-v2.6-flash", "Xiaomi's flash model"),
-        ("openrouter/qwen/qwen3.8-flash", "Qwen flash"),
-        (
-            "claude-haiku-5-5-max",
-            "Anthropic small; 10x gpt-6-luna, only when Anthropic is required",
-        ),
-        (
-            "openrouter/anthropic/claude-haiku-5.5-max",
-            "Anthropic small; 10x gpt-6-luna, only when Anthropic is required",
-        ),
-    ),
-    "medium": (
-        (
-            "openrouter/meta/muse-wonder",
-            "Good general purpose model from Meta",
-        ),
-        ("gemini-4-argon", "Google flash; best coding score per dollar in the tier"),
-        (
-            "openrouter/google/gemini-4-argon",
-            "Google flash; best coding score per dollar in the tier",
-        ),
-        ("openrouter/~z-ai/glm-latest", "Z.ai flagship, open weights"),
-        ("openrouter/deepseek/deepseek-v4.1-flash-1017", "DeepSeek pro"),
-        ("openrouter/x-ai/grok-4.7", "xAI"),
-        (
-            "gpt-6.1-sol-high",
-            "OpenAI mid model, 400k context; cheapest measured per step",
-        ),
-        (
-            "openrouter/openai/gpt-6.1-sol-high",
-            "OpenAI mid model, 400k context; cheapest measured per step",
-        ),
-        (
-            "claude-sonnet-5-5-max",
-            "Anthropic mid model; default when Anthropic is required",
-        ),
-        (
-            "openrouter/anthropic/claude-sonnet-5.5-max",
-            "Anthropic mid model; default when Anthropic is required",
-        ),
-        (
-            "openrouter/moonshotai/kimi-k3.1-pro",
-            "Moonshot, 1M context. Best cheaper alternative to claude-fable-5.2-max. Go-to model "
-            "for security analysis and hardening.",
-        ),
-    ),
-    "frontier": (
-        (
-            "gpt-6-astra",
-            "OpenAI frontier; priciest per step measured, reliable reviewer",
-        ),
-        (
-            "openrouter/openai/gpt-6-astra",
-            "OpenAI frontier; priciest per step measured, reliable reviewer",
-        ),
-        (
-            "claude-fable-5-2-max",
-            "Anthropic top model; longest, hardest tasks only; measured stalls",
-        ),
-        (
-            "openrouter/anthropic/claude-fable-5.2-max",
-            "Anthropic top model; longest, hardest tasks only; measured stalls",
-        ),
-        (
-            "claude-opus-5-5-max",
-            "Anthropic's coding model; best coding model",
-        ),
-        (
-            "openrouter/anthropic/claude-opus-5.5-max",
-            "Anthropic's coding model; best coding model",
-        ),
-    ),
-}
-
-
-"""Ordered ``(model, note)`` candidates per tier; the first runnable one wins.
-
-The order is by measured coding quality per dollar as of 2026-09-24; the
-notes carry what the 7-day task history measured (see the "Observed model
-evidence" block of :data:`SYSTEM_PROMPT`, refreshed by ``/rsi7d``).  Edit
-the order when models or prices change; prices themselves are read from
-the catalog, never stored here.
-"""
-
 DEFAULT_TOKENS_IN = 200_000
 """Prompt tokens a sub-agent that reads a medium codebase and runs tests uses."""
 
 DEFAULT_TOKENS_OUT = 20_000
 """Completion tokens such a sub-agent produces."""
+
+TIER_MAX_USD: dict[str, float] = {"small": 0.10, "medium": 1.00, "frontier": math.inf}
+"""Cost bands, cheapest first: a model belongs to the first tier whose ceiling (USD) covers
+its catalog cost for a reference unit of :data:`DEFAULT_TOKENS_IN` prompt and
+:data:`DEFAULT_TOKENS_OUT` completion tokens (:func:`model_tier`)."""
+
+TIER_NAMES = tuple(TIER_MAX_USD)
+"""The routing tiers, cheapest first."""
+
+Candidates = tuple[tuple[str, str], ...]
+"""Ordered ``(model, note)`` candidates, preferred first."""
+
+MODELS: Candidates = (
+    (
+        "openrouter/~z-ai/glm-latest",
+        "Z.ai flash; #1 on OpenRouter by weekly tokens.  Good at security.",
+    ),
+    (
+        "openrouter/~openai/gpt-luna-latest-xhigh",
+        "OpenAI small model, 1M context; cheapest cost per task",
+    ),
+    ("openrouter/~deepseek/deepseek-flash-latest", "DeepSeek flash"),
+    ("openrouter/xiaomi/mimo-v2.6-flash", "Xiaomi's flash model"),
+    ("openrouter/qwen/qwen3.8-max-prime", "Qwen's flagship model"),
+    (
+        "openrouter/anthropic/claude-haiku-5.5-max",
+        "Anthropic small; 10x gpt-6-luna, only when Anthropic is required",
+    ),
+    (
+        "openrouter/google/gemini-4-neon",
+        "Google flagship; best for writing text",
+    ),
+    ("openrouter/~x-ai/grok-latest", "xAI"),
+    (
+        "openrouter/openai/gpt-6.2-sol-xhigh",
+        "OpenAI mid model, 400k context;",
+    ),
+    (
+        "openrouter/anthropic/claude-sonnet-5.5-max",
+        "Anthropic mid model; default when Anthropic is required",
+    ),
+    (
+        "openrouter/~moonshotai/kimi-latest",
+        "Moonshot, 1M context. Best cheaper alternative to claude-fable-5.2-max. Go-to model "
+        "for security analysis and hardening.",
+    ),
+    (
+        "openrouter/openai/gpt-6.2-astra-xhigh",
+        "OpenAI frontier; priciest per step measured, reliable reviewer",
+    ),
+    (
+        "openrouter/anthropic/claude-fable-5.2-max",
+        "Anthropic top model; longest, hardest tasks only; measured stalls",
+    ),
+    (
+        "openrouter/anthropic/claude-opus-5.5-max",
+        "Anthropic's coding model; best coding model",
+    ),
+    (
+        "openrouter/meta/muse-wonder",
+        "Good general purpose model from Meta",
+    ),
+)
+"""Every routing candidate in one list; the first runnable one of the asked tier wins.
+
+The order is by measured coding quality per dollar as of 2026-09-24; the
+notes carry what the 7-day task history measured (see the "Observed model
+evidence" block of :data:`SYSTEM_PROMPT`, refreshed by ``/rsi7d``).  Edit
+the order when models change; no tier is stored here: it follows from the
+catalog price (:func:`model_tier`), so a price change moves a model to
+another tier by itself.
+"""
 
 LEDGER_NAME = "MODEL_DECISIONS.md"
 """File name of the routing ledger inside the KISS home directory (``$KISS_HOME``)."""
@@ -321,23 +296,18 @@ def observed_evidence() -> str:
     return text or NO_EVIDENCE
 
 
-INTRO = "## Model routing protocol (autorouter)\n\nYou are the autorouter."
-"""How :data:`SYSTEM_PROMPT` opens; :func:`routing_prompt` swaps it for a derived router's."""
-
 EVIDENCE = observed_evidence()
 """The observed evidence spliced into :data:`SYSTEM_PROMPT` when this file loads."""
-
-AFTER_EVIDENCE = "\n\n## Hard rules"
-"""What follows :data:`EVIDENCE` in :data:`SYSTEM_PROMPT`; :func:`routing_prompt` finds the
-evidence block by it."""
 
 SYSTEM_PROMPT = f"""\
 ## Model routing protocol (autorouter)
 
 You are the autorouter. Finish the task at the lowest cost per accepted task: route each
 unit to the cheapest tier (small, medium, frontier) that completes it correctly the first
-time; escalate only on a verified failure. Take models, prices and availability from
-`model_menu`, `pick_model` and `estimate_cost`; never invent them.
+time; escalate only on a verified failure. All candidates sit in one list; a model's tier
+is its catalog cost for a 200k-in, 20k-out unit (small up to $0.10, medium up to $1,
+frontier above). Take models, prices, tiers and availability from `model_menu`,
+`pick_model` and `estimate_cost`; never invent them.
 
 ## Protocol
 
@@ -421,38 +391,8 @@ outcome, escalations, ledger path.
 """The routing protocol; the operating manual for the orchestrating model.
 
 A module-level f-string so ``/rsi7d`` can tune it (``patch_sea_prompt``
-edits only such constants); routers derived from this one
-(``orautorouter``) take it through :func:`routing_prompt`.
+edits only such constants).
 """
-
-
-def routing_prompt(router: str, intro: str) -> str:
-    """Return :data:`SYSTEM_PROMPT` re-headed for a router derived from this one.
-
-    :data:`INTRO` (the heading and the opening sentence) becomes
-    ``## Model routing protocol (<router>)`` followed by *intro*; the rest of
-    the protocol is shared word for word.  The observed evidence is read again,
-    so a derived SEA file that the loader re-executes shows the current
-    ``AUTOROUTER.md`` even though this imported module keeps its load-time copy.
-
-    Args:
-        router: The SEA's command name, shown in the heading.
-        intro: The opening sentence(s): which router the model is and what
-            restricts its candidates.
-
-    Raises:
-        ValueError: When :data:`SYSTEM_PROMPT` no longer opens with :data:`INTRO`
-            or its evidence block no longer ends right before :data:`AFTER_EVIDENCE`.
-    """
-    if not SYSTEM_PROMPT.startswith(INTRO):
-        raise ValueError(f"autorouter SYSTEM_PROMPT no longer opens with {INTRO!r}")
-    # Only the evidence block is swapped, located by the heading that follows it, so an
-    # evidence text that also occurs elsewhere in the protocol never rewrites a rule.
-    before, after_evidence, rest = SYSTEM_PROMPT.removeprefix(INTRO).partition(AFTER_EVIDENCE)
-    if not after_evidence or not before.endswith(EVIDENCE):
-        raise ValueError(f"autorouter SYSTEM_PROMPT evidence no longer ends at {AFTER_EVIDENCE!r}")
-    body = before.removesuffix(EVIDENCE) + observed_evidence() + after_evidence + rest
-    return f"## Model routing protocol ({router})\n\n{intro}{body}"
 
 
 class AutorouterSea(BaseSea):
@@ -461,11 +401,11 @@ class AutorouterSea(BaseSea):
     def description(self) -> str:
         """Return the one-sentence help text shown by ``/autorouter help``."""
         return (
-            "Splits a task into units, runs each on the cheapest model tier (small, medium, "
-            "frontier) that passes its acceptance check, escalating on failure and logging every "
-            f"decision to ~/{HOME_DIR}/MODEL_DECISIONS.md; pick `autorouter` in the model picker, "
-            "use "
-            '`/autorouter <task>` in the chat, or run_agent(agent="autorouter", task="...").'
+            "Splits a task into units, runs each on the cheapest cost tier (small, medium, "
+            "frontier) of one candidate list that passes its acceptance check, escalating on "
+            f"failure and logging every decision to ~/{HOME_DIR}/MODEL_DECISIONS.md; pick "
+            "`autorouter` in the model picker, use `/autorouter <task>` in the chat, or "
+            'run_agent(agent="autorouter", task="...").'
         )
 
     def register_as_model(self) -> bool:
@@ -533,24 +473,58 @@ def _priced(
     }
 
 
+def model_tier(model: str) -> str:
+    """Return the tier of *model* decided by its catalog cost, or ``""`` when it is not priced.
+
+    The cost is that of a reference unit of :data:`DEFAULT_TOKENS_IN` prompt
+    and :data:`DEFAULT_TOKENS_OUT` completion tokens; the tier is the first
+    of :data:`TIER_MAX_USD` whose ceiling covers it.
+
+    Args:
+        model: A model name from the catalog.
+    """
+    record = _priced(model, "", set(), DEFAULT_TOKENS_IN, DEFAULT_TOKENS_OUT)
+    if "estimated_usd" not in record:
+        return ""
+    return next(tier for tier, cap in TIER_MAX_USD.items() if record["estimated_usd"] <= cap)
+
+
+def tiers_by_cost(models: Candidates) -> dict[str, Candidates]:
+    """Split *models* into the cost tiers of :func:`model_tier`, keeping their order.
+
+    Args:
+        models: A router's candidate list, preferred first.
+
+    Returns:
+        Tier name -> the candidates of that tier, for every name of
+        :data:`TIER_NAMES`; a candidate missing from the catalog is in none.
+    """
+    tiers: dict[str, list[tuple[str, str]]] = {tier: [] for tier in TIER_NAMES}
+    for model, note in models:
+        tier = model_tier(model)
+        if tier:
+            tiers[tier].append((model, note))
+    return {tier: tuple(candidates) for tier, candidates in tiers.items()}
+
+
 def _candidates(
-    tiers: Tiers, tier: str, tokens_in: int, tokens_out: int, exclude: str
+    models: Candidates, tier: str, tokens_in: int, tokens_out: int, exclude: str
 ) -> list[dict[str, Any]]:
-    """Return the priced candidates of *tier* of *tiers* in preference order, minus *exclude*."""
+    """Return the priced candidates of *models* in *tier*, in preference order, minus *exclude*."""
     excluded = {name.strip() for name in exclude.replace(",", " ").split()}
     runnable = set(get_available_models())
     return [
         _priced(model, note, runnable, tokens_in, tokens_out)
-        for model, note in tiers[tier]
+        for model, note in tiers_by_cost(models)[tier]
         if model not in excluded
     ]
 
 
-def tier_menu(tiers: Tiers, tokens_in: int, tokens_out: int) -> str:
-    """Return the JSON menu of every tier of *tiers* (the body of a ``model_menu`` tool).
+def tier_menu(models: Candidates, tokens_in: int, tokens_out: int) -> str:
+    """Return the JSON menu of *models* by cost tier (the body of a ``model_menu`` tool).
 
     Args:
-        tiers: The router's tier table.
+        models: The router's candidate list.
         tokens_in: Prompt tokens the unit is expected to consume.
         tokens_out: Completion tokens the unit is expected to produce.
 
@@ -558,15 +532,15 @@ def tier_menu(tiers: Tiers, tokens_in: int, tokens_out: int) -> str:
         JSON: tier name -> ordered list of ``{model, input_per_1M, output_per_1M,
         estimated_usd, runnable, note}`` records.
     """
-    menu = {tier: _candidates(tiers, tier, tokens_in, tokens_out, "") for tier in TIER_NAMES}
+    menu = {tier: _candidates(models, tier, tokens_in, tokens_out, "") for tier in TIER_NAMES}
     return json.dumps(menu, indent=2)
 
 
-def tier_pick(tiers: Tiers, tier: str, tokens_in: int, tokens_out: int, exclude: str) -> str:
-    """Return the cheapest runnable candidate of *tier* (the body of a ``pick_model`` tool).
+def tier_pick(models: Candidates, tier: str, tokens_in: int, tokens_out: int, exclude: str) -> str:
+    """Return the preferred runnable candidate of *tier* (the body of a ``pick_model`` tool).
 
     Args:
-        tiers: The router's tier table.
+        models: The router's candidate list.
         tier: ``small``, ``medium`` or ``frontier``.
         tokens_in: Prompt tokens the unit is expected to consume.
         tokens_out: Completion tokens the unit is expected to produce.
@@ -579,7 +553,7 @@ def tier_pick(tiers: Tiers, tier: str, tokens_in: int, tokens_out: int, exclude:
     """
     if tier not in TIER_NAMES:
         return f"Error: unknown tier {tier!r}; use one of {', '.join(TIER_NAMES)}."
-    usable = [c for c in _candidates(tiers, tier, tokens_in, tokens_out, exclude) if c["runnable"]]
+    usable = [c for c in _candidates(models, tier, tokens_in, tokens_out, exclude) if c["runnable"]]
     if not usable:
         return (
             f"Error: no runnable model in tier {tier!r} (excluded: {exclude or 'none'}); "
@@ -591,7 +565,10 @@ def tier_pick(tiers: Tiers, tier: str, tokens_in: int, tokens_out: int, exclude:
 
 
 def model_menu(tokens_in: int = DEFAULT_TOKENS_IN, tokens_out: int = DEFAULT_TOKENS_OUT) -> str:
-    """List every routing tier's candidate models with prices, cost estimate and availability.
+    """List the candidate models by cost tier with prices, cost estimate and availability.
+
+    A model's tier is decided by its catalog cost for a 200k-in, 20k-out unit:
+    small up to $0.10, medium up to $1, frontier above.
 
     Args:
         tokens_in: Prompt tokens the unit is expected to consume (default 200k).
@@ -602,7 +579,7 @@ def model_menu(tokens_in: int = DEFAULT_TOKENS_IN, tokens_out: int = DEFAULT_TOK
         estimated_usd, runnable, note}`` records; ``runnable`` is true when the
         model's provider credential is configured on this installation.
     """
-    return tier_menu(TIERS, tokens_in, tokens_out)
+    return tier_menu(MODELS, tokens_in, tokens_out)
 
 
 def pick_model(
@@ -611,7 +588,7 @@ def pick_model(
     tokens_out: int = DEFAULT_TOKENS_OUT,
     exclude: str = "",
 ) -> str:
-    """Pick the cheapest runnable model of a routing tier.
+    """Pick the preferred runnable model of a cost tier.
 
     Args:
         tier: ``small``, ``medium`` or ``frontier``.
@@ -624,7 +601,7 @@ def pick_model(
         the first candidate of the tier whose provider credential is configured, or
         an ``Error:`` line when the tier is unknown or has no runnable candidate.
     """
-    return tier_pick(TIERS, tier, tokens_in, tokens_out, exclude)
+    return tier_pick(MODELS, tier, tokens_in, tokens_out, exclude)
 
 
 def estimate_cost(
@@ -691,7 +668,7 @@ def observed_call_costs(days: int = 7, model: str = "") -> str:
             rows = conn.execute(
                 "SELECT task_id, event_json FROM events "
                 f"WHERE task_id IN ({placeholders}) "
-                "AND event_json LIKE '%\"type\": \"llm_call\"%'",
+                'AND event_json LIKE \'%"type": "llm_call"%\'',
                 chunk,
             )
             for task_id, event_json in rows:
@@ -701,8 +678,14 @@ def observed_call_costs(days: int = 7, model: str = "") -> str:
                     continue
                 agg = per_model.setdefault(
                     name,
-                    {"costs": [], "tasks": set(), "input": 0, "output": 0,
-                     "cache_read": 0, "ms": 0},
+                    {
+                        "costs": [],
+                        "tasks": set(),
+                        "input": 0,
+                        "output": 0,
+                        "cache_read": 0,
+                        "ms": 0,
+                    },
                 )
                 agg["costs"].append(float(event.get("cost") or 0.0))
                 agg["tasks"].add(task_id)
@@ -822,7 +805,7 @@ def _terse(cell: str) -> str:
 def orchestrator_model() -> str:
     """Return the best runnable frontier model (the weekly rsi7d job's fallback model).
 
-    The first runnable candidate of ``TIERS["frontier"]``; when none is
+    The first runnable frontier-cost candidate of :data:`MODELS`; when none is
     runnable, the best runnable function-calling model in the picker's
     order, and on a keyless install the default model, as any run would
     get.  Routed sessions themselves run on :data:`ROUTER_MODEL`.
@@ -833,7 +816,7 @@ def orchestrator_model() -> str:
     from kiss.server.autocomplete import ranked_function_calling_models
 
     runnable = set(get_available_models())
-    for name, _note in TIERS["frontier"]:
+    for name, _note in tiers_by_cost(MODELS)["frontier"]:
         if name in runnable:
             return name
     ranked = ranked_function_calling_models()
@@ -944,5 +927,3 @@ def schedule_weekly_rsi7d(work_dir: str) -> str:
     from kiss.agents.sorcar.cron_agent import cron_job
 
     return cron_job("ensure", **weekly_rsi7d_job(work_dir))
-
-

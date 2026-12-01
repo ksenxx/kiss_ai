@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<!-- Author: Koushik Sen (ksen@berkeley.edu)
+     Contributors:
+     Koushik Sen (ksen@berkeley.edu)
+     add your name here
+
+     The marketing stage of the showcase (scripts/sorcar_showcase.py): a
+     backdrop, a caption band and a desktop window whose content is the
+     real chat page in an iframe.  stage.py lays it out with
+     stage.configure(), then sets every frame's picture with
+     stage.frame() and photographs it. -->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>KISS Sorcar showcase</title>
+<style>
+  :root {
+    /* The layout of stage.Layout in CSS pixels (stage.configure). */
+    --caption-h: 80px;
+    --window-w: 1200px;
+    --window-h: 684px;
+    --titlebar-h: 34px;
+    --side: 40px;
+    /* The window's title bar, by the chat page's theme. */
+    --bar-bg: #1b1b1b;
+    --bar-fg: #9c9a92;
+    --bar-line: #ffffff1a;
+    --app-bg: #0b0b0b;
+  }
+  body.light {
+    --bar-bg: #ececea;
+    --bar-fg: #5e5d59;
+    --bar-line: #0b0b0b1a;
+    --app-bg: #fafafa;
+  }
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: #fff;
+    background: linear-gradient(160deg, #2f6fd6 0%, #2456b4 45%, #183a86 100%);
+  }
+  #caption {
+    position: absolute; left: var(--side); right: var(--side); top: 0;
+    height: var(--caption-h); z-index: 3;
+    display: flex; align-items: center; justify-content: space-between; gap: 32px;
+  }
+  body.bare #caption { display: none; }
+  #caption-text { min-width: 0; }
+  #caption-title {
+    font-size: 26px; line-height: 32px; font-weight: 650; letter-spacing: -0.015em;
+    white-space: nowrap;
+  }
+  #caption-sub {
+    font-size: 15px; line-height: 21px; color: #ffffffc7; white-space: nowrap;
+  }
+  #caption-side { display: flex; flex-direction: column; align-items: flex-end; gap: 9px; flex: none; }
+  #brand {
+    display: flex; align-items: center; gap: 9px;
+    font-size: 15px; font-weight: 600; color: #fffffff0;
+  }
+  #brand img { width: 26px; height: 26px; border-radius: 6px; display: block; }
+  #dots { display: flex; gap: 6px; }
+  #dots i { width: 6px; height: 6px; border-radius: 50%; background: #ffffff59; display: block; }
+  #dots i.on { background: #fff; }
+  #camera {
+    position: absolute; left: 0; right: 0; top: var(--caption-h); bottom: 0;
+    overflow: hidden; z-index: 1;
+  }
+  #window {
+    position: absolute; left: 0; top: 0;
+    width: var(--window-w); height: var(--window-h);
+    transform-origin: 0 0;
+    border-radius: 11px; overflow: hidden;
+    background: var(--app-bg);
+    box-shadow: 0 0 0 1px #ffffff26, 0 18px 40px -8px #06102a99;
+  }
+  #titlebar {
+    height: var(--titlebar-h); box-sizing: border-box;
+    background: var(--bar-bg); border-bottom: 1px solid var(--bar-line);
+    display: flex; align-items: center; justify-content: center; position: relative;
+    font-size: 13px; font-weight: 500; color: var(--bar-fg);
+  }
+  #lights {
+    position: absolute; left: 14px; top: 0; bottom: 0;
+    display: flex; align-items: center; gap: 8px;
+  }
+  #lights i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+  #lights i:nth-child(1) { background: #ff5f57; }
+  #lights i:nth-child(2) { background: #febc2e; }
+  #lights i:nth-child(3) { background: #28c840; }
+  #app {
+    display: block; border: 0;
+    width: var(--window-w); height: calc(var(--window-h) - var(--titlebar-h));
+    background: var(--app-bg);
+  }
+  #cursor {
+    position: absolute; left: 0; top: 0; width: 26px; height: 26px; z-index: 6;
+    pointer-events: none; display: none;
+    filter: drop-shadow(0 2px 3px #00000066);
+  }
+  #ripple {
+    position: absolute; left: 0; top: 0; z-index: 5;
+    pointer-events: none; display: none; border-radius: 50%;
+    border: 2px solid #fff; background: #4d9fff4d; box-sizing: border-box;
+  }
+</style>
+</head>
+<body>
+  <div id="caption">
+    <div id="caption-text">
+      <div id="caption-title"></div>
+      <div id="caption-sub"></div>
+    </div>
+    <div id="caption-side">
+      <div id="brand"><img src="/media/kiss-icon.svg" alt=""><span>KISS Sorcar</span></div>
+      <div id="dots"></div>
+    </div>
+  </div>
+  <div id="camera">
+    <div id="window">
+      <div id="titlebar"><div id="lights"><i></i><i></i><i></i></div><span>KISS Sorcar</span></div>
+      <iframe id="app" title="KISS Sorcar"></iframe>
+    </div>
+  </div>
+  <div id="ripple"></div>
+  <svg id="cursor" viewBox="0 0 26 26" aria-hidden="true">
+    <path d="M3 2 L3 20 L8 15.6 L11.2 23 L14.4 21.6 L11.3 14.4 L18 14.4 Z"
+          fill="#111" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/>
+  </svg>
+<script>
+'use strict';
+// What stage.py calls: configure() once, then frame() per photograph.
+window.stage = (function () {
+  const byId = function (id) { return document.getElementById(id); };
+
+  // Lay the stage out: `layout` holds the CSS pixel sizes named in
+  // :root, `scenes` is the number of chapter dots, and `bare` hides the
+  // caption band (a still picture of the window alone).  Then load the
+  // chat page at `url` into the window.
+  function configure(layout, scenes, bare, url) {
+    for (const name of Object.keys(layout)) {
+      document.documentElement.style.setProperty('--' + name, layout[name] + 'px');
+    }
+    document.body.classList.toggle('bare', bare);
+    for (let i = 0; i < scenes; i++) byId('dots').appendChild(document.createElement('i'));
+    byId('app').src = url;
+  }
+
+  // The pointer's tip at (x, y) in stage pixels.
+  function drawCursor(cursor) {
+    const arrow = byId('cursor');
+    arrow.style.display = cursor.shown ? 'block' : 'none';
+    arrow.style.transform = 'translate(' + (cursor.x - 3) + 'px,' + (cursor.y - 2) + 'px)';
+  }
+
+  // The ring a click leaves: `phase` runs from 0 to 1, where it is gone.
+  function drawRipple(ripple) {
+    const ring = byId('ripple');
+    const size = 12 + 40 * ripple.phase;
+    ring.style.display = ripple.phase < 1 ? 'block' : 'none';
+    ring.style.width = ring.style.height = size + 'px';
+    ring.style.transform =
+      'translate(' + (ripple.x - size / 2) + 'px,' + (ripple.y - size / 2) + 'px)';
+    ring.style.opacity = String(1 - ripple.phase);
+  }
+
+  // Put every endless animation (spinners, pulses) of `doc` at `ms` of
+  // the film's own time, so a photograph does not depend on the moment
+  // it is taken.  Animations that end (a menu fading in) run by themselves.
+  function scrub(doc, ms) {
+    for (const animation of doc.getAnimations()) {
+      const timing = animation.effect && animation.effect.getComputedTiming();
+      if (!timing || timing.iterations !== Infinity) continue;
+      animation.pause();
+      animation.currentTime = ms;
+    }
+  }
+
+  // Set one frame's picture.  `shot` is stage.Film's state:
+  //   ms       the film's time
+  //   title, sub, captionOpacity   the caption band
+  //   scene    the chapter dot that is lit (0-based)
+  //   camera   {x, y, scale}: where the window stands under the caption
+  //   cursor   {x, y, shown}
+  //   ripple   {x, y, phase}
+  // The title bar takes the theme the chat page shows at that moment
+  // (main.js: applyRemoteTheme).
+  function frame(shot) {
+    const app = byId('app').contentDocument;
+    const light = !!app && !!app.body && app.body.classList.contains('light-theme');
+    document.body.classList.toggle('light', light);
+    byId('caption-title').textContent = shot.title;
+    byId('caption-sub').textContent = shot.sub;
+    byId('caption-text').style.opacity = String(shot.captionOpacity);
+    const dots = byId('dots').children;
+    for (let i = 0; i < dots.length; i++) dots[i].classList.toggle('on', i === shot.scene);
+    byId('window').style.transform =
+      'translate(' + shot.camera.x + 'px,' + shot.camera.y + 'px) scale(' + shot.camera.scale + ')';
+    drawCursor(shot.cursor);
+    drawRipple(shot.ripple);
+    scrub(document, shot.ms);
+    if (app) scrub(app, shot.ms);
+  }
+
+  return {configure: configure, frame: frame};
+})();
+</script>
+</body>
+</html>

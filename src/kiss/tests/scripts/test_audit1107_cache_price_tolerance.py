@@ -285,7 +285,7 @@ def test_openrouter_audio_overrides_become_prompt_tiers() -> None:
 @pytest.mark.parametrize(
     ("name", "short_rate", "long_rate"),
     [
-        ("openrouter/google/gemini-2.5-pro", 1.25, 2.5),
+        ("openrouter/google/gemini-2.5-pro-preview", 1.25, 2.5),
         ("openrouter/google/gemini-3.1-pro-preview", 2.0, 4.0),
     ],
 )

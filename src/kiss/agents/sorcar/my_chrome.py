@@ -109,6 +109,10 @@ def call_here(action: str, args: dict[str, Any], timeout: float) -> Any:
 
     The bridge is started on first use, and a bridge without a
     connection is given a few seconds for the extension to find it.
+    The tab an action worked in is handed to this machine's Browser
+    tab service, which shows it on every KISS surface
+    (:func:`kiss.agents.sorcar.chrome_mirror.show`); the action's
+    answer is the extension's, whatever becomes of that.
 
     Args:
         action: A key of :data:`ACTIONS`.
@@ -123,7 +127,8 @@ def call_here(action: str, args: dict[str, Any], timeout: float) -> Any:
         ChromeBridgeError: No extension is connected (the message says
             where to load it from), or the action failed.
     """
-    from kiss.agents.sorcar import chrome_bridge  # deferred: websockets import cost
+    # deferred: websockets import cost
+    from kiss.agents.sorcar import chrome_bridge, chrome_mirror
 
     try:
         bridge = chrome_bridge.ChromeBridge.instance()
@@ -133,7 +138,9 @@ def call_here(action: str, args: dict[str, Any], timeout: float) -> Any:
         # Started by this very call (daemon setting off, or a CLI run):
         # the extension finds the new config on its next retry.
         bridge.wait_for_extension(_CONNECT_WAIT_SECS)
-    return bridge.call(action, args, timeout=timeout)
+    result = bridge.call(action, args, timeout=timeout)
+    chrome_mirror.show(bridge, action, args, result)
+    return result
 
 
 def call(action: str, args: dict[str, Any], timeout: float) -> Any:
@@ -339,6 +346,12 @@ def use_my_chrome(
     few seconds for the extension to find it.  A task that runs on
     another machine than the one the user sits at reaches the Chrome
     of the user's machine.
+
+    Every tab an action works in is also shown live in a Browser tab
+    on every KISS surface, where the user can watch, click and type,
+    also from a device that cannot see that Chrome; while somebody
+    watches, Chrome shows its "debugging this browser" bar on the tab.
+    Closing the Browser tab leaves the Chrome tab open.
 
     Actions:
         "list_tabs": every tab as "id=<id> [active] <title> — <url>".

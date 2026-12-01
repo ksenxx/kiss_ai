@@ -284,6 +284,12 @@
 - `agent`: The agent whose task the call is made for.
 - **Returns:** ``(ledger epoch, persisted row id)``: *agent*'s current usage epoch (``None`` for an agent without one) and its row id (``""`` for none).
 
+**`save_attachments`** — Write each attachment to its own new file in *folder*. A pasted image reaches the model as inline content only; a tool that takes a file path (a messaging channel's ``send_attachment``, an image editor) needs it on disk.  Each file is created exclusively under a name of its own (``attachment-k3x9q2ab.png``, the suffix from the MIME type), so neither a follow-up message's files nor another task saving into the same folder can overwrite one whose path a prompt already names.<br/>`def save_attachments(attachments: list[Attachment], folder: Path) -> list[Path]`
+
+- `attachments`: The files the user attached.
+- `folder`: The directory to write them to (created if missing).
+- **Returns:** The paths of the written files, in the order of *attachments*.
+
 ---
 
 #### <a id="kissagentssorcarchat_sorcar_agent"></a>`kiss.agents.sorcar.chat_sorcar_agent` — *Stateful Sorcar agent with chat-session persistence.*
@@ -584,6 +590,10 @@
   - `cmd`: The ``getWelcomeInfo`` command (unused).
   - `ctx`: The transport context of the current call (its connection id addresses the reply).
 
+- **get_brand_logos** — Send the welcome pictures of the brand installed on this machine to the asking client. The welcome screen of a chat whose tasks run on a registered machine shows that machine's brand: the page's request is stamped ``machine`` and never reaches this handler on its own daemon, :meth:`dispatch` forwards it to the machine's, which answers here (:func:`~kiss.server.sidebar_panels.machine_brand_logos_reply`).<br/>`async get_brand_logos(cmd: dict[str, Any], ctx: ApiContext) -> None`
+  - `cmd`: The ``getBrandLogos`` command (no fields are used).
+  - `ctx`: The transport context of the current call; the ``brandLogos`` reply (``logo``, ``logoDark``: ``data:`` URLs) goes to this sender only.
+
 - **run_update** — Run the KISS Sorcar installer to update the checkout.<br/>`async run_update(cmd: dict[str, Any], ctx: ApiContext) -> None`
   - `cmd`: The ``runUpdate`` command (unused).
   - `ctx`: The transport context of the current call; supplies the requesting ``conn_id`` so acknowledgement notifications reach only the requesting window.
@@ -636,7 +646,7 @@
   - `cmd`: The ``updateWhenIdle`` command; ``cancel: true`` disarms a pending idle update instead of arming one.
   - `ctx`: The transport context of the current call (unused — the resulting rebroadcast must reach every window).
 
-- **ping** — Answer a client's ordering probe with a direct ``pong``. A connection's commands are dispatched one after another, so the ``pong`` reaches the sender only once every command it sent before the ``ping`` has been taken.  The chat page's transport (``media/transport.js``) relies on that: after a (re)connect it flushes the commands queued while the socket was down, sends ``ping`` and keeps the batch until ``pong`` arrives, re-sending it on the next connection if this one dies first.  Another daemon's :class:`~kiss.agents.sorcar.machines.MachineLink` pings this one the same way; the ``pong`` names this machine (its short host name, ``machine``) so that daemon can label this machine by its name rather than by the address it was registered at.<br/>`async ping(cmd: dict[str, Any], ctx: ApiContext) -> None`
+- **ping** — Answer a client's ordering probe with a direct ``pong``. A connection's commands are dispatched one after another, so the ``pong`` reaches the sender only once every command it sent before the ``ping`` has been taken.  The chat page's transport (``media/transport.js``) relies on that: after a (re)connect it flushes the commands queued while the socket was down, sends ``ping`` and keeps the batch until ``pong`` arrives, re-sending it on the next connection if this one dies first.  Another daemon's :class:`~kiss.agents.sorcar.machines.MachineLink` pings this one the same way; the ``pong`` names this machine (its short host name, ``machine``) so that daemon can label this machine by its name rather than by the address it was registered at, and the brand installed here (``brand``, :func:`~kiss.server.machine_brand.brand_info`), which that daemon's pages greet with on the welcome screen of a chat whose tasks run here.<br/>`async ping(cmd: dict[str, Any], ctx: ApiContext) -> None`
   - `cmd`: The ``ping`` command (no fields are used).
   - `ctx`: The transport context of the current call; the reply goes to this sender only.
 

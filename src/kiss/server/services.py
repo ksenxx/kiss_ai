@@ -46,9 +46,9 @@ EXIT_POLL_SECONDS = 0.1
 """How often a supervising thread checks whether its service exited."""
 TIED = (
     'exec 3<&0; (read -r eof <&3; trap "" TERM; kill -TERM 0; '
-    f'sleep {STOP_GRACE_SECONDS:g}; kill -KILL 0) & exec "$1" </dev/null 3<&-'
+    f'sleep {STOP_GRACE_SECONDS:g}; kill -KILL 0) & exec "$@" </dev/null 3<&-'
 )
-"""The ``sh`` script that becomes service ``$1``, tied to the life of the daemon.
+"""The ``sh`` script that becomes the command ``$@``, tied to the life of the daemon.
 
 Its standard input is a pipe whose write end only the daemon holds.  A
 subshell left in the service's process group reads it: the end of the file

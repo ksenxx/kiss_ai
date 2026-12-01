@@ -34,7 +34,7 @@ def test_history_task_text_matches_chat_header(theme: str, tmp_path: Path) -> No
         )
         persistence._save_task_result("done", task_id=task_id)
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch()
+            browser = playwright.chromium.launch(args=["--ignore-certificate-errors"])
             try:
                 page = browser.new_page(
                     ignore_https_errors=True, viewport={"width": 1200, "height": 900},

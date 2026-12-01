@@ -122,6 +122,8 @@ class GeminiScript:
         refuse_thinking: The message of the HTTP 400 that answers a
             request carrying a ``thinkingConfig``, as a model without
             thinking refuses one; empty (the default) refuses none.
+        refuse_levels: The ``thinking_level`` values (``"xhigh"``) answered
+            with an HTTP 400, as a model refuses a level above its top.
         release: Set by the fixture teardown to free a silent handler.
         requests: The decoded JSON bodies the endpoint received.
         paths: The request paths, in order, so a test can tell a
@@ -137,6 +139,7 @@ class GeminiScript:
         self.newline = "\r\n"
         self.refusals = 0
         self.refuse_thinking = ""
+        self.refuse_levels: set[str] = set()
         self.serving = threading.Event()
         self.hung_up = threading.Event()
         self.release = threading.Event()
@@ -184,8 +187,12 @@ class _Handler(BaseHTTPRequestHandler):
         request = json.loads(raw)
         self.script.requests.append(request)
         self.script.paths.append(self.path)
-        if self.script.refuse_thinking and "thinkingConfig" in request.get("generationConfig", {}):
-            message = self.script.refuse_thinking
+        thinking = request.get("generationConfig", {}).get("thinkingConfig")
+        level = (thinking or {}).get("thinking_level")
+        if (self.script.refuse_thinking and thinking is not None) or (
+            level in self.script.refuse_levels
+        ):
+            message = self.script.refuse_thinking or f"Thinking level {level} is not supported"
             error = {"code": 400, "message": message, "status": "INVALID_ARGUMENT"}
             payload = json.dumps({"error": error}).encode()
             self.send_response(400)

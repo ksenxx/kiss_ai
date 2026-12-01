@@ -121,27 +121,39 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
         """Silence per-request logging."""
 
 
+class _MediaServer(http.server.ThreadingHTTPServer):
+    """A server that keeps a page's burst of connections waiting on a busy machine.
+
+    The chat page asks for some forty files at once, each on a connection
+    of its own.  With the default of five pending connections the kernel
+    resets the ones over that when the accepting thread lags, and the
+    browser reports ``net::ERR_CONNECTION_RESET`` for a script or an image.
+    """
+
+    request_queue_size = 128
+
+
 def start_media_server() -> tuple[http.server.ThreadingHTTPServer, str]:
     """Serve ``MEDIA_DIR`` on a free localhost port.
 
     Returns:
         The running server and its base URL.
     """
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
+    server = _MediaServer(("127.0.0.1", 0), _QuietHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
 
-def remote_page_html() -> str:
-    """Return the real chat page with its WebSocket transport stubbed out."""
+def remote_page_html(transport_js: str = STUB_API_JS) -> str:
+    """Return the real chat page with ``transport_js`` in place of its WebSocket transport.
+
+    Args:
+        transport_js: Script that defines ``window.acquireTransport``.
+    """
     page = web_server._build_html()
-    stubbed, n = re.subn(
-        r'<script src="[^"]*transport\.js[^"]*"></script>',
-        "<script>" + STUB_API_JS + "</script>",
-        page,
-    )
-    assert n == 1, "the chat page no longer loads media/transport.js"
-    return stubbed
+    tags = re.findall(r'<script src="[^"]*transport\.js[^"]*"></script>', page)
+    assert len(tags) == 1, "the chat page no longer loads media/transport.js"
+    return page.replace(tags[0], "<script>" + transport_js + "</script>")
 
 
 def open_page(page: Page, base: str, html: str, name: str) -> None:

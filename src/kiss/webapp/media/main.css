@@ -1094,7 +1094,41 @@ body.remote-chat #tab-bar .chat-tab.subagent-tab.active {
 
 .task-panel.collapsed .task-panel-text,
 .user-msg.collapsed .task-panel-text,
+.user-msg.collapsed .steer-actions,
 .task-panel.collapsed .task-panel-info { display: none; }
+
+/* A message the agent has not read yet (.steer-waiting) carries two
+   buttons under its text, at the bubble's right edge: Force (hand it
+   to the agent now), a secondary button, and Delete (take it out of
+   the queue), the destructive one.  main.js removes the row once the
+   message is read or deleted, and when the task ends. */
+.steer-actions {
+  display: flex; justify-content: flex-end; gap: var(--space-2);
+  padding: 0 var(--space-3) var(--space-2);
+}
+
+.steer-btn {
+  padding: var(--space-0-5) var(--space-2-5); border: 1px solid var(--border-input); border-radius: var(--radius-lg);
+  font-size: var(--fs-sm); font-weight: 500; cursor: pointer;
+  transition: background var(--dur-base), border-color var(--dur-base), color var(--dur-base); background: var(--surface2); color: var(--fg);
+}
+.steer-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.steer-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+
+.steer-force:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--border-hover);
+}
+
+.steer-delete {
+  border-color: color-mix(in srgb, var(--error) 45%, transparent);
+  color: var(--error);
+}
+
+.steer-delete:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border-color: var(--error);
+}
 
 /* The task's info rows on a saved page: the Task Info panel's rows
    (Tokens, Cost, Steps, Time, Machine, Workdir, Max budget, Date,
@@ -1157,6 +1191,12 @@ body.remote-chat.remote-desktop #output {
 body.remote-chat:not(.light-theme) .welcome-logo-light { display: none; }
 
 body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
+
+/* The chat's tasks run on a registered machine whose logos are still
+   on their way (paintWelcomeBrand in main.js): this daemon's are not
+   shown under that machine's name, and they keep their place so the
+   greeting does not jump when the machine's arrive. */
+#welcome.logos-pending .welcome-logo { visibility: hidden; }
 
 #welcome h2 { font-size: var(--fs-2xl); font-weight: 600; color: var(--fg); margin-bottom: var(--space-1); }
 #welcome p { font-size: var(--fs-base); color: var(--dim); margin-bottom: var(--space-3); }
@@ -2618,12 +2658,12 @@ body.meta-section-resizing {
 /* The Recommendations body is a row: the list of cards between the <
    and > buttons that step through them.  The buttons stand in the
    panel's padding, which the body spans, so the cards keep the
-   panel's column; the body keeps off the strip under its section,
-   the panel's last.  It does not scroll: its list does. */
+   panel's column; a card ends where its section does, at the strip
+   under it (the section is the panel's last): no gap in between.  It
+   does not scroll: its list does. */
 #meta-panel #meta-recommendations-body {
   display: flex;
   align-items: stretch;
-  margin-bottom: var(--space-2);
   padding-inline: 0;
   overflow: visible;
 }

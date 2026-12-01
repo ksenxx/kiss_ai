@@ -47,7 +47,7 @@ from kiss.agents.seas.autorouter.autorouter_sea import orchestrator_model
 from kiss.agents.seas.bestrouter import bestrouter_sea
 from kiss.agents.seas.brbestrouter import brbestrouter_sea
 from kiss.agents.seas.ccxbestrouter import ccxbestrouter_sea
-from kiss.agents.seas.orautorouter import orautorouter_sea
+from kiss.agents.seas.ksrouter import ksrouter_sea
 from kiss.agents.seas.orbestrouter import orbestrouter_sea
 from kiss.agents.seas.sh import sh_sea
 from kiss.agents.sorcar import local_endpoint, sea_commands
@@ -81,7 +81,8 @@ def test_orchestrator_model_is_runnable_whenever_the_picker_offers_autorouter() 
     name = orchestrator_model()
     assert name in MODEL_INFO, name
     runnable = set(get_available_models())
-    frontier = [n for n, _note in autorouter_sea.TIERS["frontier"] if n in runnable]
+    tiers = autorouter_sea.tiers_by_cost(autorouter_sea.MODELS)
+    frontier = [n for n, _note in tiers["frontier"] if n in runnable]
     ranked = ranked_function_calling_models()
     if frontier:
         assert name == frontier[0]
@@ -100,7 +101,7 @@ def test_bundled_routers_are_the_model_picker_seas() -> None:
         BESTROUTER: Path(bestrouter_sea.__file__).resolve(),
         "brbestrouter": Path(brbestrouter_sea.__file__).resolve(),
         "ccxbestrouter": Path(ccxbestrouter_sea.__file__).resolve(),
-        "orautorouter": Path(orautorouter_sea.__file__).resolve(),
+        "ksrouter": Path(ksrouter_sea.__file__).resolve(),
         "orbestrouter": Path(orbestrouter_sea.__file__).resolve(),
     }
     assert sea_commands.model_sea("sh") is None
@@ -270,7 +271,7 @@ class SeaModelEntriesTest(DaemonRunApiHarness):
         assert event["models"], "precondition: at least one runnable model"
         names = [m["name"] for m in event["models"]]
         assert names[:6] == [
-            AUTOROUTER, BESTROUTER, "brbestrouter", "ccxbestrouter", "orautorouter",
+            AUTOROUTER, BESTROUTER, "brbestrouter", "ccxbestrouter", "ksrouter",
             "orbestrouter",
         ], names[:8]
         for entry in event["models"][:6]:

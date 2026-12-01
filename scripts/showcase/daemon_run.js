@@ -1,0 +1,288 @@
+// Author: Koushik Sen (ksen@berkeley.edu)
+// Contributors:
+// Koushik Sen (ksen@berkeley.edu)
+// add your name here
+//
+// Fake-daemon answers of the showcase's run area: a task from submit to
+// result with its sub-agent tabs and its question, Task Progress, and the
+// stored chats the Chats sidebar opens.
+//
+// The task a `submit` starts is a script (data_run.py: live.steps).  The
+// daemon does not play it by itself; the storyboard does, at its pace:
+//
+//   window.__daemon.run.play(index)     emit one step; false when it does
+//                                       not apply (played, ended)
+//   window.__daemon.run.last(phase)     index of a phase's last step
+//   window.__daemon.run.position()      index of the last step played,
+//                                       -1 before the first
+(function () {
+  'use strict';
+  const daemon = window.__daemon;
+  const data = daemon.data.run;
+  const live = data.live;
+  const stored = data.stored;
+  const steps = live.steps;
+
+  // The submitted task: its tab, when it and each sub-agent started, the
+  // steps played, the events sent to each sub-agent's tab, and the Task
+  // Progress report written last with its time.  null until a submit.
+  let run = null;
+
+  // main.js: subagentTabIdFor.
+  function subagentTab(taskId) {
+    return run.tabId + '__sub_' + taskId;
+  }
+
+  // The tab registry is the composer area's (daemon_composer.js); a run or
+  // a replay binds the tab's entry to its chat and its folder
+  // (tab_registry.py; main.js: reconcileTabs).
+  function bindTab(tabId, chatId, title, taskId, workDir) {
+    const entry = daemon.chatTabs.get(tabId);
+    if (!entry) return [];
+    Object.assign(entry, {chatId: chatId, title: title, taskId: String(taskId),
+      workDir: workDir});
+    return [daemon.tabsState()];
+  }
+
+  // The task's row in the store of the Chats sidebar (daemon_history.js),
+  // there from the task's first start on.
+  function listing() {
+    const rows = daemon.data.history.rows;
+    let row = rows.find(function (other) { return other.task_id === String(live.taskId); });
+    if (!row) rows.push((row = {}));
+    return row;
+  }
+
+  // The row takes `fields` and every page reads its history anew, as
+  // after each change of a task's state (task_runner.py: _run_task;
+  // main.js: the tasks_updated case of handleEvent).
+  function list(fields) {
+    Object.assign(listing(), fields);
+    daemon.emit({type: 'tasks_updated'});
+  }
+
+  // commands.py: _cmd_run; task_runner.py: _run_task, _move_chat_to_project
+  // (the chat joins the project the header named); main.js: handleEvent
+  // (the setTaskText, clear, status and chatProject cases).
+  function submit(command) {
+    const now = Date.now();
+    const ids = command.promptId ? [command.promptId] : [];
+    run = {
+      tabId: command.tabId, starts: {}, played: {}, at: -1, ended: false,
+      sent: {}, answer: '', update: null,
+    };
+    run.starts[live.taskId] = now;
+    const events = [
+      {type: 'status', running: true, tabId: run.tabId},
+      {type: 'setTaskText', text: command.prompt, tabId: run.tabId, promptIds: ids},
+      {type: 'clear', chat_id: live.chatId, tabId: run.tabId, workDir: live.workDir,
+        promptIds: ids},
+      {type: 'status', running: true, tabId: run.tabId, startTs: now},
+    ].concat(bindTab(run.tabId, live.chatId, command.prompt, live.taskId, live.workDir));
+    if (command.projectId) {
+      events.push({type: 'chatProject', chatId: live.chatId, projectId: command.projectId,
+        tabId: ''});
+    }
+    daemon.data.history.chats[live.chatId] = Object.assign({}, live.listing.chat,
+      {project: command.projectId || ''});
+    Object.assign(listing(), live.listing.row, {timestamp: now / 1000, startTs: now});
+    events.push({type: 'tasks_updated'});
+    return events;
+  }
+
+  // One event of the script as the printer broadcasts it: for its tab,
+  // at this moment (json_printer.py: broadcast, stamp_event_ts; main.js:
+  // handleEvent, processOutputEvent, handleOutputEvent).
+  function stamped(template, tabId, taskId, now) {
+    const event = JSON.parse(
+      JSON.stringify(template)
+        .replace(/"@start"/g, String(run.starts[taskId]))
+        .replace(/"@now"/g, String(now))
+        .replace(/"@tab"/g, JSON.stringify(tabId)),
+    );
+    if (event.tabId === undefined) event.tabId = tabId;
+    event.ts = now;
+    return event;
+  }
+
+  function play(index) {
+    const step = steps[index];
+    if (!run || run.ended || !step || run.played[index]) return false;
+    run.played[index] = true;
+    run.at = Math.max(run.at, index);
+    const main = step.tab === 'main';
+    const taskId = main ? String(live.taskId) : step.tab;
+    const tabId = main ? run.tabId : subagentTab(taskId);
+    const now = Date.now();
+    const sent = run.sent[taskId] || (run.sent[taskId] = []);
+    for (const template of step.events) {
+      const event = stamped(template, tabId, taskId, now);
+      if (event.type === 'new_tab') run.starts[event.task_id] = now;
+      if (event.tool_name === 'ask_user_question') event.content = run.answer || live.answer;
+      if (event.taskId !== undefined) sent.push(event);
+      daemon.emit(event);
+    }
+    if (step.phase === 'question') list({awaiting_answer: true});
+    if (step.phase === 'answer') list({awaiting_answer: false});
+    if (step.phase === 'done') {
+      run.ended = true;
+      list(Object.assign({endTs: now}, live.listing.ended));
+    }
+    return true;
+  }
+
+  function phases() {
+    return steps.map(function (step) { return step.phase; });
+  }
+
+  // commands.py: _cmd_user_answer, _deliver_user_answer; main.js: the
+  // askUserDone case of handleEvent.
+  function userAnswer(command) {
+    if (run && !run.ended && command.tabId === run.tabId && run.played[first('question')]) {
+      run.answer = command.answer;
+      play(first('answer'));
+      return [];
+    }
+    return {type: 'askUserDone', tabId: command.tabId};
+  }
+
+  // When the next Task Progress report is due (task_update.py:
+  // FIRST_UPDATE_DELAY_S after the start, then every UPDATE_INTERVAL_S).
+  function updateDue() {
+    return run.update ? run.update.at + live.updateIntervalS * 1000
+      : run.starts[live.taskId] + live.firstUpdateS * 1000;
+  }
+  // web_server.py: _handle_get_task_update; task_update.py:
+  // TaskUpdate.payload; main.js: renderTaskUpdateEvent, renderTaskUpdate.
+  // A poll past the due time or a press on refresh has the report written:
+  // the one of the phase the task is in.
+  function getTaskUpdate(command) {
+    const reply = {
+      type: 'taskUpdate', tabId: command.tabId, token: command.token || '', taskId: '',
+      exists: false, sig: '', content: '', etaAt: 0, etaLowAt: 0, etaHighAt: 0,
+    };
+    if (!run || run.ended || command.tabId !== run.tabId) return reply;
+    const now = Date.now();
+    const reports = live.updates.filter(function (update) { return update.fromStep <= run.at; });
+    if (reports.length && (command.refresh || now >= updateDue())) {
+      run.update = {at: now, report: reports.pop()};
+    }
+    const at = run.update ? run.update.at : 0;
+    const report = run.update ? run.update.report : {content: '', cost: 0};
+    Object.assign(reply, {
+      taskId: String(live.taskId), exists: true, error: '', running: false,
+      content: report.content, cost: report.cost, updatedAt: at, dueAt: updateDue(),
+      etaAt: at && at + report.etaS * 1000,
+      etaLowAt: at && at + report.etaLowS * 1000,
+      etaHighAt: at && at + report.etaHighS * 1000,
+      sig: (at / 1000).toFixed(3) + ':0',
+    });
+    if (command.knownSig === reply.sig) {
+      reply.unchanged = true;
+      delete reply.content;
+    }
+    return reply;
+  }
+
+  // The tasks of a chat as the Chats sidebar lists them (no sub-agents),
+  // oldest first: Object.keys lists the task ids in ascending order.
+  function chatTasks(chatId) {
+    return Object.keys(stored).filter(function (taskId) {
+      return stored[taskId].chatId === chatId && !stored[taskId].parent;
+    });
+  }
+
+  // server.py: _subagent_announcement; main.js: the openSubagentTab case of
+  // handleEvent.
+  function subagentTabEvent(tabId, taskId, description, parentTaskId) {
+    return {
+      type: 'openSubagentTab', tab_id: tabId, parent_tab_id: tabId.split('__sub_')[0],
+      description: description, task_id: taskId, parent_task_id: parentTaskId,
+      isSubagentTab: true,
+    };
+  }
+
+  // server.py: _replay_session for a sub-agent that still runs: its tab,
+  // the running status and what it has printed so far.
+  function attachSubagent(tabId, taskId) {
+    const started = run.starts[taskId];
+    return [
+      subagentTabEvent(tabId, taskId, live.subagents[taskId], String(live.taskId)),
+      {type: 'status', running: true, tabId: tabId, startTs: started, attached: true},
+      {type: 'task_events', events: (run.sent[taskId] || []).slice(), task: live.subagents[taskId],
+        task_id: taskId, chat_id: live.chatId, tabId: tabId,
+        extra: JSON.stringify({model: live.model, work_dir: live.workDir, startTs: started})},
+    ];
+  }
+
+  // server.py: _replay_session, _broadcast_replay_status, _replay_events
+  // (the lazy first piece), _emit_pending_ask; main.js: the task_events
+  // case of handleEvent, replayTaskEvents.
+  function resumeSession(command) {
+    const tabId = command.tabId;
+    const taskId = String(command.taskId || chatTasks(command.chatId).pop() || '');
+    const subagentRuns = run && !run.ended && run.starts[taskId] && live.subagents[taskId] &&
+      !run.played[last('subagent-done-' + taskId)];
+    if (subagentRuns) return attachSubagent(tabId, taskId);
+    const task = stored[taskId];
+    if (!task) {
+      return [
+        {type: 'status', running: false, tabId: tabId},
+        {type: 'task_events', events: [], task: '', task_id: taskId,
+          chat_id: command.chatId || '', extra: '', tabId: tabId},
+      ];
+    }
+    const events = task.parent
+      ? [subagentTabEvent(tabId, taskId, task.task, task.parent)]
+      : bindTab(tabId, task.chatId, task.task, taskId, JSON.parse(task.extra).work_dir);
+    const status = {type: 'status', running: task.running, tabId: tabId};
+    if (task.running) status.startTs = task.startTs;
+    events.push(status, {
+      type: 'task_events', events: task.first, task: task.task, task_id: taskId,
+      chat_id: task.chatId, extra: task.extra, tabId: tabId,
+    });
+    if (task.question) {
+      events.push({type: 'askUser', question: task.question, questionId: 'ask-' + taskId,
+        tabId: tabId});
+    }
+    return events;
+  }
+
+  // web_server.py: _handle_get_task_events; server.py: task_events_piece;
+  // main.js: handleTaskEventsPiece.
+  function getTaskEvents(command) {
+    const task = stored[command.taskId];
+    const seg = Number.isInteger(command.seg) ? command.seg : -1;
+    const reply = {type: 'taskEventsPiece', taskId: command.taskId, seg: seg,
+      token: command.token || ''};
+    reply.events = !task ? [] : seg < 0 ? task.outline : task.segments[seg] || [];
+    return reply;
+  }
+
+  // server.py: _get_adjacent_task; main.js: renderAdjacentTask.
+  function getAdjacentTask(command) {
+    const taskId = String(command.taskId || '');
+    const tasks = stored[taskId] ? chatTasks(stored[taskId].chatId) : [];
+    const at = tasks.indexOf(taskId);
+    const neighbourId = at < 0 ? undefined : tasks[at + (command.direction === 'prev' ? -1 : 1)];
+    const neighbour = stored[neighbourId];
+    return {
+      type: 'adjacent_task_events', direction: command.direction, adjacent_to: taskId,
+      task: neighbour ? neighbour.task : '', task_id: neighbour ? neighbourId : null,
+      events: neighbour ? neighbour.first : [], extra: neighbour ? neighbour.extra : '',
+      tabId: command.tabId,
+    };
+  }
+
+  function first(phase) { return phases().indexOf(phase); }
+  function last(phase) { return phases().lastIndexOf(phase); }
+  function position() { return run ? run.at : -1; }
+
+  daemon.run = {play: play, last: last, position: position};
+  daemon.on('submit', submit);
+  daemon.on('userAnswer', userAnswer);
+  daemon.on('getTaskUpdate', getTaskUpdate);
+  daemon.on('resumeSession', resumeSession);
+  daemon.on('getTaskEvents', getTaskEvents);
+  daemon.on('getAdjacentTask', getAdjacentTask);
+})();

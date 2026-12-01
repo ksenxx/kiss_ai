@@ -171,7 +171,7 @@ class TestStatusEndSkipsBusyViewer(unittest.TestCase):
         copy of its own a viewer reads ``Done`` for a stopped task and
         keeps the question the task left open, and never opens the
         reports of a finished one.  The copy is marked ``viewer``: a
-        page sounds its jingle for the launcher's event alone.
+        page sounds its "received" clip for the launcher's event alone.
         """
         launcher = "bh8c-fail-launcher"
         busy_viewer = "bh8c-fail-busy"
