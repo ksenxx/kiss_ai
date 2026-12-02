@@ -285,7 +285,11 @@ def test_anthropic_and_openai_cache_multipliers() -> None:
     )
     ginfo = MODEL_INFO[gpt]
     assert ginfo.cache_read_price_per_1M == pytest.approx(ginfo.input_price_per_1M * 0.5)
-    assert ginfo.cache_write_price_per_1M == 0.0
+    # No write fee before GPT-5.6: a written token costs the input rate.
+    assert ginfo.cache_write_price_per_1M is None
+    assert calculate_cost(gpt, 0, 0, 0, 10_000) == pytest.approx(
+        10_000 * ginfo.input_price_per_1M / 1e6
+    )
 
 
 def test_long_context_pricing_gpt55() -> None:

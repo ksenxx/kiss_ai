@@ -1846,12 +1846,14 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
     - A bearer token (`AWS_BEARER_TOKEN_BEDROCK`),
     - An access-key pair with an optional session token, or
     - An ambient boto3 source that can be detected without a network call (a profile in `~/.aws`, a web-identity token, ECS container credentials; EC2 instance metadata is not detected).
-  - **Pricing**:
+  - **Pricing** **CHANGED** (12-02):
     - An id is priced as, in fallback order:
-      1. Its `claude-*` twin.
+      1. Its direct `claude-*` or `gpt-*` entry.
       2. That model's OpenRouter entry.
       3. A sibling profile.
-    - That price is taken times 1.1 for a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region profile of Claude 4.5 or later; `global.` profiles and older models bill the base rate.
+    - An unlisted `bedrock/<id>-<level>` effort alias (for example `bedrock/us.openai.gpt-5.4-high`) is sent as `<id>` and priced as that base profile (12-02).
+    - In commercial regions, that price is taken times 1.1 for a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region profile of Claude 4.5 or later and of every OpenAI GPT model, and for `global.` profiles of GPT-5.5 and GPT-5.4, which AWS sells at that single 1.1x on-demand rate (12-02); other `global.` profiles and older Claude models bill the base rate.
+    - In AWS GovCloud (US), the factor is 1.2x for Claude of every generation and 1.35x for OpenAI GPT (12-02); a request is priced as GovCloud when the id is a `us-gov.` profile, an ARN of the `aws-us-gov` partition, or an in-region id (`anthropic.*`, `openai.*`) while `AWS_REGION` is `us-gov-*`, following the region the adapter builds its client for.
   - **Prompt caching**: Bedrock rejects a top-level `cache_control`, so the adapter moves a cache breakpoint to the last cacheable block each turn (10-21).
 - **Gemini adapter**:
   - **Thinking levels** **NEW** (11-05):
@@ -1860,6 +1862,7 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
     3. Only when neither is set does the catalogue `thinking` of the entry apply (`high` for `gemini-4-argon-high`).
   - Thought summaries are on unless the config sets `include_thoughts` to false.
   - Image output tokens are split from text output and billed at the image rate **NEW** (10-24); audio input bills at the audio rate.
+  - **Routed Gemini 2.5 ids** **NEW** (12-02): Since 2026-12-01 Google serves and bills `gemini-2.5-pro` as `gemini-3.8-flash` and `gemini-2.5-flash` as `gemini-3.5-flash-lite`; their catalogue entries hold the serving model's rates (`gemini-2.5-pro` $0.75 input / $3.75 output / $0.075 cached per 1M, flat; `gemini-2.5-flash` $0.30 / $2.50 / $0.03, audio input at the text rate) and their Flex and Priority service-tier factors are the serving model's (`_ROUTED_TO` in `gemini_model.py`). `gemini-2.5-flash-lite` and `gemini-2.5-flash-image` are not routed.
 - **CLI-backed models** **CHANGED** (10-18):
   - `cc/*` and `codex/*` used to hand the whole task to the Claude Code or Codex CLI, which ran its own tools on the host with permission checks bypassed; both are now plain models driven turn by turn with the KISS system prompt and KISS tools.
   - **`cc/*`**:
@@ -1878,6 +1881,7 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
     - **API-key mode**: With the switch off and an API key present, a turn is priced at the catalogue rate of the API model behind it, cache tiers included (10-19):
       - **`cc/*` turn**: Priced request by request, so long-prompt rates and Anthropic's fast-mode and US-inference modifiers apply per request; usage the stream did not attribute to a request (all of it in a multi-request turn without per-request usage) is priced from the summed counts at short-prompt rates with the turn's modifiers. For a model the catalogue lacks or a turn that used several models, the CLI's own `total_cost_usd` is billed when the result carries one.
       - **`codex/*` turn**: Priced from the turn's summed usage, without OpenAI's processing-tier multipliers and with long-prompt rates only when it made a single request; a model the catalogue cannot price stays at $0 with one warning.
+    - **Picker row price** **CHANGED** (12-02): Shows `$0.00 / $0.00` when the subscription pays (switch on, or switch off with no API key the launch would use); with the subscription switch off and an API key in the environment that the launch uses, shows the per-1M prices of the API model the turn is billed under (for example `cc/claude-opus-5-5` $4.00 / $20.00, `codex/gpt-6-astra` $10.00 / $50.00), or the label `API price` when the API model is not known before the CLI runs (`cc/opus`, `cc/sonnet`, `cc/haiku`, `codex/default`, `codex/codex-auto-review`). The list is recomputed on every request for it and after a Settings save.
 - **Typed decisions and embeddings**:
   - A `dec` entry answers `noul`, `choice` and `score` questions through OpenRouter's Decisions API (`POST /api/alpha/decisions`) instead of generating text; it backs the `decide` tool (section 7) and the Jev classifier (section 11).
   - `get_embedding` serves the 6 `emb` entries (3 OpenAI, 3 Gemini).
@@ -1899,21 +1903,22 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
   - `calculate_cost` prices input, output, cache-read, cache-write (a default and a long lifetime: 5 minutes and 1 hour on Anthropic, 30 minutes and 12 hours on OpenAI), audio and image-output tokens separately.
   - **Cache prices**: Cache prices an entry states are kept and the others are derived per provider (for an `openrouter/` entry that states a read price only the long-lifetime write is derived; its unstated default write bills at the input price):
     - **Anthropic**: Reads at 0.1x the input price (0.05x for Opus 5.5 and Sonnet 5.5, 0.025x for Fable and Mythos 5.1 and, since 11-10, 5.2), writes at 1.25x and 1-hour writes at 2x.
-    - **OpenAI** (its `openrouter/openai/` and rolling `openrouter/~openai/` routes included): Reads at 0.1x for most GPT-5 and GPT-6 names, 0.05x for the GPT-6 point releases (GPT-6.1 and, since 11-18, GPT-6.2), `gpt-astra-latest` (since 11-18), `gpt-sol-latest` and `gpt-terra-latest`, 0.25x or 0.5x for older families and the full input price for `-pro` names, with free writes before GPT-5.6 and writes at 1.25x (30-minute) and 2.5x (12-hour) for GPT-5.6, GPT-6 and the rolling aliases that track them.
-    - **Gemini**: Reads at 0.1x (0.05x for the `gemini-4-*` models, direct or through OpenRouter, since 11-13).
+    - **OpenAI** (its `openrouter/openai/` and rolling `openrouter/~openai/` routes included): Reads at 0.1x for most GPT-5 and GPT-6 names, 0.05x for the GPT-6 point releases (GPT-6.1 and, since 11-18, GPT-6.2), `gpt-astra-latest` (since 11-18), `gpt-sol-latest` and `gpt-terra-latest`, 0.25x or 0.5x for older families and the full input price for `-pro` names; before GPT-5.6 there is no cache-write fee, so any token the provider reports as written to the cache is billed at the input price (long-prompt uplift included, **CHANGED** 12-02), and GPT-5.6, GPT-6 and the rolling aliases that track them bill writes at 1.25x (30-minute) and 2.5x (12-hour).
+    - **Gemini**: Reads at 0.1x (0.05x for the `gemini-4-*` models, direct or through OpenRouter, since 11-13), with no cache-write fee: any token the provider reports as written to the cache is billed at the input price, long-prompt uplift included (**CHANGED** 12-02).
   - **Long prompts** **CHANGED**:
     - `prompt_tiers` (10-30; 107 OpenRouter entries, imported from OpenRouter's `pricing.overrides`) replace an entry's prices for prompts strictly longer than `min_prompt_tokens`.
     - Entries without tiers use a name-based uplift on the whole request:
       - **2x input and cache and 1.5x output**:
         - Above 272,000 prompt tokens for `gpt-5.4` (not mini or nano), `gpt-5.5`, `gpt-5.6-*`, `gpt-6-*` and the GPT-6 point releases (`gpt-6.1-*` and, since 11-18, `gpt-6.2-*`).
-        - Above 200,000 for `gemini-3.1-pro`, `gemini-2.5-pro` and Claude Sonnet 4.5 (10-29).
+        - Above 200,000 for `gemini-3.1-pro` and Claude Sonnet 4.5 (10-29; `gemini-2.5-pro` removed 12-02).
       - **5x every rate**: Above 100,000 for Claude Haiku 5.5.
   - **Modifiers** **NEW**:
     - **Anthropic**: Fast mode (`usage.speed` `fast`) bills 2x and US-only inference (`usage.inference_geo` `us`, Claude 4.6 and later) 1.1x; the two stack and neither applies on Bedrock (10-21).
     - **OpenAI**: Processing tiers are read from the response's `service_tier`: 0.5x for Flex, 2x for priority or fast with per-family exceptions (2.5x for `gpt-5.5`), 6x for ultrafast (10-08), 3x for `gpt-6.2-*` until March 1, 2027, Pacific time (11-18).
   - **Provider-reported and interrupted calls**:
-    - OpenRouter calls are billed from the provider-reported `usage.cost` (BYOK upstream cost is added only when `is_byok`); a reported cost always replaces the catalogue estimate.
+    - OpenRouter calls (including typed-decision calls for `decide` and the task classifier through OpenRouter's decisions endpoint, **CHANGED** 12-02) are billed from the reported `usage.cost` plus, on a bring-your-own-key request (`is_byok`), `cost_details.upstream_inference_cost`; a valid non-negative reported cost replaces the catalogue estimate, and any other value is ignored in favour of the catalogue price.
     - A call that fails or is stopped mid-stream is billed for the usage its adapter had received by then; with none, nothing is billed.
+  - **Anthropic refusals** **CHANGED** (12-02): A refusal before any output is billed by Anthropic only in the categories `bio`, `frontier_llm` and `reasoning_extraction`; KISS records the tokens of any other refusal before output (another category, or none stated) at $0 on the Anthropic API, on Bedrock and for `cc/*` models, while a refusal after output has started is billed as before.
 - **Default model and fail-over**:
   - **Default and fast model selection**:
     - With no model named, `get_default_model` takes the first configured provider in the order (`claude-opus-5-5`, `gpt-6.1-sol-medium`, `gemini-3.8-flash`, and so on):
@@ -3715,7 +3720,7 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
     1. **Recently Used**: up to three most recently picked models (`RECENT_MODELS = 3`, sorted by `last_used` descending).
     2. **Frequently Used**: remaining models with `uses > 0`, most used first.
     3. One group per vendor for the remaining models.
-  - Each row shows its input and output price per million tokens; the six router entries are SEAs and show a cost label.
+  - Each row shows its input and output price per million tokens; the six router entries are SEAs and show a cost label, and `cc/*` and `codex/*` rows show `$0.00 / $0.00` when the subscription pays, the backing API model's per-1M prices when an API key pays, or `API price` when that model is not known before launch (recomputed on every request and after a Settings save, **CHANGED** 12-02; section 8).
   - The pick overrides project and global defaults for that chat's tasks (stored on the tab in `TabRegistry`) on the machine in the chat header, whose list this is, without changing the global default model in Settings (**CHANGED** 11-28).
   - When the agent calls `set_model`, the pill shows the new model until the task ends.
   - When the pill shows a `cc/` model, hovering over or focusing it displays a fixed-width tooltip with the Claude plan's session, weekly, per-model, and usage-credit bars and reset countdowns, refreshed at most once per minute per machine **NEW** (11-26).

@@ -449,8 +449,18 @@ class SlackSea(ChannelSea):
 
     def tools(self, tools: list[Any]) -> list[Any]:
         workspace = os.environ.get("KISS_CHANNEL_WORKSPACE", "default") or "default"
-        return tools + SlackAgent(workspace=workspace)._get_tools()  # the authenticated API tools
+        return tools + SlackAgent(workspace=workspace)._get_tools()  # authentication + API tools
 ```
+
+`_get_tools()` returns the channel's authentication tools and, once
+the channel is signed in, its backend's API tools
+(`_channel_agent_utils.BaseChannelAgent._get_tools`).  A channel that
+is not signed in holds `use_my_chrome` instead of the API tools: its
+sign-in ends on a page of the service, which the agent completes in
+the user's own Chrome (see `use_web_tools` under
+[Setting semantics](#setting-semantics)).  A signed-in channel never
+holds it, since its agent may be answering a message a third party
+sent, and what such a message says must not reach the user's browser.
 
 ### Extending a SEA: Python inheritance
 
@@ -881,7 +891,9 @@ refused 29 launches of Fable 5.2 max by an Opus 5.5 medium caller), or
 (iv) the sub-task is a review.  A family is the vendor that trained
 the model whatever the route (`model_families.family_of`: a Claude
 model called directly, through Bedrock, OpenRouter or the `cc/` CLI
-is one family).  A review that would run on the caller's family and that the
+is one family, and a GPT model on Bedrock,
+`bedrock/us.openai.gpt-6-astra`, belongs to OpenAI's as `gpt-6-astra`
+itself does).  A review that would run on the caller's family and that the
 call did not pin (`tool_profile="review"`, or no profile and a task
 that reads as a review without asking for changes) runs on the
 strongest configured model of another family instead
@@ -1762,7 +1774,16 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   photo is transcoded to JPEG when the host has a HEIF decoder; the
   declared type is used only for bytes the header does not identify.  The `/ask` side channel passes
   the files attached to the question on to its answering run this
-  way.  A message with files sent to a running task is queued for
+  way.  The model sees an attachment inline, and the agent also writes
+  each one to the `attachments` folder of the task's scratch dir on
+  the host, under a new name of its own (`attachment-<random><suffix>`,
+  the suffix from the MIME type, `.bin` for an unknown one;
+  `sorcar_agent.save_attachments`), and names the paths in the prompt
+  (`The attached files are saved at: ...`), so a tool that takes a
+  file path, a channel's `send_attachment` for one, can be handed a
+  pasted image; the files of a steering message are saved the same
+  way when the agent reads it (`SorcarAgent._save_attachments_note`).
+  A message with files sent to a running task is queued for
   that task instead of starting a run: a steering message's files
   reach the live agent with its text, a `<task>` follow-up's become
   the follow-up run's attachments (one entry per block), and leftover
@@ -1800,7 +1821,31 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   (`IdentifiedPrompt.continued_task_id`, `continued_task_of`,
   `task_runner._retagged`).  A plain steering message names no task:
   it is for the running task, and the page keeps the click for the
-  next `<task>` message or run.
+  next `<task>` message or run.  It waits in the task's queue until
+  the agent's next step reads it (the pre-step hook's
+  `JsonPrinter.drain_pending_user_messages`, whose `steer_settled`
+  event names the messages read); until then its echo carries
+  `queued` and the chat page shows Delete and Force on it.  Delete
+  (`deleteSteerMessage`) takes the message and its files out of the
+  queue, and a `steer_settled` event flagged `deleted` tells the
+  task's viewers, and a later replay, to drop its panel.  Force
+  (`forceSteerMessage`) ends the step the agent is in so that the
+  next one reads every waiting message: the tool call in progress is
+  interrupted as from its panel, a model call in flight is dropped
+  (`kiss.core.step_interrupt.request`), and the calls of the model's
+  reply that were not made yet are answered
+  `kiss_agent.STEP_INTERRUPTED_NOTE` instead of run.  Neither button
+  does anything for a message the agent has read meanwhile or whose
+  task is over (`commands._cmd_delete_steer_message`,
+  `_cmd_force_steer_message`).  A task spoken after the voice wake
+  word is a `submit` stamped `voiceChat`, sent from the page's voice
+  chat tab: the daemon gives it the id of its one voice chat
+  (`user_config.voice_chat_id`, the `voice_chat_id` key of
+  `config.json`, drawn on first use and sent to every page with the
+  settings), so the spoken tasks share one conversation whatever chat
+  is on screen, and while a task of that chat runs the words are a
+  steering message to it, whichever tab sent them
+  (`commands._voice_chat_run_locked`).
 
 ### Setting semantics
 
@@ -1815,8 +1860,10 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
 - **`model`** — leave the key out (or write `""` / `None`) to keep the
   caller's model (the tab's pick, or the calling task's model for a
   `run_agent` dispatch); a run whose command names no model at all gets
-  the tab's selected model, else the daemon's configured default
-  (`task_runner._tab_model`).  A non-empty string must name a model in
+  the model picked in its tab, else the default model of the project
+  its chat is in, else the daemon's default model
+  (`TaskRunner._apply_project_defaults`, `AgentServer._tab_model`; the
+  layers are listed under [Precedence](#precedence)).  A non-empty string must name a model in
   the daemon's available model list or the task fails, unless the
   effective `model_config` has a `base_url` and the name is one the
   bundled catalog or `$KISS_HOME/MY_MODELS.json` knows (so it can be
@@ -1947,9 +1994,41 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   the page the agent is browsing into the Browser tab on every surface
   (the daemon's `BrowserTabService`, passed to the run as
   `live_browser` and forwarded to its sub-agents) so the user can
-  watch and act on it; there is no setting for it.  A page the daemon
-  opened in such a tab for the user (a connector's sign-in page,
-  `BrowserTabService.open_for_user`) is the agent's to complete: its
+  watch and act on it; there is no setting for it.  A connector's
+  sign-in page (a channel's `authenticate_*` tool,
+  `connect_mcp_server`) is put in front of the user on the first
+  surface that takes it (`kiss.core.browser_handoff.open_for_user`,
+  for an `http(s)` or `file` URL): the user's own Chrome through the
+  bridge extension, where they are signed in already — the Chrome of
+  the machine they sit at when the task's chat tab is shown through
+  that machine's daemon (`user_browser.UserBrowser.open`, a
+  `userBrowserOpen` frame on the machine stream; that daemon opens the
+  page in its Chrome, else in its default browser, and forwards the
+  OAuth redirect to `http://localhost:<port>/...` back to the task's
+  daemon for `GRANT_SECS`, 30 minutes), else this machine's
+  (`my_chrome.open_here`, only where the extension is connected
+  already) — then this machine's default browser (a headless process
+  starts none), then the Browser tab.  A daemon that is watched only
+  from elsewhere (a phone through the tunnel) and reaches no such
+  Chrome opens a web page nowhere and leaves the link to the user
+  (`HAND_OVER`), who is signed in in the browser they look from; a
+  sign-in that ends on a redirect to this machine's loopback, or a
+  `file` page, goes to the Browser tab instead.  The tool's result
+  says where the page is and what to do there
+  (`browser_handoff_note`): in the user's Chrome (with
+  `use_my_chrome`) and in the Browser tab the agent works the page
+  itself; a secret the page asks for (a password, a passkey, a
+  one-time code, a CAPTCHA) the user enters on the page themselves,
+  and beyond that the agent asks only which account or workspace to
+  pick when the page offers several and none was named, for a press
+  of a control its own click has had no effect on twice, and before
+  a step that costs money or changes the account beyond this
+  connection (`_work_the_page`; an agent without the tools to drive
+  the page asks the user to complete it); a page in a default
+  browser is the user's to complete.
+  A page the daemon
+  opened in a Browser tab for the user (`BrowserTabService.open_for_user`)
+  is the agent's to complete: its
   `go_to_url` of the same URL takes that tab over
   (`BrowserTabService.take_for_agent`, once per hand-off and never a
   tab a surface opened; `WebUseTool._take_handoff_tab`), so no second
@@ -2110,7 +2189,39 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   debugger attach refuses to run, since KISS was already told it
   failed, and the deadline detaches only the debugger attachment the
   timed-out command itself made, never the next command's on the same
-  tab).  The bridge is a loopback
+  tab).  `timeout` is bounded to 1–120 s (`my_chrome.run_action`).
+  Under the daemon both routes show the user what the agent does in
+  that Chrome: the tab `attach_to_chrome` adopts and each tab the
+  agent moves on to (`WebUseTool._mirror_page`), and the tab a
+  `use_my_chrome` action worked in (`chrome_mirror.show`: the new tab
+  of `open_tab`, none for `list_tabs`), are streamed as Browser tabs
+  on every surface (`tab_mirror.mirror`, `BrowserTabService.mirror`,
+  `server/browser_mirror.py`), where the user can watch, click and
+  type, also from a device that cannot see that Chrome.  Such a tab
+  stays the user's: it is cast as it is, never resized, navigated or
+  closed by the daemon, and the mirror's DevTools session is attached
+  only while a surface shows it, so the mirror puts Chrome's
+  "debugging this browser" bar on a `use_my_chrome` tab only while
+  somebody watches.  Watched or not, the bar also shows on a page
+  whose CSP forbids `eval`, for as long as one `evaluate`,
+  `snapshot`, `click` or `type_text` script runs there through the
+  debugger instead (the CSP fallback, `background.js`
+  `evalViaDebugger`).  Closing the Browser tab leaves the Chrome tab open, and
+  the tab is not shown again before its tool has let go of it
+  (`BrowserTabService.unmirror`); the Browser tab closes when the
+  Chrome tab does, on `close_tab`, and when the tool lets go of an
+  attached Chrome (`close_browser`, the end of the run).  A process that serves
+  no surfaces mirrors nothing, and a tab that cannot be shown is
+  driven all the same.  A task that runs on another machine than the
+  one the user sits at reaches the Chrome of the user's machine:
+  `use_my_chrome` is relayed to the daemon the task's chat tab is
+  shown through (`my_chrome.call`, `user_browser.UserBrowser.call`; a
+  `userChromeCall` frame on the machine stream, answered in
+  `userChromeResult` pieces), which runs it on its own bridge only
+  while its `chrome_bridge` setting is on, failing otherwise with `the
+  Chrome bridge is switched off in the settings of the machine you sit
+  at`; a task shown through no such daemon uses this machine's bridge
+  (`my_chrome.call_here`).  The bridge is a loopback
   WebSocket server on an ephemeral `127.0.0.1` port with a mutual
   challenge–response handshake (`challenge` nonce → `hello` with
   `sha256(token:nonce)` → `hello_ok` with `sha256(nonce:token)`; the
@@ -2251,7 +2362,23 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   relaunches with the switch; later launches get it up front, and a
   remembered string whose major version no longer matches the browser
   (Chrome updated under the daemon) is forgotten and relearned once
-  (`WebUseTool._reconcile_headless_user_agent`).  A page that
+  (`WebUseTool._reconcile_headless_user_agent`).  A browser nobody
+  watches through its own window (the agent's windowless one, and the
+  Browser tab's wherever it runs, since that one is watched through
+  its stream) is launched without WebAuthn
+  (`web_stealth.disabled_blink_features`, `WebAuth` added to
+  `--disable-blink-features`): a security-key, passkey or Touch ID
+  request opens a native Chrome dialog that is in no frame of the
+  stream, is invisible to the agent and takes every click from the
+  page under it, so sign-in pages offer their other methods instead.
+  On Linux such a browser also finds a stand-in `xdg-settings` first
+  on its `PATH` (`web_stealth.external_app_guard`, written to
+  `$KISS_HOME/browser-shims/`): it answers Chrome's `check
+  default-url-scheme-handler` with `yes`, so Chrome drops a link to a
+  desktop application (`slack://`, `zoommtg://`) instead of raising
+  its "Open xdg-open?" dialog, which nobody could answer and which
+  blocks the page; every other call goes to the machine's own
+  `xdg-settings`.  A page that
   answers with a bot-protection interstitial is recognised by
   `web_stealth.challenge_vendor` (Cloudflare, Anubis, Akamai,
   Imperva, PerimeterX/HUMAN, Google's `/sorry/`, generic CAPTCHA
@@ -2379,7 +2506,7 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   appends nothing).  A search (the recall's or `memory_search`'s)
   syncs and searches each selected memory on its own worker thread
   while the task thread waits in 0.1 s slices without joining the
-  pool (`MemoryTools._search`, `tool_interrupt.result_interruptible`), so a Stop pressed
+  pool (`MemoryTools.search`, `tool_interrupt.result_interruptible`), so a Stop pressed
   during a first-time index build lands at once; the abandoned worker
   starts no further embedding batch once the cancel event is set
   (`VectorIndex.sync(cancel=)`, checked between batches), finishing
@@ -2760,7 +2887,11 @@ since a Stop is raised only at a check point of the bytecode and
 there is none between the start of an `except` or `finally` block
 and its first call into C, where a cleanup that began with a
 Python-level call (`Path.unlink`) let a Stop landing there skip the
-removal and leave the staging file behind) and never saving a rewrite that no longer
+removal and leave the staging file behind; in a process with a Python
+audit hook (`sys.addaudithook`, which importing `filelock` registers)
+the `os.unlink` itself enters the hook before it removes anything and
+a pending Stop is raised there, so an exception that comes out of the
+removal is followed by a second removal before it goes on) and never saving a rewrite that no longer
 parses: that is the codemod's own failure, printed as `not fixed
 <path>: the rewrite no longer parses and was not saved: …`, and the
 script is left as it was.
@@ -2963,7 +3094,29 @@ name replaces the wrapper in the final name-keyed toolset.  A stdio
 server configured in a project file (`<work_dir>/.mcp.json`,
 `<work_dir>/.kiss/mcp.json`) is started with the run's absolute work dir as its working
 directory (`load_mcp_servers`, `MCPServerConfig.cwd`); one from the
-user's `$KISS_HOME/mcp.json` keeps its own.  A wrapper's parameter
+user's `$KISS_HOME/mcp.json` keeps its own.  An entry's `includeTools`
+and `excludeTools` (lists of the server's tool names, Gemini CLI's
+keys) say which of its tools the agent gets (`mcp_servers._offers`: an
+excluded tool never, and with a non-empty `includeTools` only the
+listed ones, each by its name or as `name(...)`; an absent or empty
+one restricts nothing), before the `mcp_permissions` rules are
+asked.  An extension or a
+plugin the user installed (a Gemini CLI extension in
+`$KISS_HOME/extensions/<name>/`, a Claude Code plugin in
+`$KISS_HOME/plugins/<name>/`, both added from the sidebar's Skills ·
+Extensions · Plugins subpanel after a security check;
+`kiss.agents.sorcar.packages`) gives the run both kinds of tool: its
+skills, commands and sub-agents are entries of the `skill` tool
+named `<package>:<part>`, and an extension's context files (its
+`contextFileName`, else `GEMINI.md`; a plugin has none) are the one
+entry `<package>` (`package_skills`; a user or project skill of the
+same name wins), and its MCP servers are loaded
+under those of the three files, which win on a name clash
+(`package_servers`).  A package's stdio server runs in the work dir
+unless its definition names a `cwd`, and without the daemon's
+environment, which holds the user's API keys: it gets the MCP SDK's
+default variables (`HOME`, `PATH` and the like) and its own `env`
+(`MCPServerConfig.inherit_env`).  A wrapper's parameter
 schema is reduced from the tool's `inputSchema`
 (`mcp_servers._declared_schema`): a node is read through itself, its
 local `$ref` target and its `allOf` members, the first part to carry
@@ -3516,32 +3669,40 @@ SEA's own `tool_call_hook` need not restate:
 - **Refused shell commands.**  `Bash` itself returns the refusal as
   its result (these are tool-side guards, not `tool_call_hook`
   verdicts, so no re-issue reminder follows): a command that would
-  delete the work dir or `/` or kill every process
-  (`shell_guards.destructive_command_guard`, `REFUSED: the Bash call did NOT run: ...`;
-  the `rm -rf` is matched on the work dir itself, by its path — as
-  given and as the filesystem resolves it, each on Windows in its
-  native spelling and, backslashes turned to slashes, its slash
-  spelling, `shell_guards._slash_path` — or from
-  inside it — `rm -rf *`, `./*`, `"$PWD"`, which only a `cd <dir> &&`
-  right before it moves elsewhere, `<dir>` a literal path that neither
-  is the work dir nor holds it by the text, nor once resolved is the
-  work dir, holds it, or is a directory beside it whose `../<name>`
-  is it: where bash's `cd` lands, `..` taken by
-  the text, or, when that path is not a directory, the path as given
-  resolved left to right so that a link before a `..` is followed
-  first on every host, `shell_guards._walk_realpath`, as Git Bash and
-  POSIX `realpath` do where Windows' `os.path.realpath` would drop
-  the `..` by the text; `shell_guards._deleted_from_inside` —
-  on its parent
-  through `<work dir>/..` or `/..`, and through a wrapper — `sudo`,
-  `env`, `exec`, `nohup`, `nice`, `time`, `command`, `builtin`,
-  `xargs`, `timeout` and their options, a wrapper option spelled like
-  a guarded command included, `timeout -s kill 5 rm -rf /` — inside a
-  `bash -c '...'` (`sh`, `zsh`, `dash`, `ksh` too; the shell's options
-  may go on after the `-c` cluster, `bash -c -e '...'`, `bash -co posix
-  '...'`, `bash -c -- '...'`) or after a backquote,
-  `shell_guards.destructive_pattern`, one prefix per guarded command
-  so the match stays linear in the command's length); inside
+  delete the work dir, the home directory or `/`, or kill every process
+  (`shell_guards.destructive_command_guard`, `REFUSED: the Bash call did NOT run: ...`,
+  `DESTRUCTIVE_VERDICT`; `shell_guards._Guard` judges the words of
+  every simple command bash would run, as
+  `shell_scan.simple_commands` reads them after quote removal, and
+  allows the call only when every text an `rm` operand, a `kill` pid
+  or a `pkill` pattern may expand to is safe.  An `rm` is refused
+  when an operand names one of the three directories, by its text or
+  as the filesystem resolves it, a link back into the work dir
+  included (`_Guard.takes`, `_Guard.physical`; a Windows work dir is
+  compared in Git Bash's spelling, `shell_guards._slash_path`,
+  `shell_scan.bash_path`), a directory above one (`<work dir>/..`),
+  or every entry of one: `rm -rf *`, `./*` or `"$PWD"` where the call
+  starts, which a `cd sub &&` before it moves elsewhere and a
+  `cd sub;` does not, since the `rm` then runs whether or not the `cd`
+  did.  A variable holds the values the commands before it may have
+  assigned: an unset one expands to nothing, so `rm -rf $BUILD/*`
+  deletes `/*` and is refused, while what a program printed or read
+  (`d=$(mktemp -d)`, `read d`) is unknown and names nothing
+  protected.  `kill -9 -1`, `pkill -f .` and `killall5` are kills of
+  every process.  Read as commands too: the text of a shell's `-c`
+  (`bash -c -e '...'`), of `eval` and of `trap`, what a
+  here-document, a here-string or a pipe hands a shell
+  (`echo 'rm -rf /' | sh`), a backquoted command, and what follows a
+  program that runs its operands (`shell_guards._RUNNERS`: `sudo`,
+  `env`, `timeout`, `setsid`, `find` and some fifty more, so
+  `timeout -s kill 5 rm -rf /` is refused).  Not read: a script
+  file, a remote shell (`ssh`), operands a program reads from its
+  input (`xargs rm -rf < list`), and programs that delete by their
+  own means (`find -delete`, `git clean`, `python -c`).  A command
+  that nests deeper than the scanner reads is refused with the
+  scanner's verdict (`shell_scan.TOO_DEEP_VERDICT`).  The coding SEA,
+  which has only the command's text, asks the same guard without the
+  filesystem (`shell_guards.destructive_pattern`)); inside
   a worktree, a command naming the main checkout's path outside its
   `.venv` (`Error: command references the parent-repo path ...`, with
   the command rewritten against the worktree to copy as is) and a
@@ -3744,7 +3905,10 @@ SEA's own `tool_call_hook` need not restate:
   command after it (`T=x export Y`, `T=x exec >f`: sh keeps the
   variable, bash does not, so it is unknown; `_SPECIAL_BUILTINS`); a
   later assignment of one command's prefix sees what the earlier ones
-  assigned (`T=a V=$T` sets `V` to `a`; `_Scanner.assigning`) only
+  assigned to a variable the scan already knew (after `T=x`, `T=a
+  V=$T` sets `V` to `a`, while a `T` first assigned in that prefix
+  stays unknown to the assignments after it; `_Scanner.assigning`,
+  `assign`) only
   where the host's bash is 4 or newer (`processes.bash_version`: the
   bash `find_bash` gives the shell tools, asked once per process for
   its `BASH_VERSINFO` with 5 s to answer, `(0, 0)` — the oldest —
@@ -3772,16 +3936,23 @@ SEA's own `tool_call_hook` need not restate:
   as is every variable bash sets itself (`RANDOM`, `LINENO`, `_`,
   `PIPESTATUS`, ...; `_SHELL_SET`), the one a `coproc` names, whose
   command is read as a pipeline stage, and the one a `printf -v T` or
-  `wait -p T` assigns; and after an `alias`, an `enable`, a `trap` on
-  anything but the shell's end or an outside signal (`EXIT`, `HUP`,
-  `INT`, `QUIT`, `TERM`; a `DEBUG`, `ERR` or `RETURN` trap runs
-  between the commands that follow it) or a `set`/`shopt` of
-  `lastpipe`, `cdable_vars` or `-k`/`keyword`, bash no longer
+  `wait -p T` assigns; and after an `alias`, an `enable`, a `hash -p`,
+  a `trap` that sets an action for anything but the shell's end
+  (`EXIT` or `0`, `_LATE_TRAPS`; a `DEBUG`, `ERR` or `RETURN` trap,
+  or one on a signal, which the text may send the shell itself with
+  `kill -TERM $$`, runs between the commands that follow it, while a
+  trap that prints, resets or ignores sets nothing to run,
+  `_trap_operands`) or a `set`/`shopt` of an
+  option other than those after which bash still runs the text as the
+  scan reads it (`shell_scan._OPTIONS` and their letters: `errexit`,
+  `nounset`, `pipefail`, `xtrace` and the like, `_followed`;
+  `lastpipe`, `cdable_vars`, `-k`/`keyword`, `extglob`, `failglob` and
+  `posix` are not among them), bash no longer
   runs the text as written, so no variable and no directory is known
   from there on, `_Scanner.unfollowed` — a child shell started with
   such an option (`bash -O lastpipe`, `-k`), or with `BASH_ENV`,
-  `BASHOPTS` or `SHELLOPTS` among the variables it gets, is read the
-  same way (`_UNFOLLOWED`, `_SHELL_STARTUP`).
+  `BASHOPTS`, `SHELLOPTS` or `PS4` among the variables it gets, is
+  read the same way (`_SHELL_STARTUP`).
   And a foreground
   `sleep N` with N over 30 (`FOREGROUND_SLEEP_MAX_SECONDS`; N is the
   sum of the literal operands with GNU sleep's `s`/`m`/`h`/`d`
@@ -4225,6 +4396,43 @@ consecutive stalled streams`).  Both counters are reset by a
 step that completes (a switch to the fallback model resets the error
 count only), so a stall between two ordinary errors does not reset
 the error count, nor an ordinary error the stall count.  A request
+that could not connect to the provider — DNS, TCP or TLS failed:
+httpx's `ConnectError`, which the Anthropic and OpenAI SDKs wrap in
+their `APIConnectionError` (`kiss_agent._could_not_connect`) — never
+reached it, so the fault is the network's and a run outlasts an
+outage instead of ending after three quick attempts.  The first such
+failure counts as an ordinary error and has the model send every
+request once from then on (`Model.send_once`: the SDKs' silent second
+attempt and a caller's Gemini `retry_options` are switched off, so
+that the error says what became of the only copy sent); each further
+one is counted apart and followed by a wait that doubles from one
+second up to `CONNECT_RETRY_MAX_SECONDS` (60 s), which a
+`system_prompt` notice announces (`No connection to <model>
+(<cause>); retrying in <n> s (attempt <k> of <limit>)`) and a Stop
+ends at once (`_wait_to_reconnect`).  The limit on failures in a
+row, the ordinary errors among them included, is
+`MAX_CONNECT_FAILURES` (12, about five minutes of waits) once a model
+has answered in the run, and `MAX_CONSECUTIVE_ERRORS` before that,
+when the endpoint may simply be wrong.  At the limit the run goes on
+with the model's fallback when it has one, the run has not switched
+models before and the daemon does not pin its tasks' model (the
+catalog's declared fallback, else the model's OpenRouter twin when
+an `OPENROUTER_API_KEY` is configured, `get_fallback_model`; the
+ordinary errors counted so far stay counted while the count of
+failed connects starts again, and the fallback too sends once until
+a step completes), and otherwise ends
+with `... failed with <n> consecutive errors. Last error: <cause>`,
+where the cause is the socket's or the TLS layer's own error rather
+than the SDK's `Connection error.` (`_root_cause`: the first
+`OSError` of the chain), followed, when a certificate failed
+verification (`ssl.SSLCertVerificationError`), by a hint that a
+router or a captive portal may have answered in the provider's place
+through a DNS entry cached while the network was down, which flushing
+the DNS cache removes (`_CERTIFICATE_HINT`).  A step that completes
+resets this count as well and lets the SDKs retry again.  A
+connection lost after the request was sent is no such failure: the
+provider may have answered, and may bill, that copy, so it stays an
+ordinary error.  A request
 that a provider rejects because a reasoning block is "bound to a
 different conversation" is counted on neither while the agent has
 reasoning to remove: it removes the
@@ -4529,6 +4737,25 @@ SEA's hooks, so a hook author knows what the model reads:
   (`inherit: false` or a channel, which would run on the daemon's
   defaults instead), and a sub-task starting with a slash command,
   whose SEA may pick its own model).
+- **A step the user cuts short.**  The Force button of a message
+  typed into the running task (`forceSteerMessage`) ends the step the
+  agent is in so that the next one reads the message, and the model
+  then reads up to three things.  The tool call that was running
+  answers `User interrupted the tool call.`
+  (`tool_interrupt.USER_INTERRUPTED_MESSAGE`), as when it is stopped
+  from its panel.  Every call of the same reply that had not started
+  is answered `kiss_agent.STEP_INTERRUPTED_NOTE` (`Not run: the user
+  sent a message and asked for it to be read at once, so the rest of
+  this step was skipped. The message follows; make this call again
+  afterwards if it is still needed.`) and not run, a `finish` among
+  them included; the `tool_call_hook` is not asked about a call
+  skipped that way, except the one it was being asked about when the
+  request arrived.  The waiting messages follow, each as `User says:
+  <message>. Take the message into account and finish your task.`
+  (`SorcarAgent._drain_pending_user_messages`).  A model call in
+  flight is dropped instead (`step_interrupt.StepInterrupted`, which
+  the agent loop catches): its usage so far is billed as for a
+  stopped call, and the step counts as no error and no stall.
 - **Side calls.**  A model call made for the run outside its agent
   loop — the commit message, a `talk` synthesis, a `decide` call — is
   charged to the run it was made for under a key of its own
@@ -4803,7 +5030,9 @@ result or a later user message (`KISSAgent` sets
 the SEA's `prompt` return plus what `SorcarAgent.run` appends in
 every mode: the recalled-memory block when the memory tools are on
 and their search of the task text finds any, and a `# Important`
-attachment notice when files are attached.  So
+attachment notice when files are attached, which also names the
+paths the files were saved at in the task's scratch dir
+(`SorcarAgent._save_attachments_note`).  So
 the prompt and every observation read the same in every run mode (a
 chat tab, a headless `scripts/run_sea.py` evaluation, a training
 episode) and the SEA controls the system prompt; the printer and the
@@ -4884,6 +5113,14 @@ the updater mirrors the level and effort aliases of its direct
 `claude-*` twin (`update_models._sync_claude_code_thinking`, resolved
 like a Bedrock id's twin, the dated key first), and
 `_thinking_scale_for` gives a `cc/claude-*` key the Anthropic ladder.
+The Gemini adapter sends the level as `thinking_config.thinking_level`
+(`GeminiModel._thinking_config`: a `reasoning_effort` replaces a
+configured level or budget, and the catalog level applies when the
+caller set neither), with `xhigh` and `max` sent as the model's top
+level (`_top_thinking_level`): `xhigh` when the catalog lists an
+`-xhigh` alias of the model, as it does for `gemini-4-neon` and
+`gemini-4-hydrogen`, else `high`, since Google answers 400 to `xhigh`
+on a model that lacks it.
 `_model_thinking_level` uses the loaded catalog entry when
 the name is present there and otherwise reads
 `$KISS_HOME/MY_MODELS.json` as it is now, so an entry saved in the
@@ -4905,14 +5142,19 @@ since OpenRouter answers 200 at every level for every Claude, so
 twin newly probed this run hands over its probed level, a twin
 retested this run its new level, any other the maximum recorded on
 disk) and a slug with no direct twin (`claude-opus-4.1`, the
-`:thinking` variants) keeps none.  The same twin mapping is written into the catalog as `openrouter_fallback`
+`:thinking` variants) keeps none.  The `openrouter/google/gemini-*`
+slugs mirror the level of their direct `gemini-*` twin the same way
+(`_sync_openrouter_gemini_thinking`), since OpenRouter answers 200 at
+`xhigh` for every Gemini, those Google refuses at that level
+included.  The same twin mapping is written into the catalog as `openrouter_fallback`
 by `update_models.py` (`_normalize_openrouter_fallbacks`) for every direct
 Anthropic, OpenAI and Gemini model that OpenRouter lists — matching dots
 and dashes alike, pairing dated snapshots with their undated OpenRouter
 slug when no dated slug exists, and keeping the effort level when
 OpenRouter has the matching alias — and serves as the automatic fallback
-(with `model_info.openrouter_twin` as the run-time fallback when no
-catalog key is set) when the direct provider rejects a request for a
+(with `model_info.openrouter_twin` as the run-time fallback when the
+entry has no such key or the catalog no longer holds the model it
+names) when the direct provider rejects a request for a
 billing or availability reason, provided an `OPENROUTER_API_KEY` is
 configured and the entry declares no `fallback` of its own, which takes
 precedence (`get_fallback_model`); the switch is one-shot per run.  A refusal, a content filter,
@@ -4942,7 +5184,10 @@ and gives the new model its normal routing and credentials, so a
 different model never inherits a custom entry's endpoint (nor does a
 sub-agent, `agent_dispatch._parent_model_config`); otherwise a
 custom `base_url` and its key carry over to the new
-model, a standard provider endpoint carries over only when the new
+model (the `base_url` of a GPT model on Amazon Bedrock is none such:
+it follows from the model's name and the AWS region, so the adapter
+counts as the Bedrock route and no other model is sent to that URL,
+`sorcar_agent._endpoint_url`), a standard provider endpoint carries over only when the new
 model routes to the same provider default, and a Gemini-to-Gemini or
 Claude-to-Claude switch (direct and Bedrock kept apart) keeps the
 task's own key, so a per-task key is not silently replaced by the
@@ -5072,6 +5317,76 @@ output, $0.60 cache read, $7.50 and $12 cache writes).  Sonnet 4.6
 and every other Claude model bill long prompts at their standard
 rates.
 
+The catalog holds standard rates.  When the response says the call
+was served at another rate, the agent multiplies the `calculate_cost`
+estimate by the adapter's `cost_multiplier_for_response`; a cost the
+provider reports itself is taken as reported.  For OpenAI the factor
+is the processing tier in the response's `service_tier` (Flex 0.5x;
+Fast, which GPT-5.6 and earlier report as `priority`, 2x with
+per-model exceptions, `_OPENAI_FAST_EXCEPTIONS`; Ultrafast 6x, 3x
+for `gpt-6.2-*` until March 1, 2027) times the endpoint's uplift
+(`openai_compatible_model._openai_endpoint_uplift`): a `base_url` on
+one of OpenAI's ten regional data-residency hosts,
+`<region>.api.openai.com` (`_OPENAI_REGIONAL_HOSTS`), bills GPT-5.4
+and later 10% more, and its FedRAMP host `gov.api.openai.com` every
+model 10% more, so a SEA whose `model_config` names such a
+`base_url` is charged that rate.  For Anthropic it is fast mode
+(`usage.speed` `fast`, 2x) and US-only inference
+(`usage.inference_geo` `us`, 1.1x on Claude 4.6 and later), which
+stack and never apply on Bedrock (`anthropic_model.price_modifier_factor`).
+For Gemini it is the service tier that served the call, or the
+`service_tier` the `model_config` asked for when the response names
+none (Priority 1.8x, Flex 0.5x; cached input has its own factor on
+the models of `gemini_model._TIER_CACHED_INPUT`, where Flex leaves it
+at the standard price on the Gemini 2.5 and 3 models and on 3.1 Pro).
+
+A `cc/*` entry's catalog price is zero, which is what a turn the
+Claude subscription paid for is billed; a turn an API credential
+paid for is priced by `ClaudeCodeModel.extract_cost_from_response`.
+Who paid is read twice.  At launch (`_cli_env`) the turn is API
+spend when the CLI's environment holds `ANTHROPIC_API_KEY` or
+`ANTHROPIC_AUTH_TOKEN`, which `claude_code_use_subscription` leaves
+out of it.  The credential the CLI then names in its `system` event
+(`apiKeySource`, `_note_credential`) replaces that reading, because
+Claude's own settings can supply a key the environment never held
+(an `apiKeyHelper`, an `env` entry) or blank an inherited one: a
+source other than `none` is API spend, with the subscription switch
+on too, and `none`, a bearer credential, is the subscription unless
+the launch environment held `ANTHROPIC_AUTH_TOKEN`; a stream without
+the field keeps the launch reading.  An API-paid turn is priced from
+the catalog under the API model the stream names (`cc/opus` is an
+alias the CLI resolves; a dated snapshot id prices as its undated
+entry), each request of the turn under the model that served it
+(`_served_model`) with its own long-context tier and its own
+fast-mode and US-inference factors (`request_usages`).  A result
+whose `modelUsage` names several models (the CLI ran a helper model
+beside the main one), or a model the catalog does not know, is
+billed the CLI's own `total_cost_usd` when the result carries one.
+
+A `cc/*` turn is laid out so that the prompt cache is read across
+tasks and turns (`claude_code_model`).  The system instruction is
+split at `SYSTEM_CACHE_BREAK` (`_shared_and_task_instruction`): the
+part every task shares, the `## Available Tools` catalog included
+(`_system_with_tools`), is the CLI's system prompt, which the CLI
+caches as one block, and the per-task part (in Sorcar's prompt the
+work dir, PID, Task Settings and `AGENTS.md`) opens the user message
+as a `<system-reminder>` block (`_cli_input`); an instruction
+without the marker, or with nothing in front of it, is all system
+prompt.  The transcript follows as one text block per turn of the
+agent loop (`model._dialogue_blocks`: a block starts at each
+assistant message and takes the tool results after it), the task of
+a tool loop sent as its first block, `[User]: ...`, from the first
+turn on.  A later turn sends the earlier blocks again and one more,
+so the API reads them from the cache; a block that another follows
+is sent without its trailing whitespace, which opens the next one,
+since the API reads a prompt's last text block that way.  The CLI's
+environment carries `-mid_conv_system` in front of whatever
+`CLAUDE_CODE_MODEL_CAPABILITIES` already holds (`_cli_env`): without
+that capability the CLI's one conversation cache breakpoint is on
+the last transcript block instead of on a system message the CLI
+appends after it, and an entry the user set in that variable, coming
+later, still wins.
+
 An `openrouter/*` entry holds the prices of the model's record in
 OpenRouter's `/api/v1/models` listing, with two exceptions.  The
 first is `update_models.prefer_standard_endpoint_prices`.  The
@@ -5184,7 +5499,8 @@ tools to the built-in toolset, so the LLM can also use `Bash`, `Read`,
 
 It defines no `prompt(task)` and its `settings()` names no `model`,
 so the caller's prompt reaches the LLM and the caller's model (the
-tab's pick, or the daemon's configured default) is used.
+tab's pick, else the default model of the chat's project, else the
+daemon's configured default) is used.
 
 ```python
 # task_manager/task_manager_sea.py
@@ -5607,12 +5923,16 @@ holds the remote charges banked up to that stamp,
 intermediate, unreleased build before the stamp is read
 conservatively from its totals and can lose a cost-only charge once,
 which the recovery logs), the remaining remote charges added on top —
-and its `cost` then raised to at least what its records show
-(`_floor_orphan_costs_at_records`): its own `llm_call` and charge
-records plus its sub-agents' spend, a local sub-agent's row cost and
-a remote one's folded `remote_subtasks` record, the rows floored
-deepest first so a parent counts the floored cost of a sub-agent
-recovered with it, the floor never lowering a cost (it covers a
+and its `cost`, `tokens` and `steps` then raised to at least what its
+records show (`_floor_orphan_costs_at_records`): for the cost and the
+tokens its own `llm_call` and charge records plus its sub-agents'
+spend, a local sub-agent's row and a remote one's folded
+`remote_subtasks` record, and for the steps its sub-agents' steps
+plus the highest step number its own `llm_call` records carry (a
+lower bound of its own steps: a keep-alive ping repeats its step's
+number and a continuation session counts from one again), the rows
+floored deepest first so a parent counts the floored totals of a
+sub-agent recovered with it, the floor never lowering a column (it covers a
 terminal `s10s -t` run that printed no usage event and the local
 sub-agents that died with the process; a record replayed from the
 event journal after the sweep floors the swept row and its swept
@@ -5636,6 +5956,21 @@ report, and out of the usage a machine answers for a parent's
 sub-agents (`getTaskUsage`, `_task_usage`, the same snapshot),
 which the daemon then never answered.
 
+A reopened chat shows the row's totals where the task's persisted
+events fall short of them (`json_printer.with_synthesized_events`,
+which every replay and share reply goes through).  A stream with
+neither a `usage_info` nor a `result` event gets a trailing
+`usage_info` with the row's totals when the row holds a cost or
+tokens.  A finished task whose stream ends on a lower cost, token
+count or step count than its row (a killed task whose row the sweep
+above raised, a late charge that left no event) gets one too
+(`_row_totals_past_shown`): it carries, for each of the three, the
+higher of the row's figure and the last one the stream shows, so the
+header is raised wherever the row holds more, in tokens or steps
+alone too, and is never lowered.  No such comparison is made for a
+running task, whose events are still coming, nor for a stream no
+event of which carries a cost.
+
 
 ## Tips
 
@@ -5645,8 +5980,10 @@ which the daemon then never answered.
 - `settings()` **may name any subset** of the keys, or be left out
   altogether.  Only pin the ones whose defaults you want to change;
   `WorkerSea` covers the common bundle.
-- Omit the `model` key to keep the caller's model (the tab's pick, or
-  the daemon's configured default) rather than hard-coding one.
+- Omit the `model` key to keep the caller's model (the tab's pick,
+  else the default model of the chat's project, else the daemon's
+  configured default: `TaskRunner._apply_project_defaults`) rather
+  than hard-coding one.
 - Extra tools come only from the `tools(tools)` method, returning a
   **list of callables**; `tools + [yours]` (the built-in toolset plus
   yours) is the most common pattern, `"tool_profile": "none"` gives
@@ -5675,9 +6012,10 @@ which the daemon then never answered.
   environment.  A tool that runs on the task's worker thread can call
   `kiss.server.agent_state.current_agent()` to get the running agent
   (its `work_dir`, model and usage counters); it returns `None` on any
-  other thread.  The bundled `seas/autorouter/autorouter_sea.py`,
-  `seas/gepa/gepa_sea.py`, `seas/rsi7d/rsi7d_sea.py` and
-  `seas/skillopt/skillopt_sea.py` use it.
+  other thread.  Eight bundled SEAs use it, among them
+  `seas/autorouter/autorouter_sea.py`, `seas/gepa/gepa_sea.py`,
+  `seas/rsi7d/rsi7d_sea.py`, `seas/skillopt/skillopt_sea.py` and
+  `seas/timeline/timeline_sea.py`.
 - Put the SEA in a folder named after the command, `xxx/xxx_sea.py`,
   and list that folder's parent in `$KISS_HOME/SEAS.md` (one folder per
   line; blank lines and `#` comments are ignored) to expose it as the
@@ -5716,8 +6054,8 @@ which the daemon then never answered.
   (`_publish`; an unchanged list is not re-broadcast to the clients,
   except after a Stop interrupted a broadcast before every subscriber
   had it, when the next rescan broadcasts whatever it finds,
-  `_forget_broadcast`).  Of the 36 bundled SEA folders (the
-  `base/` folder of the base classes is never a command), 34 register
+  `_forget_broadcast`).  Of the 37 bundled SEA folders (the
+  `base/` folder of the base classes is never a command), 35 register
   a command and two (`coding`, `sorcar`) are hidden: `/ask` (answers a question about the current task
   in two or three sentences from one `task_context` call over its
   status, spend, progress log and digested persisted events — the log
@@ -5740,7 +6078,14 @@ which the daemon then never answered.
   tab it runs as a side channel that always dispatches the bundled
   `seas/ask/ask_sea.py`, even when a `SEAS.md` folder shadows the
   command, with the files attached to the question forwarded as the
-  answering run's `attachments`; its `ask_answer` is stamped with the
+  answering run's `attachments`; typed into a tab whose chat runs no
+  task it is answered about the task a new task in the tab would
+  continue, the one loaded there, else the chat's last top-level task
+  (`commands._deliver_idle_ask`, `persistence._next_task_parent`),
+  echoed and answered under that task in the same way and also shown
+  in the asking tab while it shows the chat, and a chat that has no
+  task yet refuses it (`There is no task in this chat to ask about
+  yet.`, the text put back into the composer); its `ask_answer` is stamped with the
   task's persisted row id alone (`commands._broadcast_ask_answer`), so
   it reaches the tabs showing that task when it lands — the asking tab
   may have been closed and the task reopened in another meanwhile —
@@ -5791,7 +6136,18 @@ which the daemon then never answered.
   task's tab ends the update together with the task, the panel
   reporting "The task was stopped before this update finished.",
   while a Stop on the update's own nested tab ends only the update
-  and the task and its other children keep running),
+  and the task and its other children keep running; the page polls
+  for the update with `getTaskUpdate` every `META_INFO_POLL_MS` (5 s)
+  while the visible tab's task runs and the panel is on screen, and
+  stamps the poll `machine` for a tab
+  bound to a machine, where the task runs under the same tab id: the
+  daemon forwards it to the machine's daemon, which runs the update
+  agent and holds the report (`sidebar_panels.machine_task_update_reply`,
+  on the `panels` lane; a poll repeated for the same tab while its
+  predecessor still waits on the machine is dropped, one sent by the
+  refresh button never), and answers for a machine that cannot be
+  asked with an `exists: false` `taskUpdate` carrying the `error`, on
+  which the subpanel hides),
   `/autorouter` (runs a task on the cheapest model tier
   that will finish it; its `settings()` fixes the routing session's model to
   `autorouter_sea.ROUTER_MODEL`, `openrouter/anthropic/claude-opus-5.5-medium`, with
@@ -5813,9 +6169,9 @@ which the daemon then never answered.
   `settings()` starts every task of the tab on `claude-opus-5-5-medium`
   (`bestrouter_sea.SIMPLE_MODEL`), which answers simple questions and
   queries itself; its routing protocol (`SYSTEM_PROMPT`, shared with
-  `orbestrouter` through `routing_prompt(router, simple, primary,
-  review, writer)`) tells the agent to use
-  `openrouter/google/gemini-4-carbon` (`WRITER_MODEL`) for the documents,
+  the four routers below through `routing_prompt(router, simple,
+  primary, review, writer)`) tells the agent to use
+  `gemini-4-neon-high` (`WRITER_MODEL`) for the documents,
   papers, reports and results a human reads, the final summary included,
   `claude-fable-5-2-max` (`PRIMARY_MODEL`, a `set_model` call away) for
   every other task, software development and analysis included, and to have
@@ -6243,7 +6599,13 @@ which the daemon then never answered.
   by it there, else the baseline) and reports it
   with its dev and held-out metrics, the status counts and the refs; a
   task that asks only for research, ideas or a ranking still gets the
-  loop, ranked by measured dev metrics, and one that forbids
+  loop, ranked by measured dev metrics, one that names no metrics to
+  optimize has the agent search the internet for an ordered list of
+  the most relevant ones, the most important first, and run the loop
+  until each is ten times better than the state of the art (what that
+  research found, and what the public SOTA work and implementations
+  score when benchmarked on popular public benchmarks), and one that
+  forbids
   changing its repository gets it in a lab (the artifact's current files
   copied to `<scratch dir>/lab`, `git init`, `create_worktree` on it)
   with the best point handed back as `<scratch dir>/best.patch`; its
@@ -6591,7 +6953,9 @@ which the daemon then never answered.
   peer is not held), and between two parts lets through a sidebar
   panel's reply waiting for the connection — `URGENT_REPLY_TYPES`:
   `history`, `machines`, `cronJobs`, `appsStatus`, `spendReport`,
-  `recommendations`, `skills`, `skillSearch`, `skillInstall`, which
+  `recommendations`, `skills`, `skillSearch`, `skillInstall`,
+  `skillDelete`, `packages`, `packageSearch`, `packageInstall`,
+  `packageDelete`, which
   `WebPrinter.broadcast` and
   `RemoteAccessServer._reply_direct` queue on the ahead lane of the
   endpoint's `FifoSendLock` (`acquire(ahead=True)`, served before the
@@ -6717,10 +7081,12 @@ which the daemon then never answered.
   add/remove with its handshakes to an unreachable host, run as
   background tasks serialised per machine by `ServerApi._machine_locks`,
   so a slow machine never holds up the connection's `submit`, `stop` or
-  `ping`, nor another machine's requests; a subpanel poll, a `getModels`
-  or a CLI status probe repeated while its predecessor still waits on
-  the machine is dropped, `ServerApi._spawn_panel_reply`, so the
-  executor threads a slow machine holds stay bounded); the Explorer and Source Control views
+  `ping`, nor another machine's requests; a subpanel poll, a `getModels`,
+  a `getClaudeCodeUsage` or a CLI status probe repeated while its
+  predecessor still waits on the machine is dropped,
+  `ServerApi._spawn_panel_reply`, so the executor threads a slow
+  machine holds stay bounded, the `getSkills` and `getPackages` lists
+  excepted, which queue as described below); the Explorer and Source Control views
   show the machine's working directory and repository, and a file
   opened from them is read and saved there: every workspace command
   (`listDir`, `gitStatus`, `gitLog`, `gitShow`, `gitAction`,
@@ -6754,6 +7120,39 @@ which the daemon then never answered.
   (`sidebar_panels.machine_replay_image_reply`, on the `panels` lane),
   the `replayImage` reply echoing the `token` with the `mime` and
   `b64`, or with an `error` for a picture the daemon no longer has);
+  a replay asked for with `lazy: true` (`main.js` sends it on `ready`,
+  `resumeSession` and `getAdjacentTask`) comes in pieces
+  (`kiss.server.lazy_replay`): a finished task as its settings, a
+  `trajectory` stub with the `count` of panels its Trajectory panel
+  holds, its result and its final usage, a running task as its outline
+  (the `summary` calls and every panel no summary hides), and the
+  replay of a `resumeSession` that is not `scoped`, one frame for every
+  page showing the tab, only when every other page connected loads
+  transcripts that way too (`ServerApi._settle_lazy`,
+  `WebPrinter.others_load_lazily`); the page fetches what a folded
+  panel holds when the reader opens it, sending `getTaskEvents` with
+  the handle the stub or the `summary` call carries (`taskId`, a
+  summary's `seg`, `upto`) and a `token`, answered to the sender alone
+  with `taskEventsPiece` (`taskId`, `seg`, `token` and the `events`, or
+  an `error`, after which the reader can try again), and stamped
+  `machine` for a bound tab, whose transcript the machine's daemon
+  holds, the fetch is forwarded on an `events` lane of its own, so
+  that it does not wait behind the subpanels' polls
+  (`sidebar_panels.machine_task_events_reply`, in the `events` queue
+  of `MACHINE_READ_QUEUES`), a machine that cannot be asked being
+  answered for with a `taskEventsPiece` that carries the `error`;
+  the welcome screen of a chat whose tasks run on a machine greets
+  with the brand installed there: every `pong` names it (`brand`:
+  `productName`, `tagline` and `logos`, a digest of the two welcome
+  pictures, `machine_brand.brand_info`), `sidebar_panels._machine_row`
+  passes it on in the machine's row of the `machines` reply, and the
+  page fetches the pictures themselves, about a megabyte, the first
+  time that welcome screen is on screen and only when the digest
+  differs from its own daemon's, with a `getBrandLogos` stamped
+  `machine` (`sidebar_panels.machine_brand_logos_reply`, on the
+  `panels` lane) that is answered with `brandLogos` (`logo` and
+  `logoDark` as `data:` URLs, `machine_brand.brand_logos`) or with an
+  `error` and no picture, when the page keeps the pictures hidden;
   the share export of a bound tab asks that machine's history the
   same way (`shareChatTasks` stamped `machine`,
   `sidebar_panels.machine_share_tasks_reply` on the `panels` lane,
@@ -6875,6 +7274,8 @@ which the daemon then never answered.
   in `remote_tabs.FORWARDED_COMMANDS`, which holds the tab commands a
   bound tab sends to its machine instead of running here: `submit`,
   `run`, `stop`, `userAnswer`, `appendUserMessage`, `interruptTool`,
+  `deleteSteerMessage` and `forceSteerMessage` (the Delete and Force
+  buttons of a typed message the machine's task has not read yet),
   `worktreeAction`, the Merge/Discard bar of a bound tab acting on the
   worktree its task left on the machine, whose `worktree_result` comes
   back stamped with the tab and, like every `worktree_result`, with the
@@ -6925,11 +7326,13 @@ which the daemon then never answered.
   (`ServerApi._spawn_after`, `_pending_files`), and `recordFileUsage`
   has no reply (`MachineLink.request` with an empty reply type returns
   `{}` once the command is sent; a lost count is logged); the sidebar's
-  Schedule, Machines, Skills, Connectors (the `appsStatus` reply),
-  Spend and Recommendations subpanels show
+  Schedule, Machines, Skills · Extensions · Plugins, Connectors (the
+  `appsStatus` reply), Spend and Recommendations subpanels show
   the machine too, their commands (`getCronJobs`, `cronAction`,
   `getMachines`, `machineAction`, `getAppsStatus`, `getSkills`,
-  `searchSkills`, `installSkill`, `getSpendReport`,
+  `searchSkills`, `installSkill`, `deleteSkill`, `getPackages`,
+  `searchPackages`, `installPackage`, `deletePackage`,
+  `getSpendReport`,
   `getRecommendations` -- `sidebar_panels.MACHINE_PANEL_REPLIES`)
   forwarded the same way on a link lane of their own
   (`machines.link_for(machine, "panels")`, so the up-to-45-second app
@@ -6937,41 +7340,83 @@ which the daemon then never answered.
   reply is waited for `SSH_TIMEOUT + ENROLL_TIMEOUT +
   DNS_TIMEOUT_SECONDS` longer than the link's usual budget, since the
   machine pings its own machines first and an `add` enrolls the new
-  one; a `skillSearch` reply is waited for 30 s longer and a
-  `skillInstall` reply 900 s longer, `_SKILL_REPLY_SECONDS`, each on
+  one; a `skillSearch` reply is waited for 30 s longer, a
+  `packageSearch` reply 60 s longer (`package_registry.SEARCH_SECONDS`,
+  the 45 s all the downloads of one search may take together, plus
+  15 s) and a `skillInstall` or `packageInstall` reply 900 s longer,
+  `_SKILL_REPLY_SECONDS`, each on
   a lane named like the reply, so that neither the other subpanels'
   polls nor a search during an install wait for it), an unreachable
   or refusing machine answering with an empty
   reply of the expected type plus the `error` (a `cronAction`'s,
-  `machineAction`'s or `searchSkills`'s reply, this daemon's own or a
-  forwarded one, also
+  `machineAction`'s, `searchSkills`'s or `searchPackages`'s reply,
+  this daemon's own or a forwarded one, also
   echoes the command's `generation`, 0 when it had none: the Schedule
-  subpanel stamps each save with one, so it closes its in-place form
-  only on the reply to its own create or update whatever the order
-  two saves are answered in, and the Skills subpanel stamps each
+  subpanel stamps each save of a row's in-place editor, an `update`,
+  with one (`cronSaveGeneration`; the subpanel headers no longer have
+  add forms), so it closes the editor only on the reply to its own
+  save whatever the order two saves of a job are answered in, and the
+  Skills · Extensions · Plugins
+  subpanel stamps each
   search with one and shows the answer to its newest search only,
   since two searches may ask for the same text), so the Machines subpanel
   shows and edits the registry of the machine it shows while the chat
   header's drop-down keeps listing this daemon's registry (the page
   asks an unstamped `getMachines` for it beside the forwarded one);
-  the Skills subpanel's three commands are `getSkills` (optional
+  the Skills · Extensions · Plugins subpanel has eight commands; the
+  four of its Skills tab are `getSkills` (optional
   `workDir`, else the daemon's work dir), answered with `skills` (rows
-  of `name`, `description` and `source`, sorted by name, and `error`),
+  of `name`, `description`, `source`, `deletable` and `location`, the
+  skill's folder with the home directory written `~`, sorted by name,
+  the command's `workDir`, `""` for none, and `error`),
   `searchSkills` (`query`) with `skillSearch` (the `query`, at most 50
   `results`, `skill_registry.SEARCH_LIMIT`, the most installed first,
   each `id`, `name`, `source`, `installs`, `url` and `installed`, and
-  `error`) and `installSkill` (`id`, an `owner/repo/skill`; `force`
+  `error`), `installSkill` (`id`, an `owner/repo/skill`; `force`
   counts only as `true`) with `skillInstall` (`id`, a `status` of
   `installed`, `review`, `blocked` or `error`, `name`, `message` and
   `findings`, each `severity`, `rule`, `message`, `file` and `line`),
-  one with the status `installed` being followed by a fresh `skills`
-  (`skill_install.skills_reply`, `search_reply`, `install_reply`); a
-  search and an install are answered from background tasks, and
+  one with the status `installed` being followed by a fresh `skills`,
+  and `deleteSkill` (`name`, `source`, optional `workDir`) with
+  `skillDelete` (`name`, `source`, `ok`, `message`, and the command's
+  `workDir` when it had one): the skill's folder is removed only when
+  it sits directly inside one of the six skills directories of the
+  user or of the project (a symbolic link is unlinked, never
+  followed), and a skill that comes with Sorcar, an extension or a
+  plugin is refused
+  (`skill_install.skills_reply`, `search_reply`, `install_reply`,
+  `delete_reply`); the four of its Extensions and Plugins tabs each
+  name a `kind`, `extension` or `plugin` (`packages.KINDS`):
+  `getPackages` is answered with `packages` (`kind`, rows of `name`,
+  `description`, `version`, `source`, `url`, `summary` and `notes`,
+  and `error`), `searchPackages` (optional `query`) with
+  `packageSearch` (`kind`, `query`, at most 50 `results`,
+  `package_registry.SEARCH_LIMIT`, each `id`, `name`, `description`,
+  `source`, `url`, `stars`, `repo`, `ref`, `path` and `installed`, and
+  an `error` that may come with rows when they are not all there may
+  be), `installPackage` (the found row's `id`, `repo`, `ref`, `path`
+  and `name`; `force` as for a skill) with `packageInstall` (`kind`,
+  `id`, `status`, `name`, `message` and the `findings`, the 200 most
+  severe, `_MAX_FINDINGS`, with a `more-findings` note when others
+  follow) and `deletePackage` (`name`) with `packageDelete` (`kind`,
+  `name`, `ok`, `message`)
+  (`package_install.packages_reply`, `search_reply`, `install_reply`,
+  `delete_reply`); no list follows a delete or the install of a
+  package: the page asks for it; a
+  search, an install and a delete are answered from background tasks, and
   forwarded they are the user's own action and never dropped, while
-  the forwarded `getSkills` poll is deduplicated per `workDir`; a
-  forwarded `skillInstall` names the command's `id`, one that failed
-  on this daemon has the status `error` and repeats the error as its
-  `message`, and after a forwarded install (`status` `installed`) the
+  the forwarded `getSkills` and `getPackages` lists queue per
+  `workDir` or `kind` (`ServerApi._spawn_after` on `_pending_reads`
+  with `newest_only`: the list asked after an install or a delete is
+  answered after the one on its way, with what the machine has by
+  then, and of the lists waiting together only the last is asked); a
+  forwarded reply names what `sidebar_panels._SKILL_PANEL_ECHOES`
+  lists for its command (an install the `id`, a `packages` the
+  `kind`), an install or a delete that failed
+  on this daemon has the status `error` (`ok` false) and repeats the
+  error as its
+  `message`, and after a forwarded skill install (`status`
+  `installed`) the
   daemon asks the machine's `getSkills` and sends the new `skills`
   list (`ServerApi._forwarded_reply`), as after an install here;
   the Git commit button of the strip under the task-info panel
@@ -7304,6 +7749,27 @@ which the daemon then never answered.
   that exists, else the first; the peer's report says `KISS home
   there: ~/<dir>`, and an answer that is empty, `.`, `..` or holds a
   `/` fails the peer in wave one),
+  `/kssync` (`seas/kssync/`, a `WorkerSea` that runs three commands
+  in turn, `/sync`, then `/sync_history_and_memory`, then `/install`
+  (`kssync_sea.STEPS`), as blocking `run_agent` sub-tasks and reports
+  what each did; its `system_prompt()` replaces
+  `SYSTEM.md` and tells the agent to pass each call only `agent` and
+  `task` (the user's message, or `origin/main` when it is empty, to
+  `/sync`, and "every registered machine" to the other two), never
+  to run two at once, to go on to the next step when one fails
+  without retrying it, and to `finish` with one heading per step and
+  `success=true` only when all three succeeded, so `/kssync this
+  machine only` and `/kssync <remote>/<branch>` reach `/sync` alone;
+  its `prompt()` puts a sentence naming the three `run_agent`
+  sub-tasks ahead of the message (`Message for /sync: <message>`,
+  `(empty)` for none), which is what lets the same-model fan-out
+  guard (`fanout_guard.asks_for_sub_agents`) run them on the run's
+  own model; `settings()` sets `tool_profile: "agents"` and locks it,
+  a `max_budget` of `OWN_BUDGET_USD` ($1) plus the three SEAs' own
+  budgets, since a sub-task's spend counts in the caller's, and a
+  `timeout` of ten minutes plus the three steps' timeouts, counting
+  3,600 s (`DEFAULT_SUBTASK_TIMEOUT_SECONDS`) for a step that sets
+  none),
   `/task_update` (reports what a running task has done so far),
   `/timeline` (a `WorkerSea` that draws the sub-agents of a task as an
   SVG Gantt chart and shows it in the result; `/timeline <task id>`
@@ -7400,10 +7866,11 @@ which the daemon then never answered.
   (`seas/sorcar/sorcar_sea.py`, a hidden SEA whose settings are
   `{"hidden": True}`, is what `run_agent` runs when its `agent` argument
   is empty or a generic label).  The other modules in that package
-  (`coding/coding_test_context.py`,
-  `git_extract_knowledge/git_knowledge_index.py`,
-  `git_extract_knowledge/git_knowledge_store.py`, `rsi7d/sea_tuning.py`,
-  `sync/git_sync.py`, the shared `agents_md.py` and `memory_jobs.py`) are helpers, not
+  (a SEA folder's files beside its `<name>_sea.py`, such as
+  `coding/coding_test_context.py`,
+  `git_extract_knowledge/git_knowledge_index.py`, `rsi7d/sea_tuning.py`,
+  `sync/git_sync.py` and `timeline/chart.py`, and the shared
+  `agents_md.py` and `memory_jobs.py`) are helpers, not
   commands: only `<name>/<name>_sea.py` folders are registered.  Syntax,
   precedence and the dispatch flow are
   documented in

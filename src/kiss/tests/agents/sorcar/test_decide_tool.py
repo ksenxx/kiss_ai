@@ -114,6 +114,9 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
             cost = float(body["state"].split(":")[1])
             usage = {"input_tokens": int(100 * cost), "output_tokens": 0, "cost": cost}
             self._send(200, {"model": "typesafe/jev-1.13-20260917", "usage": usage})
+        elif body.get("state", "").startswith("usage:"):  # answers with that JSON as its usage
+            usage = json.loads(body["state"].removeprefix("usage:"))
+            self._send(200, {"model": "t", "answers": LIVE_ANSWERS, "usage": usage})
         else:
             self._send(
                 200,
@@ -444,6 +447,44 @@ def test_decide_tool_bills_a_charged_reply_without_answers() -> None:
         decide(STATE, QUESTIONS_JSON)
     assert agent.budget_used == pytest.approx(budget_before + 0.0123 + 1.722e-05)
     assert agent.total_tokens_used == tokens_before + 123 + 481
+
+
+_BYOK_COST = {"cost": 3e-06, "is_byok": True, "cost_details": {"upstream_inference_cost": 5e-05}}
+
+
+@pytest.mark.parametrize(
+    ("cost_fields", "expected"),
+    [
+        # BYOK: ``cost`` is OpenRouter's fee only; the provider's own bill is spend too.
+        (_BYOK_COST, 5.3e-05),
+        ({**_BYOK_COST, "cost_details": None}, 3e-06),
+        ({**_BYOK_COST, "is_byok": False}, 3e-06),
+        ({"cost": 0}, 0.0),
+        # A cost that is no amount, or none at all: the catalog prices the tokens.
+        *(({"cost": cost}, None) for cost in (-1, float("nan"), float("inf"), True, "3e-06")),
+        ({}, None),
+    ],
+)
+def test_decide_tool_charges_the_whole_reported_cost_or_the_catalog_price(
+    cost_fields: dict[str, Any], expected: float | None
+) -> None:
+    """December 2026 audit: a BYOK call was charged OpenRouter's fee alone, a negative
+    cost refunded the task and a ``NaN`` cost made its spend ``NaN``, which no budget stops."""
+    agent = _make_agent()
+    budget_before, tokens_before = agent.budget_used, agent.total_tokens_used
+    usage = {"input_tokens": 1000, "output_tokens": 1, **cost_fields}
+    with _decisions_server() as base_url:
+        decide = make_decide_tool(agent, model_config={"base_url": base_url, "api_key": "test-key"})
+        rendered = json.loads(decide("usage:" + json.dumps(usage), QUESTIONS_JSON))
+    catalog_price = calculate_cost(DEFAULT_DECISIONS_MODEL, 1000, 1)
+    assert catalog_price > 0
+    if expected is None:
+        expected = catalog_price
+    else:
+        assert expected != pytest.approx(catalog_price)  # a report, not the fallback
+    assert rendered["usage"]["cost_usd"] == pytest.approx(expected)
+    assert agent.budget_used == pytest.approx(budget_before + expected)
+    assert agent.total_tokens_used == tokens_before + 1001
 
 
 def test_decide_tool_rejects_malformed_questions_before_any_request() -> None:

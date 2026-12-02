@@ -274,6 +274,68 @@ def _codex_cli_env_for(use_subscription: bool) -> dict[str, str]:
     return env
 
 
+def _launch_billing() -> tuple[dict[str, str], bool, bool]:
+    """Read the environment of a ``codex exec`` launched now and who pays for its turn.
+
+    The one launch-time reading of the billing mode: a turn runs the CLI
+    by it (:meth:`CodexModel._prepare_turn_env`) and the model picker
+    prices the ``codex/`` models by it (:func:`codex_api_billed`).
+
+    Returns:
+        The environment (:func:`codex_cli_env`), whether the subscription
+        switch is on, and whether the CLI would bill an API key: a
+        ``CODEX_API_KEY`` in its environment, or a key saved by ``codex
+        login --with-api-key`` (:func:`codex_api_key_login`) when the
+        environment has neither a key variable nor a
+        ``CODEX_ACCESS_TOKEN``, which the CLI reads first.
+    """
+    from kiss.core.config import DEFAULT_CONFIG
+
+    use_subscription = bool(DEFAULT_CONFIG.codex_use_subscription)
+    env = _codex_cli_env_for(use_subscription)
+    api_billed = bool(env.get("CODEX_API_KEY")) or (
+        not env.get("CODEX_ACCESS_TOKEN") and codex_api_key_login()
+    )
+    return env, use_subscription, api_billed
+
+
+def codex_api_billed() -> bool:
+    """Report whether a ``codex/`` turn launched now would be API spend.
+
+    The launch-time reading (:func:`_launch_billing`).
+
+    Returns:
+        ``True`` when the turn would be billed at the prices of its API
+        model (:func:`codex_api_model`).  ``False`` when the ChatGPT plan
+        would pay, and with the subscription switch on whatever the
+        login: a turn a saved API key would pay for is then refused
+        (:data:`API_KEY_LOGIN_ERROR`), so nothing is billed.
+    """
+    _, use_subscription, api_billed = _launch_billing()
+    return api_billed and not use_subscription
+
+
+def codex_api_model(model_name: str) -> str:
+    """Return the API model id of the ``codex/`` model *model_name*.
+
+    The name after the prefix, an effort alias as its base
+    (``codex/gpt-6-astra-xhigh`` -> ``gpt-6-astra``): the model the CLI
+    is launched with (``-m``), and the catalog name an API-billed turn
+    is priced under.  ``default`` leaves the model to the CLI's
+    configuration, which only the CLI can name
+    (:func:`codex_default_model`).
+
+    Args:
+        model_name: A ``codex/`` catalog name.
+
+    Returns:
+        The model id, without the prefix.
+    """
+    from kiss.core.models.model_info import _strip_thinking_alias
+
+    return _strip_thinking_alias(model_name).removeprefix("codex/")
+
+
 def codex_auth_status(timeout: float = 30.0) -> dict[str, Any]:
     """Report how the ``codex`` CLI would authenticate a ``codex/`` turn.
 
@@ -892,9 +954,7 @@ class CodexModel(CLITextModel):
             token_callback=token_callback,
             thinking_callback=thinking_callback,
         )
-        from kiss.core.models.model_info import _strip_thinking_alias
-
-        self._cli_model = _strip_thinking_alias(model_name).removeprefix("codex/")
+        self._cli_model = codex_api_model(model_name)
         # The MCP bridge serving the agent's tools, set for the duration
         # of a ``native_tools_exposed`` block.
         self._tool_bridge: ToolBridge | None = None
@@ -1201,7 +1261,8 @@ class CodexModel(CLITextModel):
     def _prepare_turn_env(self) -> dict[str, str]:
         """Build the turn's child environment and decide its billing, once per turn.
 
-        One reading of the subscription switch shapes the environment
+        One reading of the subscription switch (:func:`_launch_billing`,
+        which the model picker reads too) shapes the environment
         (:func:`codex_cli_env`), the verdict and the hint a failure of
         this turn carries (:meth:`_with_subscription_hint`), so a
         settings flip during the call cannot make them disagree.  The billing is
@@ -1223,13 +1284,7 @@ class CodexModel(CLITextModel):
                 saved key moot, and a missing login is left to the turn
                 itself, whose failure carries :data:`SUBSCRIPTION_HINT`.
         """
-        from kiss.core.config import DEFAULT_CONFIG
-
-        self._use_subscription = bool(DEFAULT_CONFIG.codex_use_subscription)
-        env = _codex_cli_env_for(self._use_subscription)
-        self._api_billed = bool(env.get("CODEX_API_KEY")) or (
-            not env.get("CODEX_ACCESS_TOKEN") and codex_api_key_login()
-        )
+        env, self._use_subscription, self._api_billed = _launch_billing()
         if self._use_subscription and self._api_billed:
             raise KISSError(f"{API_KEY_LOGIN_ERROR}\n{SUBSCRIPTION_HINT}")
         return env

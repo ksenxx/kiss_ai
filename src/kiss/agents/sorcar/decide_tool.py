@@ -224,15 +224,16 @@ def decision_usage(
     Args:
         decisions_model: The model the request was made with: its usage
             and cost readers parse *response*, and the catalog prices it
-            was built with are used only when the response carries no
-            ``usage.cost``.
+            was built with are used only when the response reports no cost.
         response: The dict returned by :meth:`DecisionsModel.decide`, or a
             charged reply it rejected (see ``take_partial_usage_response``).
 
     Returns:
-        ``(cost_usd, input_tokens, output_tokens)``.  *cost_usd* is
-        OpenRouter's reported ``usage.cost`` when present (the served
-        model's actual bill), else the catalog estimate.
+        ``(cost_usd, input_tokens, output_tokens)``.  *cost_usd* is the
+        served model's actual bill as the response reports it
+        (``usage.cost``, plus the provider's own charge on a BYOK request;
+        see :meth:`DecisionsModel.extract_cost_from_response`), else the
+        catalog estimate.
     """
     input_tokens, output_tokens = (
         decisions_model.extract_input_output_token_counts_from_response(response)[:2]

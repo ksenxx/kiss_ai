@@ -2471,8 +2471,10 @@ def _add_bedrock_candidates(
     prices scaled by :func:`model_info.bedrock_price_factor` (Bedrock
     bills a geographic or in-region profile of a Claude 4.5-or-later model
     or of a GPT model 10% above the ``global.`` rate the direct entry
-    holds).  The twin's ``use_responses_api`` flag is not copied: a GPT id
-    has the one transport of its adapter.  The effort level is not set
+    holds, every profile of GPT-5.5 and GPT-5.4 at that one rate, and
+    more in AWS GovCloud).  The twin's ``use_responses_api`` flag is not
+    copied: a GPT id has the one transport of its adapter.  The effort
+    level is not set
     here: :func:`_sync_bedrock_thinking` copies it from the twin once this
     run's probes and retests have settled it.
 

@@ -28,6 +28,7 @@ import os
 import queue
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, cast
@@ -78,6 +79,7 @@ from kiss.core.models.model_info import (
     MODEL_INFO,
     get_default_model,
     get_model_prices,
+    is_known_model,
     list_custom_models,
 )
 from kiss.core.utils import is_root_dir
@@ -727,6 +729,109 @@ def _no_live_state_locked(task_id: str) -> bool:
     """Under ``STATE_LOCK``: no registered state for *task_id* is running."""
     state = agent_state.get(task_id)
     return state is None or not state.running()
+
+
+def _claude_api_models(names: list[str]) -> dict[str, str]:
+    """Return the API model of each ``cc/`` model of *names*, if an API key pays for its turns.
+
+    Args:
+        names: The ``cc/`` models of a list.
+
+    Returns:
+        The API model id a turn is priced under, by model name; empty
+        when the Claude subscription pays.
+    """
+    from kiss.core.models.claude_code_model import claude_api_billed, claude_api_model
+
+    if not claude_api_billed():
+        return {}
+    return {name: claude_api_model(name) for name in names}
+
+
+def _codex_api_models(names: list[str]) -> dict[str, str]:
+    """Return the API model of each ``codex/`` model of *names*, if an API key pays for its turns.
+
+    Args:
+        names: The ``codex/`` models of a list.
+
+    Returns:
+        The API model id a turn is priced under, by model name; empty
+        when the ChatGPT plan pays.
+    """
+    from kiss.core.models.codex_model import codex_api_billed, codex_api_model
+
+    if not codex_api_billed():
+        return {}
+    return {name: codex_api_model(name) for name in names}
+
+
+# The readers of who pays for a CLI's turns, by the prefix of its models.
+_CLI_API_MODEL_READERS: tuple[tuple[str, Callable[[list[str]], dict[str, str]]], ...] = (
+    ("cc/", _claude_api_models),
+    ("codex/", _codex_api_models),
+)
+
+
+def _api_billed_cli_prices(names: list[str]) -> dict[str, dict[str, Any]]:
+    """Return the price fields of each ``cc/`` or ``codex/`` model of *names* an API key pays for.
+
+    Who would pay for a turn launched now is the adapter's own reading
+    (``claude_api_billed``, ``codex_api_billed``), taken once per CLI for
+    the whole list as a launch takes it once per turn.  The models of a
+    CLI whose turns the subscription pays for are left out.  An adapter
+    is imported only for a list that holds its models: a daemon without
+    the ``claude`` CLI does not load that adapter, and the SDK it
+    imports, to list its models.
+
+    A price here is a label and the list is what a page picks its model
+    from, so no reading may cost the list: whatever stops the reading of
+    one CLI (its adapter does not import, as with a broken Anthropic
+    SDK, or a reading raises), that CLI's models keep their catalog
+    price and the list is still served.
+
+    Args:
+        names: The catalog models a list offers.
+
+    Returns:
+        The fields that price an entry (:func:`_api_price_fields`), by
+        model name.
+    """
+    prices: dict[str, dict[str, Any]] = {}
+    for prefix, api_models_of in _CLI_API_MODEL_READERS:
+        cli_names = [name for name in names if name.startswith(prefix)]
+        if not cli_names:
+            continue
+        try:
+            cli_prices = {
+                name: _api_price_fields(api_model)
+                for name, api_model in api_models_of(cli_names).items()
+            }
+        except Exception:
+            logger.debug("Billing of the %s models could not be read", prefix, exc_info=True)
+            continue
+        prices.update(cli_prices)
+    return prices
+
+
+def _api_price_fields(api_model: str) -> dict[str, Any]:
+    """Return the price fields of a picker entry whose turns are billed as *api_model*.
+
+    The per-1M prices of the catalog entry such a turn is priced under.
+    A name the catalog does not hold (``opus``, ``default``: only the CLI
+    knows the model it runs) gets a ``cost_label``, which the picker
+    prints in place of prices: a price not known here is not the zero of
+    a subscription.
+
+    Args:
+        api_model: The API model id of a ``cc/`` or ``codex/`` model.
+
+    Returns:
+        ``inp`` and ``out``, or ``cost_label``, for the entry.
+    """
+    if not is_known_model(api_model):
+        return {"cost_label": "API price"}
+    input_price, output_price = get_model_prices(api_model)
+    return {"inp": input_price, "out": output_price}
 
 
 def _prewarm_task_dependencies() -> None:
@@ -1447,22 +1552,29 @@ class AgentServer(
         here reads the history database, so a new chat and a
         ``saveConfig`` never wait for a writer of it.
 
+        A ``cc/`` or ``codex/`` model is free in the catalog: its turns
+        bill the subscription.  When a turn launched now would bill an
+        API key instead (the subscription switch off and a key for the
+        CLI to use), its entry is priced as the turn is
+        (:func:`_api_billed_cli_prices`).
+
         Returns:
             One entry per model: its ``name``, prices and ``vendor``
             (``"Router"`` for a SEA), and its endpoint for a custom one.
         """
         models_list: list[dict[str, Any]] = []
         catalog_names = ranked_function_calling_models()
+        cli_prices = _api_billed_cli_prices(catalog_names)
         for name in catalog_names:
             info = MODEL_INFO[name]
-            models_list.append(
-                {
-                    "name": name,
-                    "inp": info.input_price_per_1M,
-                    "out": info.output_price_per_1M,
-                    "vendor": model_vendor(name)[0],
-                }
-            )
+            entry: dict[str, Any] = {
+                "name": name,
+                "inp": info.input_price_per_1M,
+                "out": info.output_price_per_1M,
+                "vendor": model_vendor(name)[0],
+            }
+            entry.update(cli_prices.get(name, {}))
+            models_list.append(entry)
 
         from kiss.core.user_config import (
             _parse_custom_headers,

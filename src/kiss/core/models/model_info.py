@@ -1649,9 +1649,10 @@ _OPENAI_ROLLING_LATEST = (
 
 
 def _openai_charges_cache_writes(bare: str) -> bool:
-    """Return True when the OpenAI model bills prompt-cache writes.
+    """Return True when the OpenAI model bills prompt-cache writes above the input rate.
 
-    Cache writes are free on OpenAI models before the GPT-5.6 family.  For
+    OpenAI models before the GPT-5.6 family have no cache-write fee: a
+    token written to the cache is billed as the input token it is.  For
     GPT-5.6 models and later model families (including GPT-6), cache writes
     are billed at 1.25x the uncached input token rate and reported in
     ``prompt_tokens_details.cache_write_tokens`` (Chat Completions) /
@@ -1659,11 +1660,11 @@ def _openai_charges_cache_writes(bare: str) -> bool:
     https://developers.openai.com/api/docs/guides/prompt-caching and the
     OpenAI pricing page (gpt-6-astra $12.50, gpt-5.6-sol $6.25, -terra
     $2.50, -luna $0.25 per MTok cache write = exactly 1.25x their input
-    prices).  ``-pro`` variants publish no cache pricing, so they stay on
-    free writes.  The rolling :data:`_OPENAI_ROLLING_LATEST` aliases track
+    prices).  ``-pro`` variants publish no cache pricing, so they have no
+    write fee either.  The rolling :data:`_OPENAI_ROLLING_LATEST` aliases track
     GPT-5.6/GPT-6 snapshots (their catalog rates match the versioned
     counterparts), so they bill writes too; ``gpt-mini-latest`` tracks
-    gpt-5.4-mini and keeps free writes.
+    gpt-5.4-mini and has no write fee.
 
     Args:
         bare: An OpenAI model name without any provider prefix.
@@ -1963,9 +1964,10 @@ def _bedrock_sibling_key(undated: str) -> str | None:
     Claude 3 Haiku only as ``bedrock/us.anthropic.claude-3-haiku-20240307-v1:0``).
     Another profile of that model (its in-region id, say) is priced by
     such an entry when the entry carries the base rate, i.e. its own
-    premium factor is 1.0 (a ``global.`` profile, or any profile of a
-    model older than Claude 4.5): the caller then applies the premium of
-    the profile actually used exactly once.
+    premium factor is 1.0 (a ``global.`` profile, or any commercial-region
+    profile of a model older than Claude 4.5; no AWS GovCloud profile,
+    which costs 1.2x in every generation): the caller then applies the
+    premium of the profile actually used exactly once.
 
     Args:
         undated: The undated ``claude-*`` name plus effort suffix.
@@ -2017,6 +2019,29 @@ def bedrock_model_id(model_name: str) -> str:
 # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html).
 _BEDROCK_GEO_PRICE_FACTOR = 1.1
 _BEDROCK_GEO_MIN_GENERATION = (4, 5)
+# GPT-5.5 and GPT-5.4 are sold at ONE on-demand rate, the 1.1x one: their
+# model cards price a single row ($5.50 / $33.00 and $2.75 / $16.50, cache
+# read $0.55 and $0.275) and the AWS price list holds no ``global`` usage
+# type for them, although both list a ``global.openai.*`` inference id
+# (model-card-openai-gpt-55.html, model-card-openai-gpt-54.html and the
+# price list of us-east-1, read 2026-12-02).  The newer GPT models have a
+# cheaper Global row (GPT-5.6 Terra $2.00 global, $2.20 geo and in-region).
+_BEDROCK_OPENAI_ONE_RATE = ("gpt-5.5", "gpt-5.4")
+# AWS GovCloud (US) has rates of its own.  Claude costs 1.2x the ``global.``
+# rate there, in every generation and on every figure: the price list of
+# us-gov-west-1 (published 2026-12-01) has Fable 5.2 at $9.60 / $48.00,
+# cache read $0.24, writes $12.00 and $19.20; Haiku 5.5 at $0.12 / $0.60
+# and $0.60 / $3.00 over 100K prompt tokens; Sonnet 4.5 at $3.60 / $18.00;
+# Claude 3 Haiku at $0.30 / $1.50, which costs $0.25 / $1.25 on every
+# commercial profile.  OpenAI GPT costs 1.35x OpenAI's list rate there
+# (model-card-openai-gpt-56-terra.html, "AWS GovCloud (US-East and
+# US-West)": $2.70 / $16.20, cache read $0.27, cache write $3.375, and
+# $5.40 / $24.30 over 272K input tokens, against $2.00 / $12.00 list).
+_BEDROCK_GOVCLOUD_CLAUDE_FACTOR = 1.2
+_BEDROCK_GOVCLOUD_OPENAI_FACTOR = 1.35
+_BEDROCK_GOVCLOUD_PROFILE_PREFIX = "us-gov."
+_BEDROCK_GOVCLOUD_ARN_PREFIX = "arn:aws-us-gov:"
+_BEDROCK_GOVCLOUD_REGION_PREFIX = "us-gov-"
 
 
 def _claude_generation(claude: str) -> tuple[int, int]:
@@ -2034,26 +2059,72 @@ def _claude_generation(claude: str) -> tuple[int, int]:
     return (numbers[0] if numbers else 0, numbers[1] if len(numbers) > 1 else 0)
 
 
-def bedrock_price_factor(model_name: str) -> float:
+def _bedrock_in_govcloud(bedrock_id: str, aws_region: str | None = None) -> bool:
+    """Whether a request for *bedrock_id* is served, and billed, by AWS GovCloud (US).
+
+    A ``us-gov.`` cross-region profile and an ARN of the ``aws-us-gov``
+    partition name GovCloud themselves.  An in-region id
+    (``anthropic.claude-*``, ``openai.gpt-*``) names no region: its
+    request goes to the region its client is built for, GovCloud when
+    that is ``us-gov-*``.
+
+    Args:
+        bedrock_id: A Bedrock model or inference-profile id, or its ARN.
+        aws_region: The region the request goes to; the configured one
+            (``AWS_REGION``, which the Bedrock adapters build their
+            client from) when omitted.
+    """
+    profile_id = _bedrock_profile_id(bedrock_id)
+    if profile_id.startswith(_BEDROCK_GOVCLOUD_PROFILE_PREFIX) or bedrock_id.startswith(
+        _BEDROCK_GOVCLOUD_ARN_PREFIX
+    ):
+        return True
+    if bedrock_id.startswith("arn:") or not profile_id.startswith(
+        (_BEDROCK_VENDOR_SEGMENT, _BEDROCK_OPENAI_SEGMENT)
+    ):
+        return False
+    if aws_region is None:
+        aws_region = config_module.DEFAULT_CONFIG.AWS_REGION
+    return aws_region.strip().lower().startswith(_BEDROCK_GOVCLOUD_REGION_PREFIX)
+
+
+def bedrock_price_factor(model_name: str, aws_region: str | None = None) -> float:
     """Return the factor a ``bedrock/`` name's prices carry over its direct entry.
 
+    In AWS GovCloud (US) (see :func:`_bedrock_in_govcloud`), 1.2 for a
+    Claude model and 1.35 for an OpenAI GPT model
+    (:data:`_BEDROCK_GOVCLOUD_CLAUDE_FACTOR`,
+    :data:`_BEDROCK_GOVCLOUD_OPENAI_FACTOR`).  In the commercial regions,
     1.1 for a geographic or in-region profile of a Claude 4.5-or-later
     model or of an OpenAI GPT model (see
-    :data:`_BEDROCK_GEO_PRICE_FACTOR`); 1.0 for a ``global.`` profile, an
-    older Claude model, and any name that is not a Bedrock Claude or GPT id.
+    :data:`_BEDROCK_GEO_PRICE_FACTOR`), and for every profile of the GPT
+    models sold at one rate (:data:`_BEDROCK_OPENAI_ONE_RATE`); 1.0 for
+    any other ``global.`` profile, an older Claude model, and any name
+    that is not a Bedrock Claude or GPT id.
 
     Args:
         model_name: Any model name.
+        aws_region: The region an in-region id is called in; the
+            configured one when omitted.
 
     Returns:
         The multiplier to apply to every per-1M price of the catalog entry.
     """
     openai = _split_bedrock_openai_name(model_name)
     split = openai or _split_bedrock_name(model_name)
-    if split is None or _bedrock_profile_id(split[0]).startswith("global."):
+    if split is None:
         return 1.0
+    if _bedrock_in_govcloud(split[0], aws_region):
+        if openai is not None:
+            return _BEDROCK_GOVCLOUD_OPENAI_FACTOR
+        return _BEDROCK_GOVCLOUD_CLAUDE_FACTOR
+    is_global = _bedrock_profile_id(split[0]).startswith("global.")
     if openai is not None:
+        if is_global and openai[1] not in _BEDROCK_OPENAI_ONE_RATE:
+            return 1.0
         return _BEDROCK_GEO_PRICE_FACTOR
+    if is_global:
+        return 1.0
     generation = _claude_generation(_CLAUDE_DATE_SUFFIX_RE.sub("", split[1]))
     return _BEDROCK_GEO_PRICE_FACTOR if generation >= _BEDROCK_GEO_MIN_GENERATION else 1.0
 
@@ -2090,7 +2161,9 @@ def _derived_price(inp: float, multiplier: float) -> float:
     return round(inp * multiplier, 9)
 
 
-def _provider_cache_defaults(name: str, inp: float) -> tuple[float, float, float | None] | None:
+def _provider_cache_defaults(
+    name: str, inp: float
+) -> tuple[float, float | None, float | None] | None:
     """Return the published ``(read, write_5m, write_1h)`` cache prices for *name*.
 
     Encodes each provider's prompt-caching rule as multiples of the base
@@ -2098,6 +2171,12 @@ def _provider_cache_defaults(name: str, inp: float) -> tuple[float, float, float
     and ``write_1h`` the long-lifetime one (Anthropic's 1-hour writes at
     2x, OpenAI's 12-hour ``prompt_cache_options.ttl`` writes at 2.5x);
     ``write_1h`` is ``None`` for providers without a long-lifetime tier.
+    Both are ``None`` for a model without a cache-write fee (OpenAI
+    before GPT-5.6, Gemini): a token its provider reports as written to
+    the cache is an input token like any other, which
+    :func:`calculate_cost` bills at the input price (the adapters take
+    the written tokens out of the input count, so a price of zero would
+    leave them unbilled).
     Returns ``None`` for providers without a documented cache discount.
 
     Args:
@@ -2115,7 +2194,7 @@ def _provider_cache_defaults(name: str, inp: float) -> tuple[float, float, float
     if bare is not None:
         read = _derived_price(inp, _openai_cache_read_multiplier(bare))
         if not _openai_charges_cache_writes(bare):
-            return read, 0.0, None
+            return read, None, None
         # 30-minute writes (the default) cost 1.25x input, 12-hour writes
         # 2.5x: https://developers.openai.com/api/docs/guides/prompt-caching
         # (Bedrock has the 30-minute lifetime only, so a ``bedrock/`` entry
@@ -2134,7 +2213,7 @@ def _provider_cache_defaults(name: str, inp: float) -> tuple[float, float, float
         # $1.50 -> $0.075); the updater adds new Gemini models without a
         # cache price, so the rule has to know it.
         read_mult = 0.05 if name.rsplit("/", 1)[-1].startswith("gemini-4-") else 0.1
-        return _derived_price(inp, read_mult), 0.0, None
+        return _derived_price(inp, read_mult), None, None
     return None
 
 
@@ -2182,7 +2261,11 @@ def _apply_cache_pricing(name: str, info: ModelInfo) -> None:
     if not published:
         info.cache_read_price_per_1M = read
         derived.append(0)
-    if info.cache_write_price_per_1M is None and not (published and name.startswith("openrouter/")):
+    if (
+        write is not None
+        and info.cache_write_price_per_1M is None
+        and not (published and name.startswith("openrouter/"))
+    ):
         info.cache_write_price_per_1M = write
         derived.append(1)
     if info.cache_write_1h_price_per_1M is None and write_1h is not None:
@@ -2373,8 +2456,34 @@ def get_model_prices(model_name: str) -> tuple[float, float]:
     return info.input_price_per_1M or 0.0, info.output_price_per_1M or 0.0
 
 
+def _unlisted_alias_base(model_name: str) -> str:
+    """Return the name an effort alias the catalog does not list is sent as.
+
+    ``-xhigh`` comes off any name that is not a model id of its own
+    (:func:`_strip_thinking_alias`).  A ``bedrock/<id>-<level>`` name
+    loses any level: :func:`bedrock_model_id` sends ``<id>`` whatever the
+    level, whether or not the catalog lists that alias
+    (``bedrock/us.openai.gpt-5.4-high`` goes out as ``us.openai.gpt-5.4``,
+    which Bedrock serves), so the request is the base profile's and so is
+    its price.
+
+    Args:
+        model_name: A name with no entry of its own.
+
+    Returns:
+        The base name, or *model_name* itself when it is no such alias.
+    """
+    base = _strip_thinking_alias(model_name)
+    if base != model_name:
+        return base
+    split = _split_bedrock_name(model_name) or _split_bedrock_openai_name(model_name)
+    if split is not None and split[2]:
+        return BEDROCK_PREFIX + split[0]
+    return model_name
+
+
 def _lookup_model_info(
-    model_name: str, registered: dict[str, Any] | None = None
+    model_name: str, registered: dict[str, Any] | None = None, aws_region: str | None = None
 ) -> ModelInfo | None:
     """Return the catalog entry for *model_name*, or ``None`` when unknown.
 
@@ -2401,9 +2510,10 @@ def _lookup_model_info(
     by the bundled entry of its stripped form, as the :func:`model`
     factory keeps that name for the adapter that bills under it.
 
-    A name with no entry of its own that :func:`_strip_thinking_alias`
-    maps to another (``codex/gpt-6-astra-xhigh``, an effort alias the
-    catalog does not list) is that base model: every adapter sends the
+    A name with no entry of its own that :func:`_unlisted_alias_base`
+    maps to another (``codex/gpt-6-astra-xhigh`` or
+    ``bedrock/us.openai.gpt-5.4-high``, effort aliases the catalog does
+    not list) is that base model: every adapter sends the
     base id, so the run is sized and billed by the base's entry.  The
     base's ``thinking`` level is left out, as the catalog lists no
     level for the alias (a custom entry seeded from it must not ask
@@ -2416,6 +2526,9 @@ def _lookup_model_info(
         registered: The registry as read by a caller that takes several
             answers from one reading (:func:`model`); read here when
             omitted.
+        aws_region: The AWS region an in-region ``bedrock/`` id is priced
+            for (see :func:`bedrock_price_factor`); the configured one
+            when omitted.
 
     Returns:
         The matching :class:`ModelInfo`, or ``None``.
@@ -2447,10 +2560,10 @@ def _lookup_model_info(
             info = built
     if info is None:
         # A registered entry that cannot be built stays unknown.
-        base = model_name if entry is not None else _strip_thinking_alias(model_name)
+        base = model_name if entry is not None else _unlisted_alias_base(model_name)
         if base == model_name:
             return None
-        info = _lookup_model_info(base, registered)
+        info = _lookup_model_info(base, registered, aws_region)
         if info is not None and (info.thinking is not None or info.openrouter_fallback):
             info = copy.copy(info)
             info.thinking = None
@@ -2461,7 +2574,39 @@ def _lookup_model_info(
         info.openrouter_fallback = None
     # Resolved through the ``claude-*`` key: a geographic or in-region
     # Bedrock profile pays Bedrock's premium over that entry.
-    return _scaled_prices(info, bedrock_price_factor(model_name))
+    return _scaled_prices(info, bedrock_price_factor(model_name, aws_region))
+
+
+def bedrock_rebill_for_region(model: Model, aws_region: str) -> None:
+    """Price *model* for the AWS region its client is being built for.
+
+    A model is billed by the entry it was built with, which
+    :func:`model` priced for the region configured at that moment (an
+    in-region Bedrock id pays AWS GovCloud's rates when that region is
+    ``us-gov-*``, see :func:`_bedrock_in_govcloud`).  The Bedrock
+    adapters read the region again each time they build or reuse their
+    client, so a region saved in between would leave the client in one
+    AWS partition and the prices in the other.  They call this with the
+    region the client is built from: when it changes what the name
+    costs, the entry is looked up again for that region.  Any other
+    model keeps its entry: a profile id or an ARN names its geography
+    itself, and a model :func:`model` did not build is looked up by name
+    when it is billed.
+
+    Args:
+        model: A ``bedrock/`` model.
+        aws_region: The region its client is built from.
+    """
+    built_for = model.info_aws_region
+    name = model.model_name
+    if built_for is None or bedrock_price_factor(name, built_for) == bedrock_price_factor(
+        name, aws_region
+    ):
+        return
+    info = _lookup_model_info(name, aws_region=aws_region)
+    if info is not None:
+        model.info = info
+        model.info_aws_region = aws_region
 
 
 def _name_and_info(model: str | Model) -> tuple[str, ModelInfo | None]:
@@ -2669,12 +2814,16 @@ def model(
         # prices are what it charges, so neither is replaced by the
         # bundled entry's.
         model_name = bare
-    info = _lookup_model_info(model_name, registered)
+    # Read once: the region an in-region Bedrock id is priced for is the
+    # one recorded with the entry (see bedrock_rebill_for_region).
+    aws_region = config_module.DEFAULT_CONFIG.AWS_REGION
+    info = _lookup_model_info(model_name, registered, aws_region)
     built = _build_model(
         model_name, info, registered, model_config, token_callback, thinking_callback
     )
     # What the model is billed and sized by from here on (see _name_and_info).
     built.info = info
+    built.info_aws_region = aws_region
     return built
 
 
@@ -2915,7 +3064,8 @@ def registered_bedrock_model(cheapest: bool) -> str | None:
     Anthropic default model (:data:`_ANTHROPIC_DEFAULT_MODEL`) or, for
     the fast model, of :data:`_ANTHROPIC_FAST_MODEL`, the cheapest of its
     ids first (the ``global.`` profile, billed at the first-party rate; a
-    geographic one costs 10% more).  Without such an id the entries are
+    geographic one costs 10% more, one in AWS GovCloud 20% more).  Without
+    such an id the entries are
     ranked by output price: the most expensive is the strongest (the
     default model), the cheapest the fast model.
 
@@ -3046,8 +3196,12 @@ def _long_context_uplift(model_name: str) -> tuple[int, float, float] | None:
     2x/1.5x, including gpt-5.5-pro and gpt-5.4-pro $30/$180 ->
     $60/$270; gpt-5.4-mini/nano have no long-context tier) and https://ai.google.dev/gemini-api/docs/pricing
     (gemini-3.1-pro-preview $2/$12/$0.20 -> $4/$18/$0.40 over 200K
-    prompt tokens, gemini-2.5-pro $1.25/$10 -> $2.50/$15; OpenRouter
-    publishes the same ``min_prompt_tokens: 200000`` overrides).  Gemini 4
+    prompt tokens; OpenRouter publishes the same ``min_prompt_tokens:
+    200000`` override, and the one of its ``gemini-2.5-pro-preview``,
+    which those entries carry as ``prompt_tiers``.  Google's own
+    ``gemini-2.5-pro`` has had no such tier since 2026-12-01: its
+    requests are served and billed as gemini-3.8-flash, flat at
+    $0.75/$3.75).  Gemini 4
     Argon prices its whole 1M window flat ($4/$20/$0.20), and so does
     OpenRouter's rolling ``~google/gemini-pro-latest`` now that it tracks
     Argon (no ``overrides`` in its listing), so neither carries an
@@ -3105,7 +3259,7 @@ def _long_context_uplift(model_name: str) -> tuple[int, float, float] | None:
         or (bare.startswith("gpt-5.4") and "-mini" not in bare and "-nano" not in bare)
     ):
         return 272_000, 2.0, 1.5
-    if bare.startswith(("gemini-3.1-pro", "gemini-2.5-pro")):
+    if bare.startswith("gemini-3.1-pro"):
         return 200_000, 2.0, 1.5
     return None
 

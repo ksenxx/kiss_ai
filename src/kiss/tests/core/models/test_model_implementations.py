@@ -276,7 +276,9 @@ class TestCachePricing:
     def test_openai_model_has_cache_read_pricing(self):
         info = MODEL_INFO["gpt-4.1-mini"]
         assert info.cache_read_price_per_1M == pytest.approx(0.10)
-        assert info.cache_write_price_per_1M == 0.0
+        # No write fee: a written token costs the input rate ($0.40 per 1M).
+        assert info.cache_write_price_per_1M is None
+        assert calculate_cost("gpt-4.1-mini", 0, 0, 0, 10_000) == pytest.approx(0.004)
 
     def test_openai_gpt41_and_o3_cache_read_is_quarter(self):
         # o3-deep-research left the catalog in the 2026-09-22 refresh and
@@ -312,7 +314,11 @@ class TestCachePricing:
         for name in ("gemini-2.5-pro", "gemini-2.5-flash", "gemini-3.1-pro-preview"):
             info = MODEL_INFO[name]
             assert info.cache_read_price_per_1M == pytest.approx(info.input_price_per_1M * 0.1)
-            assert info.cache_write_price_per_1M == 0.0
+            # Gemini has no cache-write fee: a written token costs the input rate.
+            assert info.cache_write_price_per_1M is None
+            assert calculate_cost(name, 0, 0, 0, 10_000) == pytest.approx(
+                10_000 * info.input_price_per_1M / 1e6
+            )
 
     def test_openrouter_provider_cache_pricing(self):
         """openrouter.ai/api/v1/models ``pricing.input_cache_read`` / ``input_cache_write``
@@ -375,7 +381,7 @@ class TestCachePricing:
         info = _mi_for_test(1_000_000, 2.0, 12.0)
         _apply_cache_pricing("openrouter/google/gemini-9-pro", info)
         assert info.cache_read_price_per_1M == pytest.approx(0.2)
-        assert info.cache_write_price_per_1M == 0.0
+        assert info.cache_write_price_per_1M is None
 
     def test_openrouter_unknown_vendor_has_no_cache_discount(self):
         """No prefix rule and no catalog price: the entry keeps ``None`` (full input price)."""
@@ -424,7 +430,11 @@ class TestCachePricing:
         assert calculate_cost("gpt-5.5", 0, 0, 1_000_000, 0) == pytest.approx(1.00)
         assert calculate_cost("gpt-4o", 0, 0, 1_000_000, 0) == pytest.approx(1.25)
         assert calculate_cost("o3", 0, 0, 1_000_000, 0) == pytest.approx(0.50)
-        assert calculate_cost("gemini-2.5-pro", 0, 0, 1_000_000, 0) == pytest.approx(0.25)
+        # 1M cached tokens is a prompt over 200K: gemini-3.1-pro-preview reads its cache
+        # at $0.40 there ($0.20 up to 200K).  gemini-2.5-pro, which Google serves and
+        # bills as gemini-3.8-flash since 2026-12-01, reads it at $0.075 at any size.
+        assert calculate_cost("gemini-3.1-pro-preview", 0, 0, 1_000_000, 0) == pytest.approx(0.40)
+        assert calculate_cost("gemini-2.5-pro", 0, 0, 1_000_000, 0) == pytest.approx(0.075)
         assert calculate_cost("claude-opus-4-8", 0, 0, 0, 1_000_000) == pytest.approx(6.25)
         assert calculate_cost("claude-opus-4-8", 0, 0, 0, 0, 1_000_000) == pytest.approx(10.00)
         assert calculate_cost("gpt-5.4", 1_000_000, 1_000_000, 1_000_000, 0) == pytest.approx(
@@ -450,9 +460,18 @@ class TestCachePricing:
         assert calculate_cost("gpt-5.5", 201_000, 201_000, 201_000, 0) == pytest.approx(
             expected_openai
         )
-        expected_gemini = (201_000 * 2.50 + 201_000 * 15.00 + 201_000 * 0.25) / 1_000_000
+        # gemini-3.1-pro-preview over 200K prompt tokens: $4.00 / $18.00, cached $0.40
+        # ($2.00 / $12.00 / $0.20 up to 200K).
+        expected_gemini = (201_000 * 4.00 + 201_000 * 18.00 + 201_000 * 0.40) / 1_000_000
+        assert calculate_cost(
+            "gemini-3.1-pro-preview", 201_000, 201_000, 201_000, 0
+        ) == pytest.approx(expected_gemini)
+        # gemini-2.5-pro has had no such tier since 2026-12-01: Google serves and bills
+        # it as gemini-3.8-flash, $0.75 / $3.75 and $0.075 cached at any prompt size
+        # (it was $2.50 / $15.00 / $0.25 over 200K).
+        expected_flat = (201_000 * 0.75 + 201_000 * 3.75 + 201_000 * 0.075) / 1_000_000
         assert calculate_cost("gemini-2.5-pro", 201_000, 201_000, 201_000, 0) == pytest.approx(
-            expected_gemini
+            expected_flat
         )
 
     def test_image_model_prices_updated_to_current_text_defaults(self):

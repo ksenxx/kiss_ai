@@ -879,6 +879,43 @@ def _supports_inference_geo(model_name: str) -> bool:
     return major > 4 or (major == 4 and (minor or 0) >= 6)
 
 
+# The refusal categories (``stop_details.category``) Anthropic bills when
+# the refusal arrives before any output: the "Billed before any output"
+# column of the category table on
+# https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback
+# (read 2026-12-02; its "How refusals are billed" section says the rules
+# hold on every platform and that the billed categories may change).
+BILLED_REFUSAL_CATEGORIES = ("bio", "frontier_llm", "reasoning_extraction")
+
+
+def is_unbilled_refusal(stop_reason: Any, stop_details: Any, has_output: bool) -> bool:
+    """Return whether Anthropic leaves a request that ended this way unbilled.
+
+    A refusal that arrives before any output is billed like any other
+    request only in one of :data:`BILLED_REFUSAL_CATEGORIES`; in any other
+    category, or with a null category, it is not billed, though its token
+    counts still appear in the usage.  A mid-stream refusal bills its
+    input and the output already streamed.  The Claude Code CLI re-emits
+    the API's stream events as JSON, so
+    :mod:`kiss.core.models.claude_code_model` shares this rule.
+
+    Args:
+        stop_reason: The message's ``stop_reason``.
+        stop_details: The message's ``stop_details``: an SDK object for
+            the API transport, a decoded JSON dict for the CLI transport,
+            ``None`` when the response carries none.
+        has_output: Whether any content block came before the stop.
+
+    Returns:
+        ``True`` for a refusal the provider does not bill.
+    """
+    return (
+        stop_reason == "refusal"
+        and not has_output
+        and _get_attr_or_key(stop_details, "category") not in BILLED_REFUSAL_CATEGORIES
+    )
+
+
 def _workspace_id() -> str:
     """Return the ``ANTHROPIC_WORKSPACE_ID`` an identity-linked key must send (``""`` if unset).
 
@@ -1227,6 +1264,12 @@ class AnthropicModel(Model):
             if self.bedrock
             else (self.api_key, _workspace_id())
         )
+        if self.bedrock:
+            # The prices follow the region of that reading too: an
+            # in-region id costs more in AWS GovCloud.
+            from kiss.core.models.model_info import bedrock_rebill_for_region
+
+            bedrock_rebill_for_region(self, inputs[-1])
         self._reuse_client(inputs, functools.partial(self._build_client, inputs))
         content: str | list[dict[str, Any]] = prompt
         if attachments:
@@ -1681,6 +1724,11 @@ class AnthropicModel(Model):
         fallback swap was misreported as "repeated empty responses" — a
         misleading adapter-bug diagnosis.
 
+        The refused response is staged for the agent's accounting: its
+        token counts appear in the usage whether or not the provider
+        bills the refusal, which :meth:`cost_multiplier_for_response`
+        decides.
+
         Args:
             response: The raw Anthropic response message.
 
@@ -1688,7 +1736,7 @@ class AnthropicModel(Model):
             ModelRefusalError: When ``response.stop_reason`` is ``"refusal"``.
         """
         if getattr(response, "stop_reason", None) == "refusal":
-            # The refused request's input was still billed.
+            # Its usage is recorded; cost_multiplier_for_response prices it.
             self._rejected_response = response
             raise ModelRefusalError(
                 f"Model {self.model_name} refused the request for safety "
@@ -1915,7 +1963,13 @@ class AnthropicModel(Model):
         return 0, 0, 0, 0, 0
 
     def cost_multiplier_for_response(self, response: Any) -> float:
-        """Return the factor the speed and inference geo that served *response* apply.
+        """Return the factor Anthropic's billing of *response* applies to the catalog rates.
+
+        A refusal the provider does not bill (:func:`is_unbilled_refusal`:
+        before any output and outside the billed categories, on the API
+        and on Bedrock alike) costs nothing, so its factor is 0.0 and the
+        agent records its tokens at no cost.  Any other response is
+        scaled by the speed and inference geo that served it.
 
         The Anthropic API reports both in the response ``usage``:
         ``speed`` is ``"fast"`` when fast mode served the call
@@ -1934,6 +1988,12 @@ class AnthropicModel(Model):
         Returns:
             The factor to apply to the standard-rate catalog estimate.
         """
+        if is_unbilled_refusal(
+            getattr(response, "stop_reason", None),
+            getattr(response, "stop_details", None),
+            bool(getattr(response, "content", None)),
+        ):
+            return 0.0
         usage = getattr(response, "usage", None)
         if usage is None or self.bedrock:
             return 1.0

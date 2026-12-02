@@ -408,7 +408,14 @@ def test_catalog_entries_are_copies_of_their_gpt_twins() -> None:
         for field in copied:
             assert getattr(entry, field) == getattr(twin, field), (name, field)
         for field in prices:
-            assert getattr(entry, field) == pytest.approx(getattr(twin, field) * factor), name
+            twin_price = getattr(twin, field)
+            if twin_price is None:
+                # No cache-write fee (GPT-5.5, GPT-5.4): none on Bedrock either,
+                # a written token costs the profile's input rate.
+                assert field == "cache_write_price_per_1M", (name, field)
+                assert getattr(entry, field) is None, name
+                continue
+            assert getattr(entry, field) == pytest.approx(twin_price * factor), name
         # An alias points at the Bedrock base whose twin is the twin's base.
         base = entry.alias_of and model_info.bedrock_openai_name(entry.alias_of)
         assert base == twin.alias_of, name

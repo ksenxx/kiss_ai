@@ -6,7 +6,7 @@
 
 Google prices Priority at 1.8x and Flex at 0.5x of the Standard rates
 the catalog holds (https://ai.google.dev/gemini-api/docs/pricing, read
-2026-11-19), and reports the tier that served a streamed call only in
+2026-12-02), and reports the tier that served a streamed call only in
 the body, as ``usageMetadata.serviceTier``, which the SDK drops.  Before
 this, ``model_config={"service_tier": ...}`` was forwarded and every such
 call was recorded at the Standard rate: Flex at twice what Google
@@ -40,7 +40,8 @@ from kiss.tests.core.models.gemini_sse_harness import (
 _M = 1_000_000
 # 1M uncached input, 1M cached input and 1M output tokens.
 _USAGE = {"promptTokenCount": 2 * _M, "cachedContentTokenCount": _M, "candidatesTokenCount": _M}
-# The same below gemini-2.5-pro's 200K long-prompt threshold, x 10.
+# A tenth of that: a 200K prompt, the longest gemini-3.1-pro-preview bills at its
+# "prompts <= 200k tokens" rates.
 _SHORT = {"promptTokenCount": _M // 5, "cachedContentTokenCount": _M // 10,
           "candidatesTokenCount": _M // 10}
 
@@ -96,15 +97,31 @@ def _billed(
         ("gemini-4-carbon", _USAGE, "flex", 2.00 + 0.10 + 10.00),
         ("gemini-4-carbon", _USAGE, "priority", 7.20 + 0.36 + 36.00),
         ("gemini-4-carbon-low", _USAGE, "priority", 7.20 + 0.36 + 36.00),
-        # Gemini 2.5 Pro up to 200K: $1.25 / $0.125 / $10.00; Flex keeps the cached price.
-        ("gemini-2.5-pro", _SHORT, "standard", (1.25 + 0.125 + 10.00) / 10),
-        ("gemini-2.5-pro", _SHORT, "flex", (0.625 + 0.125 + 5.00) / 10),
-        ("gemini-2.5-pro", _SHORT, "priority", (2.25 + 0.225 + 18.00) / 10),
-        # ... and above 200K: $2.50 / $0.25 / $15.00.
-        ("gemini-2.5-pro", _USAGE, "flex", 1.25 + 0.25 + 7.50),
-        ("gemini-2.5-pro", _USAGE, "priority", 4.50 + 0.45 + 27.00),
-        # Gemini 3.1 Pro Preview above 200K ($4.00 / $0.40 / $18.00): cached "Same as Standard".
+        # Gemini 2.5 Pro is served and billed as Gemini 3.8 Flash since 2026-12-01:
+        # $0.75 / $0.075 / $3.75 (through 2026-12-31, twice that from 2027-01-01); Flex and
+        # Priority scale all three.
+        ("gemini-2.5-pro", _SHORT, "standard", (0.75 + 0.075 + 3.75) / 10),
+        ("gemini-2.5-pro", _SHORT, "flex", (0.375 + 0.0375 + 1.875) / 10),
+        ("gemini-2.5-pro", _SHORT, "priority", (1.35 + 0.135 + 6.75) / 10),
+        # ... and the same above 200K: its own long-prompt tier ($2.50 / $0.25 / $15.00) is gone.
+        ("gemini-2.5-pro", _USAGE, "flex", 0.375 + 0.0375 + 1.875),
+        ("gemini-2.5-pro", _USAGE, "priority", 1.35 + 0.135 + 6.75),
+        # Gemini 2.5 Flash is served and billed as Gemini 3.5 Flash-Lite ($0.30 / $0.03 / $2.50):
+        # cached is $0.02 on Flex, $0.05 on Priority.
+        ("gemini-2.5-flash", _USAGE, "flex", 0.15 + 0.02 + 1.25),
+        ("gemini-2.5-flash", _USAGE, "priority", 0.54 + 0.05 + 4.50),
+        # Gemini 2.5 Flash-Lite ($0.10 / $0.01 / $0.40): Flex keeps the cached price.
+        ("gemini-2.5-flash-lite", _USAGE, "standard", 0.10 + 0.01 + 0.40),
+        ("gemini-2.5-flash-lite", _USAGE, "flex", 0.05 + 0.01 + 0.20),
+        ("gemini-2.5-flash-lite", _USAGE, "priority", 0.18 + 0.018 + 0.72),
+        # Gemini 3.1 Pro Preview up to 200K ($2.00 / $0.20 / $12.00): cached "Same as Standard"
+        # on Flex.
+        ("gemini-3.1-pro-preview", _SHORT, "standard", (2.00 + 0.20 + 12.00) / 10),
+        ("gemini-3.1-pro-preview", _SHORT, "flex", (1.00 + 0.20 + 6.00) / 10),
+        ("gemini-3.1-pro-preview", _SHORT, "priority", (3.60 + 0.36 + 21.60) / 10),
+        # ... and above 200K ($4.00 / $0.40 / $18.00).
         ("gemini-3.1-pro-preview", _USAGE, "flex", 2.00 + 0.40 + 9.00),
+        ("gemini-3.1-pro-preview", _USAGE, "priority", 7.20 + 0.72 + 32.40),
         # Gemini 3 Flash Preview ($0.50 / $0.05 / $3.00): the same on Flex, x 1.8 on Priority.
         ("gemini-3-flash-preview", _USAGE, "flex", 0.25 + 0.05 + 1.50),
         ("gemini-3-flash-preview", _USAGE, "priority", 0.90 + 0.09 + 5.40),
@@ -253,12 +270,20 @@ def test_the_tap_passes_every_byte_on_and_reads_split_events(size: int) -> None:
 
 def test_cache_read_only_is_the_cached_share_at_the_request_rates() -> None:
     """The share is priced like the whole request, long-prompt tier included."""
-    for prompt, rate in ((100_000, 0.125), (300_000, 0.25)):
+    # Cached input per 1M tokens.  gemini-3.1-pro-preview: $0.20 up to 200K prompt
+    # tokens, $0.40 above.  gemini-2.5-pro, billed as gemini-3.8-flash since
+    # 2026-12-01: $0.075 on either side (it was $0.125 and $0.25).
+    for name, prompt, rate in (
+        ("gemini-3.1-pro-preview", 100_000, 0.20),
+        ("gemini-3.1-pro-preview", 300_000, 0.40),
+        ("gemini-2.5-pro", 100_000, 0.075),
+        ("gemini-2.5-pro", 300_000, 0.075),
+    ):
         counts = (prompt - 50_000, 1000, 50_000, 0)
-        share = calculate_cost("gemini-2.5-pro", *counts, cache_read_only=True)
-        assert share == pytest.approx(50_000 * rate / _M)
-        assert share < calculate_cost("gemini-2.5-pro", *counts)
-    audio = (0, 0, 10_000, 0, 0, 0, 0, 20_000, 0)  # gemini-2.5-flash: $0.03 text, $0.10 audio
-    assert calculate_cost("gemini-2.5-flash", *audio, cache_read_only=True) == pytest.approx(
-        (10_000 * 0.03 + 20_000 * 0.10) / _M
+        share = calculate_cost(name, *counts, cache_read_only=True)
+        assert share == pytest.approx(50_000 * rate / _M), (name, prompt)
+        assert share < calculate_cost(name, *counts)
+    audio = (0, 0, 10_000, 0, 0, 0, 0, 20_000, 0)  # gemini-2.5-flash-lite: $0.01 text, $0.03 audio
+    assert calculate_cost("gemini-2.5-flash-lite", *audio, cache_read_only=True) == pytest.approx(
+        (10_000 * 0.01 + 20_000 * 0.03) / _M
     )
