@@ -48,6 +48,7 @@ from kiss.core.models.anthropic_model import (
     _attachments_to_blocks,
     _effort_level_for,
     cache_creation_tokens,
+    is_unbilled_refusal,
     price_modifier_factor,
 )
 from kiss.core.models.model import (
@@ -152,6 +153,63 @@ def claude_subscription_env() -> dict[str, str] | None:
     if token:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = token
     return env
+
+
+def _launch_billing() -> tuple[dict[str, str], bool, bool]:
+    """Read the environment of a ``claude -p`` launched now and who pays for its turn.
+
+    The one launch-time reading of the billing mode: a turn runs the CLI
+    by it (:meth:`ClaudeCodeModel._cli_env`) and the model picker prices
+    the ``cc/`` models by it (:func:`claude_api_billed`).
+
+    Returns:
+        The environment (:func:`claude_subscription_env`; with the switch
+        off, a copy of the daemon's own), whether the switch is on, and
+        whether the turn is API spend: the CLI prefers one of
+        :data:`_API_KEY_ENV_VARS` in its environment to the subscription
+        login.
+    """
+    env = claude_subscription_env()
+    use_subscription = env is not None
+    if env is None:
+        env = environ_without(())
+    return env, use_subscription, any(env.get(name) for name in _API_KEY_ENV_VARS)
+
+
+def claude_api_billed() -> bool:
+    """Report whether a ``cc/`` turn launched now would be API spend.
+
+    The launch-time reading (:func:`_launch_billing`).  What the CLI's
+    own settings add to or blank in its environment is known only once a
+    turn runs (:meth:`ClaudeCodeModel._note_credential`).
+
+    Returns:
+        ``True`` when the turn would be billed at the prices of its API
+        model (:func:`claude_api_model`), ``False`` when the Claude
+        subscription would pay.
+    """
+    return _launch_billing()[2]
+
+
+def claude_api_model(model_name: str) -> str:
+    """Return the API model id of the ``cc/`` model *model_name*.
+
+    The name after the prefix, an effort alias as its base
+    (``cc/claude-opus-5-5-high`` -> ``claude-opus-5-5``): the ``--model``
+    the CLI is launched with, and the catalog name an API-billed turn is
+    priced under unless the CLI's stream names another model.  ``opus``,
+    ``sonnet`` and ``haiku`` are the CLI's own aliases, which only its
+    stream resolves.
+
+    Args:
+        model_name: A ``cc/`` catalog name.
+
+    Returns:
+        The model id, without the prefix.
+    """
+    from kiss.core.models.model_info import _strip_thinking_alias
+
+    return _strip_thinking_alias(model_name).removeprefix("cc/")
 
 
 def claude_auth_status(timeout: float = 20.0) -> dict[str, Any]:
@@ -503,6 +561,15 @@ def _may_still_parse(content: str, candidates: Iterable[int], end: int) -> bool:
     return False
 
 
+# Set to ``"refusal"`` on the usage of a request (an entry of
+# ``request_usages``) that ended in a refusal Anthropic does not bill
+# (:func:`~kiss.core.models.anthropic_model.is_unbilled_refusal`): its
+# tokens are counted and cost nothing.  A string, like the request's
+# ``model``, because :func:`_merge_usage` sums every number (a bool too)
+# into the turn's usage.
+_UNBILLED = "unbilled"
+
+
 def _merge_usage(target: dict[str, Any], usage: dict[str, Any], add: bool) -> None:
     """Fold one ``usage`` dict into *target* in place.
 
@@ -731,9 +798,7 @@ class ClaudeCodeModel(CLITextModel):
             token_callback=token_callback,
             thinking_callback=thinking_callback,
         )
-        from kiss.core.models.model_info import _strip_thinking_alias
-
-        self._cli_model = _strip_thinking_alias(model_name).removeprefix("cc/")
+        self._cli_model = claude_api_model(model_name)
         self._last_thinking_content: str = ""
         self._stopped_for_tool_calls: bool = False
         # Usage of the finished assistant messages of the current
@@ -946,7 +1011,8 @@ class ClaudeCodeModel(CLITextModel):
         """The child environment: see :func:`claude_subscription_env`.
 
         Called once per launch, so this is where the turn's billing is
-        decided: an environment that holds an API key variable makes the
+        decided (:func:`_launch_billing`, which the model picker reads
+        too): an environment that holds an API key variable makes the
         turn API spend, whatever the switch says afterwards, until the
         CLI itself names the credential it used (:meth:`_note_credential`).
         With the switch off it is a copy of the daemon's environment
@@ -961,10 +1027,7 @@ class ClaudeCodeModel(CLITextModel):
         :data:`_CAPABILITIES_ENV_VAR` already holds, so an entry the user
         set still has the last word.
         """
-        env = claude_subscription_env()
-        self._use_subscription = env is not None
-        env = environ_without(()) if env is None else env
-        self._api_billed = any(env.get(v) for v in _API_KEY_ENV_VARS)
+        env, self._use_subscription, self._api_billed = _launch_billing()
         self._bearer_token_billed = bool(env.get("ANTHROPIC_AUTH_TOKEN"))
         if self._effort_level() is not None:
             env.pop(_EFFORT_ENV_VAR, None)
@@ -999,14 +1062,20 @@ class ClaudeCodeModel(CLITextModel):
             message = f"{message}\n{SUBSCRIPTION_HINT}"
         return KISSError(message)
 
-    def _close_open_message(self) -> None:
+    def _close_open_message(self, unbilled_refusal: bool = False) -> None:
         """Fold the message still streaming into the per-call usage aggregate.
 
         Called at ``message_stop`` and, for a stream cut short before it,
         when the usage is handed out, so an interrupted message is billed
         from its last cumulative snapshot exactly once.
+
+        Args:
+            unbilled_refusal: The message ended in a refusal Anthropic
+                does not bill; its usage is marked :data:`_UNBILLED`.
         """
         if self._open_message_usage:
+            if unbilled_refusal:
+                self._open_message_usage[_UNBILLED] = "refusal"
             _merge_usage(self._partial_usage, self._open_message_usage, add=True)
             self._request_usages.append(self._open_message_usage)
             self._open_message_usage = {}
@@ -1084,6 +1153,12 @@ class ClaudeCodeModel(CLITextModel):
         thinking_content = ""
         result_json: dict[str, Any] = {}
         saw_content_block = False
+        # Whether the message being streamed has started a content block:
+        # a refusal after one is mid-stream and billed (see _UNBILLED).
+        # Cleared when a message opens and when one closes: a stream may
+        # carry the next request as its final message_delta alone, and the
+        # output of the request before it is not that request's.
+        message_has_output = False
         seen_tool_calls_hint = False
         found_tool_calls = False
         last_tc_end = -1
@@ -1160,6 +1235,7 @@ class ClaudeCodeModel(CLITextModel):
                         draining = True
             elif event_type == "content_block_start":
                 saw_content_block = True
+                message_has_output = True
             elif event_type == "content_block_delta":
                 delta = event.get("delta", {})
                 delta_type = delta.get("type", "")
@@ -1270,6 +1346,7 @@ class ClaudeCodeModel(CLITextModel):
                 # message_delta snapshots replace.
                 self._close_open_message()
                 self._request_count += 1
+                message_has_output = False
                 message = event.get("message", {})
                 usage = message.get("usage")
                 if isinstance(usage, dict):
@@ -1284,10 +1361,17 @@ class ClaudeCodeModel(CLITextModel):
                 # A stop_reason marks the message's final snapshot, so the
                 # message is complete even if its message_stop never
                 # arrives (or the stream carries no message_start/stop).
-                if (event.get("delta") or {}).get("stop_reason"):
-                    self._close_open_message()
+                delta = event.get("delta") or {}
+                if delta.get("stop_reason"):
+                    self._close_open_message(
+                        unbilled_refusal=is_unbilled_refusal(
+                            delta["stop_reason"], delta.get("stop_details"), message_has_output
+                        )
+                    )
+                    message_has_output = False
             elif event_type == "message_stop":
                 self._close_open_message()
+                message_has_output = False
             elif event_type == "result":
                 result_json = event
                 if not found_tool_calls and not content.strip():
@@ -1337,7 +1421,8 @@ class ClaudeCodeModel(CLITextModel):
         from the newest message), which say nothing about the earlier
         messages.
         ``request_usages`` lists each finished message's own usage, with
-        the ``model`` its ``message_start`` named, so the per-request
+        the ``model`` its ``message_start`` named and the mark of a
+        refusal that is not billed (:data:`_UNBILLED`), so the per-request
         long-context tier, modifiers and model can be priced.
         A later settings change or turn cannot reprice a response that
         carries these.
@@ -1431,12 +1516,14 @@ class ClaudeCodeModel(CLITextModel):
         (:func:`~kiss.core.models.anthropic_model.price_modifier_factor`)
         are priced per message of a multi-request turn
         (``request_usages``), each message with the modifiers its own
-        usage reports.  A model id the catalog does not
-        know (new snapshot) is billed at the CLI's own ``total_cost_usd``
-        estimate when the result carries one; otherwise
+        usage reports.  A request that ended in a refusal Anthropic does
+        not bill (:data:`_UNBILLED`) costs nothing.  A model id the
+        catalog does not know (new snapshot) is billed at the CLI's own
+        ``total_cost_usd`` estimate when the result carries one; otherwise
         :func:`calculate_cost` raises.  So is a turn whose ``modelUsage``
         names several models: the CLI priced each model's share at its
-        own rate, which one catalog price cannot.
+        own rate, which one catalog price cannot (and whether that
+        estimate leaves out an unbilled refusal is the CLI's doing).
 
         Args:
             response: The dict returned by :meth:`generate` or
@@ -1471,6 +1558,8 @@ class ClaudeCodeModel(CLITextModel):
         ]
         if single_request or not request_usages:
             if len(request_usages) == 1:
+                if request_usages[0].get(_UNBILLED):
+                    return 0.0
                 model = _served_model(request_usages[0], model)
             return calculate_cost(
                 model, *counts, single_request=single_request
@@ -1494,7 +1583,8 @@ class ClaudeCodeModel(CLITextModel):
                 field: usage.get(field, turn_usage.get(field)) for field in PRICE_MODIFIER_FIELDS
             }
             served = _served_model(usage, model)
-            cost += calculate_cost(served, *request) * price_modifier_factor(modifiers, served)
+            if not usage.get(_UNBILLED):
+                cost += calculate_cost(served, *request) * price_modifier_factor(modifiers, served)
             listed = [have + more for have, more in zip(listed, request, strict=True)]
         rest = [max(0, total - have) for total, have in zip(counts, listed, strict=True)]
         if any(rest):
