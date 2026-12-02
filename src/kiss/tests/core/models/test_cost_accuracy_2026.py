@@ -10,7 +10,8 @@ Verifies that the pipeline from provider usage reports to
 published pricing pages:
 
 * OpenAI GPT-5.6+ families bill prompt-cache WRITES at 1.25x the input
-  rate (earlier families have free cache writes).
+  rate (earlier families have no write fee: a written token is billed as
+  the input token it is).
 * OpenAI GPT-5.4/5.5/5.6 have a long-context pricing tier that triggers
   on prompts with >272k INPUT tokens (per the official model pages),
   billed at 2x input / 1.5x output for the full request.
@@ -69,9 +70,18 @@ class TestOpenAIGpt56CacheWritePricing:
         info = MODEL_INFO["openrouter/openai/gpt-5.6-sol"]
         assert info.cache_write_price_per_1M == pytest.approx(info.input_price_per_1M * 1.25)
 
-    def test_pre_gpt56_openai_models_keep_free_cache_writes(self):
+    def test_pre_gpt56_openai_models_have_no_cache_write_fee(self):
+        """No 1.25x surcharge: a token reported as written costs the input rate.
+
+        The adapters take written tokens out of the input count, so a
+        write price of zero would leave them unbilled.
+        """
         for name in ("gpt-5.5", "gpt-5.4", "gpt-5", "gpt-4.1", "gpt-4o", "o3"):
-            assert MODEL_INFO[name].cache_write_price_per_1M == 0.0, name
+            info = MODEL_INFO[name]
+            assert info.cache_write_price_per_1M is None, name
+            assert calculate_cost(name, 0, 0, 0, 10_000) == pytest.approx(
+                10_000 * info.input_price_per_1M / 1e6
+            ), name
 
     def test_codex_gpt56_stays_free(self):
         """Subscription CLI models are $0 — the 1.25x rule must not price them."""
@@ -127,9 +137,16 @@ class TestOpenAIGpt56LongContextPricing:
         ) / 1e6
         assert cost == pytest.approx(expected)
 
-    def test_gpt55_long_context_cache_writes_stay_free(self):
+    def test_gpt55_long_context_cache_writes_cost_the_long_input_rate(self):
+        """gpt-5.5 has no write fee: a written token is an input token.
+
+        Above 272K prompt tokens input costs $10 per 1M, so 300K input and
+        40K written tokens cost what 340K input tokens do; priced at zero,
+        the written ones would not be billed at all.
+        """
         cost = calculate_cost("gpt-5.5", 300_000, 5_000, 0, 40_000)
-        assert cost == pytest.approx((300_000 * 10.0 + 5_000 * 45.0) / 1e6)
+        assert cost == pytest.approx((340_000 * 10.0 + 5_000 * 45.0) / 1e6)
+        assert cost == pytest.approx(calculate_cost("gpt-5.5", 340_000, 5_000))
 
     def test_openai_threshold_is_272k_not_200k(self):
         cost = calculate_cost("gpt-5.6-sol", 250_000, 5_000)
@@ -207,9 +224,17 @@ class TestGeminiLongContextPricing:
         cost = calculate_cost("gemini-3.1-pro-preview", 100_000, 10_000)
         assert cost == pytest.approx((100_000 * 2.0 + 10_000 * 12.0) / 1e6)
 
-    def test_gemini25_pro_long_context_cost_unchanged(self):
+    def test_gemini25_pro_bills_gemini_38_flash_rates_with_no_long_context_tier(self):
+        """ai.google.dev/gemini-api/docs/deprecations: since 2026-12-01 a request to
+        ``gemini-2.5-pro`` is served and billed as ``gemini-3.8-flash``, $0.75 / $3.75
+        and $0.075 cached at any prompt size (Google's pricing page lists those rates
+        through 2026-12-31 and twice as much from 2027-01-01).  Its own rates above
+        200K prompt tokens ($2.50 / $15.00, $0.25 cached; $0.78 for this request) are
+        no longer charged.
+        """
         cost = calculate_cost("gemini-2.5-pro", 250_000, 10_000, 20_000, 0)
-        expected = (250_000 * 2.50 + 10_000 * 15.0 + 20_000 * 0.25) / 1e6
+        # $0.1875 + $0.0375 + $0.0015 = $0.2265
+        expected = (250_000 * 0.75 + 10_000 * 3.75 + 20_000 * 0.075) / 1e6
         assert cost == pytest.approx(expected)
 
 
@@ -379,13 +404,17 @@ class TestDirectCatalogPricesMatchProviderPages:
         assert calculate_cost(name, 0, 0, 1_000_000, 0) == pytest.approx(read)
 
     def test_a_new_gemini_4_entry_derives_the_five_percent_cache_read(self):
-        """The rule, not only the catalog: an entry with no cache price gets 0.05x."""
-        assert _provider_cache_defaults("gemini-4-neon", 3.0) == (0.15, 0.0, None)
+        """The rule, not only the catalog: an entry with no cache price gets 0.05x.
+
+        Gemini has no cache-write fee, so the rule names no write price
+        (a written token costs the input rate).
+        """
+        assert _provider_cache_defaults("gemini-4-neon", 3.0) == (0.15, None, None)
         assert _provider_cache_defaults("openrouter/google/gemini-4-neon", 3.0) == (
-            0.15, 0.0, None,
+            0.15, None, None,
         )
         # Earlier Gemini generations keep Google's 0.1x read.
-        assert _provider_cache_defaults("gemini-3.6-flash", 0.75) == (0.075, 0.0, None)
+        assert _provider_cache_defaults("gemini-3.6-flash", 0.75) == (0.075, None, None)
         assert MODEL_INFO["gemini-3.6-flash"].cache_read_price_per_1M == pytest.approx(0.075)
 
     def test_gpt_audio_mini_audio_tokens_priced_separately(self):
@@ -410,8 +439,11 @@ class TestLongContextTierUsesPromptTokens:
         assert cost == pytest.approx(expected)
 
     def test_gemini_output_excluded_from_tier_decision(self):
-        cost = calculate_cost("gemini-2.5-pro", 150_000, 100_000)
-        assert cost == pytest.approx((150_000 * 1.25 + 100_000 * 10.0) / 1e6)
+        # gemini-3.1-pro-preview: $2 / $12 up to 200K PROMPT tokens, $4 / $18 above.
+        # 150K in + 100K out is 250K tokens in all but a 150K prompt:
+        # $0.30 + $1.20 = $1.50 (the long tier would be $0.60 + $1.80 = $2.40).
+        cost = calculate_cost("gemini-3.1-pro-preview", 150_000, 100_000)
+        assert cost == pytest.approx((150_000 * 2.0 + 100_000 * 12.0) / 1e6)
 
 
 class TestAnthropicCacheReadFamilies:
@@ -818,7 +850,9 @@ class TestGeminiProLatestIsFlatPriced:
             1.5,
         )
         assert _long_context_uplift("gemini-3.1-pro-preview") == (200_000, 2.0, 1.5)
-        assert _long_context_uplift("gemini-2.5-pro") == (200_000, 2.0, 1.5)
+        # Google's own gemini-2.5-pro had the same tier before 2026-12-01; since that
+        # day its requests are served and billed as gemini-3.8-flash, flat at $0.75 / $3.75.
+        assert _long_context_uplift("gemini-2.5-pro") is None
 
     def test_per_image_priced_gemini_3_pro_image_has_no_tier(self):
         assert _long_context_uplift("gemini-3-pro-image") is None
@@ -864,10 +898,12 @@ class TestHotAddedCustomModelCachePricing:
             model_info.USER_MY_MODELS_PATH.write_text(json.dumps({name: entry}), encoding="utf-8")
             info = model_info._lookup_model_info(name)
             assert info is not None
-            # OpenAI 4.1 family: cache reads at 0.25x, no cache-write charge.
+            # OpenAI 4.1 family: cache reads at 0.25x, no cache-write fee
+            # (a written token costs the $2.00 input rate).
             assert info.cache_read_price_per_1M == pytest.approx(0.5)
-            assert info.cache_write_price_per_1M == pytest.approx(0.0)
+            assert info.cache_write_price_per_1M is None
             assert calculate_cost(name, 0, 0, 100_000, 0) == pytest.approx(0.05)
+            assert calculate_cost(name, 0, 0, 0, 100_000) == pytest.approx(0.2)
             restart = model_info._build_model_info_entry(entry)
             model_info._apply_cache_pricing(name, restart)
             assert (

@@ -238,14 +238,22 @@ class TestAdapterRaisesOnRefusal:
         with pytest.raises(ModelRefusalError):
             m.generate()
 
-    def test_refused_response_usage_stays_billable(self, refusal_server: str) -> None:
-        """The refused request was billed (live usage ``in=1 out=9``), so
-        its response is handed to the agent's accounting exactly once."""
+    def test_refused_response_usage_is_recorded_once_and_not_billed(
+        self, refusal_server: str
+    ) -> None:
+        """The refused response is handed to the agent's accounting exactly
+        once, with its token counts (live usage ``in=1 out=9``).  It came
+        before any output and names no billed ``stop_details.category``,
+        and Anthropic does not bill such a refusal ("How refusals are
+        billed", platform.claude.com/docs/en/build-with-claude/refusals-and-fallback),
+        so the tokens are priced at nothing.  The billed cases are in
+        ``models/test_anthropic_refusal_billing.py``."""
         m = self._make_model(refusal_server)
         with pytest.raises(ModelRefusalError):
             m.generate_and_process_with_tools({}, tools_schema=[_OPENAI_FINISH_TOOL])
         refused = m.take_partial_usage_response()
         assert m.extract_input_output_token_counts_from_response(refused)[:2] == (1, 9)
+        assert m.cost_multiplier_for_response(refused) == 0.0
         assert m.take_partial_usage_response() is None
 
     def test_refused_turn_is_not_appended_to_conversation(

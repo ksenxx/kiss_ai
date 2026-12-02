@@ -3662,7 +3662,8 @@ class KISSAgent(Base):
             # The catalog holds Standard-tier rates; a provider that
             # served a differently priced tier (OpenAI Flex/Fast,
             # Anthropic fast mode or US-only inference) says so in
-            # the response.
+            # the response, and so does one that does not bill it at
+            # all (an Anthropic refusal before any output: factor 0).
             tier_multiplier = getattr(self.model, "cost_multiplier_for_response", None)
             factor = tier_multiplier(response) if callable(tier_multiplier) else 1.0
             if isinstance(factor, int | float):

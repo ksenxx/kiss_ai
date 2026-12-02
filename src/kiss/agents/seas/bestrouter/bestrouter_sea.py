@@ -36,10 +36,10 @@ from kiss.agents.seas.base.base_sea import BaseSea
 SIMPLE_MODEL = "claude-opus-5-5-medium"
 """The model a tab starts on; it answers simple questions and queries itself."""
 
-PRIMARY_MODEL = "claude-fable-5-2-max"
+PRIMARY_MODEL = "claude-fable-5-2-high"
 """The model that does every task but simple questions and queries."""
 
-REVIEW_MODEL = "gpt-6-astra-xhigh"
+REVIEW_MODEL = "gpt-6-astra-high"
 """The model that reviews and debugs the primary model's work."""
 
 WRITER_MODEL = "gemini-4-neon-high"
@@ -52,7 +52,7 @@ Use '{SIMPLE_MODEL}' for simple questions and queries.
 Use '{WRITER_MODEL}' for writing any documents, papers, reports, results which
 will be read by a human.  The writing must read like human-written  with
 natural tone with no AI slop.
-Use '{PRIMARY_MODEL}' model for all other tasks, including software development and
+Use '{PRIMARY_MODEL}' model for all other complex tasks, including software development and
 analysis. A task that mostly dispatches sub-agents may dispatch, wait and log on
 '{SIMPLE_MODEL}', but its judgement steps run on '{PRIMARY_MODEL}': call
 `set_model("{PRIMARY_MODEL}")` before you triage a failed test run, before you act on a

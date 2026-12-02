@@ -102,7 +102,13 @@ DISCOVERY_INSTRUCTIONS = f"""\
 Mandatory Instructions (MUST FOLLOW): You will be exploring, implementing, and evaluating
 novel ideas while doing AI discovery or auto research or optimization or AI research.
 Run DISCOVER(task) below exactly.  A task that asks only for research, ideas or a ranking
-still gets it, ranked by measured dev metrics.  If the user does not provide the metrics to optimize, search the internet extensively to find an ordered list of most relevant metrics for the given task ordered based on the importance of the metrics for the task.  Then run AI discovery on the task until you improve each of the metrics by a factor of 10X than the state-of-the-art obtained via internet research and by benchmarking existing publicly available SOTA research and/or implementations on publicly available popular benchmarks.  Do AI discovery on the given user task below.
+still gets it, ranked by measured dev metrics.  If the user does not provide the metrics to
+optimize, search the internet extensively to find an ordered list of most relevant metrics for
+the given task ordered based on the importance of the metrics for the task.  Then run AI
+discovery on the task until you improve each of the metrics by a factor of 10X than the
+state-of-the-art obtained via internet research and by benchmarking existing publicly
+available SOTA research and/or implementations on publicly available popular benchmarks.  Do
+AI discovery on the given user task below.
 
 ```
 # Files in <scratch dir>:

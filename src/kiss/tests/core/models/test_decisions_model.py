@@ -41,6 +41,7 @@ from kiss.core.models.decisions_model import (
 )
 from kiss.core.models.model import Attachment
 from kiss.core.models.model_info import MODEL_INFO, model
+from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.tests.server.pause import Pause
 
 JEV = "openrouter/~typesafe/jev-latest"
@@ -84,6 +85,7 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
     space every 15 ms (legal JSON whitespace, each one resetting a read
     timeout) until ``trickle_release`` is set or the client hangs up
     (``trickle_ended`` is set either way), then the live answers,
+    ``"usage:<json>"`` → the live answers with that JSON as ``usage``,
     anything else → the recorded live answers.  Every request body is
     appended to ``requests`` for assertions.
     """
@@ -138,6 +140,9 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
                 return
             finally:
                 _DecisionsHandler.trickle_ended.set()
+        elif isinstance(state, str) and state.startswith("usage:"):
+            usage = json.loads(state.removeprefix("usage:"))
+            self._send(200, {"model": "t", "answers": LIVE_ANSWERS, "usage": usage})
         else:
             self._send(
                 200,
@@ -496,6 +501,65 @@ def test_token_counts_default_to_zero_for_odd_responses() -> None:
         0,
         0,
     )
+    assert m.extract_cost_from_response(None) is None
+
+
+_FEE = 2e-06  # what OpenRouter charges for a BYOK request: its own fee
+_UPSTREAM = 4e-05  # what the provider bills the user's own key for that request
+_NO_AMOUNTS = (-1, float("nan"), float("inf"), True, "4e-05", None, 10**400)
+
+
+def _byok(upstream: Any, cost: Any = _FEE) -> dict[str, Any]:
+    """The ``usage`` of a BYOK reply: OpenRouter's fee *cost*, the provider's bill *upstream*."""
+    return {"cost": cost, "is_byok": True, "cost_details": {"upstream_inference_cost": upstream}}
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        # BYOK: ``cost`` is OpenRouter's fee only; the provider's bill comes on top of it.
+        (_byok(_UPSTREAM), _FEE + _UPSTREAM),
+        (_byok(_UPSTREAM, cost=0), _UPSTREAM),
+        ({"cost": _FEE, "is_byok": True}, _FEE),
+        ({"cost": _FEE, "is_byok": True, "cost_details": None}, _FEE),
+        *((_byok(no_amount), _FEE) for no_amount in _NO_AMOUNTS),
+        (_byok(1e308, cost=1e308), None),  # two amounts whose sum is none
+        # Not BYOK: the provider's bill is inside ``cost``; the live replies of 2026-12-02
+        # repeat it as ``upstream_inference_cost``, so adding it would bill the call twice.
+        ({**_byok(1.1634e-05, cost=1.1634e-05), "is_byok": False}, 1.1634e-05),
+        ({"cost": _FEE, "cost_details": {"upstream_inference_cost": _UPSTREAM}}, _FEE),
+        ({**_byok(_UPSTREAM), "is_byok": 1}, _FEE),
+        ({"cost": 0}, 0.0),  # a reported zero is a report
+        # A cost that is no amount is no report: the caller prices the tokens from the catalog.
+        *(({"cost": no_amount}, None) for no_amount in _NO_AMOUNTS),
+        (_byok(_UPSTREAM, cost=-1), None),
+        ({"is_byok": True, "cost_details": {"upstream_inference_cost": _UPSTREAM}}, None),
+        ({"input_tokens": 7}, None),
+        ("n/a", None),
+    ],
+)
+def test_reported_cost_is_the_whole_charge_as_the_chat_adapter_reads_it(
+    usage: Any, expected: float | None
+) -> None:
+    """``usage.cost``, plus the provider's own bill on a BYOK request; ``None`` when no amount.
+
+    December 2026 audit: the reader returned ``usage.cost`` as it came, so a
+    call on the user's own provider key was recorded at OpenRouter's fee alone,
+    a negative cost refunded the run and ``NaN`` switched its budget cap off.
+    Each usage crosses a real socket, and the chat adapter reads it the same.
+    """
+    with _decisions_server() as root:
+        m = DecisionsModel(JEV, base_url=root, api_key="k")
+        response = m.decide("usage:" + json.dumps(usage), QUESTIONS)
+    cost = m.extract_cost_from_response(response)
+    if expected is None:
+        assert cost is None
+    else:
+        assert isinstance(cost, float) and cost == pytest.approx(expected, rel=1e-12)
+    chat = OpenAICompatibleModel(
+        "openrouter/openai/gpt-4o", base_url="http://127.0.0.1:9", api_key="k"
+    )
+    assert cost == chat.extract_cost_from_response(response)
 
 
 def test_catalog_flags_jev_as_decisions_only() -> None:

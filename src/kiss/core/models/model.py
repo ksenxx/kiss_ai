@@ -1551,6 +1551,13 @@ class Model(ABC):
     #: :func:`~kiss.core.models.model_info._name_and_info`).
     info: "ModelInfo | None" = None
 
+    #: The AWS region :attr:`info` was priced for (``None`` on a model
+    #: built directly): an in-region Bedrock id costs more in AWS
+    #: GovCloud, and its adapter reprices the entry when it builds its
+    #: client for another region (see
+    #: :func:`~kiss.core.models.model_info.bedrock_rebill_for_region`).
+    info_aws_region: str | None = None
+
     #: Whether :meth:`native_tools_exposed` serves the tools to the model
     #: (Codex, over MCP).  The agent builds the native tool set and its
     #: executor only for a model that does.
@@ -1619,8 +1626,9 @@ class Model(ABC):
         self.client: Any = None
         # The inputs ``client`` was built from; see _reuse_client.
         self._client_inputs: tuple[Any, ...] | None = None
-        # A complete, billed response the adapter refused to use
-        # (truncated, incomplete, refused); see take_partial_usage_response.
+        # A complete response the adapter refused to use (truncated,
+        # incomplete, refused), whose usage the provider reported; see
+        # take_partial_usage_response.
         self._rejected_response: Any = None
         # Cumulative (epoch, USD, tokens, credited call keys) the model's
         # helpers (the vision bridge's calls, see
@@ -2336,32 +2344,39 @@ class Model(ABC):
         return None
 
     def cost_multiplier_for_response(self, response: Any) -> float:
-        """Return the factor the served processing tier applies to catalog rates.
+        """Return the factor the provider's billing of *response* applies to catalog rates.
 
         Some providers price the same tokens differently by processing
         tier and state in the response which tier served the call
         (OpenAI's ``service_tier``: Flex at half the Standard rate, Fast
-        at twice, Ultrafast at six times).  The agent multiplies the
-        :func:`~kiss.core.models.model_info.calculate_cost` estimate by
-        this factor; it is not applied to a provider-reported cost.  The
-        base implementation knows of no tiers.
+        at twice, Ultrafast at six times).  A provider may also leave a
+        response unbilled although it reports token counts for it
+        (Anthropic: a refusal before any output, outside its billed
+        categories), which is a factor of ``0.0``.  The agent multiplies
+        the :func:`~kiss.core.models.model_info.calculate_cost` estimate
+        by this factor; it is not applied to a provider-reported cost.
+        The base implementation knows of no tiers.
 
         Args:
             response: The raw API response object.
 
         Returns:
-            ``1.0`` unless the provider served a differently priced tier.
+            ``1.0`` unless the provider served a differently priced tier
+            or does not bill the response.
         """
         return 1.0
 
     def take_partial_usage_response(self) -> Any:
         """Return (and consume) usage for a generation that raised, if known.
 
-        A generation call can raise after the provider already billed it:
+        A generation call can raise after the provider already answered
+        it, and as a rule billed it:
         adapters reject a complete response they cannot use (output
         truncated at the token limit, an ``incomplete`` Responses status,
         a safety refusal) and record it in ``self._rejected_response``
-        just before raising.  Adapters that observe usage mid-stream (e.g.
+        just before raising (whether a refusal is billed is the
+        provider's rule, see :meth:`cost_multiplier_for_response`).
+        Adapters that observe usage mid-stream (e.g.
         Claude Code's per-message ``message_delta`` events) override this.
         The returned object suits
         :meth:`extract_input_output_token_counts_from_response`.
@@ -2369,7 +2384,7 @@ class Model(ABC):
         counted twice.
 
         Returns:
-            A response object carrying the billed usage, or ``None``.
+            A response object carrying the reported usage, or ``None``.
         """
         response = self._rejected_response
         self._rejected_response = None

@@ -367,10 +367,13 @@ def test_inference_profile_arn_is_priced_and_sent_verbatim(
     [
         # A geographic prefix the catalog has never seen still names its model.
         ("bedrock/ca.anthropic.claude-sonnet-5-5", "claude-sonnet-5-5", 1.1),
+        # So does a GovCloud (US) one, at that partition's own factor: AWS
+        # bills Claude there at 1.2x the global rate, not the commercial
+        # profiles' 1.1x (price list of us-gov-west-1, 2026-12-01).
         (
             "bedrock/us-gov.anthropic.claude-haiku-4-5-20251001-v1:0",
             "claude-haiku-4-5-20251001",
-            1.1,
+            1.2,
         ),
         # A global ARN carries no premium.
         (

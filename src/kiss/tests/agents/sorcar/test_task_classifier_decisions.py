@@ -68,6 +68,7 @@ SERVED_MODEL = "typesafe/jev-1.13-20260917"
 INPUT_TOKENS = 612
 OUTPUT_TOKENS = 5
 REPORTED_COST = 3.1e-05  # what the scripted endpoint says it charged (not the catalog rate)
+UPSTREAM_COST = 4.4e-05  # what the provider billed the user's own key for a ``byok`` state
 
 
 def _cached_decision(task: str) -> TaskClassification | None:
@@ -128,6 +129,12 @@ class _JevHandler(BaseHTTPRequestHandler):
             self._send(200, {"model": SERVED_MODEL, "usage": usage})  # charged, yet rejected
         elif state.startswith("no-usage"):
             self._send(200, {"model": SERVED_MODEL, "answers": _choice_answer("development")})
+        elif state.startswith("byok"):  # ``cost`` is then OpenRouter's fee only
+            details = {"upstream_inference_cost": UPSTREAM_COST}
+            byok = {**usage, "is_byok": True, "cost_details": details}
+            self._send(
+                200, {"model": SERVED_MODEL, "answers": _choice_answer("simple"), "usage": byok}
+            )
         elif state.startswith("answers:"):
             answers = json.loads(state[len("answers:"):])
             self._send(200, {"model": SERVED_MODEL, "answers": answers, "usage": usage})
@@ -281,6 +288,14 @@ def test_response_without_usage_still_yields_a_verdict(env: IsolatedKissHome) ->
     outcome = classify_task(task="no-usage build it", model_name="claude-haiku-4-5")
     assert outcome.classification == TaskClassification(is_simple=False)
     assert (outcome.budget_used, outcome.tokens_used, outcome.steps) == (0.0, 0, 0)
+
+
+def test_a_byok_verdict_is_charged_with_the_providers_own_bill(env: IsolatedKissHome) -> None:
+    """On a BYOK request ``usage.cost`` is OpenRouter's fee only (December 2026 audit)."""
+    outcome = classify_task(task="byok rename a variable", model_name="claude-haiku-4-5")
+    assert outcome.classification == TaskClassification(is_simple=True)
+    assert outcome.budget_used == pytest.approx(REPORTED_COST + UPSTREAM_COST)
+    assert outcome.tokens_used == INPUT_TOKENS + OUTPUT_TOKENS
 
 
 def test_decisions_model_config_honours_the_base_url_override(

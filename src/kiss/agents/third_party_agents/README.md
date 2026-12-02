@@ -6,9 +6,9 @@ helper modules and data files, plus the `govee.py` smart-light helper. Every one
 an external service — a messaging platform (Slack, Telegram, WhatsApp, ...), a service
 API (GitHub, Notion, PostgreSQL, ...), or a piece of agent infrastructure (A2A,
 OpenAI-compatible server) — and exposes it as a set of authenticated LLM tools. (The
-`/ask` command that answers questions about a running task from its own event log wraps
-no service; it lives with the Sorcar-extending SEAs in `src/kiss/agents/seas/ask/`, see
-[Task Q&A](#task-qa-the-ask-command).)
+`/ask` command that answers questions about a task, running or finished, from its own
+event log wraps no service; it lives with the Sorcar-extending SEAs in
+`src/kiss/agents/seas/ask/`, see [Task Q&A](#task-qa-the-ask-command).)
 
 For ordinary service actions you do not run these agents directly. You **prompt KISS
 Sorcar in plain language** on any of its UI surfaces, name the service you want acted
@@ -44,14 +44,17 @@ Every KISS Sorcar surface feeds the same local kiss-web daemon, so the **same
 plain-language prompts work everywhere**:
 
 1. **Web / mobile app.** Open the chat page and type your prompt in the chat box
-   (`@` mentions attach files; the model picker sits next to the input, and the
+   (`@` completes the paths of files and folders; an image or a PDF you paste, drop or
+   pick with **Attach files** in the "…" menu goes along with the prompt; the model
+   picker sits next to the input, and the
    per-task budget is the Settings panel's "Max budget per task").  The same page is
    served over a cloudflared tunnel — copy the URL and
    password from the Settings panel and open it on any phone, tablet, or browser.
-2. **Voice.** Switch on the mic button (the voice trigger: the page then listens
-   locally for the wake word, and the setting survives reloads) and speak, prefixed
-   with the wake word: *"Hey Sorcar, tell the eng Slack channel that the deploy is
-   done."* A wake counts only when the page's two local recognizers both hear it
+2. **Voice.** Switch on **Voice trigger** in the "…" menu below the chat box (the
+   page then listens locally for the wake word, and the setting survives reloads)
+   and speak, prefixed with the wake word: *"Hey Sorcar, tell the eng Slack channel
+   that the deploy is done."* A wake counts only when the page's two local
+   recognizers both hear it
    within 2.5 s of each other: one knowing just the phrase (spelled as the speech
    model hears the name, "hey sore car", "hey sir car", "hey sar car"), one with
    the full vocabulary, which settles for the word "hey" or a last few words
@@ -59,9 +62,15 @@ plain-language prompts work everywhere**:
    name starts at one of the first eight words of the transcript — "sorcar", a
    spelling it is heard as ("sorkar", "sarkar", "soccer", "sir car", ...) or any
    single word one edit away from it — and cuts everything up to and including
-   it before running the rest, so background talk and sound-alikes are dropped. You
-   can also steer a running task by voice; Sorcar replies aloud in the language you
-   spoke.
+   it before running the rest, so background talk and sound-alikes are dropped.
+   Every task spoken after the wake word runs in one dedicated voice chat, whichever
+   chat is on screen (its id is `voice_chat_id` in `~/.kiss/config.json`, drawn on
+   first use and shared by every surface of the daemon). Words spoken while that
+   chat's task is still running reach it as a message, so you can steer it by voice.
+   The exception is a chat on screen that is waiting for your answer to a question:
+   what you say after the wake word then answers it. Sorcar replies aloud in the
+   language you spoke. The mic button below the chat box is something else: dictation
+   without a wake word, which types what you say at the cursor, in English.
 3. **Your existing messaging apps.** Once a channel gateway is running (see
    [Always-on gateways](#always-on-gateways) below), any message you send to the bot
    in Telegram, Slack, Discord, email, WhatsApp, ... *is* a prompt: it becomes a
@@ -123,6 +132,18 @@ them. Each dispatched channel session's system prompt tells it to handle only it
 and never call `run_agent` (it keeps the standard toolset, so this is a prompt rule, not
 a tool restriction), so let the session you are chatting with do the coordination — which
 it does by default.
+
+A file you attach to the prompt (the web app takes images and PDFs) can be forwarded as
+well. The model sees an attachment
+inline, but a channel tool takes a file path, so Sorcar writes every attachment to a
+file of its own under `attachments/` in the task's scratch directory
+(`attachment-<random><ext>`, the extension taken from the MIME type, `.bin` when it has
+none) and names the saved paths in the prompt, for the files of the first message and
+for those added to a running task alike (`sorcar_agent.save_attachments`). Signal's and
+iMessage's `send_attachment`, Telegram's `send_photo` and `send_document` and WhatsApp's
+`send_whatsapp_file` take such a path:
+
+> Send the attached screenshot to +15551234567 on Signal with the text "new dashboard".
 
 When you want a specific channel with no routing guesswork, start the prompt with its
 slash command: `/slack post "deploy done" to #eng`. Every SEA folder `xxx/xxx_sea.py`
@@ -198,12 +219,17 @@ conversation:
 > Check my GitHub auth; if it's missing, sign me in and store the credential.
 
 You do not have to type such a prompt yourself. The right sidebar's **Connectors** panel
-lists every channel agent with a connected /
-not-connected / unknown badge — the daemon probes them in a short-lived subprocess
+shows a grid of logo tiles, one per channel agent (a service that has no logo shows its
+initials), under a status line that reads "N of M connected": connected services come
+first, in their brand's colour; the others are
+greyed out, with a warning dot when the state could not be checked; and the status line
+names the tile under the pointer or with the keyboard focus instead ("Slack: not
+connected. Click to connect in a new task"). The daemon probes the channels in a
+short-lived subprocess
 (`python -m kiss.agents.third_party_agents.auth_status`; the result is cached for 30
 seconds). Inside that subprocess every channel is probed concurrently with a 20-second
-deadline: a channel still running when it expires gets an unknown badge ("status check
-timed out"), as does one whose agent cannot be built. The subprocess itself has 45
+deadline: a channel still running when it expires is reported as unknown ("status check
+timed out"), as is one whose agent cannot be built. The subprocess itself has 45
 seconds; if it fails or overruns, the daemon gets no list at all and serves the last
 good result; with none yet, the panel says "Could not check the connectors. Press refresh to
 try again." A service enrolled in the Muse
@@ -212,10 +238,12 @@ vault counts as connected; a Google service also needs its sign-in record
 install. The probe makes no network call, so it does not ask Google whether the
 sign-in is still accepted; `check_<service>_auth` does. Google Chat also counts as
 connected when its local `service_account.json` loads, with or without a Google
-sign-in — and
-clicking an app that is not connected
+sign-in. Clicking a greyed tile
 opens a new chat that runs a "Connect my *X* app" task
-through `run_agent`, which drives the same auth tools described below.
+through `run_agent`, which drives the same auth tools described below; the tile then
+pulses and cannot be clicked again until the service is reported connected, or for 30
+minutes. A finger or a pen cannot hover, so its first tap names the tile and its second
+one connects it.
 
 Each channel's `check_<service>_auth` returns setup instructions when unconfigured,
 and several channels go further with a guided sign-in. Three styles exist, and in
@@ -226,25 +254,51 @@ The sign-in page or developer portal opens in **your own browser**, the one you 
 signed in to everything with (`kiss.core.browser_handoff.open_for_user`). Each
 place is tried in this order and the first that works is used:
 
-1. **Your Chrome**, when the *KISS Sorcar Bridge* extension is connected there
-   ("Drive my Chrome" in Settings). The agent then completes the page itself with
+1. **Your Chrome**, when the *KISS Sorcar Bridge* extension is connected there: you
+   load it once, unpacked, from `~/kiss_chrome_extension`, and "Drive my Chrome" in
+   Settings, on by default, has the daemon start its side of the bridge at boot. The
+   agent then completes the page itself with
    `use_my_chrome`, a tool it holds only while the service is not signed in: it picks
    the account, presses Continue / Allow / Authorize, creates the API key in a
-   developer portal and reads it back. It asks you only for a secret that is yours
+   developer portal and reads it back. It asks you for a secret that is yours
    alone (a password, a passkey, a one-time or 2FA code, a CAPTCHA), which you type on
-   the page, and before a step that costs money or changes your account beyond this
-   connection. If you are signed in already, a connection is made without a question.
-2. **Your default browser.** The agent cannot act there, so it tells you what to press
-   and polls for the result. `$BROWSER` picks the browser; `KISS_HEADLESS=1` turns this
-   step off.
-3. The **Browser tab**, the browser the daemon streams to the web app, only when the
-   daemon is watched from another device alone (a phone or a laptop through the
-   tunnel) and so has no browser of yours within reach. The agent completes the page
+   the page, which account or workspace to use when that is ambiguous, to press a
+   control yourself when the same click had no effect twice, and before a step that
+   costs money or changes your account beyond this connection. If you are signed in
+   already, a connection is made without a question.
+   The Chrome tab it works in is also shown as a Browser tab on every KISS surface, so
+   you can follow it from another device (`kiss.agents.sorcar.chrome_mirror`).
+2. **A link in the chat**, when the daemon is watched only from a device that runs no
+   daemon of its own (a phone, or a laptop on the web app through the tunnel) and the
+   page is a web page whose sign-in does not end on a redirect to
+   `http://localhost:PORT`. The daemon's default browser would open where nobody
+   looks, so nothing is opened: the agent shows you the link with
+   `ask_user_question`, you open it in the browser you are looking from, where you are
+   signed in, and the agent polls for the result
+   (`kiss.server.user_browser.UserBrowser.open`).
+3. **Your default browser**, when somebody watches the daemon from its own machine,
+   or nobody watches it. The agent cannot act there, so it
+   tells you what to press and polls for the result. `$BROWSER` picks the browser; the
+   step is skipped in Docker, on Linux without a display and with `KISS_HEADLESS=1`.
+4. The **Browser tab**, the browser the daemon streams to the web app, for what is
+   left: a sign-in that does end on such a redirect, which only a browser on the
+   daemon's machine can follow, or a local file such as a QR-code page, while the
+   daemon is watched only from such a device; and any page when the default browser
+   was skipped or could not be opened. The agent completes the page
    there as well, in front of you, with its own browser tools: its `go_to_url` of the
    page's URL puts it on that very tab (no second tab, and the page is not loaded
    again), it presses what it can and asks you only to type a secret into the tab, and
    it closes the tab with `show_browser(visible=False)` when the page confirms. No
    cookie moves between that browser and the agent's own, in either direction.
+   Nobody sits at that browser's own window, so it starts without the two things
+   that would raise a native dialog nobody could answer: WebAuthn is off
+   (`web_stealth.disabled_blink_features`), so a page that wants a passkey or a
+   security key offers its other sign-in methods, and on Linux a stand-in
+   `xdg-settings` in `~/.kiss/browser-shims/` makes Chrome drop a link to a desktop
+   app such as `slack://` instead of asking "Open xdg-open?"
+   (`web_stealth.external_app_guard`). That question is tied to the tab and takes
+   every click and key from the page until it is answered, which is what kept a Slack
+   sign-in from completing there.
 
 "Your" browser is the one of the machine you sit at. When the chat tab is bound to a
 registered machine (the Machines panel), the task runs there, and that machine's
@@ -284,8 +338,10 @@ so you can finish by hand when no window appeared.
 - **MCP servers with OAuth** (Notion, Linear, Asana, Zoom and any remote MCP server).
   Sorcar's `connect_mcp_server(name)` tool (or `python -m kiss.agents.sorcar.mcp_oauth
   <name>`) runs the MCP authorization flow directly against the server: the client
-  registers itself (CIMD or dynamic registration), you sign in and click Allow, and
-  the tokens land in `~/.kiss/mcp_auth/<server>.<digest>.json` (one file per server
+  registers itself (CIMD or dynamic registration), the page opens as described above
+  (the agent clicks Allow in your Chrome or in the Browser tab, else you sign in and
+  click it), and the tokens land in `~/.kiss/mcp_auth/<server>.<digest>.json` (one
+  file per server
   name and URL, the file naming its URL), where later runs refresh them. The flow
   waits up to ten minutes for you to click Allow (`_LOGIN_TIMEOUT`; the whole
   flow, handshake included, is bounded by that plus the minute of
@@ -319,8 +375,9 @@ so you can finish by hand when no window appeared.
   With a client in place, `authenticate_<service>` starts the authorization-code flow
   with PKCE on the loopback redirect `http://localhost:53682/callback`, asks only for
   the scopes that service's tools need, and opens Google's consent page as described
-  above; the account is picked and Allow is clicked there (by the agent in your Chrome,
-  else by you), and `finish_<service>_auth` stores the token pair (answering `pending`
+  above; the account is picked and Allow is clicked there (by the agent in your Chrome
+  or in the Browser tab, else by you), and `finish_<service>_auth` stores the token
+  pair (answering `pending`
   until the approval lands, and refusing a grant with a permission unticked). Each
   service has its own pair: in the Muse vault when Muse-auth is on, where the daemon
   refreshes it and the agent process holds only a surrogate, otherwise in
@@ -460,7 +517,7 @@ helpers noted below, such as `finish_<service>_auth` and the browser-setup tools
 | Gmail | `gmail` | no | Google sign-in (`authenticate_gmail`, `finish_gmail_auth`), sign-in record in `gmail/` | `get_profile`, `list_messages`, `get_message`, `send_email`, `reply_to_message` (`draft_only=True` saves the reply as an in-thread draft instead of sending it), `create_draft` (given a `thread_id` it becomes an in-thread reply draft, with the recipient, subject and `In-Reply-To`/`References` headers resolved from the thread's newest message when omitted), `trash_message`, `untrash_message`, `modify_labels`, `list_labels`, `create_label`, `get_attachment`, `get_thread` |
 | Google Chat | `googlechat` | yes | service account (`authenticate_googlechat_service_account`) or Google sign-in with a Workspace account (`authenticate_googlechat`, `finish_googlechat_auth`), `googlechat/` | `list_spaces`, `get_space`, `list_members`, `list_messages`, `get_message`, `post_message`, `update_message`, `delete_message`, `create_space` |
 | Home Assistant | `homeassistant` | no | `base_url` + long-lived token, `homeassistant/config.json` | `ha_get_states`, `ha_call_service`, `ha_list_services`, `ha_get_history`, `ha_render_template`, `ha_fire_event` |
-| iMessage (macOS AppleScript) | `imessage` | no | local Messages app, `imessage/config.json` | `send_imessage`, `send_attachment`, `list_conversations`, `get_messages` |
+| iMessage (macOS AppleScript) | `imessage` | no | local Messages app, `imessage/config.json` | `send_imessage`, `send_attachment`, `list_conversations`, `list_messages` |
 | IRC | `irc` | yes | server/nick (+ NickServ), `irc/config.json` | `connect_irc`, `join_irc_channel`, `leave_channel`, `post_message`, `send_notice`, `get_topic`, `set_topic`, `kick_user`, `whois`, `identify_nickserv` |
 | LINE | `line` | yes | channel access token, `line/config.json` | `push_text_message`, `reply_message`, `get_profile`, `get_quota`, `leave_group`, `push_image_message` |
 | Matrix | `matrix` | yes | browser sign-in via the homeserver's OAuth 2.0 device grant (`authenticate_matrix(homeserver_url)`, `finish_matrix_auth`; matrix.org and other MAS-backed servers; the agent renews the short-lived token itself) or a hand-supplied access token (matrix-nio), `matrix/config.json` | `list_rooms`, `join_room`, `leave_room`, `send_text_message`, `send_notice`, `get_room_members`, `invite_user`, `kick_user`, `create_room`, `get_profile`, `refresh_if_needed` (renews an OAuth-issued token) |
@@ -486,7 +543,12 @@ helpers noted below, such as `finish_<service>_auth` and the browser-setup tools
 | Zalo Official Account | `zalo` | yes | OA access token, `zalo/config.json` | `send_text_message`, `send_image_message`, `get_follower_profile`, `get_followers`, `get_oa_info`, `get_recent_messages`, `get_conversation`, `upload_image` |
 
 Platform notes: BlueBubbles and iMessage are macOS-only (BlueBubbles needs a Mac running
-the BlueBubbles server; iMessage drives the local Messages app via `osascript`). The
+the BlueBubbles server; iMessage sends through the local Messages app via `osascript`
+and reads history, which the app's AppleScript dictionary does not expose, from
+`~/Library/Messages/chat.db`, opened read-only: `list_conversations` and
+`list_messages(chat_id, since, limit)` need Full Disk Access for the app that runs the
+agent, and a failed read of the database says where to grant it;
+`imessage/chat_db.py`). The
 email agent drops automated mail (no-reply senders, `Auto-Submitted`, `Precedence:
 bulk/junk/list`, `List-Id` mailing-list mail) from the gateway loop so it only answers
 real people. The webhook
@@ -562,11 +624,27 @@ on, but ways for *other software* to send prompts to your daemon.
 
 `/ask` wraps no external service, so its SEA is not in this package: it is
 `src/kiss/agents/seas/ask/ask_sea.py`, next to the other Sorcar-extending SEAs, and is
-described here because it is used from the same chat surfaces. On an idle tab,
-`/ask <question>` runs the SEA directly in the tab, like every slash command, with your
-question as the task; the SEA's `prompt(task)` method appends an instruction naming
-the task you are asking about (`{task_id}`, filled in by the daemon from the run's
-parent task id) and telling the agent to call `task_context` on it. The answering session has exactly two tools: `task_context(task_id)`
+described here because it is used from the same chat surfaces. In the web app,
+`/ask <question>` typed into a chat that has a task starts no task of its own: the
+daemon answers it through a background side channel. While a task runs in the tab, the
+question is about that task, and the running agent is not interrupted. When none runs,
+it is about the task a new task in that tab would continue (the task you opened from
+the history, else the chat's last task; `commands._deliver_idle_ask`); a chat with no
+such task refuses the message with "There is no task in this chat to ask about yet."
+and puts it back in the composer. Either way
+the answering session shows as a nested sub-agent tab under the tab you typed into only
+while it works (the tab closes when it finishes and does not reappear on reload), and the
+reply lands in that task's transcript as a persisted "Answer" panel that quotes the
+question, in whichever tab shows that task when the answer arrives (the tab you typed
+into may have been closed and the task reopened in another), and it is kept with the
+task even when the answer lands after the task has finished. In a tab that has run
+nothing yet, `/ask <question>` is a slash command like any other and runs the SEA as the
+tab's task, which has no parent task and so nothing to describe.
+
+The SEA's `prompt(task)` method appends to your question an instruction naming the task
+you are asking about (`{task_id}`, filled in by the daemon from the run's parent task
+id, which for a side-channel run is the task asked about) and telling the agent to call
+`task_context` on it. The answering session has exactly two tools: `task_context(task_id)`
 and `finish`. `task_context` (over `kiss.agents.sorcar.task_digest.context`) returns the
 whole context in one call: the task's status, model, spend and the sub-agents it
 dispatched, the newest 8k characters of the task's progress log (`<scratch dir>/PROGRESS.md`,
@@ -580,16 +658,9 @@ directive and a playbook asking for two or three plain sentences drawn only from
 context, and its `tools()` supplies the single `task_context` tool under
 `"tool_profile": "none"`, so no built-in tool (no shell, no
 file access) is offered; its `WorkerSea` base turns off web tools and memory, so there
-are no browser tools and no memory tools either; it cannot touch the running task's
-working tree. Typed into a tab whose task is still running, the question
-is instead dispatched directly to the daemon through a background side channel that does
-not interrupt the running agent:
-the answering session shows as a nested sub-agent tab under the running task's tab only
-while it works (the tab closes when it finishes and does not reappear on reload), and the
-reply lands in that task's transcript as a persisted "Answer" panel that quotes the
-question, in whichever tab shows that task when the answer arrives (the tab you typed
-into may have been closed and the task reopened in another), and it is kept with the
-task even when the answer lands after the task has finished. Files attached to the `/ask` message travel with the question to the
+are no browser tools and no memory tools either; it cannot touch the task's
+working tree. Files attached to a `/ask` message that the side channel answers travel
+with the question to the
 answering run (the side channel passes them as the `attachments` of its
 `daemon_client.run` call), and the answering session's spend is charged to the task you
 asked about. The task-info panel's Task Progress update (`src/kiss/server/task_update.py`)
@@ -681,8 +752,8 @@ explicit target:
 
 > Post "deploy of v2.3 finished, all green" to the Slack channel #eng.
 
-**2. Authenticate in chat, not in config files** (or click the app in the sidebar's
-Connectors panel, which submits an equivalent prompt for you):
+**2. Authenticate in chat, not in config files** (or click the service's greyed tile in
+the sidebar's Connectors panel, which submits an equivalent prompt for you in a new chat):
 
 > Check my GitHub auth; if it's missing, sign me in and store the credential.
 
@@ -704,7 +775,8 @@ polite request.
 
 > Notify me on ntfy that the benchmark finished: 42.3 seconds, 0 failures.
 
-**5. Speak it.** Press the mic button on any chat surface:
+**5. Speak it.** With **Voice trigger** switched on in the "…" menu below the chat box,
+say (the mic button is dictation, which would only type these words):
 
 > Hey Sorcar, send "dinner at 7" to my family Telegram chat.
 

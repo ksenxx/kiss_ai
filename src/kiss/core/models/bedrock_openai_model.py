@@ -41,7 +41,11 @@ from kiss.core.kiss_error import KISSError
 from kiss.core.locked import locked_call
 from kiss.core.models.anthropic_model import _bedrock_credentials
 from kiss.core.models.model import ThinkingCallback, TokenCallback
-from kiss.core.models.model_info import bedrock_model_id, bedrock_openai_name
+from kiss.core.models.model_info import (
+    bedrock_model_id,
+    bedrock_openai_name,
+    bedrock_rebill_for_region,
+)
 from kiss.core.models.openai_compatible_model import (
     _CLIENT_TIMEOUT,
     _MAX_RETRIES,
@@ -210,8 +214,11 @@ class BedrockOpenAIModel(OpenAICompatibleModel2):
         from that very reading, as the Claude adapter builds its Bedrock
         client: a region or key pair saved between two runs reaches the
         next one, and its client is never kept under the other's reuse key.
+        The model's prices follow that region too (an in-region id costs
+        more in AWS GovCloud).
         """
         self._aws_settings = locked_call(user_config._config_lock, _bedrock_credentials)
+        bedrock_rebill_for_region(self, self._aws_settings[3])
         self.base_url = runtime_base_url(self._aws_settings[3])
         extra_headers = self.model_config.get("extra_headers") or {}
         headers = tuple(sorted(extra_headers.items()))

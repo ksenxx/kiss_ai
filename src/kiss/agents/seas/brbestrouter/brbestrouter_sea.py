@@ -33,14 +33,14 @@ from kiss.agents.seas.bestrouter.bestrouter_sea import routing_prompt
 SIMPLE_MODEL = "bedrock/global.anthropic.claude-opus-5-5-medium"
 """The model a tab starts on: Claude Opus 5.5 at medium effort via Bedrock."""
 
-PRIMARY_MODEL = "bedrock/global.anthropic.claude-opus-5-5-max"
+PRIMARY_MODEL = "bedrock/global.anthropic.claude-fable-5-2"
 """The model for every other task: Claude Opus 5.5 at max effort via Bedrock."""
 
-REVIEW_MODEL = "bedrock/global.anthropic.claude-fable-5-1-max"
+REVIEW_MODEL = "bedrock/global.openai.gpt-6.2-astra"
 """The model that reviews and debugs the primary model's work: Claude Fable 5.1 at max
 effort via Bedrock."""
 
-WRITER_MODEL = "bedrock/global.anthropic.claude-opus-5-5-max"
+WRITER_MODEL = "bedrock/global.anthropic.claude-opus-5-5"
 """The model that writes documents, papers, reports and results: Claude Opus 5.5 at max
 effort via Bedrock."""
 

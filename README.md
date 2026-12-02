@@ -32,7 +32,7 @@
   <sub>64-bit Linux &middot; x86-64 and ARM64 &middot; <a href="#linux-installer">how to install it</a></sub>
 </p>
 
-[![Version](https://img.shields.io/badge/version-2026.12.0-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
+[![Version](https://img.shields.io/badge/version-2026.12.1-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13-blue?style=flat-square)](https://www.python.org/)
 [![Website](https://img.shields.io/badge/website-kisssorcar.github.io-1976d2?style=flat-square)](https://kisssorcar.github.io/)
@@ -236,13 +236,13 @@ export OPENROUTER_API_KEY=...
 
 The default and fast models follow the first provider with a configured credential, in the priority order below, so an installation with a key for a single provider never starts with "No model":
 
-1. **Anthropic**: `claude-opus-5-5` (default) and `claude-sonnet-5-5` (fast).
-2. **OpenAI**: `gpt-6.1-sol-medium` (default) and `gpt-6-luna` (fast).
-3. **Gemini**: `gemini-3.8-flash` (default) and `gemini-3.5-flash-lite` (fast).
-4. **OpenRouter**: `openrouter/anthropic/claude-opus-5.5` (default) and `openrouter/anthropic/claude-sonnet-5.5` (fast).
+1. **Anthropic**: `claude-opus-5-5-medium` (default) and `claude-haiku-5-5` (fast).
+2. **OpenAI**: `gpt-6.2-sol-medium` (default) and `gpt-6-luna-medium` (fast).
+3. **Gemini**: `gemini-4-neon-medium` (default) and `gemini-4-hydrogen-medium` (fast).
+4. **OpenRouter**: `openrouter/anthropic/claude-opus-5.5-medium` (default) and `openrouter/anthropic/claude-haiku-5.5-medium` (fast).
 5. **Bedrock**: The cheapest registered `bedrock/` ID of that Anthropic model, or else the dearest (default) or cheapest (fast) registered `bedrock/` model by output price (see Amazon Bedrock below).
 6. **Claude Code CLI**: `cc/opus` (default) and `cc/haiku` (fast).
-7. **Codex CLI**: `codex/default`.
+7. **Codex CLI**: `codex/default` (default) and `codex/gpt-6-luna` (fast).
 
 #### Amazon Bedrock
 
@@ -263,6 +263,8 @@ export AWS_SECRET_ACCESS_KEY=...
 export AWS_SESSION_TOKEN=...          # temporary credentials only
 export AWS_REGION=us-east-1           # default when unset
 ```
+
+- **Ambient credentials**: With neither set, requests are signed with what boto3's default credential chain finds, so a profile in `~/.aws` (an SSO profile, or an `aws login` session of AWS CLI 2.32 or later), a web-identity token, or ECS container credentials configures Bedrock too. Credentials that come only from EC2 instance metadata are not detected.
 
 #### Settings: API keys
 
@@ -302,9 +304,9 @@ The model picker lists six bundled router agents under the `Router` group. These
   - Runs its routing session on `openrouter/anthropic/claude-opus-5.5-medium` (with pre-run classification off, and web tools and memory on).
   - Splits a task into units with a mechanical acceptance check and dispatches them to the cheapest model tier that passes the check, escalating on failure.
   - Keeps all candidates in one ordered list (`MODELS`) of `openrouter/...` models, so a single OpenRouter key runs every tier, and derives a model's tier from its catalog cost for a 200k-input, 20k-output unit, selecting the first candidate of the tier the installation can run:
-    1. **Small tier** (up to $0.10): Opens with `openrouter/z-ai/glm-5.3-flash`, `openrouter/openai/gpt-6-luna-xhigh`, `openrouter/deepseek/deepseek-v4.1-flash`.
-    2. **Medium tier** (up to $1): Opens with `openrouter/google/gemini-4-argon`, `openrouter/x-ai/grok-4.7`, `openrouter/openai/gpt-6.1-sol-high`.
-    3. **Frontier tier** (above $1): Opens with `openrouter/openai/gpt-6-astra`, `openrouter/anthropic/claude-fable-5.2-max`, `openrouter/anthropic/claude-opus-5.5-max`.
+    1. **Small tier** (up to $0.10): Opens with `openrouter/~z-ai/glm-latest`, `openrouter/~openai/gpt-luna-latest-xhigh`, `openrouter/~deepseek/deepseek-flash-latest`.
+    2. **Medium tier** (up to $1): Opens with `openrouter/google/gemini-4-neon`, `openrouter/~x-ai/grok-latest`, `openrouter/openai/gpt-6.2-sol-xhigh`.
+    3. **Frontier tier** (above $1): Opens with `openrouter/qwen/qwen3.8-max-prime`, `openrouter/openai/gpt-6.2-astra-xhigh`, `openrouter/anthropic/claude-fable-5.2-max`.
   - Keeps work that has no mechanical check in its own loop (plan and final acceptance on the frontier model, execution on the medium pick), and never routes guarded work, final acceptance of the whole task, root-cause analysis after two failed fixes, or prose sent on the user's behalf to the small or medium tier.
   - Switches its own model only at phase boundaries.
 - **`bestrouter`**:
@@ -345,24 +347,30 @@ Open the web app in a browser and type or speak your task. The chat interface pr
 - **Prompt autocomplete**: While typing, suggests completions from prompt history, promptlets, the active editor, and words and symbols used across your past tasks (**From your tasks**).
 - **Git worktree isolation**: Managed automatically by the agent inside a git checkout, with no setting to toggle.
 - **Checkpoints and rollbacks**: Top-level tasks in a git checkout provide **`checkpoint(name)`** and **`rollback(name)`**.
-- **Model picker**: Lists the available models for the machine shown in the chat header's drop-down, headed by up to three **Recently Used** models and then **Frequently Used** models before the vendor groups. Picking a model in a chat overrides the project and global defaults for that chat's tasks. When a `cc/` model is selected, hovering over or focusing the model pill shows the Claude plan's session, weekly, per-model, and usage-credit limits along with how long until each window resets.
+- **Model picker**: Lists the available models for the machine shown in the chat header's drop-down, headed by up to three **Recently Used** models and then **Frequently Used** models before the vendor groups. For `cc/*` and `codex/*` models, the row shows `$0.00 / $0.00` when the subscription pays (switch on, or switch off with no API key the launch would use); with the subscription switch off and an API key in the environment that the launch uses, it shows the per-1M prices of the API model the turn is billed under (for example `cc/claude-opus-5-5` $4.00 / $20.00, `codex/gpt-6-astra` $10.00 / $50.00), or `API price` when the API model is not known before the CLI runs (`cc/opus`, `cc/sonnet`, `cc/haiku`, `codex/default`, `codex/codex-auto-review`). The list is recomputed on every request for it and after a Settings save. Picking a model in a chat overrides the project and global defaults for that chat's tasks. When a `cc/` model is selected, hovering over or focusing the model pill shows the Claude plan's session, weekly, per-model, and usage-credit limits along with how long until each window resets.
 - **Working directory and model defaults**: Global **Default working directory** and **Default model** pickers live in **Settings** (a first install sets the default working directory to your home directory and shows it selected at the top of the chat). **Projects** can set their own overrides, and the working directory and model picked in a chat override both for tasks run in that chat.
 - **Per-task budget caps**: Sets maximum spend limits for individual tasks.
 - **Chat history**: Organizes chats and tasks with tags, editable summaries, sorting, filtering, and live metrics.
 - **Wake-word voice chat**
   - Speak "Hey Sorcar, …" via **Voice trigger** in the "…" menu to talk to Sorcar.
   - Every task spoken after the wake word runs in one dedicated voice chat, whichever chat is on screen. Words spoken while that chat's task is still running reach it as a message, and words spoken while the chat on screen waits for an answer are that answer.
-- **Voice dictation**: Click the mic button below the composer (where **Inject promptlet** used to be) to listen without a wake word.
+- **Voice dictation**: Click the mic button below the composer (where **Inject promptlet** used to be) to have what you say typed at the cursor, in English, without a wake word. OpenAI's `gpt-transcribe` writes the text (`gpt-audio` translates speech in another language), the words made out so far appear dimmed while you speak, and nothing is submitted for you. Dictation and the voice trigger never listen at the same time.
 - **Live steering**
   - Inject a message into a running agent or switch its model mid-run.
+  - Until the agent has read an injected message, its panel offers **Force**, which interrupts the tool call or model call in progress so the agent reads the message in its next step, and **Delete**, which takes the message out of the queue.
   - Wrap the message in `<task>…</task>` to queue it as the next task instead (after a click on an earlier task in the Chats panel, it continues that task).
   - A queued `<task>/command …</task>` runs as that slash command, through its SEA, in a run of its own once the current run has finished.
 - **Agent questions**
   - When an agent asks a question, every connected surface brings its tab forward and turns the composer into the answer box.
+- **Chat sounds**
+  - A short tone plays when you send a message, and another when a task finishes or the agent asks a question (sub-agents and scheduled runs finish silently).
+  - Untick **Play chat send/receive sounds** in Settings (on by default, kept per browser) to mute both; a project's own setting of the same name overrides the browser's for that project's chats.
 - **Browser tab**
   - Streams a real browser running alongside the daemon to every connected surface, selecting the browser executable in fallback order: `KISS_BROWSER` when set, the machine's default browser when it is Chromium-based, the first installed Chromium-family browser, then Playwright's bundled Chromium.
+  - Streams a tab the agent drives in your own Chrome (`attach_to_chrome`, `use_my_chrome`) as a Browser tab too. The tab stays yours: it is shown as it is, only what a viewer does in the Browser tab reaches it, and closing the Browser tab leaves the Chrome tab open.
+  - **Drive my Chrome** in Settings (on by default) runs the bridge that `use_my_chrome` connects through from daemon start; cleared, an agent's first use of your Chrome starts it. Set it up once: in Chrome on the computer that runs KISS Sorcar, open `chrome://extensions`, turn on Developer mode and leave it on, click "Load unpacked", and select `~/kiss_chrome_extension`; Chrome then lists the extension as "KISS Sorcar Bridge".
 - **Scheduled automations**
-  - Ask in plain language ("every weekday at 9am, summarize my unread Slack messages") and the built-in cron agent creates, lists, pauses, resumes, or removes the schedule; the Schedule panel has buttons for the same actions.
+  - Ask in plain language ("every weekday at 9am, summarize my unread Slack messages") and the built-in cron agent creates, lists, pauses, resumes, or removes the schedule; the Schedule panel lists the jobs, each with buttons to edit it, run it now, disable or enable it, and delete it (a new job is created by asking in chat).
 
 #### Remote access
 
@@ -535,9 +543,9 @@ Every SEA folder in a scanned directory whose settings do not mark it `hidden` i
 
 #### Bundled commands
 
-Channel agents (`/slack`, `/gmail`, and others) register as slash commands, along with 34 of the 36 bundled SEAs in `src/kiss/agents/seas/` (the hidden `coding` and `sorcar` SEAs register no command, and the `base` folder holds the base classes rather than a SEA):
+Channel agents (`/slack`, `/gmail`, and others) register as slash commands, along with 35 of the 37 bundled SEAs in `src/kiss/agents/seas/` (the hidden `coding` and `sorcar` SEAs register no command, and the `base` folder holds the base classes rather than a SEA):
 
-- `/ask`: Answers a question about the current task from its persisted events.
+- `/ask`: Answers a question about the current task from its persisted events. In a chat with no running task, it answers about the task a new task there would continue (the task you loaded from history, else the chat's last task).
 - `/sh`: Runs a shell command.
 - `/sync`: Commits uncommitted changes in the checkout on the current branch, fetches `origin/main`, merges it into that branch, and pushes.
   - When remote machines are registered, `/sync` runs in three phases so every checkout ends up with what the others pushed:
@@ -569,6 +577,9 @@ Channel agents (`/slack`, `/gmail`, and others) register as slash commands, alon
   - Executes inside the private kiss checkout (the clone of `https://github.com/ksenxx/kiss.git` in each login's home directory).
   - Reports each machine as ok or failed with the trailing lines of its output and the remote-access password redacted.
   - `/install <machine>[,<machine>]` installs only on the named machines.
+- `/kssync`: Runs `/sync`, then `/sync_history_and_memory`, then `/install`, each as a blocking `run_agent` sub-task of its own, and reports what each did.
+  - A step that fails is reported and the next one still runs.
+  - The text after the command (`/kssync this machine only`, `/kssync <remote>/<branch>`) goes to `/sync` alone; the other two steps cover every registered machine.
 - `/good_morning`: Generates the morning greeting shown in the web app.
 - `/recommendations`: Generates the stored next-task suggestions shown in the web app.
 - `/machine`: Registers, forgets, or lists remote Sorcar machines.
@@ -628,6 +639,7 @@ Channel agents (`/slack`, `/gmail`, and others) register as slash commands, alon
   - **Read-only and research modes**:
     - Tasks asking only for research, ideas, or a ranking still execute the loop and rank candidates by measured dev metrics.
     - Tasks forbidding changes to the repository run the loop in a lab copy of the artifact's current files at `<scratch dir>/lab` (with its own `git init` and `create_worktree`), returning the best point as `<scratch dir>/best.patch` from `git diff --binary` for the user to apply.
+  - **Metrics not given**: When the task names no metrics to optimize, the instructions have the agent search the internet for the task's most relevant metrics, ordered by importance, and aim to improve each tenfold over the state of the art, which it establishes from that research and by benchmarking publicly available implementations.
 - `/discover_viz`: Turns the persisted trajectory of a `/discover` run into one self-contained HTML animation of its Pareto frontier (`/discover_viz <task id or its first six or more characters>`; no id animates the newest `/discover` run, and the id of a task that is not itself a `/discover` run but dispatched some animates the newest of those, saying so in the tool's reply; a task that ran no discovery loop is refused with a list of recent runs):
   - **What the page shows**:
     - The evaluated points appear one by one, each drawn under its parent; a compose is joined to both of its points.
@@ -701,6 +713,7 @@ Additional bundled SEA rules and registration:
 
 - **Discovery**:
   - Discovers server configurations from installed extensions (`~/.kiss/extensions/`), installed plugins (`~/.kiss/plugins/`), `~/.kiss/mcp.json`, `<project>/.mcp.json`, and `<project>/.kiss/mcp.json` (later sources override earlier ones).
+  - A server entry's `includeTools` and `excludeTools` (lists of the server's tool names, as in Gemini CLI) select which of its tools the agent gets: an excluded tool is not offered, and a non-empty `includeTools` offers only the tools listed there (an omitted or empty list leaves every tool that is not excluded on offer).
 - **Authentication**:
   - Signs into remote servers that follow the MCP authorization spec (Notion, Linear, Asana, or any URL) directly from chat via the `connect_mcp_server` tool (`zoom` is also supported using a pre-registered app named by `KISS_MCP_ZOOM_CLIENT_ID`).
   - Stores tokens under `~/.kiss/mcp_auth/`, one file per server name and URL, so a server with the same name at another URL is never handed another server's token.
@@ -844,7 +857,7 @@ KISS Sorcar ships a catalog of **1153 models** across **7 provider categories**:
 - **Vendor effort ladders**: Any model whose reasoning effort the updater could set is listed once per accepted level on the vendor's ladder (every level up to the highest accepted by the probe):
   - OpenAI family: `-low`, `-medium`, `-high`, `-xhigh`
   - Claude and Moonshot/Kimi models: up to `-max`
-  - Gemini (`gemini-*`, including the Gemini flash and `gemini-4-argon` families): `-low`, `-medium`, `-high`
+  - Gemini (`gemini-*`, including the Gemini flash and `gemini-4-argon` families): `-low`, `-medium`, `-high`, and `-xhigh` on the models that accept it (`gemini-4-neon` and `gemini-4-hydrogen`)
 - **Alias behavior**:
   - Each alias sets `alias_of` to its base model, keeps the same prices and context length, and pins a `thinking` level.
   - The level suffix is stripped before calling the provider.
@@ -852,8 +865,9 @@ KISS Sorcar ships a catalog of **1153 models** across **7 provider categories**:
   - `cc/claude-*` entries are never probed because the `claude` CLI runs an unsupported level at the highest level below it instead of rejecting it; each `cc/claude-*` entry mirrors the level and aliases of its direct `claude-*` twin.
   - `cc/opus`, `cc/sonnet`, and `cc/haiku` name no fixed model and carry no effort aliases.
 - **Gemini (`gemini-*`) thinking configuration**:
-  - Direct `gemini-*` models are probed on Gemini's `low`/`medium`/`high` scale and send the level via `thinking_config.thinking_level`.
-  - Requesting `xhigh` or `max` through `reasoning_effort` maps to `high`.
+  - Direct `gemini-*` models are probed on Gemini's `low`/`medium`/`high`/`xhigh` scale and send the level via `thinking_config.thinking_level`.
+  - `openrouter/google/gemini-*` entries are never probed, because OpenRouter accepts `xhigh` even for the Gemini models that Google rejects at that level; an entry mirrors the level and aliases of its direct `gemini-*` twin, and one with no direct twin in the catalog carries no level and no effort aliases.
+  - Requesting `xhigh` or `max` through `reasoning_effort` maps to the model's top level: `xhigh` when the catalog lists an `-xhigh` alias for the model, else `high`.
   - When `model_config` specifies neither a level nor a budget, the entry's catalog `thinking` level is sent (so `gemini-4-argon-high` runs at high).
   - `include_thoughts` remains enabled unless `model_config` sets it to false, so thinking output appears in the UI.
   - If a reply is cut short by the output cap, the low-effort retry is skipped when the configured level is already low.
@@ -861,6 +875,11 @@ KISS Sorcar ships a catalog of **1153 models** across **7 provider categories**:
 ### Cost and budget tracking
 
 A request or turn is billed in one of two ways: a call whose model adapter returns a cost (the charge an `openrouter/*` response reports, the price of a `cc/*` or `codex/*` turn an API key paid for) is billed that amount, and every other call is priced from the catalog and scaled by the tier its response reports.
+
+### Provider errors and fallback
+
+- **Fallback model**: A run fails over to another model at most once, with a warning in the chat that names both models. After a non-retryable provider error (an invalid API key, an unavailable model, a credit balance that is too low), it switches to the fallback the catalog declares for the model or, with an OpenRouter key configured, to the same model on OpenRouter when the catalog lists it there; with neither, there is no switch. After a safety refusal, a content-filter stop, an output-cap cut-off, or repeated empty turns, it prefers a configured model of another family.
+- **Network outages**: A request that could not connect to the provider (DNS, TCP, or TLS failed) is retried, with waits that double from one second up to a minute. The retries end after 12 failures in a row (about five minutes) once a model has answered in the run, and after 3 before that; the run then continues on the fallback model when there is one.
 
 ## Contributing
 

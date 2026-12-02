@@ -37,6 +37,7 @@ follow the OpenRouter SDK reference
 
 import json
 import logging
+import sys
 import time
 import weakref
 from collections.abc import Callable
@@ -52,6 +53,7 @@ from kiss.core.models.model import (
     Model,
     ThinkingCallback,
     TokenCallback,
+    _get_attr_or_key,
     flatten_content_to_text,
 )
 from kiss.core.models.stream_abort import (
@@ -209,8 +211,8 @@ class DecisionsModel(Model):
         Returns:
             The parsed response: ``{"model": <served model id>, "answers":
             {name: answer, ...}, "usage": {"input_tokens", "output_tokens",
-            "cost"}, ...}``.  Answer shapes are documented on the three
-            question builders.
+            "cost", "is_byok", "cost_details"}, ...}``.  Answer shapes are
+            documented on the three question builders.
 
         The POST is watched by a :class:`RequestAbortWatchdog`: a thread
         parked inside the request can notice neither the thread's stop
@@ -368,21 +370,34 @@ class DecisionsModel(Model):
         return int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0), 0, 0
 
     def extract_cost_from_response(self, response: Any) -> float | None:
-        """Return the USD cost OpenRouter reports in ``usage.cost``.
+        """Return what OpenRouter reports the request cost, in USD.
+
+        ``usage.cost`` is what OpenRouter charges the user's OpenRouter
+        account for the request.  On a BYOK request (``usage.is_byok``: it
+        ran on the user's own provider key) that is OpenRouter's fee only,
+        and the provider bills ``usage.cost_details.upstream_inference_cost``
+        to that key, so the two are added.  Without BYOK the provider's
+        charge is already inside ``cost`` (live replies repeat it as
+        ``upstream_inference_cost``).  The chat adapter reads a reply the
+        same way (``OpenAICompatibleBase.extract_cost_from_response``).
 
         Args:
             response: The dict returned by :meth:`decide` / :meth:`generate`.
 
         Returns:
-            The reported cost, or ``None`` when the response lacks a numeric
-            ``usage.cost`` (the caller then prices the tokens from the catalog).
+            ``usage.cost``, plus ``upstream_inference_cost`` when
+            ``usage.is_byok`` is true, or ``None`` when the response has no
+            ``usage.cost`` that is an amount (:func:`_usd_amount`, as is the
+            sum); the caller then prices the tokens from the catalog.
         """
-        if not isinstance(response, dict) or not isinstance(response.get("usage"), dict):
-            return None
-        cost = response["usage"].get("cost")
-        if isinstance(cost, bool) or not isinstance(cost, int | float):
-            return None
-        return float(cost)
+        usage = _get_attr_or_key(response, "usage")
+        cost = _usd_amount(_get_attr_or_key(usage, "cost"))
+        if cost is None or _get_attr_or_key(usage, "is_byok") is not True:
+            return cost
+        upstream = _get_attr_or_key(
+            _get_attr_or_key(usage, "cost_details"), "upstream_inference_cost"
+        )
+        return _usd_amount(cost + (_usd_amount(upstream) or 0.0))
 
     def _cut_error(self, deadline: float) -> BaseException | None:
         """The error of a request the watchdog cut at a Stop or at *deadline*, else ``None``.
@@ -410,6 +425,27 @@ class DecisionsModel(Model):
             KISSError: Always.
         """
         raise KISSError(f"{self.model_name} is a decisions model and cannot embed text.")
+
+
+def _usd_amount(value: Any) -> float | None:
+    """Return *value* as a USD amount, or ``None`` when it is not one.
+
+    A reported cost is added to the task's spend, where ``NaN`` makes
+    every later budget comparison false and a negative figure refunds
+    the task; an integer beyond the float range does not convert at all.
+    The chat adapter's helper of this name is the same rule; it is not
+    imported because its module loads the OpenAI SDK.
+
+    Args:
+        value: A cost field of a response's ``usage``.
+
+    Returns:
+        The amount when *value* is a finite, non-negative number (a
+        boolean is not), else ``None``.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if 0 <= value <= sys.float_info.max else None
 
 
 def _http_error_message(response: httpx.Response) -> str:

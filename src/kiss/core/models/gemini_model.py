@@ -117,18 +117,32 @@ FOREIGN_CALL_SIGNATURE = b"skip_thought_signature_validator"
 # (https://ai.google.dev/gemini-api/docs/pricing, tabs Standard / Flex /
 # Priority; ``service_tier`` in ``model_config`` asks for one): Priority
 # at 1.8x the Standard rate of every token and Flex at half of it.  Read
-# 2026-11-19 for every model with the tabs (gemini-2.5-pro: $1.25 /
-# $10.00 / $0.125 Standard, $2.25 / $18.00 / $0.225 Priority, $0.625 /
-# $5.00 Flex).
+# 2026-12-02 for every model with the tabs (gemini-3.8-flash: $0.75 /
+# $3.75 / $0.075 Standard, $1.35 / $6.75 / $0.135 Priority, $0.375 /
+# $1.875 / $0.0375 Flex).
 _GEMINI_PRIORITY_MULTIPLIER = 1.8
 _GEMINI_FLEX_MULTIPLIER = 0.5
+
+# Ids Google no longer serves themselves: a request for one is answered,
+# and billed, by another model, which ``modelVersion`` of the response
+# names.  https://ai.google.dev/gemini-api/docs/deprecations and the
+# release notes of 2026-12-01: requests to gemini-2.5-pro "automatically
+# route to gemini-3.8-flash at Gemini 3.8 Flash rates" and requests to
+# gemini-2.5-flash "to gemini-3.5-flash-lite at Gemini 3.5 Flash-Lite
+# rates" (gemini-2.5-flash-lite and gemini-2.5-flash-image keep their
+# own).  The catalog entries of these ids hold the serving model's
+# Standard rates; the tier rule below is the serving model's as well.
+_ROUTED_TO: dict[str, str] = {
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+}
 
 # Cached input, where a tier's tab does not price it at the tier's factor
 # of the Standard price: (model name prefix, {tier: its factor of the
 # Standard cached price}).
 # - Flex leaves it at the Standard price on the older models
-#   (gemini-2.5-pro: $0.125 in both tabs; gemini-3.1-pro-preview and
-#   gemini-3-flash-preview: "Same as Standard").  Every model since
+#   (gemini-2.5-flash-lite: $0.01 in both tabs; gemini-3.1-pro-preview
+#   and gemini-3-flash-preview: "Same as Standard").  Every model since
 #   gemini-3.1-flash-lite halves it like the rest (gemini-4-carbon: $0.20
 #   -> $0.10), so that is what a name not listed here gets.
 # - gemini-3.5-flash-lite: $0.03 Standard, $0.02 Flex, $0.05 Priority
@@ -160,7 +174,10 @@ def _tier_factors(model_name: str, tier: str | None) -> tuple[float, float]:
     """Return what *tier* multiplies the Standard rates of *model_name* by.
 
     Args:
-        model_name: A direct Gemini model, or a thinking alias of one.
+        model_name: A direct Gemini model, or a thinking alias of one.  An
+            id Google routes to another model (:data:`_ROUTED_TO`) has
+            the factors of the model that serves it, and so has an
+            alias that is sent as that id (``gemini-2.5-pro-xhigh``).
         tier: The tier that served the call, in lower case, if known.
 
     Returns:
@@ -169,6 +186,7 @@ def _tier_factors(model_name: str, tier: str | None) -> tuple[float, float]:
     factor = {"priority": _GEMINI_PRIORITY_MULTIPLIER, "flex": _GEMINI_FLEX_MULTIPLIER}.get(
         tier or "", 1.0
     )
+    model_name = _ROUTED_TO.get(_strip_thinking_alias(model_name), model_name)
     for prefix, cached in _TIER_CACHED_INPUT:
         if model_name.startswith(prefix):
             return factor, cached.get(tier or "", factor)
@@ -1422,8 +1440,8 @@ class GeminiModel(Model):
         """Extracts token counts from a Gemini API response.
 
         Gemini prices audio input above text on several models (e.g.
-        gemini-2.5-flash: $1.00 audio vs $0.30 text per 1M, cached
-        $0.10 vs $0.03), so the AUDIO shares of the prompt
+        gemini-2.5-flash-lite: $0.30 audio vs $0.10 text per 1M, cached
+        $0.03 vs $0.01), so the AUDIO shares of the prompt
         (``prompt_tokens_details``) and of its cached part
         (``cache_tokens_details``) are split out for
         :func:`~kiss.core.models.model_info.calculate_cost` to bill at

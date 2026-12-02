@@ -146,9 +146,14 @@ def test_12h_write_rates_match_the_pricing_page(name: str, write_12h: float) -> 
 
 
 def test_models_without_write_billing_have_no_12h_tier() -> None:
-    """Pre-GPT-5.6 models bill no cache writes, so no long-lifetime rate is derived."""
-    assert MODEL_INFO["gpt-5.5"].cache_write_price_per_1M == 0.0
+    """Pre-GPT-5.6 models have no cache-write fee, so no write rate is derived.
+
+    A token written to the cache, at either lifetime, costs the input
+    rate ($5.00 per 1M on gpt-5.5).
+    """
+    assert MODEL_INFO["gpt-5.5"].cache_write_price_per_1M is None
     assert MODEL_INFO["gpt-5.5"].cache_write_1h_price_per_1M is None
+    assert calculate_cost("gpt-5.5", 0, 0, 0, 10_000, 10_000) == pytest.approx(20_000 * 5.0 / 1e6)
 
 
 def test_long_context_doubles_the_12h_write_rate() -> None:
