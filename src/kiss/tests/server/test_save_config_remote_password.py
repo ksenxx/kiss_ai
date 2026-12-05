@@ -6,9 +6,11 @@ configured:
 * A password-authenticated (forwarded) session whose ``saveConfig``
   carries a different ``remote_password`` gets ``remotePasswordChanged``
   with the new password BEFORE its ``configData`` (which shows the new
-  one); ``config.json`` holds it at once, with no daemon restart; the
-  same session is served when it repeats the new password and shut out
-  when it falls back to the old one.
+  one), and both before the ``models`` reply of the save (a listing may
+  be slow, and a daemon that forwarded the save waits for the
+  ``configData`` alone); ``config.json`` holds it at once, with no
+  daemon restart; the same session is served when it repeats the new
+  password and shut out when it falls back to the old one.
 * Frames that session sent with the old password before the event
   reached it (a command in flight) are still served; its first frame
   with the new password ends that allowance, and a fresh session with
@@ -86,16 +88,20 @@ class TestSaveConfigRemotePassword(_ServerCase):
         raise AssertionError(f"no {types} reply")
 
     async def _save(self, ws: Any, new: str, **frame: Any) -> None:
-        """Save the password *new* over *ws* and check the replies and ``config.json``."""
+        """Save the password *new* over *ws* and check the replies, their order and
+        ``config.json``."""
         await ws.send(json.dumps({
             "type": "saveConfig", "config": {"remote_password": new}, **frame,
         }))
-        changed = await self._recv_until(ws, "remotePasswordChanged", "configData")
-        self.assertEqual(changed["type"], "remotePasswordChanged", changed)
+        replies = ("remotePasswordChanged", "configData", "models")
+        changed = await self._recv_until(ws, *replies)
+        self.assertEqual(changed["type"], "remotePasswordChanged")
         self.assertEqual(changed["password"], new)
-        config = await self._recv_until(ws, "configData")
+        config = await self._recv_until(ws, *replies)
+        self.assertEqual(config["type"], "configData")
         self.assertEqual(config["config"]["remote_password"], new)
         self.assertEqual(load_config()["remote_password"], new)
+        self.assertEqual((await self._recv_until(ws, *replies))["type"], "models")
 
     async def test_remote_session_saves_and_carries_on_with_the_new_password(self) -> None:
         ws = await self._authed()
@@ -177,6 +183,7 @@ class TestSaveConfigRemotePassword(_ServerCase):
         self.assertEqual(config["type"], "configData", config)
         self.assertEqual(config["config"]["remote_password"], self.password)
         self.assertEqual(config["config"]["max_budget"], 7)
+        await self._recv_until(ws, "models")
         await ws.send(json.dumps({"type": "ping", "password": self.password}))
         self.assertEqual((await self._recv(ws))["type"], "pong")
         await ws.close()

@@ -86,6 +86,7 @@ from kiss.tests.agents.sorcar.chrome_extension_harness import (
 from kiss.tests.agents.sorcar.test_chrome_bridge_sweep1030 import LinePause
 from kiss.tests.branded_package import SEAMLESS_LOOP, make_branded_package
 from kiss.tests.conftest import posix_only
+from kiss.tests.server.pause import Pause
 
 # What a command answers once its deadline has passed, wherever it was then.
 _EXPIRED = re.compile(r"command (exceeded|waited out) its ")
@@ -1537,7 +1538,7 @@ def _telling(tab: int) -> bool:
 
 
 def test_a_watched_tab_streams_its_picture_until_the_session_detaches(chrome: _Chrome) -> None:
-    """Frames come in order for as long as each is acknowledged, and stop with the session."""
+    """New frames come for as long as each is acknowledged, and stop with the session."""
     tab, _ = chrome.open("/blink")
     session, viewer = _watch(chrome, tab)
     with pytest.raises(MirrorError, match="attached already") as refused:
@@ -1553,7 +1554,11 @@ def test_a_watched_tab_streams_its_picture_until_the_session_detaches(chrome: _C
         assert Image.open(io.BytesIO(base64.b64decode(frame["data"]))).format == "JPEG"
         stamps.append(frame["metadata"]["timestamp"])
         session.send("Page.screencastFrameAck", {"sessionId": frame["sessionId"]})
-    assert stamps == sorted(stamps)
+    # Eight pictures, each taken once.  Not "in the order of their stamps": Chrome stamps
+    # a frame when it captures it and sends it once it is encoded, so on a busy machine a
+    # frame now and then overtakes one taken before it (in 5 of 2400 screencasts read
+    # straight from Chrome's DevTools, by up to 50 ms).
+    assert len(set(stamps)) == 8
     session.detach()
     assert not _telling(tab)  # it waited for the event the viewer was being told meanwhile
     seen = viewer.events.qsize()
@@ -1566,7 +1571,13 @@ def test_a_watched_tab_streams_its_picture_until_the_session_detaches(chrome: _C
     again = _Viewer()
     again.leaves = session  # it leaves from the first event it is told, which waits for nothing
     session.attach(again.on_event, again.on_detached)
-    session.send("Page.startScreencast", {"format": "jpeg", "quality": 60})
+    try:
+        session.send("Page.startScreencast", {"format": "jpeg", "quality": 60})
+    except MirrorError as e:
+        # That first event (Page.screencastVisibilityChanged) is part of Chrome's handling
+        # of this very command: on a loaded machine the viewer has left, and the debugger
+        # is gone, before Chrome answers it.
+        assert "Detached while handling command" in str(e), e
     _until(lambda: not _telling(tab))
     assert again.leaves is None and again.events.qsize() == 1  # it left, and was told no more
     assert _debugger_refusal(chrome, tab) == ""
@@ -1883,21 +1894,38 @@ def _deaf(msg: dict[str, Any], size: int) -> None:
     """A listener that makes nothing of what its attachment says."""
 
 
+def _detaches(sending: dict[str, Any]) -> bool:
+    """Whether the call of ``ChromeBridge._send`` with the locals *sending* sends a detach."""
+    return bool(sending["cmd"] == "debugger_detach")
+
+
 def test_a_detach_is_asked_for_until_a_busy_connection_takes_it(chrome: _Chrome) -> None:
     """A detach that cannot be sent in its time is not given up: the tab would keep its debugger.
 
     Another command is held where it has the connection to itself, for
-    longer than one asking of the detach waits.
+    longer than one asking of the detach waits.  The asking that gets
+    the connection after it is held there in its turn, for all of its
+    time: that late the wait for a busy connection can end, and with
+    the connection (a timed wait wakes up to 0.15 s late on macOS, and
+    takes what was let go meanwhile).  It is not sent any more, and the
+    detach is asked for again: sent with nothing left of its time, its
+    frame had the connection cut as one whose extension stopped
+    reading, and the other command's answer was lost with it.
     """
+    asking = 0.3
     tab, _ = chrome.open("/blank?busy")
     bridge = chrome.live_bridge()
     watch = bridge.attach_debugger(tab, _deaf, 10)
-    with LinePause(ChromeBridge._send, "budget = max(deadline - time.monotonic(), 0.0)") as sending:
-        listing = _in_thread(bridge.call, "list_tabs", None, 20)
-        assert sending.paused.wait(10)
-        leaving = _in_thread(bridge.detach_debugger, tab, watch, 0.3)
-        time.sleep(1)
-        assert not leaving.done()  # still asking: the connection lives, and the debugger with it
+    first_line = "budget = max(deadline - time.monotonic(), 0.0)"
+    with Pause(ChromeBridge._send.__code__, _detaches) as late:
+        with LinePause(ChromeBridge._send, first_line) as sending:
+            listing = _in_thread(bridge.call, "list_tabs", None, 20)
+            assert sending.paused.wait(10)
+            leaving = _in_thread(bridge.detach_debugger, tab, watch, asking)
+            time.sleep(1)
+            assert not leaving.done()  # still asking: the connection lives, the debugger with it
+        assert late.paused.wait(10)  # the detach has the connection ...
+        time.sleep(asking)  # ... and nothing left of its time when it goes on
     assert leaving.result(10) is None and listing.result(10)
     assert _debugger_refusal(chrome, tab) == ""
 

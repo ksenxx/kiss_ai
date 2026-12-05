@@ -73,16 +73,27 @@ class TestSendSignalMessage(unittest.TestCase):
         self.assertTrue(result["error"])
 
 
-# A signal-cli stand-in that keeps a copy of the file a ``send -a`` attaches,
-# under the attached file's own extension (``sent.png``).
+# A signal-cli stand-in that parses ``send`` the way signal-cli does (``-a``
+# takes every following word, so a recipient after it is read as a file),
+# fails with signal-cli's "No recipients given" when none is left, and keeps
+# a copy of the attached file under its own extension (``sent.png``).
 _COPYING_SIGNAL_CLI = """#!/usr/bin/env python3
+import argparse
 import os
 import shutil
 import sys
-args = sys.argv[1:]
-if "-a" in args:
-    attached = args[args.index("-a") + 1]
-    here = os.path.dirname(os.path.abspath(__file__))
+parser = argparse.ArgumentParser()
+parser.add_argument("-u")
+sub = parser.add_subparsers(dest="command")
+send = sub.add_parser("send")
+send.add_argument("-m")
+send.add_argument("-a", nargs="*", default=[])
+send.add_argument("recipient", nargs="*")
+args = parser.parse_args()
+if not args.recipient:
+    sys.exit("No recipients given")
+here = os.path.dirname(os.path.abspath(__file__))
+for attached in args.a:
     shutil.copy(attached, os.path.join(here, "sent" + os.path.splitext(attached)[1]))
 sys.exit(0)
 """

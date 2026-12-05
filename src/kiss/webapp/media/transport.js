@@ -266,11 +266,17 @@
   // in the browser's history, a new browser page, a file opened in the
   // default browser or in its default application, a new project, a
   // daemon restart or
-  // update, a Git, worktree, commit, pull request or machine action, a
-  // sign-in step,
+  // update, a Git, worktree, commit, pull request or connector action, a
+  // sign-in step, a tunnel switched, signed in at its server again or
+  // signed out,
   // a paid transcription or forced task update, a file or model usage
-  // count), take back the folder or the model another surface picked
-  // for the chat since, take a piece of a dictated utterance's audio for the next
+  // count, a message to another user, its edit, deletion, reaction or
+  // read mark, a typing notice, a piece of a file sent or asked for in
+  // that chat), take back
+  // the folder or the model another surface picked for the chat since
+  // or the people the owner let sign in since, let somebody sign in
+  // again whom the owner took off that list since, take a piece of a
+  // dictated utterance's audio for the next
   // one (the pieces must also stay ahead of the ``voiceTranscribe`` that
   // ends them), or refuse the second delivery of the change the first one
   // made (a promptlet edited or deleted, a custom model added, a skill,
@@ -287,7 +293,7 @@
     'userAnswer',
     'newChat',
     'cronAction',
-    'machineAction',
+    'appAction',
     'addTrick',
     'editTrick',
     'deleteTrick',
@@ -304,6 +310,20 @@
     'voiceTranscribe',
     'voiceStream',
     'startCodexLogin',
+    'setTunnelMode',
+    'startTunnelLogin',
+    'tunnelLogout',
+    'setAllowedUsers',
+    'addAllowedUser',
+    'userChatSend',
+    'userChatEdit',
+    'userChatDelete',
+    'userChatReact',
+    'userChatRead',
+    'userChatTyping',
+    'userChatUpload',
+    'userChatUploadCancel',
+    'userChatDownload',
     'openExternal',
     'openInBrowser',
     'openWithDefaultApp',
@@ -805,6 +825,7 @@
 
   function _hideAuthModal() {
     _authPassword = '';
+    _stopSignIn();
     if (_authPromptCancel) _authPromptCancel();
     const input = document.getElementById('auth-modal-input');
     if (input) input.value = '';
@@ -831,6 +852,258 @@
   function _dropUnreachableNote() {
     const err = document.getElementById('auth-modal-error');
     if (err && err.textContent === _UNREACHABLE) err.textContent = '';
+  }
+
+  // ---- Sign-in instead of the password (``auth_required.signInProviders``) ----
+  //
+  // A daemon whose owner signed in with Google or Okta (Settings >
+  // "Access my machine from the Internet") names in ``auth_required``
+  // the providers a visitor may sign in with: the owner's alone, or
+  // every one once the owner let other people sign in.  The dialog
+  // then has a button for each above the password box: the daemon
+  // starts a sign-in for this visitor
+  // (GET /api/sign-in/start?provider=<the button's>), the visitor
+  // approves it on the provider's page with the code shown here, and
+  // the poll (GET /api/sign-in/poll) answers with a password once the
+  // approving account is the owner's (the remote password) or one the
+  // owner allowed (a session token of that user).  Either then takes
+  // the path of a typed password (``_onPasswordEntered``): sent in an
+  // ``auth`` frame, and stored only after ``auth_ok``.  Both requests
+  // carry the header ``X-Kiss-Sign-In`` (``start``, then the ticket),
+  // which a cross-site page cannot send.  Neither the ticket, the code
+  // nor the password is logged, and none is stored by this code.
+  const _SIGN_IN_LABELS = new Map([
+    ['google', 'Sign in with Google'],
+    ['okta', 'Sign in with Okta'],
+  ]);
+  // Longer than the daemon's 15 s relay deadline, but never an endless wait.
+  const _SIGN_IN_REQUEST_MS = 20000;
+  // The providers the last ``auth_required`` named (none: the dialog
+  // has the password box alone).
+  let _signInProviders = [];
+  // The sign-in the button started and that has not ended: null, or
+  // ``{timer, requestTimer, controller, ticket, intervalMs, deadline}``.
+  // The answer to a request of a sign-in that is no longer this one is dropped.
+  let _signIn = null;
+
+  /**
+   * The providers an ``auth_required`` lets a visitor sign in with:
+   * its ``signInProviders``, or the one ``signIn`` of a daemon older
+   * than that list.  Each once, and only those this page has a button
+   * for.
+   */
+  function _signInProvidersOf(msg) {
+    const named = Array.isArray(msg.signInProviders)
+      ? msg.signInProviders
+      : [msg.signIn];
+    return [...new Set(named)].filter(p => _SIGN_IN_LABELS.has(p));
+  }
+
+  /**
+   * The dialog's sign-in button of ``provider``.  The logo is the
+   * page's own symbol (chat.html ``#brand-logos``).
+   */
+  function _signInButton(provider) {
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const use = document.createElementNS(svgNs, 'use');
+    use.setAttribute('href', '#brand-logo-' + provider);
+    const logo = document.createElementNS(svgNs, 'svg');
+    logo.setAttribute('class', 'brand-logo');
+    logo.setAttribute('aria-hidden', 'true');
+    logo.setAttribute('focusable', 'false');
+    logo.appendChild(use);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'auth-modal-sign-in-' + provider;
+    btn.className = 'auth-modal-btn auth-modal-cancel auth-modal-sign-in';
+    btn.dataset.provider = provider;
+    btn.append(logo, _SIGN_IN_LABELS.get(provider));
+    btn.addEventListener('click', _startSignIn);
+    return btn;
+  }
+
+  /**
+   * Put a sign-in button for each of ``_signInProviders`` above the
+   * dialog's password box, or take them away when the daemon names no
+   * provider.
+   *
+   * The providers it already shows change nothing: the
+   * ``auth_required`` of a quiet reconnect must not end the sign-in
+   * whose code is on show.
+   */
+  function _syncSignInButtons() {
+    const old = document.getElementById('auth-modal-sign-in-block');
+    const shown = _signInProviders.join(' ');
+    if (old && old.dataset.providers === shown) return;
+    _stopSignIn();
+    if (old) old.remove();
+    const input = document.getElementById('auth-modal-input');
+    if (!input || !shown) return;
+    const note = document.createElement('div');
+    note.id = 'auth-modal-sign-in-note';
+    note.setAttribute('aria-live', 'polite');
+    const block = document.createElement('div');
+    block.id = 'auth-modal-sign-in-block';
+    block.dataset.providers = shown;
+    block.append(..._signInProviders.map(_signInButton), note);
+    const anchor = document.getElementById('auth-modal-label') || input;
+    anchor.parentNode.insertBefore(block, anchor);
+  }
+
+  /** Disable or enable every sign-in button of the dialog. */
+  function _setSignInButtonsDisabled(disabled) {
+    for (const btn of document.querySelectorAll('.auth-modal-sign-in')) {
+      btn.disabled = disabled;
+    }
+  }
+
+  /**
+   * GET one of the daemon's sign-in routes with ``value`` in the
+   * ``X-Kiss-Sign-In`` header.  Resolves to the JSON it answered,
+   * whatever the HTTP status, or to null when the request failed or
+   * the answer is no JSON (the link, a proxy's error page).
+   */
+  function _signInRequest(run, path, value) {
+    const controller = new AbortController();
+    run.controller = controller;
+    run.requestTimer = setTimeout(
+      () => controller.abort(),
+      _SIGN_IN_REQUEST_MS,
+    );
+    return fetch(path, {
+      cache: 'no-store',
+      headers: {'X-Kiss-Sign-In': value},
+      signal: controller.signal,
+    })
+      .then(res => res.json())
+      .catch(() => null)
+      .finally(() => {
+        _clearTimer(run.requestTimer);
+        run.requestTimer = null;
+        if (run.controller === controller) run.controller = null;
+      });
+  }
+
+  /** Why the sign-in ended, from the reply that ended it (null = none). */
+  function _signInError(reply) {
+    if (!reply) return 'The server did not answer. Try again.';
+    return String(reply.error || 'The sign-in failed. Try again.');
+  }
+
+  /**
+   * A sign-in button: start a sign-in with its provider, in place of
+   * the one that runs.
+   */
+  function _startSignIn(e) {
+    _stopSignIn();
+    const run = {timer: null, requestTimer: null, controller: null};
+    _signIn = run;
+    _setAuthError('');
+    _setSignInButtonsDisabled(true);
+    document.getElementById('auth-modal-sign-in-note').textContent =
+      'Starting the sign-in ...';
+    const provider = encodeURIComponent(e.currentTarget.dataset.provider);
+    _signInRequest(
+      run,
+      '/api/sign-in/start?provider=' + provider,
+      'start',
+    ).then(reply => _onSignInStarted(run, reply));
+  }
+
+  /**
+   * The daemon's answer to the start of sign-in ``run``: show the page
+   * to open (a link only when it is an https one) and the code to
+   * enter there, and poll every ``interval`` seconds for the approval;
+   * or say why it could not start.  What the daemon sent is set as text.
+   */
+  function _onSignInStarted(run, reply) {
+    if (run !== _signIn) return;
+    if (!reply || !reply.ticket) {
+      _endSignIn(_signInError(reply));
+      return;
+    }
+    run.ticket = reply.ticket;
+    run.intervalMs = Math.max(Number(reply.interval) || 5, 1) * 1000;
+    run.deadline = Date.now() + (Number(reply.expiresIn) || 600) * 1000;
+    const url = String(reply.url);
+    const href = reply.completeUrl || url;
+    let page = url;
+    if (/^https:\/\//i.test(href)) {
+      page = document.createElement('a');
+      page.href = href;
+      page.target = '_blank';
+      page.rel = 'noopener noreferrer';
+      page.textContent = url;
+    }
+    const code = document.createElement('code');
+    code.textContent = reply.code;
+    document
+      .getElementById('auth-modal-sign-in-note')
+      .replaceChildren('Open ', page, ' and enter the code ', code);
+    _setSignInButtonsDisabled(false);
+    run.timer = setTimeout(_pollSignIn, run.intervalMs);
+  }
+
+  /** One poll of the running sign-in, which gives up past its deadline. */
+  function _pollSignIn() {
+    const run = _signIn;
+    run.timer = null;
+    if (Date.now() > run.deadline) {
+      _endSignIn('The sign-in expired. Try again.');
+      return;
+    }
+    _signInRequest(run, '/api/sign-in/poll', run.ticket).then(reply =>
+      _onSignInPolled(run, reply),
+    );
+  }
+
+  /**
+   * The daemon's answer to a poll of sign-in ``run``.  Approved by an
+   * account that may get in, the password it carries (the remote
+   * password for the owner, a session token for a user the owner
+   * allowed) takes the path of a typed one: the pending prompt ends
+   * as it does on Unlock and ``_onPasswordEntered`` sends it.  A poll
+   * that got no answer is asked again, as one that is told to wait:
+   * the link may be back before the sign-in expires.  Anything else
+   * ends the sign-in with its reason in the dialog's alert line.
+   */
+  function _onSignInPolled(run, reply) {
+    if (run !== _signIn) return;
+    const status = reply ? reply.status : 'pending';
+    if (status === 'pending') {
+      run.timer = setTimeout(_pollSignIn, run.intervalMs);
+    } else if (status === 'ok' && reply.password) {
+      _stopSignIn();
+      if (_authPromptCancel) _authPromptCancel();
+      _onPasswordEntered(String(reply.password));
+    } else {
+      _endSignIn(_signInError(reply));
+    }
+  }
+
+  /** End the running sign-in and say why in the dialog's alert line. */
+  function _endSignIn(text) {
+    _stopSignIn();
+    _setAuthError(text);
+  }
+
+  /**
+   * Forget the running sign-in, if any: its timer is cleared, its
+   * answers are dropped, its code leaves the dialog and the buttons
+   * work again.
+   */
+  function _stopSignIn() {
+    const run = _signIn;
+    _signIn = null;
+    if (run) {
+      _clearTimer(run.timer);
+      _clearTimer(run.requestTimer);
+      if (run.controller) run.controller.abort();
+    }
+    const note = document.getElementById('auth-modal-sign-in-note');
+    if (!note) return;
+    _setSignInButtonsDisabled(false);
+    note.textContent = '';
   }
 
   /**
@@ -1280,6 +1553,10 @@
         // Stored password (if any) was rejected; drop it so a refresh
         // re-prompts instead of silently retrying the bad value.
         _forgetStoredPassword();
+        // The dialog offers the sign-in of each provider the daemon
+        // names, beside the password box.
+        _signInProviders = _signInProvidersOf(msg);
+        _syncSignInButtons();
         // Reveal ``#app`` so the auth modal (which lives INSIDE #app
         // in the chat.html template — see the ``AUTH_MODAL`` template
         // placeholder substituted by ``_build_html``) is no longer

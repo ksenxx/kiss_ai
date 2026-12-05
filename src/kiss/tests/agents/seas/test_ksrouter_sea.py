@@ -32,14 +32,15 @@ _SEA_PATH = Path(ksrouter_sea.__file__).resolve()
 
 
 def test_both_models_are_openrouter_twins_of_the_bestrouter_models() -> None:
-    """Fable 5.2 works, Astra (xhigh effort) reviews, both as priced ``openrouter/`` catalog
-    entries."""
-    assert ksrouter_sea.SIMPLE_MODEL == "openrouter/anthropic/claude-opus-5.5-medium"
+    """Fable 5.2 works, Astra 6.2 (xhigh effort) reviews, Neon (xhigh effort) writes, all as
+    priced ``openrouter/`` catalog entries; the bestrouter runs its own two at xhigh and high
+    effort."""
+    assert ksrouter_sea.SIMPLE_MODEL == "openrouter/anthropic/claude-opus-5.5-high"
     assert ksrouter_sea.PRIMARY_MODEL == "openrouter/anthropic/claude-fable-5.2-max"
-    assert ksrouter_sea.REVIEW_MODEL == "openrouter/openai/gpt-6-astra-xhigh"
-    assert ksrouter_sea.WRITER_MODEL == "openrouter/google/gemini-4-neon"
-    assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-max"
-    assert bestrouter_sea.REVIEW_MODEL == "gpt-6-astra-xhigh"
+    assert ksrouter_sea.REVIEW_MODEL == "openrouter/openai/gpt-6.2-astra-xhigh"
+    assert ksrouter_sea.WRITER_MODEL == "openrouter/google/gemini-4-neon-xhigh"
+    assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-xhigh"
+    assert bestrouter_sea.REVIEW_MODEL == "gpt-6-astra-high"
     for model in (
         ksrouter_sea.SIMPLE_MODEL,
         ksrouter_sea.PRIMARY_MODEL,
@@ -51,7 +52,8 @@ def test_both_models_are_openrouter_twins_of_the_bestrouter_models() -> None:
 
 
 def test_sea_methods_follow_the_contract_and_name_the_models_literally() -> None:
-    """The bestrouter protocol, headed for ``ksrouter``, with the OpenRouter names in it."""
+    """The router's own copy of the protocol, headed for ``ksrouter``, with the OpenRouter
+    names in it; ``routing_prompt`` renames it for a router derived from this one."""
     sea = KsrouterSea()
     assert sea.register_as_model() is True
     assert sea.settings({"tool_profile": "shell"}) == {
@@ -60,27 +62,28 @@ def test_sea_methods_follow_the_contract_and_name_the_models_literally() -> None
     protocol = ksrouter_sea.SYSTEM_PROMPT
     assert sea.system_prompt("BASE") == "BASE\n\n" + protocol
     assert protocol.startswith("## Model routing protocol (ksrouter)\n\n")
-    assert protocol == bestrouter_sea.routing_prompt(
-        "ksrouter",
-        ksrouter_sea.SIMPLE_MODEL,
-        ksrouter_sea.PRIMARY_MODEL,
-        ksrouter_sea.REVIEW_MODEL,
-        ksrouter_sea.WRITER_MODEL,
-    )
+    derived = ksrouter_sea.routing_prompt("mine", "simple-m", "primary-m", "review-m", "writer-m")
+    assert derived.startswith("## Model routing protocol (mine)\n\n")
+    assert "Use 'simple-m' for simple questions and queries." in derived
+    assert "`set_model(\"primary-m\")`" in derived and "`set_model(\"writer-m\")`" in derived
+    assert "`run_agent(model=\"review-m\", tool_profile=\"review\"," in derived
+    assert "openrouter/" not in derived
+    assert derived.split("Working rules:", 1)[1] == protocol.split("Working rules:", 1)[1]
     flat = " ".join(protocol.split())
     for phrase in (
-        "Use 'openrouter/anthropic/claude-opus-5.5-medium' for simple questions and queries.",
-        "Use 'openrouter/google/gemini-4-neon' for writing any documents, papers, reports, "
-        "results which will be read by a human.",
-        "Use 'openrouter/anthropic/claude-fable-5.2-max' model for all other tasks, including "
-        "software development and analysis.",
-        "Call `set_model(\"openrouter/google/gemini-4-neon\")` before you write the final "
-        "summary.",
-        "Use openrouter/openai/gpt-6-astra-xhigh through "
-        "`run_agent(model=\"openrouter/openai/gpt-6-astra-xhigh\", tool_profile=\"review\", "
+        "Use 'openrouter/anthropic/claude-opus-5.5-high' for simple questions and queries.",
+        "Use 'openrouter/google/gemini-4-neon-xhigh' for writing any documents, papers, "
+        "reports, results which will be read by a human.",
+        "Use 'openrouter/anthropic/claude-fable-5.2-max' model for all other tasks, "
+        "including software development and analysis.",
+        "Call `set_model(\"openrouter/google/gemini-4-neon-xhigh\")` before you write the "
+        "final summary.",
+        "Use openrouter/openai/gpt-6.2-astra-xhigh through "
+        "`run_agent(model=\"openrouter/openai/gpt-6.2-astra-xhigh\", tool_profile=\"review\", "
         "wait=\"false\")` for a thorough read-only review and debugging of the work of "
-        "'openrouter/anthropic/claude-fable-5.2-max' and 'openrouter/google/gemini-4-neon',",
-        "Use at most 75% of the task budget in openrouter/openai/gpt-6-astra-xhigh,",
+        "'openrouter/anthropic/claude-fable-5.2-max' and "
+        "'openrouter/google/gemini-4-neon-xhigh',",
+        "Use at most 75% of the task budget in openrouter/openai/gpt-6.2-astra-xhigh,",
         "Use the model names literally without hallucinating new model names.",
     ):
         assert phrase in flat, phrase

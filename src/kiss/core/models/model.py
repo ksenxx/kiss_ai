@@ -21,6 +21,7 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -646,6 +647,96 @@ def import_provider_module(name: str) -> types_module.ModuleType:
 #: this a peer that keeps dripping bytes would hold the request build for good.
 _TRANSCRIBE_DEADLINE_SECONDS = 300.0
 
+#: What OpenAI charges per second of audio that ``whisper-1`` transcribes.
+#: https://developers.openai.com/api/docs/pricing ("Transcription" table,
+#: read 2026-12-03): model "Whisper" (``whisper-1``), estimated cost
+#: "$0.006 / minute".  The page gives no rounding rule; the seconds billed
+#: are the ``usage.seconds`` of the ``verbose_json`` reply ("Usage
+#: statistics for models billed by audio input duration", whole seconds in
+#: the API reference's examples: 4 for a ``duration`` of 3.32), else its
+#: ``duration``.
+WHISPER_USD_PER_SECOND = 0.006 / 60
+
+#: ``open``: the innermost :func:`collect_transcription_fees` list of the thread.
+_transcription_fees = threading.local()
+
+
+def open_transcription_fees() -> list[float] | None:
+    """Return the innermost :func:`collect_transcription_fees` list of the calling thread.
+
+    What a thread started to work on the same request (the prompt-cache
+    keep-alive) passes to its own :func:`collect_transcription_fees`, so
+    that a transcription it pays for is billed with the request's.
+
+    Returns:
+        The open collector's list, or None when the thread has none open.
+    """
+    fees: list[float] | None = getattr(_transcription_fees, "open", None)
+    return fees
+
+
+@contextlib.contextmanager
+def collect_transcription_fees(into: list[float] | None = None) -> Iterator[list[float]]:
+    """Collect the fee of every :func:`transcribe_audio` call this thread makes meanwhile.
+
+    A transcription is a paid OpenAI call made deep inside the building of
+    a request for a model that takes no audio; whoever accounts for that
+    request (``KISSAgent.run``) opens a collector around it.  The innermost
+    collector open on the calling thread gets the fee; with none open the
+    fee is kept nowhere, so nothing accumulates in the process and no fee
+    reaches another task.
+
+    Args:
+        into: The list of a collector another thread has open
+            (:func:`open_transcription_fees`, read on that thread), which
+            this thread's fees join; None opens a collector of its own.
+
+    Yields:
+        The list each fee (USD) is appended to, and only ever appended
+        to (possibly by two threads): its owner bills the fees by their
+        position in it.
+    """
+    outer = getattr(_transcription_fees, "open", None)
+    fees: list[float] = [] if into is None else into
+    _transcription_fees.open = fees
+    try:
+        yield fees
+    finally:
+        _transcription_fees.open = outer
+
+
+def _record_transcription_fee(transcript: Any) -> None:
+    """Hand the fee of one Whisper *transcript* to the thread's open collector, if any.
+
+    Never raises: a reply that does not say how much audio was billed (a
+    gateway answering in plain text, a missing or invalid figure) is
+    logged and bills nothing.
+
+    Args:
+        transcript: The SDK's ``verbose_json`` transcription object, or
+            the reply's text when the endpoint did not answer in JSON.
+    """
+    fees: list[float] | None = getattr(_transcription_fees, "open", None)
+    if fees is None:
+        return
+    reported: tuple[Any, Any] = (
+        getattr(getattr(transcript, "usage", None), "seconds", None),
+        getattr(transcript, "duration", None),
+    )
+    for value in reported:
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(seconds) and seconds > 0:
+            fees.append(seconds * WHISPER_USD_PER_SECOND)
+            return
+    logger.warning(
+        "The transcription reply reports no usable audio duration (usage.seconds=%r, "
+        "duration=%r): its Whisper fee is not billed",
+        *reported,
+    )
+
 
 def transcribe_audio(data: bytes, mime_type: str, api_key: str | None = None) -> str:
     """Transcribe audio bytes to text using OpenAI's Whisper API.
@@ -659,6 +750,10 @@ def transcribe_audio(data: bytes, mime_type: str, api_key: str | None = None) ->
     only retry policy; there is no loop here.  A
     :class:`~kiss.core.models.stream_abort.RequestAbortWatchdog` cuts the
     request at that deadline, and as soon as the task is stopped.
+
+    OpenAI bills the call by the second of audio
+    (:data:`WHISPER_USD_PER_SECOND`); the fee goes to the collector the
+    calling thread has open (:func:`collect_transcription_fees`).
 
     Args:
         data: Raw audio file bytes.
@@ -699,13 +794,17 @@ def transcribe_audio(data: bytes, mime_type: str, api_key: str | None = None) ->
             transcript = client.audio.transcriptions.create(
                 model="whisper-1",
                 file=(f"audio{ext}", data, mime_type),
-                response_format="text",
+                # Reports the seconds of audio, which the fee is computed from.
+                response_format="verbose_json",
             )
+            # An endpoint that does not answer in JSON gives the SDK plain text.
+            text = transcript if isinstance(transcript, str) else transcript.text
     except Exception as exc:
         if stop_signal.stop_requested():
             raise stop_error() from exc
         raise RuntimeError(f"Audio transcription failed: {exc}") from exc
-    return str(transcript).strip()
+    _record_transcription_fee(transcript)
+    return str(text).strip()
 
 
 def _get_attr_or_key(obj: Any, key: str, default: Any = None) -> Any:

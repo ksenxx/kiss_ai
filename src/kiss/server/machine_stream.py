@@ -76,9 +76,9 @@ class MachineStream:
             self._close_socket()
             raise MachineError(f"{machine.name}: the stream could not start: {exc}") from exc
 
-    def _dropped_fields(self, cmd: dict[str, Any]) -> tuple[str, ...]:
-        """The fields of *cmd* :meth:`send` leaves out (:data:`DROPPED_FIELDS`)."""
-        return DROPPED_FIELDS
+    def _frame(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        """*cmd* as :meth:`send` forwards it: without this daemon's own :data:`DROPPED_FIELDS`."""
+        return {k: v for k, v in cmd.items() if k not in DROPPED_FIELDS}
 
     def send(self, cmd: dict[str, Any]) -> None:
         """Forward *cmd* to the machine's daemon, without this daemon's own fields.
@@ -96,8 +96,7 @@ class MachineStream:
                 accept the command in time or the write could not start
                 (the socket is closed then: a failed send ends the stream).
         """
-        dropped = self._dropped_fields(cmd)
-        frame = {k: v for k, v in cmd.items() if k not in dropped}
+        frame = self._frame(cmd)
         # The machine's daemon checks the password on every frame of a
         # password-authenticated peer (an SSH machine's stream is
         # certificate-authenticated and sends none).

@@ -6,10 +6,12 @@
 // End-to-end (jsdom) tests of the folder a chat's tasks run in: the real
 // media/chat.html + media/main.js, fed the events the daemon emits.
 //
-// * The folder is the chat's own pick in the header's drop-down, else the
-//   default folder of the chat's project, else the "Default working
-//   directory" of Settings (the daemon's `work_dir`).  The header shows it
-//   selected and a submit carries it as `workDir`.
+// * A chat in no project runs in its own pick in the header's drop-down,
+//   else in the "Default working directory" of Settings (the daemon's
+//   `work_dir`).  A chat in a project runs in the project's default
+//   folder, its own or else the one of Settings: a folder picked in the
+//   header has no say there.  The header shows the folder selected and a
+//   submit carries it as `workDir`, with the machine the header shows.
 // * A pick is checked with the daemon (`listDir`, token `workdir:<n>`) and
 //   is that chat's alone: the daemon is told the tab's folder
 //   (`pickWorkDir`), never `setWorkDir`.  Picking the folder the defaults
@@ -187,6 +189,11 @@ function toldPicks(posted) {
   return picks;
 }
 
+/** The machine ('' for this one) and the folder the header's two drop-downs show. */
+function headerShows(win) {
+  return [byId(win, 'chat-machine').value, currentDir(win)];
+}
+
 /** The top-level folders of the Explorer's tree. */
 function explorerShows(win) {
   return rootRows(win).map(r => r.dataset.explorerPath);
@@ -213,72 +220,95 @@ test('on a first installation the home directory is the folder selected in the h
   assert.strictEqual(submit(win, posted, 'hello').workDir, '/home/u');
 });
 
-test('a chat runs in its own pick, else its project\u2019s default folder, else the default of Settings; the header shows it and the submit carries it', () => {
+test('a chat in no project runs in its own pick, else the default of Settings; a chat in a project runs in its project\u2019s folder, its own or else the default of Settings, whatever was picked in the header; the header shows it and the submit carries it', () => {
   const {win, posted} = openPage();
+  send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
   send(win, {type: 'projects', projects: [PAPER, SITE], chatProjects: {}});
 
-  // No pick and no project: the default of Settings.
+  // No pick and no project: the default of Settings, on this machine.
   const first = win._testApi.getActiveTabId();
-  assert.strictEqual(currentDir(win), '/home/u');
-  assert.strictEqual(submit(win, posted, 'one').workDir, '/home/u');
+  assert.deepStrictEqual(headerShows(win), ['', '/home/u']);
+  const one = submit(win, posted, 'one');
+  assert.deepStrictEqual([one.machine, one.workDir], ['', '/home/u']);
   finishTask(win, first, 'c1', 'one');
+
+  // A pick in the header is the chat's own folder once the daemon has
+  // listed it: the daemon is told the tab's folder, its own stays.
+  pick(win, '/work/other');
+  assert.strictEqual(currentDir(win), '/home/u', 'not before the answer');
+  answerWorkDirCheck(win, posted, '/work/other');
+  assert.strictEqual(currentDir(win), '/work/other');
+  assert.deepStrictEqual(
+    ofType(posted, 'pickWorkDir').map(m => [m.tabId, m.workDir, m.isDefault]),
+    [[first, '/work/other', false]],
+  );
+  assert.deepStrictEqual(ofType(posted, 'setWorkDir'), []);
+  assert.deepStrictEqual(ofType(posted, 'saveConfig'), []);
+  // The default the chat left is still on offer.
+  assert.ok(optionLabels(win).includes('/home/u'));
+  assert.strictEqual(submit(win, posted, 'two').workDir, '/work/other');
+  finishTask(win, first, 'c1', 'two');
 
   // A new chat put in Paper: the project's folder, at once and without
   // a word to the daemon; the list offers it though nobody selected it.
   win._testApi.createNewTab();
   const tabId = win._testApi.getActiveTabId();
+  assert.strictEqual(currentDir(win), '/home/u');
+  const asked = folderChecks(posted).length;
   pickProject(win, 'p1');
   assert.strictEqual(currentDir(win), '/work/paper');
   assert.deepStrictEqual(optionLabels(win), [
     '/work/paper',
-    '/home/u',
     '/work/other',
+    '/home/u',
     '/work/third',
     'Choose ...',
   ]);
-  assert.deepStrictEqual(folderChecks(posted), []);
-  const second = submit(win, posted, 'two');
+  assert.strictEqual(folderChecks(posted).length, asked, 'nothing is asked');
+  const third = submit(win, posted, 'three');
   assert.deepStrictEqual(
-    [second.workDir, second.projectId],
+    [third.workDir, third.projectId],
     ['/work/paper', 'p1'],
   );
-  finishTask(win, tabId, 'c2', 'two');
+  finishTask(win, tabId, 'c2', 'three');
   send(win, {type: 'chatProject', chatId: 'c2', projectId: 'p1'});
   assert.strictEqual(currentDir(win), '/work/paper');
-
-  // A pick in the header is the chat's own folder once the daemon has
-  // listed it: the daemon is told the tab's folder, its own stays.
-  pick(win, '/work/other');
-  assert.strictEqual(currentDir(win), '/work/paper', 'not before the answer');
-  answerWorkDirCheck(win, posted, '/work/other');
-  assert.strictEqual(currentDir(win), '/work/other');
-  assert.deepStrictEqual(
-    ofType(posted, 'pickWorkDir').map(m => [m.tabId, m.workDir, m.isDefault]),
-    [[tabId, '/work/other', false]],
-  );
-  assert.deepStrictEqual(ofType(posted, 'setWorkDir'), []);
-  assert.deepStrictEqual(ofType(posted, 'saveConfig'), []);
-  // The default the chat left is still on offer.
-  assert.ok(optionLabels(win).includes('/work/paper'));
-  const third = submit(win, posted, 'three');
-  assert.strictEqual(third.workDir, '/work/other');
-  assert.ok(!('projectId' in third), 'the daemon has the chat\u2019s project');
-  finishTask(win, tabId, 'c2', 'three');
-
-  // The chat left on the default of Settings never moved.
-  win._testApi.switchToTab(first);
+  const fourth = submit(win, posted, 'four');
+  assert.strictEqual(fourth.workDir, '/work/paper');
+  assert.ok(!('projectId' in fourth), 'the daemon has the chat\u2019s project');
+  finishTask(win, tabId, 'c2', 'four');
+  // Moved to a project that has no folder of its own, it runs in the
+  // default of Settings.
+  pickProject(win, 'p2');
   assert.strictEqual(currentDir(win), '/home/u');
-  win._testApi.switchToTab(tabId);
+  assert.strictEqual(submit(win, posted, 'five').workDir, '/home/u');
 
-  // Picking the folder the defaults give drops the pick: the chat
-  // follows its project again.
-  pickFolder(win, posted, '/work/paper');
+  // The chat that has a pick is put in Paper: the pick has no say
+  // there, and the daemon, which keeps it with the tab, is told nothing.
+  win._testApi.switchToTab(first);
+  assert.strictEqual(currentDir(win), '/work/other');
+  pickProject(win, 'p1');
   assert.strictEqual(currentDir(win), '/work/paper');
-  assert.deepStrictEqual(toldPicks(posted), {}, 'the daemon is told so');
+  assert.strictEqual(submit(win, posted, 'six').workDir, '/work/paper');
+  finishTask(win, first, 'c1', 'six');
   const moved = project('p1', 'Paper', {default_work_dir: '/work/third'});
   send(win, {type: 'projects', projects: [moved, SITE]});
   assert.strictEqual(currentDir(win), '/work/third');
-  assert.strictEqual(submit(win, posted, 'four').workDir, '/work/third');
+  assert.strictEqual(submit(win, posted, 'seven').workDir, '/work/third');
+  finishTask(win, first, 'c1', 'seven');
+  assert.deepStrictEqual(toldPicks(posted), {[first]: '/work/other'});
+  // Taken out of the project, the chat is in its own pick again.
+  pickProject(win, '');
+  assert.strictEqual(currentDir(win), '/work/other');
+  assert.strictEqual(submit(win, posted, 'eight').workDir, '/work/other');
+  finishTask(win, first, 'c1', 'eight');
+
+  // Picking the folder the defaults give drops the pick: the chat
+  // follows the default of Settings again.
+  pickFolder(win, posted, '/home/u');
+  assert.strictEqual(currentDir(win), '/home/u');
+  assert.deepStrictEqual(toldPicks(posted), {}, 'the daemon is told so');
+  assert.strictEqual(submit(win, posted, 'nine').workDir, '/home/u');
 });
 
 test('"Choose ..." picks a folder for the chat on screen through the folder dialog', () => {
@@ -558,7 +588,7 @@ test('a tab that comes to show another chat is on that chat\u2019s defaults once
   assert.strictEqual(submit(win, posted, 'next').workDir, '/home/u');
 });
 
-test('a chat of a registered machine runs in that machine\u2019s folder: a pick there is that machine\u2019s, and the submit names none', () => {
+test('a chat of a registered machine runs on that machine, in the folder the header shows for it: a pick there is that machine\u2019s, and the submit names the machine and that folder as the machine\u2019s', () => {
   const {win, posted} = openPage();
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
   pickFolder(win, posted, '/work/other');
@@ -589,11 +619,26 @@ test('a chat of a registered machine runs in that machine\u2019s folder: a pick 
     [['/gpu/data', 'gpu-box']],
   );
   assert.strictEqual(ofType(posted, 'pickWorkDir').length, 1, 'the local one');
-  const sent = submit(win, posted, 'train');
-  assert.strictEqual(sent.machine, 'gpu-box');
-  assert.ok(!('workDir' in sent), 'gpu-box runs it in its own folder');
   // Back on this machine the chat is in the folder picked for it here.
+  pickMachine(win, '');
+  assert.deepStrictEqual(headerShows(win), ['', '/work/other']);
   assert.deepStrictEqual(toldPicks(posted), {[tabId]: '/work/other'});
+  // gpu-box has adopted its pick: the header shows that folder there.
+  pickMachine(win, 'gpu-box');
+  send(win, {
+    type: 'machineWorkDirs',
+    machine: 'gpu-box',
+    workDir: '/gpu/data',
+    recentWorkDirs: [{path: '/gpu/data', ts: NOW}],
+  });
+  assert.deepStrictEqual(headerShows(win), ['gpu-box', '/gpu/data']);
+  const sent = submit(win, posted, 'train');
+  // `workDir` would be a path of this machine: the folder on gpu-box
+  // goes as `machineWorkDir`, which the daemon forwards as the task's.
+  assert.deepStrictEqual(
+    [sent.machine, sent.machineWorkDir, 'workDir' in sent],
+    ['gpu-box', '/gpu/data', false],
+  );
 });
 
 test('a terminal opened from a chat starts in that chat\u2019s folder, and the paths of its transcript are looked up there', async () => {

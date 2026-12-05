@@ -16,7 +16,10 @@
 // task, an /ask, an answer.  The Settings checkbox mutes both
 // (localStorage `kissVictorySound`, the name of the one sound there
 // was at first), and a project's own "Play chat send/receive sounds"
-// overrides that checkbox for the chats of the project.
+// overrides that checkbox for the chats of the project.  The Settings
+// sheet's "Mute sounds and speech" button silences them all, a
+// project's included, and its "Speaker" is where they play
+// (media/audioPrefs.js; speech and the ack are in audioPrefs.test.js).
 //
 // The real chat.html + panelCopy.js + api.js + main.js run in jsdom;
 // `Audio` is the recording stub of speech_helpers (jsdom's own play()
@@ -27,7 +30,7 @@
 const assert = require('assert');
 const harness = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {installAudio} = require('./speech_helpers');
+const {installAudio, installRoutedAudio} = require('./speech_helpers');
 const {spawnSubagent} = require('./subagent_tab_helpers');
 
 const {send, readyTabId, stubRaf, ofType, plain, flushMicrotasks: settle} = harness;
@@ -46,21 +49,31 @@ const KEY = 'kissVictorySound';
  * Audio constructor, `playResult` is what the stub's play() returns,
  * `url: null` opens the page on an opaque origin whose localStorage
  * throws, `state` is the session state an earlier page persisted.
+ * `audioPrefs` runs audioPrefs.js too, the script of the Settings
+ * sheet's "Voice and Speech"; `speaker` (which implies it) is the
+ * speaker an earlier visit chose there, and makes `played` the routed
+ * players of speech_helpers, which log the speaker they are sent to;
+ * `route` is what the browser answers when one is sent to a speaker.
  */
 function makePage(opts) {
   const {voice = true, audio = true, playResult, url, stored, state, running = true} =
     opts || {};
+  const {audioPrefs = false, speaker, route} = opts || {};
   let played = [];
   const {win, posted, getState} = harness.makePage({
     bodyClass: 'remote-chat',
     url,
     initialState: state,
+    extraScripts: audioPrefs || speaker ? ['audioPrefs.js'] : [],
     // Names the main.js instance for the coverage gate.
     sourceUrl: 'chatsound-main.js',
     beforeScripts: w => {
       stubRaf(w);
       if (voice) w.__VOICE__ = {chatReceiveAudioUrl: URL, chatSendAudioUrl: SEND_URL};
-      if (audio) played = installAudio(w, playResult);
+      if (speaker) {
+        w.localStorage.setItem('kissAudioSpeaker', speaker);
+        played = installRoutedAudio(w, route, playResult);
+      } else if (audio) played = installAudio(w, playResult);
       else w.Audio = undefined;
       if (stored !== undefined) w.localStorage.setItem(KEY, stored);
     },
@@ -972,6 +985,145 @@ const sentUnplayable = test('a "sent" clip that cannot play is dropped, without 
   }
 });
 
+const pageMuted = test('the "Mute sounds and speech" button silences the chat sounds, a project\u2019s too, until it is pressed again', async () => {
+  await sentUnplayable;
+  let allowed = false;
+  const {win, played, tabId} = makePage({
+    audioPrefs: true,
+    running: false,
+    playResult: () =>
+      allowed ? Promise.resolve() : Promise.reject(domError('NotAllowedError')),
+  });
+  const mute = win.document.getElementById('cfg-audio-mute');
+  // The finish of a chat whose project asks for the sounds, refused by
+  // the autoplay policy, waits for a gesture.
+  putChatInProject(win, 'loud');
+  finishTask(win, tabId, 1);
+  await settle();
+  assert.deepStrictEqual(played.map(p => p.playCalls), [1], 'refused');
+  mute.click();
+  allowed = true;
+  gesture(win, 'pointerdown');
+  await settle();
+  assert.deepStrictEqual(
+    played.map(p => p.playCalls),
+    [1],
+    'BUG - the gesture sounded a clip of a muted page',
+  );
+  // While the button is pressed nothing sounds: neither a finish, nor
+  // a question, nor a message sent.
+  finishTask(win, tabId, 2);
+  startTask(win, tabId);
+  ask(win, tabId, 'Go on?', 'q-1');
+  await typeAndSend(win, 'yes');
+  assert.strictEqual(played.length, 1, 'muted: ' + JSON.stringify(played.map(p => p.src)));
+  // Pressed again: the sounds are back.
+  mute.click();
+  send(win, {type: 'askUserDone', tabId});
+  await typeAndSend(win, 'and mind the tests');
+  finishTask(win, tabId, 3);
+  await settle();
+  assert.deepStrictEqual(
+    played.slice(1).map(p => [p.src, p.playCalls]),
+    [
+      [SEND_URL, 1],
+      [URL, 1],
+    ],
+    'unmuted',
+  );
+  // Pressed while they sound: both stop.
+  mute.click();
+  assert.deepStrictEqual(
+    played.slice(1).map(p => p.pauseCalls),
+    [1, 1],
+    'BUG - the clips sounding went on on a muted page',
+  );
+});
+
+const routed = test('the chat sounds play on the speaker chosen in "Voice and Speech"', async () => {
+  await pageMuted;
+  const {win, played, tabId} = makePage({speaker: 'spk-headset', running: false});
+  startTask(win, tabId);
+  await typeAndSend(win, 'a message');
+  finishTask(win, tabId, 2);
+  await settle();
+  // Routed before it starts: nothing is heard on the default speaker.
+  assert.deepStrictEqual(
+    played.map(p => [p.src, p.calls]),
+    [
+      [SEND_URL, ['sink:spk-headset', 'play']],
+      [URL, ['sink:spk-headset', 'play']],
+    ],
+  );
+
+  // A finish the autoplay policy refused waits for a gesture, routed
+  // to the speaker of that time.  When the browser refuses the one
+  // chosen since (unplugged), the finish sounds on the default speaker,
+  // not on the one it was left on.
+  let allowed = false;
+  let defaultRefused = false;
+  const late = makePage({
+    speaker: 'spk-headset',
+    running: false,
+    playResult: () =>
+      allowed ? Promise.resolve() : Promise.reject(domError('NotAllowedError')),
+    route: id => {
+      if (id === 'spk-gone') return Promise.reject(domError('NotFoundError'));
+      return id === '' && defaultRefused ? Promise.reject(domError('AbortError')) : null;
+    },
+  });
+  finishTask(late.win, late.tabId, 1);
+  finishTask(late.win, late.tabId, 2);
+  await settle();
+  late.win.dispatchEvent(
+    new late.win.StorageEvent('storage', {key: 'kissAudioSpeaker', newValue: 'spk-gone'}),
+  );
+  allowed = true;
+  gesture(late.win, 'pointerdown');
+  await settle();
+  assert.deepStrictEqual(
+    late.played.map(p => [p.calls, p.sinkId]),
+    [
+      [['sink:spk-headset', 'play', 'sink:spk-gone', 'sink:', 'play'], ''],
+      [['sink:spk-headset', 'play'], 'spk-headset'],
+    ],
+    'BUG - a refused speaker left the clip on the speaker it had',
+  );
+  // The turn of the second finish: the browser now refuses the default
+  // speaker too, and its player stays on the headset.  It does not
+  // sound there: the finish sounds on a fresh player, which is on the
+  // default speaker.
+  defaultRefused = true;
+  late.played[0].fire('ended');
+  await settle();
+  assert.deepStrictEqual(
+    late.played.slice(1).map(p => [p.calls, p.sinkId]),
+    [
+      [['sink:spk-headset', 'play', 'sink:spk-gone', 'sink:'], 'spk-headset'],
+      [['sink:spk-gone', 'sink:', 'play'], ''],
+    ],
+    'BUG - a clip sounded on a speaker that is neither the chosen one nor the default',
+  );
+
+  // Muted while a finish waits for its speaker: it never sounds, and
+  // its clip is not fetched a second time.
+  const routing = [];
+  const slow = makePage({
+    speaker: 'spk-headset',
+    running: false,
+    route: () => new Promise(resolve => routing.push(resolve)),
+  });
+  finishTask(slow.win, slow.tabId, 1);
+  slow.win.document.getElementById('cfg-audio-mute').click();
+  routing.forEach(routedNow => routedNow());
+  await settle();
+  assert.deepStrictEqual(
+    slow.played.map(p => p.calls),
+    [['sink:spk-headset']],
+    'BUG - a clip started on a muted page',
+  );
+});
+
 Promise.all([
   last,
   mutedLate,
@@ -982,6 +1134,8 @@ Promise.all([
   sent,
   sentMuted,
   sentUnplayable,
+  pageMuted,
+  routed,
 ]).then(() => {
   report('chatSounds');
 });

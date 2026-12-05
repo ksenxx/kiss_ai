@@ -33,6 +33,7 @@ import pytest
 
 from kiss.agents.seas.autorouter import autorouter_sea
 from kiss.agents.seas.bestrouter import bestrouter_sea
+from kiss.agents.seas.ksrouter import ksrouter_sea
 from kiss.agents.seas.orbestrouter import orbestrouter_sea
 from kiss.agents.seas.rsi7d import rsi7d_sea as sea
 from kiss.agents.sorcar import sea_commands
@@ -297,8 +298,16 @@ def test_indexed_seas_reports_editable_paths_and_prompt_shapes(checkout: Path) -
 
 @pytest.mark.parametrize(
     ("picker", "clone", "anchors"),
-    [(bestrouter_sea, orbestrouter_sea, ("Use '{PRIMARY_MODEL}' model for all other tasks",))],
-    ids=["bestrouter"],
+    [
+        (
+            bestrouter_sea,
+            orbestrouter_sea,
+            ("Use '{PRIMARY_MODEL}' model for all other complex tasks",),
+        ),
+        # The ksrouter keeps its own copy of the protocol, so it is tunable like the bestrouter.
+        (ksrouter_sea, orbestrouter_sea, ("Use '{PRIMARY_MODEL}' model for all other tasks",)),
+    ],
+    ids=["bestrouter", "ksrouter"],
 )
 def test_rsi7d_tunes_a_picker_constant_but_not_its_clones_derived_prompt(
     tmp_path: Path,
@@ -410,6 +419,7 @@ def test_run_findings_flags_each_signal_kind_and_unknown_ids() -> None:
         calls.append({"type": "tool_result", "content": "ok", "tool_name": "Read"})
     events: list[dict[str, Any]] = [
         {"type": "prompt", "text": "prompt"},
+        {"type": "task_settings"},  # a row that lost its settings: summaries were on
         {
             "type": "tool_call",
             "name": "Bash",
@@ -478,6 +488,11 @@ def test_run_findings_flags_each_signal_kind_and_unknown_ids() -> None:
     assert "x5" in by_kind["repeated_call"]["detail"]
     assert by_kind["stall_or_retry"]["detail"].startswith("TASK_ERROR:")
     assert [s["entry"] for s in found["signals"]] == sorted(s["entry"] for s in found["signals"])
+    # The same steps of a run made with "Show/hide summaries" off, which its
+    # settings event records, miss no summary; the other signals stand.
+    off = [{"type": "task_settings", "settings": {"summaries": False}}, *events]
+    off_counts = json.loads(sea.run_findings(persist_task("Find things", off, result="")))["counts"]
+    assert off_counts == {k: v for k, v in counts.items() if k != "no_summary"}
     assert sea.run_findings("no-such-task") == "Error: no task with id 'no-such-task'"
     assert "Task id: " + task_id in sea.run_overview(task_id)
     assert "[0] TOOL CALL Bash(" in sea.run_transcript(task_id, 0, 5)

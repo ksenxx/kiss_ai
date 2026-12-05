@@ -19,7 +19,10 @@ Covers the scheduler behaviour added on top of the base cron agent:
   as the run's thread starts;
 - the scheduler thread never blocks on a long job;
 - ``gateway_command`` turns a channel + chat into the channel CLI's
-  tick command so an always-on gateway is scheduled as a command job.
+  tick command so an always-on gateway is scheduled as a command job,
+  ``gateway_target`` reads the channel and the chat back from a stored
+  job, and a command job reaches the console scripts of the scheduler's
+  interpreter (the bare ``kiss-<channel>`` launcher of such a tick).
 
 Everything runs against the real JSON store under an isolated
 ``KISS_HOME`` (fixture reused from ``test_cron_agent``); only the
@@ -38,6 +41,7 @@ import os
 import shlex
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from collections.abc import Iterator
@@ -49,6 +53,7 @@ import pytest
 import yaml
 
 from kiss.agents.sorcar import cron_agent
+from kiss.agents.sorcar.agent_dispatch import available_channels
 from kiss.agents.sorcar.cron_agent import (
     cron_job,
     gateway_command,
@@ -471,6 +476,14 @@ def test_gateway_command_builds_channel_cli_tick() -> None:
     assert gateway_command("google chat", "spaces/AAA", pairing=False, workspace="w s") == (
         "kiss-gchat --channel=spaces/AAA --workspace='w s' --quiet"
     )
+    # An allow list is handed on: with pairing off those senders only are
+    # served, with pairing on everyone else gets the approval code.
+    assert gateway_command("slack", "#eng", pairing=False, allow_users=" U1,U2 ") == (
+        "kiss-slack --channel='#eng' --allow-users=U1,U2 --quiet"
+    )
+    assert gateway_command("telegram", "-100123", allow_users="first last") == (
+        "kiss-telegram --channel=-100123 --allow-users='first last' --pairing --quiet"
+    )
     assert gateway_command("nosuchchannel", "x").startswith("error: unknown channel")
     assert gateway_command("slack", "   ") == "error: chat is required (a chat id or channel name)"
     # A channel without a poll backend has no gateway mode.
@@ -491,6 +504,158 @@ def test_gateway_command_is_schedulable_as_command_job() -> None:
     job = _create(cron_job("create", name="gw", command=command, schedule="every 2m"))
     assert _stored(job["id"])["command"] == command
     assert _stored(job["id"]).get("prompt", "") == ""
+
+
+def test_gateway_target_names_the_channel_and_chat_a_tick_serves() -> None:
+    # The Connectors panel finds an app's task channel among the stored
+    # jobs: the inverse of gateway_command, in the forms real jobs have.
+    assert cron_agent.gateway_target(
+        gateway_command("slack", "#eng", pairing=False, allow_users="U1")
+    ) == ("slack", "#eng")
+    # The launcher names the channel, whose own name differs for some.
+    assert cron_agent.gateway_target(gateway_command("google chat", "spaces/AAA")) == (
+        "googlechat", "spaces/AAA",
+    )
+    assert cron_agent.gateway_target(
+        "/opt/kiss/.venv/bin/kiss-slack --workspace w --channel C0AKYSNLB7W --quiet"
+    ) == ("slack", "C0AKYSNLB7W")
+    assert cron_agent.gateway_target(
+        '"$(ls -d "$HOME"/ext/kiss-sorcar-*/.venv/bin/kiss-slack | sort -V | tail -n1)" '
+        "--channel=seamless-loop --pairing --quiet"
+    ) == ("slack", "seamless-loop")
+    assert cron_agent.gateway_target(
+        '"$(ls -d "C:/Users/First Last"/ext/kiss-sorcar-*/.venv/Scripts/kiss-slack.exe '
+        '| sort -V | tail -n1)" --channel=C0AKYSNLB7W --quiet'
+    ) == ("slack", "C0AKYSNLB7W")
+    assert cron_agent.gateway_target("kiss-slack --channel") == ("slack", "")
+    # No gateway tick, the launcher of no installed channel, a prompt job.
+    assert cron_agent.gateway_target("curl -s https://example.com/channel") is None
+    assert cron_agent.gateway_target("kiss-fakechat --channel=C0AKYSNLB7W") is None
+    assert cron_agent.gateway_target("") is None
+    # Another program whose name, or whose folder, begins like a
+    # launcher: stopping the Slack channel must leave its job alone.
+    assert cron_agent.gateway_target("kiss-slack-export --channel=C1") is None
+    assert cron_agent.gateway_target("/opt/kiss-slack/bin/backup --channel=C1") is None
+    assert cron_agent.gateway_target('"$(command -v kiss-slack-export)" --channel=C1') is None
+    # Every installed channel's launcher is read back.
+    for channel in available_channels():
+        command = f"{cron_agent._channel_cli_name(channel)} --channel=C1"
+        assert cron_agent.gateway_target(command) == (channel, "C1")
+    # The program is a whole shell word as bash reads it, quotes removed,
+    # or a lookup that is given the launcher and nothing else to find.
+    for command in (
+        '"/Users/First Last/.venv/bin/kiss-slack" --channel=C1',
+        "'/Users/First Last/.venv/bin/kiss-slack' --channel=C1",
+        "/opt/my\\ tools/kiss-slack --workspace w --channel C1 --quiet",
+        '\n  "${HOME}/bin/kiss-slack.exe" --channel=C1',
+        "$HOME/.venv/bin/kiss-slack --channel=C1",
+        # An = in a path makes no assignment.
+        "/opt/a=b/kiss-slack --channel=C1",
+        "$(/opt/which=local kiss-slack) --channel=C1",
+        "$(command -v kiss-slack 2>/dev/null) --channel=C1",
+        '"$( ls -d ~/a/kiss-slack "$HOME/b c"/kiss-slack.exe 2>/dev/null | sort -V | tail -n1 )" '
+        "--channel=C1",
+        # What follows the --channel word is not read.
+        'kiss-slack --channel=C1 --quiet >>"$HOME/gw.log" 2>&1',
+        'kiss-slack --channel=C1 --workspace="$(cat ws)" || true',
+    ):
+        assert cron_agent.gateway_target(command) == ("slack", "C1"), command
+    assert cron_agent.gateway_target("kiss-slack --channel=#eng") == ("slack", "#eng")
+    # No chat: bash takes the next word for a comment, a redirection.
+    for command in (
+        "kiss-slack --channel #eng",
+        "kiss-slack --channel 2>/dev/null",
+        "kiss-slack --channel {log}>/dev/null",
+    ):
+        assert cron_agent.gateway_target(command) == ("slack", ""), command
+    for command in (
+        # A folder that begins like the launcher and holds a blank,
+        # however the blank is quoted, also where a lookup names it.
+        '"/opt/kiss-slack archive/bin/backup" --channel=C1',
+        "'/opt/kiss-slack archive/bin/backup' --channel=C1",
+        "/opt/kiss-slack\\ archive/bin/backup --channel=C1",
+        '$(ls "/opt/kiss-slack archive/bin/backup") --channel=C1',
+        '"$(ls -d "/opt/kiss-slack archive"/bin/backup)" --channel=C1',
+        # An assignment, not a program; bash reads the subscript of
+        # one up to its ], blanks and parentheses included.
+        "TOOL=/opt/kiss-slack backup --channel=C1",
+        "a[1/1]=/opt/kiss-slack backup --channel=C1",
+        "a[1?1:2/kiss-slack ]=x backup --channel=C1",
+        "$(command -v kiss-slack | a[1 ) --channel=C1 ]=x cat)",
+        # --channel is no argument of the launcher: it is another
+        # command's, a comment, a part of a quoted argument.
+        "kiss-slack --version; backup --channel=C1",
+        "kiss-slack --version && backup --channel=C1",
+        "kiss-slack --version | backup --channel=C1",
+        "kiss-slack -t hi\nbackup --channel=C1",
+        "kiss-slack -t hi # --channel=C1",
+        'kiss-slack -t "post to --channel=C1"',
+        'kiss-slack -t "$(echo "x --channel=C1 y")"',
+        # Text up to the --channel word whose words only bash can tell.
+        "${X:-/opt/kiss-slack archive}/bin/backup --channel=C1",
+        'kiss-slack --workspace "$(cat ws)" --channel=C1',
+        "kiss-slack -t $'a\\' --channel=C1 b'\\'",
+        'kiss-slack -t "5\\$ a day" --channel=C1',
+        "kiss-slack --channel=C1>(tee log)",
+        "kiss-slack \\\n--channel=C1",
+        "`which kiss-slack` --channel=C1",
+        # A tick inside another command, a launcher in other letters
+        # or behind a backslash (no path separator to bash).
+        "env X=1 kiss-slack --channel=C1",
+        "cd /x && kiss-slack --channel=C1",
+        "sh -c 'kiss-slack --channel=C1'",
+        "KISS-SLACK --channel=C1",
+        "C:\\kiss\\kiss-slack.exe --channel=C1",
+        # A lookup that is not the whole word, is given another path
+        # too, runs the launcher, or is more than one pipeline.
+        '"$(command -v kiss-slack)-export" --channel=C1',
+        "$(dirname /opt/kiss-slack)/backup --channel=C1",
+        "$(ls /none/kiss-slack /usr/bin/backup) --channel=C1",
+        "$(ls -d /none/kiss-slack 2>/dev/null /usr/bin/backup) --channel=C1",
+        "$(ls -d /a/kiss-telegram /b/kiss-slack | head -n1) --channel=C1",
+        "$(TOOL=x /opt/kiss-slack) --channel=C1",
+        "$(kiss-slack --where) --channel=C1",
+        '$(cd /opt/kiss-slack && echo "$PWD/backup") --channel=C1',
+        "$(ls /opt/kiss-slack || echo /usr/bin/backup) --channel=C1",
+        '"$(command -v kiss-slack | head -n1 || echo /usr/bin/backup)" --channel=C1',
+        # A lookup bash refuses to parse: a pipe or a redirection to
+        # nothing, a reserved word for a command.
+        "$(command -v kiss-slack |) --channel=C1",
+        "$(command -v kiss-slack | >) --channel=C1",
+        "$(command -v kiss-slack ><x) --channel=C1",
+        "$(command -v kiss-slack | { cat) --channel=C1",
+        "$(if /opt/kiss-slack) --channel=C1",
+        # An unquoted lookup: bash splits what it prints at a blank and,
+        # when it prints nothing, runs the next word.
+        '$(echo "/usr/bin/backup /opt/kiss-slack") --channel=C1',
+        "$(command -v kiss-slack) backup --channel=C1",
+        "$(case /x/kiss-slack in /x/kiss-slack) echo --channel=C1 /bin/backup;; esac)",
+        '"$(ls -d "$(brew --prefix)"/bin/kiss-slack)" --channel=C1',
+        '$(ls /x/kiss-slack ") --channel=C1 " /bin/backup)',
+        '"$(command -v kiss-slack)"\nbackup --channel=C1',
+        '"$(command -v kiss-slack)"',
+    ):
+        assert cron_agent.gateway_target(command) is None, command
+
+
+def test_command_job_reaches_the_console_scripts_of_its_interpreter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A gateway job names its launcher bare (``kiss-slack``), and a daemon
+    # started by its full path has the scripts folder of its environment
+    # on no PATH: a command job searches the scheduler's own path, then
+    # that folder.
+    python = shlex.quote(Path(sys.executable).as_posix())
+    job = _due_command_job(
+        "path", f"""{python} -c 'import os; print(os.environ["PATH"].split(os.pathsep)[-1])'""",
+    )
+    assert tick(2.0) == 1
+    assert Path(_stored(job["id"])["last_summary"]) == Path(sysconfig.get_path("scripts"))
+    # A scheduler with no PATH at all searches the system's default one first.
+    monkeypatch.delenv("PATH")
+    assert cron_agent._command_path().split(os.pathsep) == [
+        *os.defpath.split(os.pathsep), sysconfig.get_path("scripts"),
+    ]
 
 
 def test_gateway_described_as_prompt_job_is_refused() -> None:

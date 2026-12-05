@@ -72,7 +72,13 @@ from kiss.core.models.model import Attachment
 from kiss.core.utils import is_root_dir
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.json_printer import IdentifiedPrompt, name_prompts, prompt_ids_of
+from kiss.server.json_printer import (
+    IdentifiedPrompt,
+    name_prompts,
+    prompt_ids_of,
+    sent_by,
+    user_of,
+)
 from kiss.server.pr_flow import PrOutcome
 from kiss.server.tab_registry import OpenTabOutcome
 from kiss.server.task_runner import (
@@ -667,7 +673,7 @@ class _CommandsMixin:
             self, viewer_tab_id: str,
         ) -> list[AgentState]: ...
         def _get_models(self, conn_id: str = "", generation: int = 0) -> None: ...
-        def _offered_models(self) -> list[dict[str, Any]]: ...
+        def _offered_models(self, sea: str | None = None) -> list[dict[str, Any]]: ...
         def _get_running_task_ids(self) -> set[str]: ...
         def _get_history(
             self,
@@ -2137,7 +2143,10 @@ class _CommandsMixin:
             answer = cmd.get("answer", "")
             if not isinstance(answer, str):
                 answer = "" if answer is None else str(answer)
-            self._deliver_user_answer(owner, q, answer, ans_tab)
+            user = cmd.get("user")
+            self._deliver_user_answer(
+                owner, q, sent_by(answer, user if isinstance(user, str) else ""), ans_tab,
+            )
 
     def _deliver_user_answer(
         self,
@@ -2174,7 +2183,10 @@ class _CommandsMixin:
         Args:
             owner: The state whose agent thread is waiting on *q*.
             q: The owner's live ``user_answer_queue``.
-            answer: The user's answer text.
+            answer: The user's answer text, which remembers who sent it
+                (:func:`~kiss.server.json_printer.sent_by`): the event
+                of the answered ``ask_user_question`` call names that
+                user, see ``TaskRunner._ask_user_question``.
             ans_tab: Frontend tab id the answer was typed into; the
                 question closes there and on every tab subscribed to
                 the answered task (not on every historic subscriber
@@ -2280,22 +2292,28 @@ class _CommandsMixin:
             and not owner.followup_queue_closed
             and contains_task_tags(prompt)
         ):
-            blocks = parse_task_tags(prompt)
+            # Each block is a task of its sender's, who may not be the
+            # user the run is for.
+            blocks = [sent_by(block, user_of(prompt)) for block in parse_task_tags(prompt)]
             if continued_task_id:
-                blocks[0] = IdentifiedPrompt(blocks[0], continued_task_id=continued_task_id)
+                blocks[0] = IdentifiedPrompt(
+                    blocks[0], continued_task_id=continued_task_id, user=user_of(prompt),
+                )
             owner.queued_followup_tasks.extend(blocks)
             owner.queued_followup_files.extend(list(attachments or []) for _ in blocks)
             return True
         if owner.ask_pending() and owner.user_answer_queue is not None:
             self._deliver_user_answer(
-                owner, owner.user_answer_queue, str(prompt), tab_id,
+                owner, owner.user_answer_queue, sent_by(str(prompt), user_of(prompt)), tab_id,
             )
             return False
         if owner.followup_queue_closed and not _reruns_after_teardown(owner):
             self._refuse_prompt(tab_id, prompt)
             return None
         if continued_task_id and contains_task_tags(prompt):
-            prompt = IdentifiedPrompt(prompt, tuple(prompt_ids_of(prompt)), continued_task_id)
+            prompt = IdentifiedPrompt(
+                prompt, tuple(prompt_ids_of(prompt)), continued_task_id, user_of(prompt),
+            )
         owner.pending_user_messages.append(prompt)
         owner.pending_user_attachments.append(list(attachments or []))
         return True
@@ -3734,6 +3752,9 @@ class _CommandsMixin:
         )
 
         cfg = load_config()
+        # The token of the user's own Cloudflare tunnel is written by the
+        # sheet and never read by it (``tunnelStatus`` says ``tokenSet``).
+        cfg.pop("tunnel_token", None)
         # The chat every surface sends its spoken tasks to: drawn for the
         # first page that asks, so a page knows it before its first wake
         # word (``media/voice.js``).
@@ -3782,11 +3803,16 @@ class _CommandsMixin:
         access.  When it changed, the requesting connection gets a
         ``remotePasswordChanged`` event carrying the new password
         BEFORE its ``configData``, so its transport adopts it before it
-        sends another frame.  Every other password-authenticated client
-        is shut out at once and asked for the new password, as is the
-        requesting one when it emptied the password (the transport
-        sends it the shut-out instead of these replies); local-token
-        and loopback clients are unaffected.
+        sends another frame.  Both are sent as soon as the settings are
+        stored, before the ``models`` reply: a listing may wait for
+        SEAs that are slow to say whether they are models, and a daemon
+        that forwarded the save waits for the ``configData`` alone and
+        adopts a changed password from it
+        (``sidebar_panels._adopt_machine_password``).  Every other
+        password-authenticated client is shut out at once and asked for
+        the new password, as is the requesting one when it emptied the
+        password (the transport sends it the shut-out instead of these
+        replies); local-token and loopback clients are unaffected.
 
         The ``save_config`` write and the env re-apply are held under a
         dedicated lock so two concurrent ``saveConfig`` commands (two
@@ -3809,10 +3835,11 @@ class _CommandsMixin:
         the other fields (``""``: none of its own) and is the daemon's
         default model from then on: the ``models`` reply sent below
         re-reads it and names it as ``selected``.  One the daemon does
-        not offer as the save arrives (:meth:`_offered_models`) is not
-        stored (new chats would start on a model no task can run on):
-        the sender is told with a ``notice`` and the other fields are
-        saved all the same.
+        not offer as the save arrives (:meth:`_offered_models`, asked
+        about that one name) is not stored (new chats would start on a
+        model no task can run on): the sender is told with a ``notice``
+        after the ``models`` reply and the other fields are saved all
+        the same.
         """
         from kiss.core.user_config import (
             apply_config_to_env,
@@ -3835,11 +3862,12 @@ class _CommandsMixin:
         # it would replace ``work_dir`` at the next start
         # (``user_config.startup_work_dir``).
         cfg.pop("default_work_dir", None)
-        # Asked before ``_save_config_lock``: the list may wait for a SEA
-        # that is slow to say whether it is a model.
+        # Asked before ``_save_config_lock``: the SEA of that name may be
+        # slow to say whether it is a model.  No other SEA is asked: the
+        # save's answer waits for one check at most, never for a listing.
         refused_model = ""
         if cfg.get("default_model") and cfg["default_model"] not in [
-            entry["name"] for entry in self._offered_models()
+            entry["name"] for entry in self._offered_models(cfg["default_model"])
         ]:
             refused_model = cfg.pop("default_model")
         conn_id = cmd.get("connId", "")
@@ -3886,6 +3914,9 @@ class _CommandsMixin:
             and self._apply_new_work_dir(new_work_dir)
         ):
             self._refuse_work_dir(conn_id)
+        # The save's answer, before the model list: a listing may wait
+        # for every SEA that is slow to say whether it is a model.
+        self._send_config_data(conn_id, prev_password)
         # Echoes the save's ``generation`` like ``getModels``.
         self._get_models(conn_id, request_generation(cmd))
         if refused_model:
@@ -3898,7 +3929,6 @@ class _CommandsMixin:
                 conn_id,
             )
 
-        self._send_config_data(conn_id, prev_password)
         # A newly ticked "Chrome bridge" box takes effect now, not at the
         # next daemon start (a no-op when the bridge already runs or the
         # box is clear).

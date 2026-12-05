@@ -74,7 +74,7 @@ class _CapturingWebPrinter(WebPrinter):
         self.sent: list[dict[str, Any]] = []
         self._sent_lock = threading.Lock()
 
-    def _send_to_ws_clients(self, data: Payload, tab_id: str = "") -> None:
+    def _send_to_ws_clients(self, data: Payload, tab_id: str = "", about: str = "") -> None:
         """Record every JSON payload that would be sent to clients."""
         # A replay slot (``replay_snapshot``) is never sent here: these
         # tests do not replay a running task.

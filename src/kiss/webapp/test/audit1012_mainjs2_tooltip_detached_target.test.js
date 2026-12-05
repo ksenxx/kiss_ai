@@ -101,7 +101,7 @@ async function testOpenTooltipClosesWhenItsAnchorIsReRendered() {
 // onto one of its OWN children (relatedTarget = the child), followed by
 // a `mouseover` on the child.  An open tooltip must not blink at every
 // child boundary of its anchor (a header button's svg icon, the spans
-// and buttons of a Schedule or Machines row): a crossing inside the
+// and buttons of a Schedule row): a crossing inside the
 // anchor is not a new hover, and leaving it for a child of ANOTHER
 // tooltip element is.
 function testCrossingAChildOfTheAnchorKeepsTheTooltip() {

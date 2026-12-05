@@ -15,14 +15,18 @@ that is genuinely absent still raises at once, on every platform.
 
 from __future__ import annotations
 
+import functools
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from kiss.core.utils import read_bytes_waiting_for_writer
+from kiss.core.utils import _publish_in_flight, read_bytes_waiting_for_writer
+from kiss.tests.server.pause import Pause
 
 
 def _publish_after(stage: Path, target: Path, delay: float) -> None:
@@ -50,6 +54,31 @@ def test_missing_target_with_staged_sibling_waits_for_the_publish(tmp_path: Path
         finally:
             publisher.join()
     assert target.read_bytes() == b"[1]"
+
+
+def _looks_for(path: Path, frame_locals: dict[str, Any]) -> bool:
+    """Whether the ``_publish_in_flight`` just entered looks for a staged file of *path*."""
+    return bool(frame_locals["path"] == path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a missing file is read again on Windows only")
+def test_a_publish_that_ends_as_the_read_looks_for_it_is_read(tmp_path: Path) -> None:
+    """The replace ends between the failed open and the look for its staged file.
+
+    The read is held as that look starts and the staged file published:
+    the look finds no staged file any more, and only a look at the target
+    made after it tells that the file is there.
+    """
+    target = tmp_path / "jobs.json"
+    stage = tmp_path / ".jobs.json-abc123"
+    stage.write_bytes(b"[1]")
+    looking = Pause(_publish_in_flight.__code__, functools.partial(_looks_for, target))
+    with ThreadPoolExecutor(max_workers=1) as pool, looking:
+        read = pool.submit(read_bytes_waiting_for_writer, target)
+        assert looking.paused.wait(30), "the read never looked for a staged file"
+        os.replace(stage, target)
+        looking.release()
+        assert read.result(timeout=30) == b"[1]"
 
 
 def test_missing_target_without_staged_sibling_raises_at_once(tmp_path: Path) -> None:

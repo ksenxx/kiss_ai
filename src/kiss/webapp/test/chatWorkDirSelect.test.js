@@ -9,10 +9,11 @@
 // directory selected so far (configData.recent_work_dirs, most recent
 // first) and a final "Choose ..." entry that opens a folder picker.
 //
-// A chat of this machine runs in its own pick, else in the default
-// folder of its project, else in the daemon's default (config.json
-// work_dir, the Settings sheet's "Default working directory"); a pick
-// changes the folder of the chat on screen and of no other.  A listed
+// A chat of this machine that is in no project runs in its own pick,
+// else in the daemon's default (config.json work_dir, the Settings
+// sheet's "Default working directory"); a pick changes the folder of
+// the chat on screen and of no other.  A chat in a project runs in its
+// project's default folder, on which its drop-down is locked.  A listed
 // directory is checked through the daemon's listDir ('workdir:<n>'
 // token), becomes the chat's folder and is told to the daemon as the
 // tab's (pickWorkDir, which keeps it with the tab and among the
@@ -23,8 +24,7 @@
 // pick (it keeps the folder it started in), a refusal is an error
 // notification, and the daemon's workDirChanged broadcast (a default
 // saved in Settings, here or in another browser) moves the chats that
-// follow the default.  chatFolderRule.test.js covers the three levels
-// of the rule.
+// follow the default.  chatFolderRule.test.js covers the rule itself.
 
 /* global require */
 
@@ -54,8 +54,10 @@ const {
   click,
   loadMainCss,
   tabIds: openTabIds,
+  pickMachine,
   MEDIA,
 } = require('./simplify2_harness');
+const {MACHINES} = require('./settings_helpers');
 const {showSection} = require('./ui_antipattern_harness');
 const {cssRule, installTokenisedCss} = require('./designTokens');
 
@@ -835,6 +837,89 @@ function testPickIsTheChatsOwn() {
   );
 }
 
+/** Pick project *id* ('' for none) in the chat header's project drop-down. */
+function pickProject(win, id) {
+  const select = byId(win, 'chat-project');
+  select.value = id;
+  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+}
+
+// A chat in a project runs in its project's default folder, whatever
+// is picked in the header: on this machine its drop-down is locked on
+// that folder and says why.
+function testProjectChatIsLockedOnItsProjectsFolder() {
+  const {win, posted} = makePage();
+  const select = byId(win, 'chat-workdir');
+  const LOCKED =
+    'This chat runs in the default working directory of its project';
+  const projects = [
+    {id: 'p1', name: 'Paper', settings: {default_work_dir: '/work/paper'}},
+    {id: 'p2', name: 'Site', settings: {}},
+  ].map(p => Object.assign({description: '', isPinned: false}, p));
+  send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  send(win, {type: 'projects', projects, chatProjects: {}});
+
+  // A project that leaves the folder to Settings, before the daemon
+  // has named one, then with it.
+  pickProject(win, 'p2');
+  assert.deepStrictEqual(
+    [select.disabled, currentDir(win), select.title],
+    [true, '', LOCKED],
+  );
+  send(win, {
+    type: 'configData',
+    config: {work_dir: '/work/ws', recent_work_dirs: RECENTS},
+  });
+  assert.deepStrictEqual(
+    [select.disabled, currentDir(win), select.title],
+    [true, '/work/ws', LOCKED + ': /work/ws'],
+  );
+
+  // Out of the project the drop-down is the chat's to pick in.  A pick
+  // whose folder the daemon lists only after the chat joined a project
+  // is dropped: the chat is in the project's own folder.
+  pickProject(win, '');
+  assert.deepStrictEqual(
+    [select.disabled, select.title],
+    [false, 'The next task runs in /work/ws'],
+  );
+  pick(win, '/home/u/middle');
+  pickProject(win, 'p1');
+  answerWorkDirCheck(win, posted, '/home/u/middle');
+  assert.deepStrictEqual(
+    [select.disabled, currentDir(win), select.title],
+    [true, '/work/paper', LOCKED + ': /work/paper'],
+  );
+  assert.deepStrictEqual(msgs(posted, 'pickWorkDir'), []);
+
+  // The project's folder is a path of this machine: bound to a
+  // registered machine, the chat picks among that machine's folders.
+  pickMachine(win, 'gpu-box');
+  send(win, {
+    type: 'machineWorkDirs',
+    machine: 'gpu-box',
+    workDir: '/gpu/ws',
+    recentWorkDirs: [{path: '/gpu/ws', ts: NOW}],
+  });
+  assert.deepStrictEqual(
+    [select.disabled, currentDir(win), select.title],
+    [false, '/gpu/ws', 'The next task runs in /gpu/ws on gpu-box'],
+  );
+  pickMachine(win, '');
+  assert.deepStrictEqual(
+    [select.disabled, currentDir(win)],
+    [true, '/work/paper'],
+  );
+
+  // Out of its project the chat follows the default of Settings: the
+  // dropped pick left nothing behind.
+  pickProject(win, '');
+  assert.deepStrictEqual(
+    [select.disabled, currentDir(win), select.title],
+    [false, '/work/ws', 'The next task runs in /work/ws'],
+  );
+}
+
 function testDefaultDirWinsOverReplayedTaskDir() {
   const {win, posted} = makePage();
   send(win, {type: 'configData', config: {work_dir: '/work/ws'}});
@@ -1041,6 +1126,10 @@ const tests = [
   [
     'a pick is the folder of its chat alone; the other chats keep the default',
     testPickIsTheChatsOwn,
+  ],
+  [
+    'the drop-down of a chat in a project is locked on the project’s default folder, its own or else the one of Settings, and says so; a pick whose folder is listed after the chat joined the project is dropped; bound to a registered machine or out of its project the chat picks again',
+    testProjectChatIsLockedOnItsProjectsFolder,
   ],
   [
     'the default directory wins over a replayed task directory',

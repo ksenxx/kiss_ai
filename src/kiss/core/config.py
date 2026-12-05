@@ -641,6 +641,18 @@ class Config(BaseModel):
             "``compaction`` run option says."
         ),
     )
+    summaries: bool = Field(
+        default_factory=lambda: _env_flag("KISS_SUMMARIES", True),
+        description=(
+            "Agents summarise their work every 10 steps through the ``summary`` "
+            "tool (KISS_SUMMARIES=0 disables).  Off, a run is neither offered "
+            "the tool nor told its rule, so it spends no token on summaries.  "
+            "The global \"Show/hide summaries\" setting of the daemon "
+            "(config.json key ``summaries``, the settings panel's checkbox) is "
+            "mirrored here by user_config.apply_config_to_env; a run reads it "
+            "once, when it starts."
+        ),
+    )
     compaction_start_tokens: int = Field(
         default_factory=lambda: _env_int("KISS_COMPACTION_START_TOKENS", COMPACTION_START_TOKENS),
         description=(

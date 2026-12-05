@@ -158,15 +158,18 @@ class TestFilesRefreshFailure(unittest.TestCase):
         _persistence._DB_PATH = broken
 
     def _worker_holds_a_connection(self) -> bool:
-        """True once a thread other than this one has opened the healthy database.
+        """True once the registry's worker thread has opened the healthy database.
 
         ``_open_conns`` registers a connection only after its
         ``_init_tables`` ran, so from then on a dropped table stays
-        dropped for that connection.
+        dropped for that connection.  Another thread's connection is no
+        sign of the worker's: the server's ``orphan-task-sweep`` thread
+        opens one too and, started late on a loaded machine, waits with
+        it for the writer lock a test holds.
         """
         with _persistence._init_tables_lock:
             return any(
-                owner is not threading.current_thread() and path == str(self.db_path)
+                owner is self.registry._worker and path == str(self.db_path)
                 for _conn, owner, path in _persistence._open_conns.values()
             )
 

@@ -41,10 +41,12 @@ leaves an enlarged page at its plain size.
 The browser's answer to a pointer event is no proof that the page has
 handled it: Chrome answers the oldest unanswered one of every session
 when the page has handled one, a viewer's or another agent's sent
-before it.  A change that waited for that answer can reach the page
-ahead of the event, which then lands where another zoom puts it: seen
-with an agent and a viewer pressing at once on a machine with two to
-three times as much work as cores.
+before it.  A change that waited for that answer alone reached the
+page ahead of the event, which then landed where another zoom put it:
+seen with an agent and a viewer pressing at once on a machine with two
+to three times as much work as cores.  So when :meth:`CdpRelay.hold`
+has returned, the service waits for the page itself before it changes
+the zoom (``BrowserTabService._handled``).
 
 The relay has a thread and an event loop of its own.  What an agent and
 the browser say to each other must not wait for the Browser tab

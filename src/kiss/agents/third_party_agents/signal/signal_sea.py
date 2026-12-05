@@ -367,6 +367,24 @@ def _single_account(signal_cli: str) -> str:
     return numbers[0] if len(numbers) == 1 else ""
 
 
+def _contact_summary(contact: dict[str, Any]) -> dict[str, Any]:
+    """Keep the fields that identify a ``listContacts`` entry.
+
+    signal-cli reports about 25 fields per contact, so a few dozen full
+    entries overflow the tool's output cap and the later contacts are cut.
+    """
+    profile = contact.get("profile") or {}
+    profile_name = " ".join(
+        part for part in (profile.get("givenName"), profile.get("familyName")) if part
+    )
+    return {
+        "number": contact.get("number"),
+        "name": contact.get("name"),
+        "profile_name": profile_name,
+        "username": contact.get("username"),
+    }
+
+
 def _link_instructions(session: SignalLinkSession, opened_in: str = "") -> str:
     """Build the agent-facing hand-off text for a started link session.
 
@@ -459,7 +477,11 @@ class SignalChannelBackend(ToolMethodBackend):
         return True
 
     def _run_cli(self, *args: str, timeout: int = 30) -> tuple[str, str, int]:
-        """Run signal-cli command and return (stdout, stderr, returncode)."""
+        """Run signal-cli command and return (stdout, stderr, returncode).
+
+        Global options such as ``-o json`` go in *args* before the
+        subcommand: signal-cli rejects them after it.
+        """
         cmd = [_cli_executable(self._signal_cli), "-u", self._phone_number, *args]
         result = subprocess.run(
             cmd, capture_output=True, text=True, encoding="utf-8", timeout=timeout
@@ -495,7 +517,7 @@ class SignalChannelBackend(ToolMethodBackend):
           *limit* is ignored so matching envelopes are never truncated.
         """
         try:
-            stdout, _, _ = self._run_cli("receive", "--output=json", "--timeout", "5")
+            stdout, _, _ = self._run_cli("-o", "json", "receive", "--timeout", "5")
         except Exception:
             return [], oldest
         received: list[dict[str, Any]] = []
@@ -594,8 +616,9 @@ class SignalChannelBackend(ToolMethodBackend):
         """
         try:
             stdout, _, _ = self._run_cli(
+                "-o",
+                "json",
                 "receive",
-                "--output=json",
                 "--timeout",
                 str(timeout),
                 timeout=max(30, timeout + 10),
@@ -626,7 +649,10 @@ class SignalChannelBackend(ToolMethodBackend):
             JSON string with ok status.
         """
         try:
-            _, stderr, returncode = self._run_cli("send", "-m", message, "-a", file_path, recipient)
+            # The recipient goes first: signal-cli's ``-a`` takes every
+            # word after it as an attachment, so a trailing recipient
+            # would be read as a file ("No recipients given").
+            _, stderr, returncode = self._run_cli("send", recipient, "-m", message, "-a", file_path)
             if returncode != 0 or (stderr and "error" in stderr.lower()):
                 return json.dumps({"ok": False, "error": stderr.strip()})
             return json.dumps({"ok": True})
@@ -637,15 +663,37 @@ class SignalChannelBackend(ToolMethodBackend):
         """List Signal contacts.
 
         Returns:
-            JSON string with contact list.
+            JSON string with the contact list: each contact's number,
+            saved name, Signal profile name and username.
         """
         try:
-            stdout, _, _ = self._run_cli("listContacts", "--output=json")
+            stdout, _, _ = self._run_cli("-o", "json", "listContacts")
             try:
-                contacts = json.loads(stdout)
+                contacts = [_contact_summary(c) for c in json.loads(stdout)]
             except json.JSONDecodeError:
                 contacts = []
-            return json.dumps({"ok": True, "contacts": contacts}, indent=2)[:8000]
+            return json.dumps({"ok": True, "contacts": contacts})[:8000]
+        except Exception as e:
+            return json.dumps({"ok": False, "error": str(e)})
+
+    def update_contact(self, recipient: str, name: str) -> str:
+        """Save or rename a contact on the linked Signal account.
+
+        After this the contact can be messaged by *name*: ``list_contacts``
+        shows it with that name next to its number.
+
+        Args:
+            recipient: Contact phone number in E.164 format.
+            name: Name to save the contact under.
+
+        Returns:
+            JSON string with ok status.
+        """
+        try:
+            _, stderr, returncode = self._run_cli("updateContact", recipient, "-n", name)
+            if returncode != 0:
+                return json.dumps({"ok": False, "error": stderr.strip()})
+            return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -656,7 +704,7 @@ class SignalChannelBackend(ToolMethodBackend):
             JSON string with group list.
         """
         try:
-            stdout, _, _ = self._run_cli("listGroups", "--output=json")
+            stdout, _, _ = self._run_cli("-o", "json", "listGroups")
             try:
                 groups = json.loads(stdout)
             except json.JSONDecodeError:

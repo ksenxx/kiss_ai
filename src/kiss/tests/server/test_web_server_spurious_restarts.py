@@ -51,6 +51,8 @@ import unittest
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
+import pytest
+
 import kiss.server.web_server as ws_mod
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server.web_server import (
@@ -86,6 +88,7 @@ def _restore_config(orig: str | None) -> None:
         CONFIG_PATH.write_text(orig)
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestUnreachableMetricsDoesNotCountAsUnhealthy(IsolatedAsyncioTestCase):
     """The "metrics endpoint unreachable" path must NOT count as unhealthy.
 
@@ -145,6 +148,7 @@ class TestUnreachableMetricsDoesNotCountAsUnhealthy(IsolatedAsyncioTestCase):
         )
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestConfirmedZeroStillRestarts(IsolatedAsyncioTestCase):
     """A confirmed ``readyConnections == 0`` must still drive a force-restart.
 
@@ -340,6 +344,7 @@ class TestIpDebounceTickConstant(unittest.TestCase):
         self.assertGreaterEqual(_IP_CHANGE_DEBOUNCE_TICKS, 4)
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestChronicMetricsFlakeCoolsDown(IsolatedAsyncioTestCase):
     """A chronically-flaky ``/ready`` endpoint must not loop force-restarts.
 

@@ -33,6 +33,8 @@ from __future__ import annotations
 import time
 from functools import partial
 
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
 from kiss.tests.server.test_scm_worktrees_and_actions import (
     harness,  # noqa: F401  (module fixture used by param name)
     worktree,  # noqa: F401
@@ -55,6 +57,17 @@ from kiss.tests.webapp.test_sidebar_menus import (
 # far longer (its idle-connection timeout is measured in minutes).
 _TIMEOUT_NOTE = "Cannot display report.pdf: Error: pdf.js did not load within 15 s"
 _MAX_WAIT_S = 25
+
+# What the page shows of its PDF viewers and which tab is on screen, for
+# the report of a note that did not come (see ``_note_or_report``).
+_VIEWERS_JS = """() => ({
+  viewers: [...document.querySelectorAll('.pdf-viewer')].map(viewer => ({
+    onScreen: viewer.getClientRects().length > 0,
+    text: viewer.innerText.slice(0, 200),
+  })),
+  tabs: [...document.querySelectorAll('.chat-tab')].map(
+    tab => tab.className + ': ' + tab.innerText.slice(0, 40)),
+})"""
 
 
 # Stand-ins for the pdf.js file that is NOT stalled.  The load is lost
@@ -94,6 +107,25 @@ def _stall_file(name: str):
     return decide
 
 
+def _note_or_report(page, requests: list[str]):
+    """Wait for the viewer's note, up to the limit; the note's locator.
+
+    A wait that runs out says what was asked of the CDN and what the
+    page shows: a second request for the stalled file means a download
+    dropped and was retried (with 15 s of its own), a viewer that is
+    not on screen means the note had nowhere to show.
+    """
+    note = page.locator(_PDF_VIEWER + " div.content-binary-note")
+    try:
+        note.wait_for(timeout=_MAX_WAIT_S * 1000)
+    except PlaywrightTimeoutError as timed_out:
+        timed_out.add_note(
+            f"pdf.js requests: {requests}; the page: {page.evaluate(_VIEWERS_JS)}"
+        )
+        raise
+    return note
+
+
 def _check_stall_reported_then_recovers(browser, harness, stalled: str) -> None:
     """Open report.pdf while *stalled* never downloads: the note names
     the timeout within the limit and the stalled file was asked for
@@ -106,8 +138,7 @@ def _check_stall_reported_then_recovers(browser, harness, stalled: str) -> None:
     try:
         t0 = time.monotonic()
         _open_report_pdf(page)
-        note = page.locator(_PDF_VIEWER + " div.content-binary-note")
-        note.wait_for(timeout=_MAX_WAIT_S * 1000)
+        note = _note_or_report(page, requests)
         assert time.monotonic() - t0 < _MAX_WAIT_S
         assert _pdf_note(page) == _TIMEOUT_NOTE
         assert requests.count(stalled) == 1

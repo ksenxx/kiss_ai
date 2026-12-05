@@ -38,6 +38,7 @@ from kiss.agents.sorcar.persistence import (
     _save_task_extra,
     _save_task_result,
     _task_has_transcript_events,
+    _task_user,
     _write_event_batch,
     task_end_ms,
     usage_totals_event,
@@ -337,6 +338,12 @@ class ChatSorcarAgent(SorcarAgent):
         # by the task runner and persisted in the ``task_history.is_cron``
         # column, which the CHATS list's Cron chip filters on.
         self.is_cron_job: bool = False
+        # The user this run is for: the e-mail address of the user whose
+        # command started it (``""`` while nobody is signed in on the
+        # machine); set by the task runner and persisted in the
+        # ``task_history.user`` column.  A sub-agent's is its parent's,
+        # adopted from its row (see :meth:`run`).
+        self.user: str = ""
         # The task runner's verdict on whether the task runs unattended
         # (a cron prompt job or a sub-task of one, decided on the
         # submitted text): ``ask_user_question`` then refuses instead of
@@ -641,6 +648,8 @@ class ChatSorcarAgent(SorcarAgent):
             payload["sea"] = self.sea_name
         if self.is_cron_job:
             payload["is_cron"] = True
+        if self.user:
+            payload["user"] = self.user
         return payload
 
     def _system_prompt_task_settings(self) -> dict[str, str]:
@@ -708,9 +717,12 @@ class ChatSorcarAgent(SorcarAgent):
             is on, ``platform.node()``: ``sync-task-db.sh`` copies tasks
             between machines and the s10s hub sync sends only the tasks
             that ran on the sending one), ``parent_task_id`` when there
-            is one, ``sea`` when the run executes a SEA and
+            is one, ``sea`` when the run executes a SEA, ``user`` when
+            the run is for a signed-in user (:attr:`user`),
             the :attr:`run_config` keys (the ones
-            :func:`kiss.agents.sorcar.run_config.run_config_line` prints).
+            :func:`kiss.agents.sorcar.run_config.run_config_line` prints)
+            and ``summaries: False`` for a run made with the settings
+            panel's "Show/hide summaries" off.
         """
         payload = self._build_extra_payload(model, work_dir, is_parallel, max_budget)
         del payload["version"]
@@ -732,6 +744,11 @@ class ChatSorcarAgent(SorcarAgent):
         # can tell the inference from a profile it or a SEA asked for.
         if tool_profile == "review" and not self._tool_profile_name:
             payload["tool_profile_inferred"] = True
+        # Such a run has no ``summary`` tool (``SorcarAgent.run``): the
+        # record tells a reader of the transcript (rsi7d's ``no_summary``
+        # signal) that its missing summaries are no mistake.
+        if not DEFAULT_CONFIG.summaries:
+            payload["summaries"] = False
         return payload
 
     def _persist_replay_events_if_missing(
@@ -784,7 +801,10 @@ class ChatSorcarAgent(SorcarAgent):
             return
         events: list[dict[str, object]] = []
         if prompt:
-            events.append({"type": "prompt", "text": prompt})
+            echo: dict[str, object] = {"type": "prompt", "text": prompt}
+            if self.user:
+                echo["user"] = self.user
+            events.append(echo)
         cost, tokens, steps = usage
         event: dict[str, object] = {
             "type": "result",
@@ -1131,6 +1151,9 @@ class ChatSorcarAgent(SorcarAgent):
             _add_task(
                 history_prompt, chat_id=self._chat_id, extra=early_extra, task_id=task_id,
             )
+            if self._subagent_info is not None:
+                # The row took its parent's user: so do this run's events.
+                self.user = _task_user(task_id)
             # The publication's lock wait is interruptible, so it lives
             # inside the protected region: a Stop landing in it used to
             # skip the whole cleanup, and the runner (which finds the

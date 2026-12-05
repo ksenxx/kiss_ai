@@ -61,9 +61,13 @@ from kiss.core.models.codex_model import codex_auth_status, codex_cli_env
 from kiss.core.processes import pid_alive, run_process_group
 from kiss.tests.conftest import install_cli_script, posix_only
 
-# Long enough for the stand-in to start Python, spawn its grandchild and record
-# the pid under a loaded suite (0.5 s was not); the grandchild sleeps 60 s.
+# The probe's first timeout; the grandchild sleeps 60 s.  A loaded machine may
+# need longer than this to start the stand-in's two Pythons (0.5 s was not
+# enough on any, 2 s not on a Windows box running the whole suite): the timeout
+# then kills the stand-in before it has a grandchild, and the probe is repeated
+# with twice the time, up to MAX_PROBE_TIMEOUT.
 PROBE_TIMEOUT = 2.0
+MAX_PROBE_TIMEOUT = 16.0
 # Slack for the kill and the reap of the stand-in after the timeout.
 RETURN_GRACE = 2.0
 # A killed grandchild is a zombie until its new parent reaps it.
@@ -123,8 +127,12 @@ class _HangingCli:
         install_cli_script(bin_dir / name, source)
         monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
+    def has_grandchild(self) -> bool:
+        """Whether the stand-in got as far as recording its grandchild's pid."""
+        return self.pid_path.exists() and self.pid_path.read_text() != ""
+
     def grandchild_pid(self) -> int:
-        """The pid the stand-in recorded (it is written before the probe can time out)."""
+        """The pid the stand-in recorded."""
         return int(self.pid_path.read_text())
 
     def grandchild_terminated(self) -> bool:
@@ -139,7 +147,7 @@ class _HangingCli:
 
     def cleanup(self) -> None:
         """Kill and reap a grandchild the probe left behind, so it does not outlive the test."""
-        if self.pid_path.exists():
+        if self.has_grandchild():
             _kill_and_reap(self.grandchild_pid())
 
 
@@ -154,10 +162,16 @@ def _probe_with_hanging_cli(
     cli = _HangingCli(name, tmp_path, monkeypatch, detached)
     _adopt_orphans(True)
     try:
-        started = time.monotonic()
-        status = probe(PROBE_TIMEOUT)
-        elapsed = time.monotonic() - started
-        assert elapsed < PROBE_TIMEOUT + RETURN_GRACE, f"probe took {elapsed:.2f}s"
+        timeout = PROBE_TIMEOUT
+        while True:
+            started = time.monotonic()
+            status = probe(timeout)
+            elapsed = time.monotonic() - started
+            assert elapsed < timeout + RETURN_GRACE, f"probe took {elapsed:.2f}s"
+            if cli.has_grandchild():
+                break
+            assert timeout < MAX_PROBE_TIMEOUT, "the stand-in never recorded its grandchild"
+            timeout *= 2
         if detached:
             assert pid_alive(cli.grandchild_pid()), "a detached grandchild is beyond the group"
         else:

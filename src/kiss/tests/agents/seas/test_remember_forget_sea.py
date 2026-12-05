@@ -18,6 +18,7 @@ finish text is fixed, so what the model writes is not under test.)
 
 from __future__ import annotations
 
+import functools
 import os
 import subprocess
 import sys
@@ -37,7 +38,11 @@ from kiss.agents.seas.forget.forget_sea import ForgetSea
 from kiss.agents.seas.remember import remember_sea
 from kiss.agents.seas.remember.remember_sea import RememberSea
 from kiss.agents.sorcar import sea_commands
-from kiss.core.utils import read_bytes_waiting_for_writer
+from kiss.core.utils import (
+    _publish_in_flight,
+    read_bytes_waiting_for_writer,
+    replace_waiting_for_readers,
+)
 from kiss.tests.agents.seas.conftest import run_sea
 from kiss.tests.agents.seas.sea_contract import (
     assert_worker_contract,
@@ -46,6 +51,7 @@ from kiss.tests.agents.seas.sea_contract import (
     tool_results,
 )
 from kiss.tests.agents.sorcar.local_model_server import finish_body, tool_call_body
+from kiss.tests.server.pause import Pause, Pauses
 
 
 @pytest.fixture(autouse=True)
@@ -226,6 +232,11 @@ def _in_a_child(
 
 _STANDING = "- Always preserve this standing instruction"
 
+#: How much earlier than its timeout a timed wait may end: on Windows the
+#: kernel expires a wait on its 15.6 ms timer tick while ``time.monotonic()``
+#: reads the high-resolution counter, so a 1 s ``Timer`` can measure 0.993 s.
+WAIT_SLACK = 0.02
+
 
 def test_readers_never_see_a_partial_file_during_updates(_fresh_agents_md: Path) -> None:
     """A task reading AGENTS.md while it is rewritten gets the old or the new text.
@@ -291,6 +302,53 @@ def _readers_scenario() -> None:
     assert len(snapshots) >= rounds, len(snapshots)
     bad = [s for s in snapshots if standing not in s]
     assert bad == [], f"{len(bad)} partial snapshots, e.g. {bad[0]!r}"
+
+
+def _publishes(path: Path, frame_locals: dict[str, Any]) -> bool:
+    """Whether the ``replace_waiting_for_readers`` just entered publishes *path*."""
+    return Path(frame_locals["target"]) == path
+
+
+def _misses(path: Path, missed: Event, frame_locals: dict[str, Any]) -> bool:
+    """Set *missed* when the ``_publish_in_flight`` just entered is for *path*; hold nobody.
+
+    A read enters it when it has found no file at *path*.
+    """
+    if frame_locals["path"] == path:
+        missed.set()
+    return False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="POSIX replaces a file without a gap")
+def test_a_read_finding_no_file_while_an_update_is_published_waits_for_it(
+    _fresh_agents_md: Path,
+) -> None:
+    """A task that finds AGENTS.md missing while an update is published gets the update.
+
+    Windows's replace takes the old name away before the staged file has
+    it: a loaded machine was seen without its ``AGENTS.md`` for 261 ms.
+    The update is held as it starts its replace and the file is removed,
+    which is that moment for as long as the test needs it: until the read
+    has found no file.
+    """
+    remember_sea.remember_instruction(_STANDING)
+    missed = Event()
+    publishing = Pause(
+        replace_waiting_for_readers.__code__, functools.partial(_publishes, _fresh_agents_md)
+    )
+    looking = Pause(
+        _publish_in_flight.__code__, functools.partial(_misses, _fresh_agents_md, missed)
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool, Pauses(publishing, looking):
+        update = pool.submit(agents_md.add_instruction, "Transient")
+        assert publishing.paused.wait(30), "the update never reached its replace"
+        _fresh_agents_md.unlink()
+        read = pool.submit(read_bytes_waiting_for_writer, _fresh_agents_md)
+        assert missed.wait(30), "the read never found the file missing"
+        publishing.release()
+        text = read.result(timeout=30).decode()
+        assert text == f"# User instructions\n\n{_STANDING}\n- Transient\n"
+        assert update.result(timeout=30).startswith("Remembered in ")
 
 
 def test_concurrent_remembers_all_land(_fresh_agents_md: Path) -> None:
@@ -365,7 +423,8 @@ def test_a_child_that_never_starts_its_scenario_is_killed_and_reaped(
     _start_slowly(600, tmp_path, monkeypatch)
     started = time.monotonic()
     child, output = _in_a_child("_wedged_scenario", timeout=10.0, startup=1.0)
-    assert time.monotonic() - started >= 1.0  # ended by the parent, not by the child
+    # Ended by the parent, not by the child.
+    assert time.monotonic() - started >= 1.0 - WAIT_SLACK
     assert child.returncode not in (None, 0)  # killed, then reaped
     assert output == "still starting\n"  # its word is no ``ready``
 

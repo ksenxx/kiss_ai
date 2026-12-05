@@ -317,6 +317,24 @@ def stamp_event_ts(event: dict[str, Any]) -> None:
         event["ts"] = int(time.time() * 1000)
 
 
+NAMED_TAB_FIELDS = {
+    "new_tab": "parent_tab_id", "openSubagentTab": "tab_id", "subagentDone": "tab_id",
+}
+"""The field in which an event stamped with no tab names the chat tab it is for.
+
+A sub-agent's tab is announced under its parent's tab (``new_tab``) and
+opened and ended by its own id.  Such an event goes to the browsers of
+the named tab's user only, as an event stamped with the tab does
+(``WebPrinter.broadcast``).
+"""
+
+
+def named_tab(event: dict[str, Any]) -> str:
+    """Return the chat tab *event* names without being stamped with it (``""``: none)."""
+    tab_id = event.get(NAMED_TAB_FIELDS.get(str(event.get("type")), ""))
+    return tab_id if isinstance(tab_id, str) else ""
+
+
 def _coalesce_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge consecutive delta events of the same type to reduce storage size.
 
@@ -486,6 +504,11 @@ def _task_settings_event_from_session(
     settings["is_subagent"] = bool(parent_id)
     if parent_id:
         settings["parent_task_id"] = parent_id
+    # The user the task ran for, as the live event names it
+    # (``ChatSorcarAgent._build_extra_payload``).
+    user = str(extra.get("user") or "")
+    if user:
+        settings["user"] = user
     return {"type": "task_settings", "settings": settings, "taskId": task_id}
 
 
@@ -690,25 +713,35 @@ class IdentifiedPrompt(str):
     ``AgentState.queued_followup_tasks``, or the whole message where
     it waits among the tab's messages to be the tab's next run.
 
+    A prompt also remembers who sent it (:func:`user_of`): the user of
+    the connection its command came over, as ``ServerApi.dispatch``
+    stamped it (``user``).  The ``prompt`` event that echoes it names
+    that user (:func:`name_prompts`), and so does the row of the task
+    it starts, also when that is a message another user typed into a
+    running task.
+
     Only the command handlers and those queues hold one: what goes on
     to an agent or into an event is the plain text (``str(prompt)``),
     which every serializer takes.
     """
 
-    __slots__ = ("continued_task_id", "prompt_ids")
+    __slots__ = ("continued_task_id", "prompt_ids", "user")
     prompt_ids: tuple[str, ...]
     continued_task_id: str
+    user: str
 
     def __new__(
         cls,
         text: str = "",
         prompt_ids: tuple[str, ...] = (),
         continued_task_id: str = "",
+        user: str = "",
     ) -> Self:
-        """Return *text* as a prompt sent under *prompt_ids* to continue *continued_task_id*."""
+        """Return *text* as a prompt *user* sent under *prompt_ids* to continue a task."""
         prompt = super().__new__(cls, text)
         prompt.prompt_ids = prompt_ids
         prompt.continued_task_id = continued_task_id
+        prompt.user = user
         return prompt
 
 
@@ -722,15 +755,39 @@ def continued_task_of(prompt: object) -> str:
     return prompt.continued_task_id if isinstance(prompt, IdentifiedPrompt) else ""
 
 
+def user_of(prompt: object) -> str:
+    """Return the user who sent *prompt* ("" when that is not known)."""
+    return prompt.user if isinstance(prompt, IdentifiedPrompt) else ""
+
+
+def sent_by[T](prompt: T, user: str) -> T | IdentifiedPrompt:
+    """Return *prompt* as one that remembers its sender *user*.
+
+    A text keeps the ids it was sent under and the task it continues.
+    A prompt that is no text, and any prompt while *user* is empty,
+    comes back as it is.
+    """
+    if not (user and isinstance(prompt, str)):
+        return prompt
+    return IdentifiedPrompt(
+        prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt), user,
+    )
+
+
 def name_prompts(event: dict[str, Any], prompt: object) -> dict[str, Any]:
     """Return *event*, naming in ``promptIds`` the ids *prompt* was sent under.
 
     The field is left out for a prompt sent without an id, so a client
-    that sends none gets the events it always got.
+    that sends none gets the events it always got.  A ``prompt`` event,
+    the echo of the prompt itself, also names who sent it (``user``,
+    :func:`user_of`) when that is known.
     """
     ids = prompt_ids_of(prompt)
     if ids:
         event["promptIds"] = ids
+    user = user_of(prompt)
+    if user and event.get("type") == "prompt":
+        event["user"] = user
     return event
 
 
@@ -844,6 +901,11 @@ def _nothing() -> None:
     """Body of a ``locked_call`` whose point is the lock hold itself (waiting a holder out)."""
 
 
+def _the_owner(tab_id: str) -> str:
+    """Whose tab *tab_id* is for a printer no tab registry was given to: the owner's."""
+    return ""
+
+
 class _PrinterThreadLocal(threading.local):
     """Per-thread printer state whose ``stop_event`` is process-visible.
 
@@ -859,6 +921,10 @@ class _PrinterThreadLocal(threading.local):
     storage location — instead of publishing to two — means the flag
     the agent polls and the flag the model watches can never disagree.
     """
+
+    #: Who answered the question the thread's agent asked, until the
+    #: event of that answer is printed (``JsonPrinter.answer_given_by``).
+    answered_by = ""
 
     @property
     def stop_event(self) -> threading.Event | None:
@@ -984,6 +1050,12 @@ class JsonPrinter(Printer):
         # tab a page can hold when the sub-agent ends
         # (``sorcar_agent._notify_subagent_done``).
         self.end_subagent_view: Callable[[str, str, str], None] | None = None
+        # Whose tab a tab id is: a guest's address, ``""`` for the owner
+        # of the machine.  The agent server sets it to its tab registry's
+        # answer (``TabRegistry.user_of``); a printer with clients sends
+        # what it sends for a tab to the browsers of that user only
+        # (``WebPrinter``).
+        self.tab_user: Callable[[str], str] = _the_owner
         # Every printer lock is an RLock taken through ``locked_call``:
         # the runner's Stop injects KeyboardInterrupt into task threads,
         # and a plain ``with lock:`` leaks the lock when it lands right
@@ -2588,6 +2660,25 @@ class JsonPrinter(Printer):
         if rec is not None:
             rec.append(event)
 
+    def connected_users(self) -> list[str]:
+        """Return the users to send their own ``tabs_state`` to, the owner (``""``) first.
+
+        A printer without clients knows the owner only.
+        """
+        return [""]
+
+    def broadcast_to_user(self, user: str, event: dict[str, Any]) -> None:
+        """Send *event*, which names no tab, to the clients of *user* only.
+
+        Args:
+            user: One of :meth:`connected_users`: a guest's address, or
+                ``""`` for the owner of the machine.  A printer without
+                clients has the owner alone, whose event it treats as
+                any other.
+            event: The event dictionary (a ``tabs_state``).
+        """
+        self.broadcast(event)
+
     def broadcast(self, event: dict[str, Any]) -> None:
         """Inject the thread-local taskId, record, and persist the event.
 
@@ -2678,7 +2769,14 @@ class JsonPrinter(Printer):
                 self.broadcast({"type": "text_delta", "text": text})
             return
         if type in ("system_prompt", "prompt"):
-            self.broadcast({"type": type, "text": str(content)})
+            shown = {"type": type, "text": str(content)}
+            # A task's own prompt names the user the task runs for, as
+            # the echo of a message typed into it names its sender.
+            state = agent_state.get(self._task_key()) if type == "prompt" else None
+            user = getattr(state.agent, "user", "") if state is not None else ""
+            if user:
+                shown["user"] = user
+            self.broadcast(shown)
             return
         if type == "bash_stream":
             bs, flush_now = locked_call(self._lock, self._buffer_bash_fragment, str(content))
@@ -2747,6 +2845,14 @@ class JsonPrinter(Printer):
             self.broadcast(event)
             return
         if type == "llm_call":
+            # The part of ``cost`` that is a Whisper fee (audio transcribed
+            # for the request, ``KISSAgent._transcription_fees``), recorded
+            # only when there is one: ``cost`` minus it is what the tokens
+            # cost, which is what a recomputation from the tokens gives.
+            try:
+                fee = float(kwargs.get("transcription_cost") or 0.0)
+            except (TypeError, ValueError):
+                fee = 0.0
             self.broadcast(
                 {
                     "type": "llm_call",
@@ -2767,6 +2873,7 @@ class JsonPrinter(Printer):
                     # session lost to a filter or an output cap is then
                     # visible in the event log instead of inferred.
                     "stop_reason": str(kwargs.get("stop_reason") or ""),
+                    **({"transcription_cost": fee} if fee > 0 else {}),
                 }
             )
             return
@@ -2788,6 +2895,21 @@ class JsonPrinter(Printer):
                 kwargs.get("step_count", 0),
                 kwargs.get("cost_usd"),
             )
+
+    def answer_given_by(self, user: str) -> None:
+        """Remember who answered the question the calling thread's agent asked.
+
+        The answer goes back to the agent as the result of its
+        ``ask_user_question`` call, and the ``tool_result`` event of
+        that call, which the calling thread prints next, then names
+        *user* (``user``): the one who answered may not be the user the
+        task runs for.
+
+        Args:
+            user: The user whose answer the agent is about to read
+                (``""`` when that is not known).
+        """
+        self._thread_local.answered_by = user
 
     def _emit_tool_result(
         self,
@@ -2845,6 +2967,14 @@ class JsonPrinter(Printer):
             }
             if interrupted:
                 event["interrupted"] = True
+            if tool_name == "ask_user_question":
+                # The result is the answer a user typed: a user message,
+                # which names its sender as a ``prompt`` event does
+                # (:meth:`answer_given_by`, read once).
+                answered_by = self._thread_local.answered_by
+                self._thread_local.answered_by = ""
+                if answered_by:
+                    event["user"] = answered_by
             if isinstance(tool_input, dict):
                 path = tool_input.get("file_path") or tool_input.get("path")
                 if path:

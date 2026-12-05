@@ -19,7 +19,8 @@ by the machine's daemon, the reply stamped ``machine`` and ``forwarded``:
   never shows, and a refused action comes back carrying ``error`` and
   the ``action``;
 * ``getSpendReport``, ``getRecommendations`` and ``getAppsStatus`` are
-  the machine's figures, apps and tips;
+  the machine's figures, apps and tips, and an ``appAction`` stops a
+  task channel of the MACHINE's cron store;
 * ``searchSkills`` / ``installSkill`` / ``getSkills`` / ``deleteSkill``
   ask the registry from the MACHINE, check the skill there, install it
   into the MACHINE's skills directory, which this daemon's own list
@@ -170,6 +171,40 @@ class TestRemoteMachinePanels(RemoteMachineCase):
         mine = await self._ask({"type": "getSpendReport"}, "spendReport")
         self.assertNotIn("forwarded", mine)
 
+    async def test_an_app_action_is_applied_on_the_machine(self) -> None:
+        created = await self._ask_box({
+            "type": "cronAction", "action": "create", "name": "box gateway",
+            "schedule": "every 1m", "what": "kiss-slack --channel=C1 --quiet",
+            "kind": "command",
+        }, "cronJobs")
+        self.assertEqual(created.get("error", ""), "")
+        apps = await self._ask_box({"type": "getAppsStatus"}, "appsStatus")
+        slack = {app["name"]: app for app in apps["apps"]}["slack"]
+        self.assertEqual(slack["channel"], {"chats": ["C1"], "error": ""})
+        # This daemon's own cron store holds no such job: its Slack has no channel.
+        mine = await self._ask({"type": "getAppsStatus"}, "appsStatus")
+        self.assertIsNone({app["name"]: app for app in mine["apps"]}["slack"]["channel"])
+
+        stopped = await self._ask_box(
+            {"type": "appAction", "action": "stopChannel", "app": "slack"}, "appsStatus",
+        )
+        self.assertEqual(stopped.get("error", ""), "")
+        self.assertEqual(stopped["machine"], "box")
+        self.assertIs(stopped["forwarded"], True)
+        self.assertEqual((stopped["action"], stopped["app"]), ("stopChannel", "slack"))
+        self.assertIsNone({app["name"]: app for app in stopped["apps"]}["slack"]["channel"])
+        # The page orders the machine's replies by the machine's own count.
+        self.assertEqual(stopped["run"], apps["run"])
+        self.assertGreater(stopped["serial"], apps["serial"])
+        listed = await self._ask_box({"type": "getCronJobs"}, "cronJobs")
+        self.assertNotIn("box gateway", [job["name"] for job in listed["jobs"]])
+        # A refused one is the machine's error, with the button and the app it named.
+        refused = await self._ask_box(
+            {"type": "appAction", "action": "explode", "app": "slack"}, "appsStatus",
+        )
+        self.assertEqual(refused["error"], "unknown action 'explode'")
+        self.assertEqual((refused["action"], refused["app"]), ("explode", "slack"))
+
     async def test_subpanel_forwards_travel_on_a_link_of_their_own(self) -> None:
         """A slow subpanel exchange (a 45 s app probe) holds no settings request up, nor vice versa.
 
@@ -194,9 +229,10 @@ class TestRemoteMachinePanels(RemoteMachineCase):
             )
         self.assertEqual(jobs.get("error", ""), "")
         # The registry change of a saved remote password retires both lanes.
-        await self._ask_box(
+        saved = await self._ask_box(
             {"type": "saveConfig", "config": {"remote_password": "pw-new"}}, "configData",
         )
+        self.assertEqual(saved.get("error", ""), "")
         (box,) = [m for m in mach.load_machines() if m.name == "box"]
         self.assertIsNot(mach.link_for(box, "panels"), panels)
         again = await self._ask_box({"type": "getCronJobs"}, "cronJobs")
@@ -212,6 +248,8 @@ class TestRemoteMachinePanels(RemoteMachineCase):
              "machines",
              {"machines": [], "action": "remove", "name": "x", "generation": 4}),
             ({"type": "getAppsStatus"}, "appsStatus", {"apps": []}),
+            ({"type": "appAction", "action": "disconnect", "app": "slack"}, "appsStatus",
+             {"apps": [], "action": "disconnect", "app": "slack"}),
             ({"type": "getSkills", "workDir": "/p"}, "skills", {"skills": [], "workDir": "/p"}),
             ({"type": "searchSkills", "query": "pdf", "generation": 8}, "skillSearch",
              {"results": [], "query": "pdf", "generation": 8}),

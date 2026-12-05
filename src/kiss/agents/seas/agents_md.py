@@ -27,7 +27,7 @@ from pathlib import Path
 
 from kiss.core.config import agents_md_path
 from kiss.core.file_lock import exclusive_file_lock
-from kiss.core.utils import read_bytes_waiting_for_writer, replace_waiting_for_readers
+from kiss.core.utils import atomic_write_text, read_bytes_waiting_for_writer
 
 HEADER = ["# User instructions", ""]
 """The lines written above the first bullet when ``/remember`` creates the file."""
@@ -87,18 +87,22 @@ def _newline(lines: list[str]) -> str:
 def _write_lines(path: Path, lines: list[str]) -> None:
     """Replace the file's content with *lines* (terminators included) atomically.
 
-    The text is written to a sibling temporary file and moved over the
-    real one, so a task reading ``AGENTS.md`` for its system prompt at
-    the same moment sees either the old or the new content, never a
-    truncated file.  Callers hold the ``AGENTS.md.lock`` lock, so the
-    temporary file's fixed name is never contended.  On Windows the move
-    waits out a reader that has the file open at that instant, which
-    would otherwise fail the whole ``/remember`` with a sharing violation.
+    The text is staged in a sibling file and moved over the real one
+    (:func:`atomic_write_text`), so a task reading ``AGENTS.md`` for its
+    system prompt at the same moment sees either the old or the new
+    content, never a truncated file.  On Windows the move waits out a
+    reader that has the file open at that instant, which would otherwise
+    fail the whole ``/remember`` with a sharing violation, and it leaves
+    the file without its name for a moment (261 ms were seen on a loaded
+    machine): a reader waits that out only while it finds the staged
+    file under the name :func:`atomic_write_text` gives it
+    (:func:`read_bytes_waiting_for_writer`).  The file is created
+    readable like any file the user writes, and a link at *path* is
+    replaced, not followed.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staging = path.with_name(path.name + ".tmp")
-    staging.write_text("".join(lines), encoding="utf-8", errors="surrogateescape", newline="")
-    replace_waiting_for_readers(staging, path)
+    atomic_write_text(
+        path, "".join(lines), create_mode=0o666, errors="surrogateescape", follow_symlink=False
+    )
 
 
 def _bullet_text(line: str) -> str | None:

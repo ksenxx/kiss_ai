@@ -14,9 +14,9 @@
 //   that could never come (both found on the Schedule and Machines `+`
 //   forms, since removed, and tested here on the form that is left,
 //   the Schedule row editor);
-// * the Machines / Apps refresh buttons (and the Recommendations one,
-//   since removed) started their spin on a click made while already
-//   disconnected (the request is never answered on its own);
+// * the Apps refresh button (and the Machines and Recommendations
+//   ones, since removed) started its spin on a click made while
+//   already disconnected (the request is never answered on its own);
 // * the folder picker stayed on "Loading..." when the connection
 //   dropped before its listing arrived: nothing re-listed on reconnect;
 // * a double-click on an Explorer file row sent two openFile requests
@@ -35,8 +35,9 @@
 //   poll's rebuild re-enabled Save before the update was answered;
 // * a `history` reply's relabel repaint replayed the cached `machines`
 //   reply, its `action` included, which the retry of a refused action
-//   took as its own answer (found on the `+` form's add, since removed;
-//   tested here on a row's removal).
+//   took as its own answer (found on the Machines subpanel, which is
+//   gone, and its test with it: no list repaints from a cached reply
+//   any more).
 'use strict';
 
 const assert = require('assert');
@@ -127,31 +128,24 @@ function saveButton(form) {
 }
 
 async function main() {
-  await test('the refresh buttons neither send nor spin while disconnected', () => {
+  await test('the Connectors refresh button neither sends nor spins while disconnected', () => {
     const {win, posted} = makePage();
     send(win, {type: 'cronJobs', jobs: []});
     send(win, {type: 'daemonStatus', connected: false});
     posted.length = 0;
-    const buttons = [
-      byId(win, 'meta-machines-refresh'),
-      byId(win, 'meta-apps-refresh'),
-    ];
-    for (const btn of buttons) {
-      click(win, btn);
-      assert.ok(!btn.disabled && !btn.classList.contains('spinning'), btn.id);
-    }
+    const btn = byId(win, 'meta-apps-refresh');
+    click(win, btn);
+    assert.ok(!btn.disabled && !btn.classList.contains('spinning'));
     assert.deepStrictEqual(posted, [], 'nothing goes out while disconnected');
     send(win, {type: 'daemonStatus', connected: true});
     posted.length = 0;
-    for (const btn of buttons) {
-      click(win, btn);
-      assert.ok(btn.disabled && btn.classList.contains('spinning'), btn.id);
-    }
-    // The Machines button pings the machines; the Apps button asks
-    // for every panel again (requestSidebarPanels) with the re-probe.
+    click(win, btn);
+    assert.ok(btn.disabled && btn.classList.contains('spinning'));
+    // The button asks for every panel again (requestSidebarPanels)
+    // with the re-probe.
     assert.deepStrictEqual(
       ofType(posted, 'getMachines').map(m => m.refresh),
-      [true, undefined],
+      [undefined],
     );
     assert.strictEqual(ofType(posted, 'getRecommendations').length, 1);
     assert.deepStrictEqual(
@@ -394,63 +388,6 @@ async function main() {
     assert.strictEqual(ofType(posted, 'cronAction').length, 3);
     send(win, {type: 'cronJobs', jobs, action: 'update'});
     assert.strictEqual(editor(), null, 'the acknowledgement closes it');
-    win.close();
-  });
-
-  await test('Machines: a relabel repaint does not replay a refused removal as the answer to its retry', () => {
-    const {win, posted} = makePage();
-    const list = byId(win, 'meta-machines-list');
-    const machines = [{name: 'gpu', address: 'me@gpu', status: 'reachable'}];
-    send(win, {type: 'machines', machines, checkedAt: 1});
-    const confirmDelete = () => list.querySelector('.sidebar-confirm-yes');
-    posted.length = 0;
-    click(win, list.querySelector('.sidebar-item-delete'));
-    click(win, confirmDelete());
-    // The removal is refused, and the user's second Delete is in flight.
-    send(win, {
-      type: 'machines',
-      machines,
-      checkedAt: 2,
-      action: 'remove',
-      name: 'gpu',
-      error: 'busy',
-    });
-    click(win, confirmDelete());
-    assert.strictEqual(ofType(posted, 'machineAction').length, 2);
-    assert.ok(confirmDelete().disabled);
-    // A history reply relabels the machine: the Machines list repaints
-    // from the cached reply, which must not count as a second answer.
-    send(win, {
-      type: 'history',
-      sessions: [],
-      offset: 0,
-      generation: 1,
-      machineLabels: {gpu: 'gpu.local'},
-    });
-    assert.strictEqual(
-      list.querySelector('.sidebar-panel-name').textContent,
-      'gpu.local',
-      'the list was repainted',
-    );
-    assert.ok(confirmDelete().disabled, 'the retry is still in flight');
-    click(win, confirmDelete());
-    assert.strictEqual(
-      ofType(posted, 'machineAction').length,
-      2,
-      'no third removal',
-    );
-    send(win, {
-      type: 'machines',
-      machines: [],
-      checkedAt: 3,
-      action: 'remove',
-      name: 'gpu',
-    });
-    assert.strictEqual(
-      list.children.length,
-      0,
-      "the retry's answer removes the row",
-    );
     win.close();
   });
 

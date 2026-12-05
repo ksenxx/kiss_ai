@@ -45,6 +45,7 @@ import pytest
 from kiss.agents.seas.autorouter import autorouter_sea
 from kiss.agents.seas.autorouter.autorouter_sea import orchestrator_model
 from kiss.agents.seas.bestrouter import bestrouter_sea
+from kiss.agents.seas.brautorouter import brautorouter_sea
 from kiss.agents.seas.brbestrouter import brbestrouter_sea
 from kiss.agents.seas.ccxbestrouter import ccxbestrouter_sea
 from kiss.agents.seas.ksrouter import ksrouter_sea
@@ -93,12 +94,13 @@ def test_orchestrator_model_is_runnable_whenever_the_picker_offers_autorouter() 
 
 
 def test_bundled_routers_are_the_model_picker_seas() -> None:
-    """The six bundled routers register; no other bundled or third-party SEA does."""
+    """The seven bundled routers register; no other bundled or third-party SEA does."""
     reset_sea_registry()
     seas = sea_commands.model_seas()
     assert seas == {
         AUTOROUTER: Path(autorouter_sea.__file__).resolve(),
         BESTROUTER: Path(bestrouter_sea.__file__).resolve(),
+        "brautorouter": Path(brautorouter_sea.__file__).resolve(),
         "brbestrouter": Path(brbestrouter_sea.__file__).resolve(),
         "ccxbestrouter": Path(ccxbestrouter_sea.__file__).resolve(),
         "ksrouter": Path(ksrouter_sea.__file__).resolve(),
@@ -121,27 +123,28 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
     assert sea.settings({"tool_profile": "shell"}) == {
         "tool_profile": "shell", "model": bestrouter_sea.SIMPLE_MODEL,
     }
-    assert bestrouter_sea.SIMPLE_MODEL == "claude-opus-5-5-medium"
-    assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-max"
+    assert bestrouter_sea.SIMPLE_MODEL == "claude-opus-5-5-high"
+    assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-xhigh"
+    assert bestrouter_sea.REVIEW_MODEL == "gpt-6-astra-high"
     assert bestrouter_sea.WRITER_MODEL == "gemini-4-neon-high"
     protocol = bestrouter_sea.SYSTEM_PROMPT
     assert sea.system_prompt("BASE") == "BASE\n\n" + protocol
     assert protocol.startswith(BESTROUTER_MARKER)
     flat = " ".join(protocol.split())
     for phrase in (
-        "Use 'claude-opus-5-5-medium' for simple questions and queries.",
+        "Use 'claude-opus-5-5-high' for simple questions and queries.",
         "Use 'gemini-4-neon-high' for writing any documents, papers, reports, "
         "results which will be read by a human.",
-        "Use 'claude-fable-5-2-max' model for all other tasks, including software development "
-        "and analysis.",
+        "Use 'claude-fable-5-2-xhigh' model for all other complex tasks, including software "
+        "development and analysis.",
         "Call `set_model(\"gemini-4-neon-high\")` before you write the final "
         "summary.",
-        "Use gpt-6-astra-xhigh through `run_agent(model=\"gpt-6-astra-xhigh\", "
+        "Use gpt-6-astra-high through `run_agent(model=\"gpt-6-astra-high\", "
         "tool_profile=\"review\", wait=\"false\")` for a thorough read-only review and "
-        "debugging of the work of 'claude-fable-5-2-max' and "
+        "debugging of the work of 'claude-fable-5-2-xhigh' and "
         "'gemini-4-neon-high',",
         'on one line: {"file": "src/x.py", "line": 12,',
-        "Use at most 75% of the task budget in gpt-6-astra-xhigh,",
+        "Use at most 75% of the task budget in gpt-6-astra-high,",
         "ask the model not to invent new problems",
         "Use the model names literally without hallucinating new model names.",
     ):
@@ -266,15 +269,15 @@ class SeaModelEntriesTest(DaemonRunApiHarness):
         sea_commands.refresh_registry()
 
     def test_picker_lists_the_routers_first_with_a_cost_label(self) -> None:
-        """The six entries head the list, in one vendor group, with a label not a price."""
+        """The seven entries head the list, in one vendor group, with a label not a price."""
         event = self._models_event()
         assert event["models"], "precondition: at least one runnable model"
         names = [m["name"] for m in event["models"]]
-        assert names[:6] == [
-            AUTOROUTER, BESTROUTER, "brbestrouter", "ccxbestrouter", "ksrouter",
-            "orbestrouter",
-        ], names[:8]
-        for entry in event["models"][:6]:
+        assert names[:7] == [
+            AUTOROUTER, BESTROUTER, "brautorouter", "brbestrouter", "ccxbestrouter",
+            "ksrouter", "orbestrouter",
+        ], names[:9]
+        for entry in event["models"][:7]:
             assert entry["vendor"] == "Router"
             assert entry["inp"] == 0 and entry["out"] == 0
             assert isinstance(entry["cost_label"], str) and entry["cost_label"]
@@ -354,7 +357,7 @@ class SeaModelEntriesTest(DaemonRunApiHarness):
         assert run["system_prompt"].startswith("<identity>"), run["system_prompt"][:200]
         assert BESTROUTER_MARKER in run["system_prompt"]
         primary = bestrouter_sea.PRIMARY_MODEL
-        assert f"Use '{primary}' model for all other tasks" in run["system_prompt"]
+        assert f"Use '{primary}' model for all other complex tasks" in run["system_prompt"]
         assert AUTOROUTER_MARKER not in run["system_prompt"]
         assert "say hello" in run["prompt"]
 

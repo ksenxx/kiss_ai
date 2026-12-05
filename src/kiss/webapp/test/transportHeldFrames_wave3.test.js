@@ -52,11 +52,15 @@ const {test, report} = makeRunner({windows});
 // One frame of every command a re-sent batch must never carry.  The
 // daemon would run the action again (a prompt, an answer, a keystroke,
 // a browser Back, Forward or New-tab click, a daemon restart or update,
-// a worktree, commit, cron or machine action, a sign-in step, a paid
-// transcription or task update, a file or model usage count), would
+// a worktree, commit, cron or connector action, a sign-in step, a tunnel
+// switched or signed in again, a paid
+// transcription or task update, a file or model usage count, a message
+// to another user, its edit, deletion, reaction or read mark, a typing
+// notice, a piece of a file sent or asked for in that chat), would
 // take back the folder or the model another surface picked for the
-// chat since, or would
-// refuse the second delivery of the very change the first one made (a
+// chat since or the people the owner let sign in since, would let
+// somebody sign in again whom the owner took off that list since, or
+// would refuse the second delivery of the very change the first one made (a
 // promptlet edit or delete, a custom model added, a skill, an
 // extension or a plugin checked and installed, or deleted: the second
 // delete would be refused, or take what was added again since).  The
@@ -69,7 +73,7 @@ const ONCE_FRAMES = [
   {type: 'userAnswer', tabId: 'chat-1', answer: 'yes'},
   {type: 'newChat', tabId: 'chat-2'},
   {type: 'cronAction', action: 'run_now', jobId: 'j'},
-  {type: 'machineAction', action: 'remove', name: 'gpu-box'},
+  {type: 'appAction', action: 'disconnect', app: 'slack'},
   {type: 'addTrick', text: 'a promptlet'},
   {type: 'editTrick', text: 'a promptlet', newText: 'reworded'},
   {type: 'deleteTrick', text: 'a promptlet'},
@@ -85,6 +89,21 @@ const ONCE_FRAMES = [
   {type: 'voiceTranscribe', audio: 'UklGRg=='},
   {type: 'voiceStream', round: 1, audio: 'UklGRg=='},
   {type: 'startCodexLogin'},
+  {type: 'setTunnelMode', mode: 'cloudflare'},
+  {type: 'startTunnelLogin', provider: 'google', server: 'https://tunnel.example.test', name: ''},
+  {type: 'tunnelLogout'},
+  {type: 'setAllowedUsers', emails: ['b@y.org']},
+  {type: 'addAllowedUser', email: 'c@z.org'},
+  {type: 'userChatSend', conversation: 7, text: 'hello', files: [], thread: 0, clientId: 'c-1'},
+  {type: 'userChatEdit', conversation: 7, message: 123, text: 'hello!'},
+  {type: 'userChatDelete', conversation: 7, message: 123},
+  {type: 'userChatReact', conversation: 7, message: 123, emoji: '\u{1F44D}', on: true},
+  {type: 'userChatRead', conversation: 7, message: 123},
+  {type: 'userChatTyping', conversation: 7},
+  {type: 'userChatUpload', conversation: 7, uploadId: 'u-1', name: 'a.png', mime: 'image/png',
+    size: 4, meta: {}, seq: 0, data: 'AAAA', last: true},
+  {type: 'userChatUploadCancel', uploadId: 'u-1'},
+  {type: 'userChatDownload', conversation: 7, file: 9},
   {type: 'openExternal', url: 'https://example.test/'},
   {type: 'openInBrowser', path: 'page.html'},
   {type: 'openWithDefaultApp', path: 'report.docx'},
@@ -176,8 +195,6 @@ const REPLAYABLE = [
   'setProjectPinned',
   'setChatProject',
   'getInputHistory',
-  'saveInputDraft',
-  'getInputDraft',
   'getSeaCommands',
   'getWelcomeInfo',
   'getModels',
@@ -187,6 +204,7 @@ const REPLAYABLE = [
   'getClaudeCodeStatus',
   'getClaudeCodeUsage',
   'getCodexStatus',
+  'getTunnelStatus',
   'deleteMyModel',
   'setWorkDir',
   'setMachine',
@@ -199,6 +217,10 @@ const REPLAYABLE = [
   'getCronJobs',
   'getMachines',
   'getMachineWorkDirs',
+  'getUsers',
+  'userChatList',
+  'userChatOpen',
+  'userChatHistory',
   'getBrandLogos',
   'getAppsStatus',
   'getSkills',

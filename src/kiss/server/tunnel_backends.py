@@ -1,0 +1,1190 @@
+# Author: Koushik Sen (ksen@berkeley.edu)
+# Contributors:
+# Koushik Sen (ksen@berkeley.edu)
+# add your name here
+"""The tunneling modes, the sign-in they need, and the tunnels that are not cloudflared's.
+
+:class:`kiss.server.web_server.RemoteAccessServer` runs ``cloudflared`` itself,
+as a free quick tunnel (``cloudflare``) or as a named tunnel with a token
+(``cloudflare-named``, :func:`named_tunnel`).  For another provider it keeps
+one :class:`ProcessTunnel`: a client process that forwards a public
+``https://`` name to the web app's loopback port and prints that name once
+visitors can reach it.  ``kiss-web`` picks the mode from the
+``KISS_TUNNEL_PROVIDER`` environment variable or the ``tunnel_provider`` key of
+``$KISS_HOME/config.json`` (:func:`resolve_provider`).  Whatever the mode, it
+runs a tunnel only while somebody is signed in with Google or Okta
+(:func:`account`).
+
+* ``tailscale`` (:class:`TailscaleFunnelTunnel`) runs ``tailscale funnel
+  <port>`` in the foreground, so the funnel exists exactly as long as the
+  process does.
+* ``kiss-relay`` (:class:`KissRelayTunnel`) runs the KISS tunnel server's
+  client, ``kiss-relay client``.  TLS ends in that client, on this machine:
+  the relay forwards ciphertext it cannot read.
+
+Both hand a visitor's request to the web app from a loopback socket with the
+public ``Host``, the visitor's address in ``X-Forwarded-For``, and
+``X-Forwarded-Host`` and ``X-Forwarded-Proto``.  Any of the three headers makes
+the web app ask for the remote password instead of trusting the loopback peer
+(``_forwarded_client_ip`` in :mod:`kiss.server.web_server`).
+
+A client never outlives the daemon: :meth:`ProcessTunnel.stop` ends it, and a
+daemon that dies without stopping it (``SIGKILL``, a crash) still takes it
+along (:data:`kiss.server.services.TIED`; not on Windows, which has no ``sh``).
+The next daemon starts a fresh client.  The KISS relay's URL survives that:
+the client keeps its name and credentials in ``$KISS_HOME/relay``.
+
+The Settings sheet's "Access my machine from the Internet" subpanel is served
+from here too: :func:`settings_status` lists the tunneling modes and names the
+one in force, :func:`set_mode` stores another one, :func:`start_login` signs
+the sheet's user in to the KISS relay (:class:`RelayLogin`) and :func:`logout`
+signs them out.
+"""
+
+from __future__ import annotations
+
+import abc
+import hashlib
+import http.client
+import json
+import logging
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+from collections.abc import Callable
+from pathlib import Path
+from typing import IO, Any
+from urllib.parse import urlsplit
+
+from kiss.core.config import kiss_home
+from kiss.core.processes import (
+    exit_status_unreaped,
+    exited_unreaped,
+    popen_process_group,
+    terminate_process_group,
+)
+from kiss.core.remote_password import ensure_password
+from kiss.core.user_config import load_config, save_config
+from kiss.server.services import TIED
+
+logger = logging.getLogger(__name__)
+
+CLOUDFLARE = "cloudflare"
+"""The free Cloudflare quick tunnel: a ``*.trycloudflare.com`` address that changes."""
+CLOUDFLARE_NAMED = "cloudflare-named"
+"""A Cloudflare named tunnel: the fixed address of the user's own token (:func:`named_tunnel`)."""
+TAILSCALE = "tailscale"
+KISS_RELAY = "kiss-relay"
+DEFAULT_RELAY_URL = "https://relay.projectberkeley.ai"
+LOGIN_PROVIDERS = ("google", "okta")
+"""Who the KISS relay's client can log its user in with; the first is the default."""
+LOGIN_SECONDS = 900.0
+"""How long the KISS relay keeps a login open for its user."""
+LOGIN_PROMPT_SECONDS = 60.0
+"""How long :func:`start_login` waits for the client to print where its user approves the login:
+the time the client gives the relay to answer."""
+STOP_GRACE_SECONDS = 5.0
+POLL_SECONDS = 0.1
+"""How often :meth:`ProcessTunnel.start` checks for the URL or the client's exit."""
+DOWNLOAD_TIMEOUT_SECONDS = 30.0
+_CLIENT_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024
+"""The most one download may hold.  A client is 16 to 19 MB as the relay
+publishes it and 25 to 27 MB built without ``-ldflags "-s -w"`` (2026-12)."""
+_CLIENT_OUTPUT_LINE_MAX = 64 * 1024
+OUTPUT_TAIL_LINES = 20
+"""How many of a client's latest lines are searched for the URL and reported when it fails."""
+
+
+class ProcessTunnel(abc.ABC):
+    """A tunnel kept up by one client process that prints its public URL.
+
+    A subclass names its provider, builds the client's command line
+    (:meth:`command`) and gives the pattern of the output that announces the
+    URL (:attr:`ready`).
+
+    Attributes:
+        url: The public ``https://`` URL the running client announced;
+            ``None`` before that and after :meth:`stop`.
+        notify: Called with a notice for the user's message board when the
+            client waits for its user before it can announce the URL (the
+            KISS relay's login, :func:`login_notice`); ``None`` leaves that
+            to the log.  It runs on the thread that reads the client's
+            output, which reads on once it returns.
+    """
+
+    provider: str
+    """The ``tunnel_provider`` value that selects this tunnel; it labels the logs."""
+    ready: re.Pattern[str]
+    """Searched in the client's output; group 1 is the public URL."""
+    ready_timeout = 60.0
+    """Seconds :meth:`start` waits for :attr:`ready`."""
+
+    def __init__(self) -> None:
+        """Create the tunnel; nothing runs until :meth:`start`."""
+        self.url: str | None = None
+        self.notify: Callable[[str], None] | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+        self._starting = threading.Lock()
+        self._stops = 0
+        self._wait = 0.0  # seconds the start in flight waits for the URL
+
+    @abc.abstractmethod
+    def command(self, local_port: int) -> list[str] | None:
+        """Return the client's command line, or ``None`` (logged) when it cannot be run.
+
+        Args:
+            local_port: The web app's port on ``127.0.0.1``.
+        """
+
+    def start(self, local_port: int) -> str | None:
+        """Start the client and wait until it announces the public URL.
+
+        A client left by an earlier start is stopped first, so this also
+        restarts a client that died.  Concurrent calls run one after another.
+
+        Args:
+            local_port: The web app's port on ``127.0.0.1``.
+
+        Returns:
+            The public ``https://`` URL.  ``None`` when the client cannot be
+            run, exits or announces no URL within :attr:`ready_timeout`
+            seconds (it is stopped then; a client whose user has to log in
+            is given the time of the login as well), or when :meth:`stop`
+            is called meanwhile.
+        """
+        with self._starting:
+            with self._lock:
+                stops = self._stops
+            self._terminate()
+            command = self.command(local_port)
+            if command is None:
+                return None
+            with self._lock:
+                if self._stops != stops:  # stop() ran while the command was prepared
+                    return None
+                logger.info("Starting the %s tunnel: %s", self.provider, " ".join(command))
+                try:
+                    proc = self._proc = _spawn(self.provider, command)
+                except OSError as exc:
+                    logger.warning("%s tunnel: cannot run %s: %s", self.provider, command[0], exc)
+                    return None
+            lines: deque[str] = deque(maxlen=OUTPUT_TAIL_LINES)
+            reader = threading.Thread(
+                target=self._drain,
+                args=(proc, lines),
+                name=f"{self.provider}-tunnel-output",
+                daemon=True,
+            )
+            self._wait = self.ready_timeout
+            reader.start()
+            started = time.monotonic()
+            while (
+                self.url is None
+                and not exited_unreaped(proc)
+                and time.monotonic() - started < self._wait
+            ):
+                time.sleep(POLL_SECONDS)
+            with self._lock:
+                if self._proc is not proc or self.url is not None:
+                    return self.url  # None when stop() took the client
+            status = exit_status_unreaped(proc)
+            self._terminate()
+            reader.join(STOP_GRACE_SECONDS)  # the client's last lines, for the report below
+            with self._lock:
+                output = "".join(lines).rstrip()
+            logger.warning(
+                "%s tunnel not started: the client %s. Its last output:\n%s",
+                self.provider,
+                f"announced no URL within {self._wait:g}s"
+                if status is None
+                else f"exited with status {status}",
+                output,
+            )
+            return None
+
+    def is_alive(self) -> bool:
+        """Whether the client of the last :meth:`start` is still running."""
+        proc = self._proc
+        return proc is not None and not exited_unreaped(proc)
+
+    def stop(self) -> None:
+        """Stop the client with everything it started; a :meth:`start` in flight gives up.
+
+        ``SIGTERM`` to its process group, ``SIGKILL`` after
+        :data:`STOP_GRACE_SECONDS`.  Does nothing when no client runs.
+        """
+        with self._lock:
+            self._stops += 1
+        self._terminate()
+
+    def _terminate(self) -> None:
+        """Stop the running client, if any, and forget its URL."""
+        with self._lock:
+            proc, self._proc, self.url = self._proc, None, None
+        if proc is None:
+            return
+        terminate_process_group(proc, STOP_GRACE_SECONDS)
+        if proc.stdin is not None:  # the tie, once nothing is left for it to stop
+            proc.stdin.close()
+
+    def _drain(self, proc: subprocess.Popen[str], lines: deque[str]) -> None:
+        """Read *proc*'s output until it ends and publish the URL it announces.
+
+        The pipe is read for as long as anything holds its write end: a Go
+        client blocked on a full pipe would stop serving, and one whose pipe
+        lost its reader dies of ``SIGPIPE`` at its next line.  Every line
+        goes to :meth:`_note`.  Until the announcement the latest lines are
+        also kept in *lines*, under the lock, for :meth:`start` to report
+        when the client fails.
+        """
+        assert proc.stdout is not None
+        announced = False
+        with proc.stdout:
+            while True:
+                line = _read_client_line(proc.stdout)
+                if not line:
+                    break
+                self._note(proc, line.rstrip())
+                if announced:
+                    continue
+                with self._lock:
+                    lines.append(line)
+                    match = self.ready.search("".join(lines))
+                    if match is not None and self._proc is proc:
+                        self.url = match.group(1)
+                announced = match is not None
+
+    def _note(self, proc: subprocess.Popen[str], line: str) -> None:
+        """Log *line* of *proc*'s output, at debug level.
+
+        The KISS relay's client reports each scanner that probes its
+        public name.
+        """
+        logger.debug("%s client: %s", self.provider, line)
+
+
+def _read_client_line(stream: IO[str]) -> str:
+    """Read one physical line with bounded memory, truncating an overlong line."""
+    line = stream.readline(_CLIENT_OUTPUT_LINE_MAX + 1)
+    if len(line) <= _CLIENT_OUTPUT_LINE_MAX:
+        return line
+    if not line.endswith("\n"):
+        while True:
+            remainder = stream.readline(_CLIENT_OUTPUT_LINE_MAX + 1)
+            if not remainder or remainder.endswith("\n"):
+                break
+    marker = "...[truncated]"
+    return line[: _CLIENT_OUTPUT_LINE_MAX - len(marker)] + marker + "\n"
+
+
+def _spawn(provider: str, command: list[str], tie: bool = True) -> subprocess.Popen[str]:
+    """Start *command* in its own process group, its life tied to this daemon's.
+
+    Standard output and error are merged into one pipe.  The tie
+    (:data:`kiss.server.services.TIED`) is left out where that module leaves
+    it out: on Windows and for a daemon that is PID 1.
+
+    Args:
+        provider: Labels the process (the tie's ``$0``).
+        command: The command line.
+        tie: False for a command that ends by itself and whose output must
+            end with it: the tie leaves a subshell that holds the pipe open.
+    """
+    tied = tie and sys.platform != "win32" and os.getpid() != 1
+    proc: subprocess.Popen[str] = popen_process_group(
+        ["sh", "-c", TIED, provider, *command] if tied else command,
+        stdin=subprocess.PIPE if tied else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",  # one undecodable byte must not end the drain thread
+    )
+    return proc
+
+
+class TailscaleFunnelTunnel(ProcessTunnel):
+    """Tailscale Funnel: ``https://<machine>.<tailnet>.ts.net``, served by ``tailscaled``.
+
+    ``tailscale funnel <port>`` runs in the foreground: ``tailscaled`` drops
+    the funnel when the command ends, so nothing is left configured (``--bg``
+    would keep it across reboots).  On a tailnet whose policy does not allow
+    Funnel the command prints the admin-console link that enables it and then
+    exits or waits; either way :meth:`start` returns ``None`` with that
+    output in the log.
+    """
+
+    provider = TAILSCALE
+    ready = re.compile(r"Available on the internet:\s+(https://[\w.-]+\.ts\.net)")
+
+    def command(self, local_port: int) -> list[str] | None:
+        """Return ``tailscale funnel <local_port>``, or ``None`` when ``tailscale`` is missing."""
+        tailscale = shutil.which("tailscale")
+        if tailscale is None:
+            logger.warning("tailscale tunnel not started: tailscale is not on PATH")
+            return None
+        return [tailscale, "funnel", str(local_port)]
+
+
+class KissRelayTunnel(ProcessTunnel):
+    """The KISS relay: ``https://<name>.<relay domain>``, TLS ending in the local client.
+
+    The first start logs in with the relay: the client prints a page and a
+    code, and its user has :data:`LOGIN_SECONDS` seconds to approve the login
+    there with a Google or Okta account (:meth:`_note`).  Then a certificate
+    is issued for the name (an ACME DNS-01 challenge, whose DNS propagation
+    wait alone may take three minutes), hence the long
+    :attr:`ready_timeout`.  Later starts reuse the credentials and
+    certificate in ``$KISS_HOME/relay`` and are ready in a second or two.
+    """
+
+    provider = KISS_RELAY
+    ready = re.compile(r"^kiss-relay: ready (https://\S+)", re.MULTILINE)
+    ready_timeout = 240.0
+
+    def __init__(
+        self,
+        relay_url: str = DEFAULT_RELAY_URL,
+        name: str = "",
+        mode: str = "",
+        login_provider: str = LOGIN_PROVIDERS[0],
+    ) -> None:
+        """Create the tunnel.
+
+        Args:
+            relay_url: The relay's ``https://`` origin.
+            name: The name to ask the relay for; empty lets it make one
+                from the account's e-mail address.  Either way the client
+                remembers it in ``$KISS_HOME/relay/credentials.json``.
+            mode: The client's transport, ``yamux`` or ``frp``; empty is
+                the client's default (``yamux``).
+            login_provider: Who the first start logs its user in with, one
+                of :data:`LOGIN_PROVIDERS`.
+        """
+        super().__init__()
+        self.relay_url = relay_url.rstrip("/")
+        self.name = name
+        self.mode = mode
+        self.login_provider = login_provider
+
+    def command(self, local_port: int) -> list[str] | None:
+        """Return the ``kiss-relay client`` command line, or ``None`` without a client binary.
+
+        The binary is the one of :func:`client_binary`.
+        """
+        binary = client_binary(self.relay_url)
+        if binary is None:
+            return None
+        command = [binary, "client", "-relay", self.relay_url]
+        command += ["-local", f"http://127.0.0.1:{local_port}"]
+        command += ["-state-dir", str(kiss_home() / "relay")]
+        command += ["-login-provider", self.login_provider]
+        if self.name:
+            command += ["-name", self.name]
+        if self.mode:
+            command += ["-mode", self.mode]
+        return command
+
+    def _note(self, proc: subprocess.Popen[str], line: str) -> None:
+        """Log *line*; hand a login prompt to the user and let :meth:`start` wait for the login.
+
+        A client without saved credentials prints ``kiss-relay: login
+        required: open <page> and enter code <code>`` and then waits for
+        its user to approve the login on that page, for as long as the
+        relay keeps the login open (:data:`LOGIN_SECONDS`).  The prompt is
+        logged as a warning, :attr:`notify` is told where to find it
+        (:func:`login_notice`), and the start in flight waits that much
+        longer: stopped at :attr:`ready_timeout`, the client would be
+        started again and ask for a new login.  The prompt of a client
+        that was stopped meanwhile is only logged.
+        """
+        if line.startswith("kiss-relay: login required: "):
+            logger.warning("%s client: %s", self.provider, line)
+            with self._lock:
+                waiting = self._proc is proc
+                if waiting:
+                    self._wait = self.ready_timeout + LOGIN_SECONDS
+            if waiting and self.notify is not None:
+                self.notify(login_notice())
+        elif line.startswith("kiss-relay: logged in as "):
+            logger.info("%s client: %s", self.provider, line)
+        else:
+            super()._note(proc, line)
+
+
+def login_notice() -> str:
+    """Return what the message board is told when the relay's client asks for a login.
+
+    Never the client's prompt.  The board is a notification channel, not an
+    authenticated one: a reader who received the page and the code could
+    approve the login with their own Google or Okta account first and claim
+    the tenant.  The prompt stays in the daemon's log, and the notice says
+    where that is: ``kiss-web-stderr.log`` in the KISS home, the file the
+    installed daemon's standard error is appended to (``install.sh``,
+    ``windows_install.py``).
+    """
+    log = kiss_home() / "kiss-web-stderr.log"
+    home = os.path.expanduser("~")
+    if log.is_relative_to(home):  # the account name stays off the board
+        log = "~" / log.relative_to(home)
+    return (
+        "KISS relay login required. On this machine, open the local kiss-web "
+        f"log ({log}, or the terminal that runs kiss-web) and follow the "
+        "'kiss-relay: login required' instructions there. The one-time code "
+        "and approval link are not posted here."
+    )
+
+
+def client_binary(relay_url: str) -> str | None:
+    """Return the ``kiss-relay`` program to run, or ``None`` (logged) when there is none.
+
+    ``kiss-relay`` on ``PATH``, else ``$KISS_HOME/bin/kiss-relay[.exe]``,
+    downloaded from the relay (:func:`download_client`) when it is not there
+    yet.  An installed client is never replaced: delete the file to fetch the
+    relay's current one.
+
+    Args:
+        relay_url: The relay's origin, without a trailing slash.
+    """
+    binary = shutil.which("kiss-relay")
+    if binary is not None:
+        return binary
+    exe = "kiss-relay.exe" if sys.platform == "win32" else "kiss-relay"
+    path = kiss_home() / "bin" / exe
+    if not path.is_file() and not download_client(relay_url, path):
+        return None
+    return str(path)
+
+
+def download_client(relay_url: str, path: Path) -> bool:
+    """Install the relay's ``kiss-relay`` client for this platform at *path*.
+
+    Downloads ``<relay_url>/dl/kiss-relay-<os>-<arch>[.exe]`` and keeps it
+    only when its SHA-256 is the one ``<relay_url>/dl/SHA256SUMS`` lists for
+    that file (lines ``<hex>  <file name>``).  The file appears at *path*
+    complete and executable, or not at all.  Plain ``http://`` is accepted
+    for a relay on this machine only: anyone on the way could replace a
+    program fetched in the clear, checksums and all.
+
+    Args:
+        relay_url: The relay's origin, without a trailing slash.
+        path: Where to install the client.
+
+    Returns:
+        True when *path* holds the verified client; False (logged) otherwise.
+    """
+    goos = {"linux": "linux", "darwin": "darwin", "win32": "windows"}.get(sys.platform)
+    goarch = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}.get(
+        platform.machine().lower()
+    )
+    if goos is None or goarch is None:
+        logger.warning(
+            "kiss-relay tunnel: the relay has no client for %s/%s; put kiss-relay on PATH",
+            sys.platform,
+            platform.machine(),
+        )
+        return False
+    if not _client_download_url_is_safe(relay_url):
+        logger.warning("kiss-relay tunnel: no client download from %s: not https", relay_url)
+        return False
+    name = f"kiss-relay-{goos}-{goarch}" + (".exe" if goos == "windows" else "")
+    partial = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        sums = _fetch(f"{relay_url}/dl/SHA256SUMS").decode("utf-8", "replace")
+        listed = _listed_sha256(sums, name)
+        data = _fetch(f"{relay_url}/dl/{name}")
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != listed:
+            logger.warning(
+                "kiss-relay tunnel: refusing %s/dl/%s: its SHA-256 is %s, SHA256SUMS lists %s",
+                relay_url,
+                name,
+                actual,
+                listed,
+            )
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial.write_bytes(data)
+        partial.chmod(0o755)
+        os.replace(partial, path)
+    except (OSError, http.client.HTTPException) as exc:
+        logger.warning("kiss-relay tunnel: cannot download %s/dl/%s: %s", relay_url, name, exc)
+        return False
+    finally:
+        partial.unlink(missing_ok=True)
+    logger.info("kiss-relay tunnel: installed %s (SHA-256 %s) from %s", path, actual, relay_url)
+    return True
+
+
+def _client_download_url_is_safe(url: str) -> bool:
+    """Whether *url* uses HTTPS, or cleartext HTTP only to a loopback relay."""
+    try:
+        parsed = urlsplit(url)
+        # Accessing port rejects malformed authorities before a redirect can
+        # hand them to a different URL parser.
+        _ = parsed.port
+    except ValueError:
+        return False
+    return parsed.scheme == "https" or (
+        parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "::1", "localhost")
+    )
+
+
+class _ClientDownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Apply the download transport policy again after every redirect."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        """Refuse a redirect that downgrades or leaves the approved schemes."""
+        if not _client_download_url_is_safe(newurl):
+            raise urllib.error.URLError(
+                f"client download redirect to {newurl!r} refused: not https "
+                "(or loopback HTTP)"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch(url: str) -> bytes:
+    """Return the body of *url*, validating every redirect target.
+
+    Raises:
+        OSError: The body is longer than :data:`_CLIENT_DOWNLOAD_MAX_BYTES`.
+        http.client.IncompleteRead: The connection ended before the body did.
+    """
+    opener = urllib.request.build_opener(_ClientDownloadRedirectHandler())
+    with opener.open(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+        body: bytes = response.read(_CLIENT_DOWNLOAD_MAX_BYTES + 1)
+        # A read with a limit returns what came of a body that was cut short
+        # instead of raising; ``length`` is what its Content-Length still owes.
+        missing: int | None = response.length
+    if len(body) > _CLIENT_DOWNLOAD_MAX_BYTES:
+        limit = _CLIENT_DOWNLOAD_MAX_BYTES // (1024 * 1024)
+        raise OSError(f"client download is too large ({limit} MiB limit)")
+    if missing:
+        raise http.client.IncompleteRead(body, missing)
+    return body
+
+
+def _listed_sha256(sums: str, name: str) -> str | None:
+    """Return the digest the ``SHA256SUMS`` text *sums* lists for file *name*, if any."""
+    for line in sums.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[1].lstrip("*") == name:
+            return fields[0]
+    return None
+
+
+def named_tunnel() -> tuple[str, str]:
+    """Return the Cloudflare named tunnel the settings hold: its token and its public URL.
+
+    Each from its environment variable first (``CLOUDFLARE_TUNNEL_TOKEN``,
+    ``CLOUDFLARE_TUNNEL_URL``), else from ``$KISS_HOME/config.json``
+    (``tunnel_token``, ``tunnel_url``); empty when neither has it.  The
+    daemon runs that tunnel in the mode ``cloudflare-named`` only.
+    """
+    cfg = load_config()
+    token = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN") or cfg.get("tunnel_token") or ""
+    url = os.environ.get("CLOUDFLARE_TUNNEL_URL") or cfg.get("tunnel_url") or ""
+    return str(token), str(url)
+
+
+def resolve_provider() -> str:
+    """Return the tunneling mode in force.
+
+    ``KISS_TUNNEL_PROVIDER`` first, else the ``tunnel_provider`` key of
+    ``$KISS_HOME/config.json``.  With neither, a configured named-tunnel
+    token (:func:`named_tunnel`) means ``cloudflare-named``, so that a named
+    tunnel set up before there were modes keeps running, and no token means
+    ``cloudflare``, the free tunnel.  ``cloudflare-named`` without a token
+    is the free tunnel too.  An unknown value is logged and replaced by
+    ``cloudflare``.
+    """
+    configured = os.environ.get("KISS_TUNNEL_PROVIDER") or load_config().get("tunnel_provider")
+    token = named_tunnel()[0]
+    provider = str(configured or (CLOUDFLARE_NAMED if token else CLOUDFLARE)).strip().lower()
+    known = (CLOUDFLARE, CLOUDFLARE_NAMED, TAILSCALE, KISS_RELAY)
+    if provider not in known:
+        logger.warning(
+            "Unknown tunnel provider %r (expected one of %s); using %s",
+            provider,
+            ", ".join(known),
+            CLOUDFLARE,
+        )
+        return CLOUDFLARE
+    if provider == CLOUDFLARE_NAMED and not token:
+        return CLOUDFLARE
+    return provider
+
+
+def login_provider() -> str:
+    """Return who the KISS relay logs this installation's user in with.
+
+    ``KISS_RELAY_LOGIN_PROVIDER`` first, else the ``kiss_relay_login_provider``
+    key of ``$KISS_HOME/config.json`` (a sign-in stores it there), else
+    ``google``.  A value that is none of :data:`LOGIN_PROVIDERS` is logged
+    and replaced by ``google``.
+    """
+    configured = os.environ.get("KISS_RELAY_LOGIN_PROVIDER") or load_config().get(
+        "kiss_relay_login_provider"
+    )
+    provider = str(configured or LOGIN_PROVIDERS[0]).strip().lower()
+    if provider not in LOGIN_PROVIDERS:
+        logger.warning(
+            "Unknown KISS relay login provider %r (expected %s); using %s",
+            provider,
+            " or ".join(LOGIN_PROVIDERS),
+            LOGIN_PROVIDERS[0],
+        )
+        return LOGIN_PROVIDERS[0]
+    return provider
+
+
+def create(provider: str) -> ProcessTunnel | None:
+    """Return the tunnel of *provider*; ``None`` for the two that the web server runs itself.
+
+    Those are ``cloudflare`` and ``cloudflare-named``, both ``cloudflared``.
+    The KISS relay's options are resolved here, each from its environment
+    variable first, else from ``$KISS_HOME/config.json``: ``KISS_RELAY_URL``
+    / ``kiss_relay_url`` (default :data:`DEFAULT_RELAY_URL`),
+    ``KISS_RELAY_NAME`` / ``kiss_relay_name`` (default: a name the relay
+    makes from the account's e-mail address), ``KISS_RELAY_MODE`` /
+    ``kiss_relay_mode`` (``yamux`` by default, or ``frp``) and the login
+    provider (:func:`login_provider`).
+
+    Raises:
+        ValueError: *provider* is not one :func:`resolve_provider` returns.
+    """
+    if provider in (CLOUDFLARE, CLOUDFLARE_NAMED):
+        return None
+    if provider == TAILSCALE:
+        return TailscaleFunnelTunnel()
+    if provider == KISS_RELAY:
+        mode = os.environ.get("KISS_RELAY_MODE") or load_config().get("kiss_relay_mode") or ""
+        return KissRelayTunnel(*_relay_address(), str(mode), login_provider())
+    raise ValueError(f"unknown tunnel provider: {provider!r}")
+
+
+def _relay_address() -> tuple[str, str]:
+    """Return the KISS relay's URL and the name asked of it, as :func:`create` resolves them."""
+    cfg = load_config()
+    url = str(os.environ.get("KISS_RELAY_URL") or cfg.get("kiss_relay_url") or DEFAULT_RELAY_URL)
+    name = str(os.environ.get("KISS_RELAY_NAME") or cfg.get("kiss_relay_name") or "")
+    return url.rstrip("/"), name
+
+
+def modes() -> list[dict[str, Any]]:
+    """Return the tunneling modes the Settings sheet offers, in the order it lists them.
+
+    Each has the ``id`` that ``tunnel_provider`` stores and a ``label``.
+    ``token`` marks the mode that needs the token of the user's own tunnel
+    (:func:`named_tunnel`) and ``server`` the one that goes through a tunnel
+    server (the KISS relay); ``unavailable`` says why a mode cannot be
+    picked on this machine.
+    """
+    tailscale: dict[str, Any] = {"id": TAILSCALE, "label": "Tailscale Funnel"}
+    if shutil.which("tailscale") is None:
+        tailscale["unavailable"] = "tailscale is not installed"
+    return [
+        {"id": CLOUDFLARE, "label": "Free Cloudflare tunnel"},
+        {"id": CLOUDFLARE_NAMED, "label": "Cloudflare tunnel", "token": True},
+        tailscale,
+        {"id": KISS_RELAY, "label": "KISS tunnel server", "server": True},
+    ]
+
+
+def _fixed_mode() -> str:
+    """Return why the Settings sheet cannot change the tunneling mode; empty when it can."""
+    if os.environ.get("KISS_TUNNEL_PROVIDER"):
+        return "The KISS_TUNNEL_PROVIDER environment variable sets the tunneling mode."
+    return ""
+
+
+def saved_login_path() -> Path:
+    """Return where the relay's client saves its login: ``$KISS_HOME/relay/credentials.json``."""
+    return kiss_home() / "relay" / "credentials.json"
+
+
+def _saved_login() -> dict[str, str]:
+    """Return what the relay's client saved of its last login; every value empty without one.
+
+    The ``relay``, the ``name`` it granted, the name ``requested``, the
+    ``email``, the ``provider`` that vouched for it and the ``token`` of
+    the file at :func:`saved_login_path`.
+    """
+    try:
+        saved = json.loads(saved_login_path().read_text("utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    keys = ("relay", "name", "requested", "email", "provider", "token")
+    return {key: str(saved.get(key) or "") for key in keys}
+
+
+def account() -> str:
+    """Return the account signed in to the KISS relay this installation is set up for.
+
+    Its e-mail address (the granted name for a login that has none); empty
+    when nobody is signed in: there is no saved login, it holds no token, or
+    it is for another relay or another name than the settings ask for, as
+    the relay's client decides whether to log in again.  The daemon runs a
+    tunnel, of whatever mode, only while this is not empty.
+    """
+    url, name = _relay_address()
+    saved = _saved_login()
+    if (
+        not saved["token"]
+        or saved["relay"].rstrip("/") != url
+        or name not in ("", saved["name"], saved["requested"])
+    ):
+        return ""
+    return saved["email"] or saved["name"]
+
+
+def account_provider() -> str:
+    """Return who vouched for the account signed in (:func:`account`); empty when nobody is.
+
+    The saved login names its provider; one saved by an older client does
+    not, and then it is the provider the sign-in stored in the settings
+    (``kiss_relay_login_provider``).  ``KISS_RELAY_LOGIN_PROVIDER`` names
+    the provider of the next login, so it decides only when neither is known.
+    """
+    if not account():
+        return ""
+    saved = _saved_login()["provider"] or str(load_config().get("kiss_relay_login_provider") or "")
+    provider = saved.strip().lower()
+    return provider if provider in LOGIN_PROVIDERS else login_provider()
+
+
+def relay_token() -> tuple[str, str]:
+    """Return the relay signed in to and the token its API accepts from this machine.
+
+    Both empty when nobody is signed in (:func:`account`), or to a relay
+    that a token must not be sent to: one whose address is not ``https://``
+    (plain ``http://`` is accepted for a relay on this machine only).  The
+    token is the tenant's secret: it goes to that relay and nowhere else,
+    and is never logged.
+    """
+    saved = _saved_login()
+    relay = saved["relay"].rstrip("/")
+    if not (account() and _client_download_url_is_safe(relay)):
+        return "", ""
+    return relay, saved["token"]
+
+
+def settings_status() -> dict[str, Any]:
+    """Return what the Settings sheet shows of the tunnel: the fields of its ``tunnelStatus``.
+
+    The ``modes`` on offer (:func:`modes`), the ``mode`` in force
+    (:func:`resolve_provider`) and why the sheet cannot change it
+    (``locked``, empty when it can); the KISS relay's ``server`` address and
+    ``name`` as :func:`create` resolves them, the ``providers`` it logs in
+    with, the ``account`` signed in there under that name (:func:`account`;
+    empty: nobody) and the ``provider`` that signed it in (empty for
+    nobody); whether a named-tunnel token is configured (``tokenSet``; the
+    token itself is never told) and that tunnel's address (``tunnelUrl``);
+    and the state of the login the sheet started: ``login`` (``pending``
+    while it waits for its user) and ``loginError``.
+    """
+    url, name = _relay_address()
+    signed_in = account()
+    token, tunnel_url = named_tunnel()
+    login = _login
+    return {
+        "modes": modes(),
+        "mode": resolve_provider(),
+        "locked": _fixed_mode(),
+        "server": url,
+        "name": _saved_login()["name"] if signed_in else name,
+        "providers": list(LOGIN_PROVIDERS),
+        "account": signed_in,
+        "provider": account_provider(),
+        "tokenSet": bool(token),
+        "tunnelUrl": tunnel_url,
+        "login": "pending" if login is not None and login.pending else "",
+        "loginError": login.error if login is not None else "",
+    }
+
+
+def set_mode(mode: str, token: str = "", url: str = "") -> str:
+    """Store *mode* as the tunneling mode, for the Settings sheet.
+
+    Args:
+        mode: The ``id`` of one of :func:`modes`.
+        token: For ``cloudflare-named``, the token of the tunnel to run;
+            empty keeps the configured one.
+        url: For ``cloudflare-named``, the tunnel's public address, an
+            ``https://`` origin or its host name alone; empty keeps the
+            configured one.
+
+    Returns:
+        Why nothing was stored, empty when *mode* was: the environment fixes
+        the mode, *mode* is unknown, nobody is signed in (:func:`account`),
+        *mode* is unavailable on this machine, or it is ``cloudflare-named``
+        with no token given or configured, an address that is no
+        ``https://`` origin, or a token or address that its environment
+        variable overrides.
+
+    Raises:
+        OSError: The settings could not be written.
+    """
+    refusal = _fixed_mode()
+    if refusal:
+        return refusal
+    offered = {entry["id"]: entry for entry in modes()}
+    if mode not in offered:
+        return f"Unknown tunneling mode: {mode}"
+    if not account():
+        return "Sign in first."
+    if offered[mode].get("unavailable"):
+        return f"{offered[mode]['label']}: {offered[mode]['unavailable']}"
+    settings = {"tunnel_provider": mode}
+    if mode == CLOUDFLARE_NAMED:
+        token, origin = token.strip(), _https_origin(url)
+        if origin is None:
+            return "The tunnel's address must be an https:// address without a path."
+        fixed_token = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", "")
+        if token and fixed_token and token != fixed_token:
+            return "The CLOUDFLARE_TUNNEL_TOKEN environment variable sets the tunnel's token."
+        fixed_url = os.environ.get("CLOUDFLARE_TUNNEL_URL", "").rstrip("/")
+        if origin and fixed_url and origin != fixed_url:
+            return f"The CLOUDFLARE_TUNNEL_URL environment variable sets the address: {fixed_url}"
+        if not (token or named_tunnel()[0]):
+            return "Enter the tunnel's token first."
+        if token:
+            settings["tunnel_token"] = token
+        if origin:
+            settings["tunnel_url"] = origin
+    save_config(settings)
+    return ""
+
+
+def _https_origin(url: str) -> str | None:
+    """Return *url* as an ``https://`` origin; empty for an empty one, ``None`` when it is none.
+
+    A host name alone is the origin at that name.
+    """
+    url = url.strip()
+    if not url:
+        return ""
+    try:
+        parsed = urlsplit(url if "://" in url else f"https://{url}")
+        _ = parsed.port  # raises for a port that is none
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or not parsed.hostname or "@" in parsed.netloc:
+        return None
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return None
+    return f"https://{parsed.netloc}"
+
+
+_LOGIN_PROMPT = re.compile(
+    r"kiss-relay: login required: open (\S+) and enter code (\S+)(?: \(or open (\S+)\))?"
+)
+"""The client's line for its user: the approval page, the one-time code and, when the
+provider has one, the page with the code filled in."""
+
+
+class RelayLogin:
+    """One ``kiss-relay login`` that the Settings sheet started.
+
+    The client asks the relay for a login, prints the page and the one-time
+    code its user approves it with, waits for the approval for as long as the
+    relay keeps the login open (:data:`LOGIN_SECONDS`) and saves the
+    credentials in ``$KISS_HOME/relay``.  The page and the code go to the
+    sheet that asked and nowhere else, the log included: whoever reads them
+    can approve the login with an account of their own and take the name
+    (see :func:`login_notice`).  A login that :meth:`cancel` abandoned runs
+    no client and changes no setting, whatever its client still does.
+
+    Attributes:
+        request: The provider, the relay's URL and the name the login asks for.
+        prompt: ``url``, ``code`` and ``completeUrl`` of the approval page;
+            empty until the client printed them.
+        error: Why the login failed; empty while it waits and once it succeeded.
+        pending: Whether the client still runs.
+    """
+
+    def __init__(self, provider: str, relay_url: str, name: str, done: Callable[[], None]) -> None:
+        """Create the login; nothing runs until :meth:`start`.
+
+        Args:
+            provider: One of :data:`LOGIN_PROVIDERS`.
+            relay_url: The relay's ``https://`` origin, without a trailing slash.
+            name: The name to ask the relay for; empty lets it choose one.
+            done: Called, on the thread that follows the client, once the
+                login succeeded and the settings hold it.
+        """
+        self.request = (provider, relay_url, name)
+        self.prompt: dict[str, str] = {}
+        self.error = ""
+        self.pending = True
+        self._done = done
+        self._proc: subprocess.Popen[str] | None = None
+        self._cancelled = False
+        # cancel() on one side; the client's start, and its end with the save of
+        # what it logged in to, on the other.
+        self._lock = threading.Lock()
+        self._told = threading.Event()  # the prompt is known, or the login ended
+
+    def start(self) -> None:
+        """Run the client's ``login`` and follow its output on a thread of its own.
+
+        A machine without a client downloads one first (:func:`client_binary`),
+        from the relay this installation is set up for (:func:`_relay_address`)
+        and never from the relay of the ``request``: the address a page sends
+        says where the client logs in, not which program the daemon runs.  A
+        login that was cancelled meanwhile runs none.  The client is not tied
+        to the daemon (:func:`_spawn`): it ends by itself when the relay
+        closes the login, and :func:`cancel_login` ends it when the daemon
+        stops.  A login that cannot start ends with the reason as its ``error``.
+        """
+        source = _relay_address()[0]
+        binary = client_binary(source)
+        if binary is None:
+            self.end(f"No tunnel client could be downloaded from {source}.")
+            return
+        provider, relay_url, name = self.request
+        command = [binary, "login", "-relay", relay_url, "-provider", provider]
+        command += ["-state-dir", str(kiss_home() / "relay")]
+        if name:
+            command += ["-name", name]
+        try:
+            with self._lock:
+                if self._cancelled:
+                    self.end(_LOGIN_CANCELLED)
+                    return
+                self._proc = _spawn(KISS_RELAY, command, tie=False)
+            threading.Thread(
+                target=self._follow, args=(self._proc,), name="kiss-relay-login", daemon=True
+            ).start()
+        except (OSError, RuntimeError) as exc:  # no process, or no thread to follow it
+            self.cancel()
+            self.end(f"Cannot run {binary}: {exc}")
+
+    def told(self) -> dict[str, str]:
+        """Return the approval page and code, or the ``error``, once the client told either.
+
+        A client that tells neither within :data:`LOGIN_PROMPT_SECONDS` is stopped.
+        """
+        if not self._told.wait(LOGIN_PROMPT_SECONDS):
+            self.error = "The tunnel server did not answer in time."
+            self.cancel()
+            return {"error": self.error}
+        if self.prompt:
+            return dict(self.prompt)
+        return {"error": self.error or "The tunnel client asked for no sign-in."}
+
+    def cancel(self) -> None:
+        """Abandon the login: its client is stopped, or never run, and it changes no setting."""
+        with self._lock:
+            self._cancelled = True
+            proc = self._proc
+            if proc is not None and proc.poll() is None:
+                terminate_process_group(proc, STOP_GRACE_SECONDS)
+
+    def end(self, error: str) -> None:
+        """Record that the login ended, with *error* unless it succeeded; release :meth:`told`.
+
+        The error of a login that :meth:`told` gave up on stays: it says
+        more than that the login was cancelled.
+        """
+        self.error, self.pending = self.error or error, False
+        self._told.set()
+
+    def _follow(self, proc: subprocess.Popen[str]) -> None:
+        """Read the client's output to its end, then record how the login ended.
+
+        A login that succeeded is put in the settings (:meth:`_save`)
+        and calls ``done``, both before it stops being ``pending``: what
+        ``done`` starts is under way by the time the login reads as over.  A
+        client that failed said why in its last line.  A cancelled login does
+        neither, even when its client was approved just as it was stopped.
+        """
+        last = ""
+        assert proc.stdout is not None
+        with proc.stdout:
+            while line := _read_client_line(proc.stdout):
+                text = line.strip()
+                match = _LOGIN_PROMPT.fullmatch(text)
+                if match is not None:
+                    url, code, complete = match.groups()
+                    self.prompt = {"url": url, "code": code, "completeUrl": complete or ""}
+                    self._told.set()
+                else:
+                    last = text.removeprefix("kiss-relay: ") or last
+        with self._lock:  # cancel() comes before this, or after the settings are saved
+            status = proc.wait()
+            if self._cancelled:
+                error = _LOGIN_CANCELLED
+            elif status != 0:
+                error = last or f"The tunnel client exited with status {status}."
+            else:
+                error = self._save()
+            if not error:
+                self._done()
+        self.end(error)
+
+    def _save(self) -> str:
+        """Put the relay the client logged in to in the settings; return why not, empty when done.
+
+        Its URL, the name it granted and the provider that logged the user
+        in.  The tunneling mode stays the one in force: the sign-in is what
+        every mode needs, not a choice of the relay's tunnel.  A machine
+        without a remote password gets a random one, which the visitors who
+        sign in with this account receive instead of typing it
+        (:mod:`kiss.server.visitor_login`).
+        """
+        provider, relay_url, _ = self.request
+        try:
+            ensure_password()
+            save_config({
+                "kiss_relay_url": relay_url,
+                "kiss_relay_name": _saved_login()["name"],
+                "kiss_relay_login_provider": provider,
+            })
+        except OSError as exc:  # a TimeoutError on the settings' lock too
+            return f"Signed in, but the settings could not be saved: {exc}"
+        return ""
+
+
+_LOGIN_CANCELLED = "The sign-in was cancelled."
+"""The ``error`` of a :class:`RelayLogin` that was abandoned."""
+
+_login: RelayLogin | None = None
+"""The login the Settings sheet started last; :func:`settings_status` reports how it stands."""
+_login_lock = threading.Lock()
+
+
+def start_login(
+    provider: str, relay_url: str, name: str, done: Callable[[], None]
+) -> dict[str, str]:
+    """Sign the Settings sheet's user in to the KISS relay; return where they approve it.
+
+    Blocks until the client printed the approval page, at most
+    :data:`LOGIN_PROMPT_SECONDS` after the download of a client that is not
+    installed yet (:meth:`RelayLogin.start`).  One login at a time: a request
+    for the provider, relay and name of the login that still waits is
+    answered with that login's page, any other one replaces it.
+
+    Args:
+        provider: One of :data:`LOGIN_PROVIDERS`.
+        relay_url: The relay's ``https://`` origin, or its host name alone;
+            empty for the relay this installation is set up for
+            (:data:`DEFAULT_RELAY_URL` unless the settings name another).
+        name: The name to ask the relay for.  Empty asks for the name this
+            machine has at that relay, in the settings or in the saved
+            login, else for one made from its host name
+            (:func:`_machine_name`): each machine of an account gets a
+            name, and so an address, of its own, and keeps it.
+        done: Called once the login succeeded and the settings hold it
+            (see :class:`RelayLogin`).
+
+    Returns:
+        The ``url``, ``code`` and ``completeUrl`` of the approval page, or
+        the ``error`` that kept the login from starting.
+    """
+    global _login
+    in_force, configured_name = _relay_address()
+    relay_url = relay_url.strip().rstrip("/") or in_force
+    if "://" not in relay_url:
+        relay_url = f"https://{relay_url}"
+    saved = _saved_login()
+    name = (
+        name.strip()
+        or (configured_name if relay_url == in_force else "")
+        or (saved["name"] if saved["relay"].rstrip("/") == relay_url else "")
+        or _machine_name()
+    )
+    refusal = _login_refusal(provider, relay_url, name)
+    if refusal:
+        return {"error": refusal}
+    with _login_lock:
+        login = _login
+        if login is None or not login.pending or login.request != (provider, relay_url, name):
+            replaced = login
+            # Known to cancel_login() before its client is fetched and run.
+            login = _login = RelayLogin(provider, relay_url, name, done)
+            if replaced is not None:
+                replaced.cancel()
+            login.start()
+    return login.told()
+
+
+def _machine_name() -> str:
+    """Return a name for the relay made from this machine's host name; empty when it gives none.
+
+    The first label of the host name in lower case, every run of other
+    characters than ``a-z`` and ``0-9`` a hyphen: 3 to 32 characters that
+    begin and end with a letter or a digit, which is what the relay accepts.
+    """
+    label = socket.gethostname().split(".")[0].lower()
+    name = re.sub(r"[^a-z0-9]+", "-", label).strip("-")[:32].strip("-")
+    return name if len(name) >= 3 else ""
+
+
+def _login_refusal(provider: str, relay_url: str, name: str) -> str:
+    """Return why the Settings sheet cannot log in with these values; empty when it can.
+
+    A login that the environment overrides would sign nobody in: the
+    installation keeps the relay and the name that its variables set.
+    """
+    if provider not in LOGIN_PROVIDERS:
+        return f"Unknown sign-in provider: {provider}"
+    fixed_url = os.environ.get("KISS_RELAY_URL", "").rstrip("/")
+    if fixed_url and fixed_url != relay_url:
+        return f"The KISS_RELAY_URL environment variable sets the tunnel server to {fixed_url}."
+    fixed_name = os.environ.get("KISS_RELAY_NAME", "")
+    if fixed_name and fixed_name != name:
+        return f"The KISS_RELAY_NAME environment variable sets the name to {fixed_name}."
+    return ""
+
+
+def cancel_login() -> None:
+    """Abandon and forget the login the Settings sheet started; for a daemon that stops.
+
+    A login that waits for its user is stopped, and one whose client
+    :func:`start_login` is still downloading runs none.  It does not wait
+    for that download.  A login that :func:`start_login` begins after this
+    ends by itself when the relay closes it.
+    """
+    global _login
+    login, _login = _login, None
+    if login is not None:
+        login.cancel()
+
+
+def logout() -> None:
+    """Sign the Settings sheet's user out of the KISS relay.
+
+    A login that still waits for its user is abandoned, and the relay's
+    token leaves this machine: ``credentials.json`` and ``frpc.toml`` of
+    ``$KISS_HOME/relay`` are deleted, as ``kiss-relay logout`` does.  The
+    name stays the account's at the relay and in the settings, so the next
+    sign-in asks for it again.  From here on :func:`account` is empty, so
+    the daemon stops its tunnel.
+
+    Raises:
+        OSError: A file could not be deleted.
+    """
+    cancel_login()
+    for name in ("credentials.json", "frpc.toml"):
+        (kiss_home() / "relay" / name).unlink(missing_ok=True)

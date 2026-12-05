@@ -88,7 +88,7 @@ from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol, cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import websockets
 from websockets.asyncio.server import Server as WebSocketServer
@@ -140,7 +140,16 @@ from kiss.core.utils import (
     optional_module,
     read_bytes_waiting_for_writer,
 )
-from kiss.server import agent_state, deferred_restart, html_views, machine_brand, standalone_app
+from kiss.server import (
+    agent_state,
+    deferred_restart,
+    html_views,
+    machine_brand,
+    standalone_app,
+    tunnel_backends,
+    users,
+    visitor_login,
+)
 from kiss.server import sorcar as sorcar_api
 from kiss.server.commands import (
     broadcast_to_conn,
@@ -155,6 +164,7 @@ from kiss.server.install_problems import NOTICE_ID as INSTALL_PROBLEMS_NOTICE_ID
 from kiss.server.install_problems import install_problems_notice
 from kiss.server.json_printer import (
     JsonPrinter,
+    named_tab,
     stamp_event_ts,
     task_metrics_from_session,
     with_synthesized_events,
@@ -177,6 +187,7 @@ from kiss.server.task_update import TaskUpdateRunner
 from kiss.server.tips import tips_data
 from kiss.server.tricks import read_tricks_data
 from kiss.server.user_browser import UserBrowser
+from kiss.server.user_chat import UserChat
 from kiss.server.vscode_retired import vscode_retired_notice
 from kiss.viz_trajectory.server import list_jobs as list_jobs
 
@@ -220,6 +231,11 @@ class TunnelBackend(Protocol):
 
 
 logger = logging.getLogger(__name__)
+
+# At DEBUG the websockets library logs every request header and every frame,
+# so the ticket of a visitor's sign-in and the remote password of the ``auth``
+# frame.  Its loggers stay at INFO whatever level this process logs at.
+logging.getLogger("websockets").setLevel(logging.INFO)
 
 # An outbound payload: serialised JSON, or a replay slot reserved by
 # ``JsonPrinter.replay_snapshot`` whose JSON is supplied later.
@@ -3519,8 +3535,9 @@ URGENT_REPLY_TYPES = frozenset({
 })
 """Replies that go ahead of the frames queued for their connection.
 
-The sidebar panels' lists (the CHATS rows a page opens on, the
-Machines, Schedule, Apps, Skills, Spend and Recommendations panels): a few
+The sidebar panels' lists (the CHATS rows a page opens on, the machines
+of the chat header, the Schedule, Apps, Skills, Spend and
+Recommendations panels): a few
 kilobytes each, asked for by the user and waited for on screen, with
 no ordering relation to a task's stream.  Sent in queue order they
 waited behind whatever was queued first -- the transcripts a ``ready``
@@ -3690,6 +3707,18 @@ class WebPrinter(JsonPrinter):
         super().__init__()
         # Remote peers: password-authenticated browsers on other devices.
         self._remote_clients: set[ServerConnection] = set()
+        # The guest of each peer a guest's session token admitted
+        # (kiss.server.users); a peer without an entry is the owner's.
+        # What is sent for a chat tab goes to the remote peers of the
+        # tab's user only (``_send_to_remote_clients``), and a user's
+        # ``tabs_state`` to that user's peers (``broadcast_to_user``).
+        self._guests: dict[ServerConnection, str] = {}
+        # The remote peers that are another daemon's streams, each
+        # relaying one chat tab of that daemon (``RemoteTab``): no
+        # browser, so the user of a tab does not narrow what they are
+        # sent for it (that daemon's guests have tabs here under users
+        # of their own, see ``tab_registry.peer_user``).
+        self._streams: set[ServerConnection] = set()
         # Local peers (token-authenticated loopback connections:
         # ``daemon_client`` runs) are kept apart from
         # ``_remote_clients`` because task-event copies reach only
@@ -3730,6 +3759,11 @@ class WebPrinter(JsonPrinter):
         # sent nothing more.  The server sets it to its check of the
         # password sessions.
         self.revoked: Callable[[Any], bool] | None = None
+        # Connection ids of the guests: clients admitted with the session
+        # token of an allowed user (kiss.server.users), who are never
+        # sent the remote password (:meth:`broadcast`).  Kept by the
+        # server's connection handler, on the event loop.
+        self.guest_conns: set[str] = set()
         # tabId -> pending worktree dir of that tab's finished (or
         # running) worktree task; see _track_worktree_event().
         self._tab_worktree_dirs: dict[str, str] = {}
@@ -4088,6 +4122,15 @@ class WebPrinter(JsonPrinter):
         stamp_event_ts(event)
         conn_id = event.pop("connId", "")
         record_only = bool(event.pop("recordOnly", False))
+        # The remote password is the owner's.  What a guest gets (its
+        # own reply, or an event addressed to nobody while a guest is
+        # connected) never holds it: a ``configData`` goes out without
+        # it, and the announcement of a new one, which a save that
+        # found another password stored than before sends its page
+        # (``remotePasswordChanged``), not at all.
+        for_guest = bool(self.guest_conns) and (not conn_id or conn_id in self.guest_conns)
+        if for_guest and event.get("type") == "remotePasswordChanged":
+            return
         if event.get("type") == "configData":
             cfg = event.get("config")
             if isinstance(cfg, dict) and not cfg.get("work_dir"):
@@ -4096,6 +4139,8 @@ class WebPrinter(JsonPrinter):
                     or os.environ.get("KISS_WORKDIR", "")
                     or os.getcwd()
                 )
+            if isinstance(cfg, dict) and for_guest:
+                cfg["remote_password"] = ""
 
         slot = self._take_replay_slot(event)
         if slot is not None or conn_id:
@@ -4129,7 +4174,7 @@ class WebPrinter(JsonPrinter):
             if record_only:
                 return
             data = json.dumps(event)
-            self._send_to_ws_clients(data)
+            self._send_to_ws_clients(data, about=named_tab(event))
             if event.get("type") not in OWN_PAGES_EVENT_TYPES:
                 self._send_to_link_clients(data)
             return
@@ -4235,8 +4280,10 @@ class WebPrinter(JsonPrinter):
         if data:
             # The stamp narrows local delivery to the peers that can
             # show the tab, as for fan-out copies; an empty stamp is
-            # a global event that reaches every peer (conc1018 I1-F1).
-            self._send_to_ws_clients(data, event["tabId"])
+            # a global event that reaches every peer (conc1018 I1-F1),
+            # except the browsers of the users whose tab it does not
+            # name (a ``subagentDone``).
+            self._send_to_ws_clients(data, event["tabId"], named_tab(event))
             # An explicit empty stamp is a global event sent
             # verbatim (``tabs_state``, ``tasks_updated``), so
             # daemon-link peers get it; a tab's event is a
@@ -4331,9 +4378,11 @@ class WebPrinter(JsonPrinter):
     def replay_conn_ids(self, tab_id: str) -> list[str]:
         """Return the ids of the connections a broadcast replay of *tab_id* reaches.
 
-        Every remote browser, plus the local peers a task-event copy
-        stamped *tab_id* goes to (:meth:`_local_clients_for_tab`); a
-        daemon-link peer is never one.  A ``ready`` that seeded the
+        Every remote browser of the tab's user and every stream of
+        another daemon, plus the local peers a
+        task-event copy stamped *tab_id* goes to
+        (:meth:`_local_clients_for_tab`); a daemon-link peer is never
+        one.  A ``ready`` that seeded the
         empty registry replays the seeded tabs to each of them
         separately, connection-scoped, so every replay refreshes the
         tab against the registry as it is when the replay runs
@@ -4342,10 +4391,12 @@ class WebPrinter(JsonPrinter):
         Args:
             tab_id: The frontend tab the replay is stamped with.
         """
+        user = self.tab_user(tab_id)  # before ``_ws_lock``: see ``_send_to_remote_clients``
         with self._ws_lock:
-            recipients = self._remote_clients | set(
-                self._local_clients_for_tab_locked(tab_id),
-            )
+            recipients = {
+                *self._clients_of_locked(user, self._remote_clients, streams=True),
+                *self._local_clients_for_tab_locked(tab_id),
+            }
             return [
                 conn_id for conn_id, endpoint in self._conn_endpoints.items()
                 if endpoint in recipients
@@ -4376,18 +4427,78 @@ class WebPrinter(JsonPrinter):
         with self._ws_lock:
             self._local_tab_sets.pop(conn_id, None)
 
-    def _send_to_remote_clients(self, data: Payload) -> None:
+    def _send_to_remote_clients(self, data: Payload, tab_id: str = "") -> None:
         """Send a pre-serialised JSON payload to remote clients only.
 
-        Remote peers (password-authenticated browsers) receive every
-        copy: each browser tab mirrors the whole tab registry.
+        Remote peers are browsers, the owner's (password-authenticated,
+        or on this machine) and the guests' (admitted with a session
+        token), and the streams of the daemons that have this machine
+        registered.  A browser mirrors the chat tabs of its user: what
+        is sent for a tab reaches the browsers of the tab's user and
+        every stream (its daemon relays the frames of its own tab),
+        any other payload every remote peer.
 
         Args:
             data: The JSON payload (already encoded with ``json.dumps``)
                 or a reserved replay slot that resolves to it.
+            tab_id: The chat tab the payload is sent for; empty for a
+                global event.
         """
-        for endpoint in locked_call(self._ws_lock, self._remote_clients.copy):
+        # Whose tab is asked before ``_ws_lock`` is taken, never under
+        # it: the tab registry's lock is held around a send by
+        # ``RemoteTabs._end_stream``.
+        user = self.tab_user(tab_id) if tab_id else None
+        for endpoint in locked_call(
+            self._ws_lock, self._clients_of_locked, user, self._remote_clients, True,
+        ):
             self._schedule_send(endpoint, data)
+
+    def _clients_of_locked(
+        self, user: str | None, clients: Iterable[ServerConnection], streams: bool = False,
+    ) -> list[ServerConnection]:
+        """Under ``_ws_lock``: those of *clients* that are *user*'s.
+
+        Args:
+            user: A guest's address, ``""`` for the owner, ``None`` for
+                everybody.
+            clients: Remote or daemon-link peers.
+            streams: Whether the streams of other daemons among
+                *clients* are wanted whoever *user* is: what is sent
+                for a tab.
+        """
+        return [
+            ws for ws in clients
+            if user is None or self._guests.get(ws, "") == user
+            or (streams and ws in self._streams)
+        ]
+
+    def connected_users(self) -> list[str]:
+        """Return the owner (``""``) and then every guest with a peer connected."""
+        return ["", *sorted(set(locked_call(self._ws_lock, self._guests.copy).values()))]
+
+    def broadcast_to_user(self, user: str, event: dict[str, Any]) -> None:
+        """Send *event*, which names no tab, to the clients of *user* only.
+
+        The owner's clients are the browsers and daemon-link peers no
+        guest's session token admitted and every local peer; a guest's
+        are the peers that guest's tokens admitted.  Sent under
+        ``delivery_lock``, as an event stamped with an empty tab is
+        (:meth:`broadcast`).
+
+        Args:
+            user: A guest's address, or ``""`` for the owner.
+            event: The event dictionary (a ``tabs_state``).
+        """
+        stamp_event_ts(event)
+        locked_call(self.delivery_lock, self._send_to_user, user, json.dumps(event))
+
+    def _send_to_user(self, user: str, data: str) -> None:
+        """Under ``delivery_lock``: the sends of :meth:`broadcast_to_user`."""
+        for clients in (self._remote_clients, self._link_clients):
+            for endpoint in locked_call(self._ws_lock, self._clients_of_locked, user, clients):
+                self._schedule_send(endpoint, data)
+        if not user:
+            self._send_to_local_clients(data)
 
     def _send_to_local_clients(self, data: Payload, tab_id: str = "") -> None:
         """Send a pre-serialised JSON payload to local peers only.
@@ -4411,7 +4522,7 @@ class WebPrinter(JsonPrinter):
         for endpoint in endpoints:
             self._schedule_send(endpoint, data)
 
-    def _send_to_ws_clients(self, data: Payload, tab_id: str = "") -> None:
+    def _send_to_ws_clients(self, data: Payload, tab_id: str = "", about: str = "") -> None:
         """Send a pre-serialised JSON payload to every connected client.
 
         Factored out of :meth:`broadcast` so fan-out copies for
@@ -4430,9 +4541,15 @@ class WebPrinter(JsonPrinter):
                 or a reserved replay slot that resolves to it.
             tab_id: The stamped tab of a task-event copy (empty for
                 global events); local delivery is narrowed to the
-                peers that can show it.
+                peers that can show it, remote delivery to the
+                browsers of its user.
+            about: The chat tab a payload stamped with none names
+                (:func:`~kiss.server.json_printer.named_tab`, a
+                ``tabMachine``): remote
+                delivery is narrowed to the browsers of its user, and
+                every local peer gets the payload, as a global event.
         """
-        self._send_to_remote_clients(data)
+        self._send_to_remote_clients(data, tab_id or about)
         self._send_to_local_clients(data, tab_id)
 
     def _send_to_link_clients(self, data: str) -> None:
@@ -4460,7 +4577,8 @@ class WebPrinter(JsonPrinter):
         afterwards follow the replay while the payload is built
         outside ``delivery_lock``.  Recipients are the requesting
         connection, or (:meth:`replay_conn_ids`) every remote browser
-        and the local peers that can show *tab_id*: a ``daemon_client``
+        of the tab's user and the local peers that can show *tab_id*:
+        a ``daemon_client``
         run driving another tab gets no transcript, which with dozens
         of such runs and a fan-out's sub-agent transcripts kept the
         event loop busy for most of a minute.  The caller owns *slot*
@@ -4732,7 +4850,7 @@ class WebPrinter(JsonPrinter):
 
     def add_client(
         self, ws: ServerConnection, local: bool = False, link: bool = False,
-        parts: bool = False,
+        parts: bool = False, user: str = "", stream: bool = False,
     ) -> None:
         """Register a WebSocket client for event broadcasting.
 
@@ -4753,8 +4871,20 @@ class WebPrinter(JsonPrinter):
                 frame (``"parts": true`` in its ``auth`` frame), which
                 :meth:`_timed_send` then sends as separate ``part``
                 frames; any other peer gets every frame whole.
+            user: The guest whose session token admitted the peer;
+                ``""`` for a peer of the owner.  Recorded in the step
+                that makes the peer a recipient, so a guest is never
+                sent a frame as the owner.
+            stream: ``True`` for another daemon's stream of a chat tab
+                (``"userBrowser"`` in its ``auth`` frame), which is sent
+                what is sent for a tab of any user
+                (:meth:`_send_to_remote_clients`).
         """
         with self._ws_lock:
+            if user:
+                self._guests[ws] = user
+            if stream:
+                self._streams.add(ws)
             if link:
                 self._link_clients.add(ws)
             else:
@@ -4779,6 +4909,8 @@ class WebPrinter(JsonPrinter):
             self._local_clients.discard(ws)
             self._link_clients.discard(ws)
             self._parts_clients.discard(ws)
+            self._guests.pop(ws, None)
+            self._streams.discard(ws)
             pending = self._pending_sends.pop(ws, set())
             self._send_backlog.pop(ws, None)
             self._send_locks.pop(ws, None)
@@ -4915,6 +5047,22 @@ def _media_url(name: str) -> str:
         cached = (fingerprint, ver)
         _MEDIA_VERSION_CACHE[name] = cached
     return f"/media/{name}?v={cached[1]}"
+
+
+def _optional_media_url(name: str) -> str:
+    """Return :func:`_media_url` of *name*, or an empty ``data:`` URL while the file is absent.
+
+    For the user chat view (``userChat.css`` and the ``userChat*.js``
+    scripts), which is built apart from the page that loads it.  A tag
+    whose file is absent must neither fail the page build
+    (``_media_url`` reads the file) nor fail to load
+    (``assetLoadGuard.js`` reloads the page for an asset of its own
+    that does): an empty document of the file's type does neither, and
+    the page then has no ``window.UserChatView``.
+    """
+    if (MEDIA_DIR / name).is_file():
+        return _media_url(name)
+    return "data:text/css," if name.endswith(".css") else "data:text/javascript,"
 
 
 def _media_fingerprint(path: Path) -> tuple[int, int, int, int]:
@@ -5507,7 +5655,7 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
         'aria-describedby="auth-modal-error">\n'
         '      <div class="auth-modal-content">\n'
         '        <div class="auth-modal-title" id="auth-modal-title">'
-        'Remote access password</div>\n'
+        'Remote access</div>\n'
         '        <label for="auth-modal-input" id="auth-modal-label" '
         'style="display:block; margin-bottom:6px;">'
         f'Password for this {html.escape(PRODUCT_NAME)} server</label>\n'
@@ -5536,6 +5684,8 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
             for name in ("assetLoadGuard.js", "displayCorners.js")
         ),
         "STYLE_HREF": _media_url("main.css"),
+        # The chat between two users of this machine (media/userChat.js).
+        "USER_CHAT_STYLE_HREF": _optional_media_url("userChat.css"),
         "BRAND_STYLE_HREF": _media_url("brand.css"),
         "ICON_SVG_HREF": _media_url("kiss-icon.svg"),
         "ICON_PNG_HREF": _media_url("kiss-icon.png"),
@@ -5586,6 +5736,10 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
         "CONNECTOR_LOGOS_SRC": _media_url("connectorLogos.js"),
         "MOBILE_SWIPE_SRC": _media_url("mobileSwipe.js"),
         "APP_WINDOW_SRC": _media_url("appWindow.js"),
+        "AUDIO_PREFS_SRC": _media_url("audioPrefs.js"),
+        "USER_CHAT_EMOJI_SRC": _optional_media_url("userChatEmoji.js"),
+        "USER_CHAT_FORMAT_SRC": _optional_media_url("userChatFormat.js"),
+        "USER_CHAT_SRC": _optional_media_url("userChat.js"),
         "MAIN_SRC": _media_url("main.js"),
         "HLJS_THEME_CSS": json.dumps({
             "dark": _media_url("highlight-dark.css"),
@@ -6243,6 +6397,12 @@ class RemoteAccessServer:
         # ``_detach_tunnel`` ran: a spawn that publishes afterwards hands
         # its cloudflared to the next daemon instead (see there).
         self._tunnel_detached = False
+        # A Settings sheet changed the tunnel's settings
+        # (``_switch_tunnel_from_thread``): the next tunnel check
+        # replaces the running tunnel by the one they name
+        # (``_switch_tunnel``), and until it has withdrawn that
+        # tunnel's URL ``_tunnel_status`` names none.
+        self._tunnel_switch_wanted = False
         self._ntfy_base_url = ntfy_base_url
         self._last_posted_url: str | None = None
         # Consecutive failed ntfy posts and the earliest time of the
@@ -6302,6 +6462,7 @@ class RemoteAccessServer:
         self._latest_version: str | None = None
         self._version_check_task: asyncio.Task[None] | None = None
         self._machines_watch_task: asyncio.Task[None] | None = None
+        self._user_settings_watch_task: asyncio.Task[None] | None = None
         self._shutdown_initiated = False
         # Tasks whose worker the shutdown sweep could not stop, and that
         # worker; see :meth:`_force_exit_if_worker_stuck`.
@@ -6333,6 +6494,18 @@ class RemoteAccessServer:
         self._pending_ip_change: frozenset[str] | None = None
         self._pending_ip_change_count: int = 0
         self._auth_failures: dict[str, list[float]] = {}
+        # The sign-ins of visitors who use a Google or Okta account
+        # instead of the remote password (/api/sign-in/*).
+        self._visitor_logins = visitor_login.VisitorLogins()
+        # Who may sign in besides the owner, their session tokens and
+        # their open pages; and the roster the pages were last sent,
+        # so that a ``users`` event goes out for a change only
+        # (:meth:`_users_changed`).
+        self._users = users.Users()
+        self._users_sent: list[dict[str, Any]] = []
+        self._users_sent_lock = threading.Lock()
+        # The chats between those users, kept on the tunnel server.
+        self.user_chat = UserChat(self._printer, self._users)
         self._install_root: Path = _KISS_AI_ROOT
         self._update_log_path: Path = kiss_home() / "update.log"
         self._update_proc: subprocess.Popen[bytes] | None = None
@@ -6468,6 +6641,8 @@ class RemoteAccessServer:
                 "text/html; charset=utf-8",
                 await asyncio.to_thread(TRAJECTORY_TEMPLATE.read_bytes),
             )
+        if path in (visitor_login.START_PATH, visitor_login.POLL_PATH):
+            return await self._visitor_sign_in(connection, request, path)
         if path == "/api/jobs":
             return await self._trajectory_refusal(connection, request) or _http_response(
                 *await asyncio.to_thread(sorcar_api.ServerApi.trajectory_jobs),
@@ -6727,7 +6902,7 @@ class RemoteAccessServer:
             )
             return _no_password_refusal()
         client_pw = _basic_auth_password(request)
-        if password_accepted(client_pw, stored_password):
+        if password_accepted(client_pw, stored_password) or self._user_session(client_pw):
             return None
         if client_pw:
             self._record_auth_failure(ip)
@@ -6736,6 +6911,179 @@ class RemoteAccessServer:
             b'{"error": "The remote password is required"}',
             [("WWW-Authenticate", f'Basic realm="{PRODUCT_NAME}", charset="UTF-8"')],
         )
+
+    async def _visitor_sign_in(
+        self, connection: ServerConnection, request: Request, path: str,
+    ) -> Response:
+        """Answer ``GET /api/sign-in/start`` and ``GET /api/sign-in/poll``.
+
+        The two routes of a visitor who signs in with a Google or
+        Okta account instead of typing the remote password
+        (:mod:`kiss.server.visitor_login`); they are served before any
+        authentication, since they are how such a visitor gets in.
+        Both need the request header ``X-Kiss-Sign-In``, which a page
+        of another site cannot send: ``start`` to start a sign-in
+        (with the provider the visitor picked as the ``provider`` of
+        the query; the owner's without one), the ticket that start
+        returned to poll it.  A poll whose sign-in the tunnel server
+        confirmed is answered by :meth:`_visitor_outcome`: the
+        owner's with the stored remote password, an allowed user's
+        with a session token of that user, which that page then
+        authenticates with like a password that was typed, in the
+        handshake and in every frame.  A sign-in that any other
+        account approved counts as a failed login of the visitor's
+        address, and an address that is locked out for its failed
+        logins is refused here too.  The private daemon
+        (:attr:`local_only`), which admits no password, serves neither.
+
+        Args:
+            connection: The connection the request arrived on.
+            request: The HTTP request.
+            path: Its path, one of the two.
+
+        Returns:
+            A JSON answer that no cache stores: 200 with the fields of
+            :meth:`VisitorLogins.start
+            <kiss.server.visitor_login.VisitorLogins.start>` or with
+            the ``status`` of its ``poll`` (``ok`` comes with the
+            ``password`` and the ``user``); else an ``error`` with 403 (the header is
+            missing, the daemon is private, nobody is signed in), 429
+            with ``Retry-After`` (too many starts, a locked-out
+            address) or 502 (the tunnel server did not help).
+        """
+        proofs = request.headers.get_all(visitor_login.HEADER)
+        proof = proofs[0] if len(proofs) == 1 else ""
+        starting = path == visitor_login.START_PATH
+        answer: dict[str, Any]
+        if self._local_only or not proof or (starting and proof != "start"):
+            status, answer = 403, {"error": "This sign-in is not available here."}
+        else:
+            ip = self._client_ip(connection)
+            lock_remaining = self._auth_lock_remaining(ip)
+            if lock_remaining > 0.0:
+                status, answer = 429, {
+                    "error": "Too many failed logins; try again later.",
+                    "retryAfter": int(lock_remaining) + 1,
+                }
+            elif starting:
+                asked = parse_qs(urlsplit(request.path).query).get("provider", [""])
+                status, answer = await asyncio.to_thread(
+                    self._visitor_logins.start, ip, asked[0],
+                )
+            else:
+                status, answer = 200, await asyncio.to_thread(self._visitor_outcome, proof)
+                if answer["status"] == "denied":
+                    self._record_auth_failure(ip)
+        return _http_response(
+            status,
+            "application/json; charset=utf-8",
+            json.dumps(answer).encode(),
+            [("Retry-After", str(answer["retryAfter"]))] if status == 429 else None,
+        )
+
+    def _visitor_outcome(self, ticket: str) -> dict[str, Any]:
+        """Return the answer to a poll of the visitor sign-in *ticket*.
+
+        The outcome of :meth:`VisitorLogins.poll
+        <kiss.server.visitor_login.VisitorLogins.poll>`, where a sign-in
+        the tunnel server confirmed (``ok``) is decided here by whose it
+        is: the owner gets the stored remote password and an allowed
+        user a new session token, either as ``password`` beside the
+        ``user``; any other account is ``denied``.  The roster tells
+        every page when whoever got in signed in
+        (:meth:`_users_changed`).  Blocking: asks the tunnel server and
+        writes ``users.json``.
+        """
+        outcome = self._visitor_logins.poll(ticket)
+        if outcome["status"] != "ok":
+            return outcome
+        user = outcome["user"]
+        if outcome["owner"]:
+            self._users.record_sign_in(user)
+            password = self._stored_remote_password()
+        else:
+            password = self._users.issue_token(user)
+            if not password:
+                return {"status": "denied", "error": users.NOT_ALLOWED}
+        self._users_changed()
+        return {"status": "ok", "password": password, "user": user}
+
+    def _user_session(self, credential: str) -> str:
+        """Return the digest of the session token *credential* while it gets a client in.
+
+        It does while its user is an allowed user
+        (:meth:`Users.session_user <kiss.server.users.Users.session_user>`)
+        and remote access is on (a remote password is stored).  Empty
+        otherwise, and for an empty *credential*.  Costs three ``stat``.
+        """
+        if not (credential and self._stored_remote_password()):
+            return ""
+        digest = users.token_digest(credential)
+        return digest if self._users.session_user(digest) else ""
+
+    def _users_event(
+        self, digest: str, roster: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Return the ``users`` event for one connection.
+
+        Args:
+            digest: The digest of the session token that admitted the
+                connection; empty for a connection of the owner.
+            roster: The users to list; the ones of now
+                (:meth:`Users.roster <kiss.server.users.Users.roster>`)
+                when not given.
+
+        Returns:
+            The event: ``me`` is the connection's user (empty while
+            nobody is signed in to the tunnel server), ``isOwner``
+            whether it may change the owner's settings, and ``chat``
+            whether it can chat with other users, which takes a user
+            and the tunnel server.
+        """
+        me = self._users.user_of(digest)
+        return {
+            "type": "users", "me": me, "isOwner": not digest,
+            "chat": bool(me and self._users.owner()),
+            "users": self._users.roster() if roster is None else roster,
+        }
+
+    def _users_changed(self, always: bool = False) -> None:
+        """Send every page its ``users`` event if the roster or who is online changed.
+
+        Called wherever this daemon changes either: a page connected
+        or left, a visitor signed in, the allowed users were set or one
+        was added, the machine signed in to the tunnel server or out of
+        it.  A change made outside the daemon (the settings edited by
+        hand) is told by :meth:`_user_settings_watch`.  Thread-safe; the
+        events of two changes go out in the order of the changes.  The
+        chat's event stream, which is read only while users are here
+        to see it, is told as well (:meth:`UserChat.wake
+        <kiss.server.user_chat.UserChat.wake>`).
+
+        Args:
+            always: Send the events whether or not anything changed.
+        """
+        self.user_chat.wake()
+        roster = self._users.roster()
+        with self._users_sent_lock:
+            if roster == self._users_sent and not always:
+                return
+            self._users_sent = roster
+            for conn_id, digest in self._users.pages().items():
+                self._printer.broadcast({**self._users_event(digest, roster), "connId": conn_id})
+
+    def send_to_user(self, user: str, event: dict[str, Any]) -> None:
+        """Send *event* to every open page of *user*.
+
+        Thread-safe.  A page whose session ended since it connected is
+        sent nothing.
+
+        Args:
+            user: An address of the roster; an empty one is nobody's.
+            event: The event; every page gets a copy of its own.
+        """
+        for conn_id in self._users.connections(user):
+            self._printer.broadcast({**event, "connId": conn_id})
 
     def _client_ip(self, websocket: ServerConnection) -> str:
         """Return the rate-limit bucket key (source IP) of *websocket*.
@@ -6880,11 +7228,28 @@ class RemoteAccessServer:
                 await self._serve_simpleapp(websocket, auth)
             return
         is_local = auth.kind == "local" and not auth.link
+        # Whose chat tabs the connection is told and makes: a guest's when
+        # a session token admitted it, else the owner's (``""``).  Fixed
+        # here for as long as the connection lives.  A session that ended
+        # since the handshake names no user any more: its connection, shut
+        # out at its first frame, is nobody's rather than the owner's.
+        tab_user = (self._users.session_user(auth.token) or auth.token) if auth.token else ""
 
-        self._printer.add_client(websocket, local=is_local, link=auth.link, parts=auth.parts)
+        self._printer.add_client(
+            websocket, local=is_local, link=auth.link, parts=auth.parts, user=tab_user,
+            stream=bool(auth.user_browser) and not auth.token,
+        )
         # ``link``: a daemon-link peer, told only global events and the
         # replies to its own requests (see ``WebPrinter.add_client``).
-        conn_state: dict[str, Any] = {"conn_id": uuid.uuid4().hex, "link": auth.link}
+        conn_state: dict[str, Any] = {
+            "conn_id": uuid.uuid4().hex, "link": auth.link, "token": auth.token,
+            "tabUser": tab_user,
+            # Another daemon's link or stream: its commands keep the user
+            # that daemon stamped them with (``ServerApi.dispatch``).
+            # Never a guest's connection, whatever its ``auth`` frame says.
+            "peer": bool(auth.link or auth.user_browser) and not auth.token,
+        }
+        conn_id = conn_state["conn_id"]
         # Every command of the connection, from a remote browser or a
         # local client alike, goes to the code API's ``dispatch`` with
         # this one context: the API layer validates it against the
@@ -6893,9 +7258,17 @@ class RemoteAccessServer:
         ctx = sorcar_api.ApiContext(
             endpoint=websocket, conn_state=conn_state, is_local=is_local,
         )
-        self._printer.bind_conn(conn_state["conn_id"], websocket)
+        self._printer.bind_conn(conn_id, websocket)
         if not auth.link:
-            self.user_browser.connected(conn_state["conn_id"], auth.kind, auth.user_browser)
+            self.user_browser.connected(conn_id, auth.kind, auth.user_browser)
+        if auth.token:
+            self._printer.guest_conns.add(conn_id)
+        # A browser's page (no Python client, no other daemon): its user
+        # is online while it stays.
+        page = not (is_local or auth.link or auth.user_browser)
+        if page:
+            self._users.opened(conn_id, auth.token)
+            self._users_changed()
         if app_window:
             standalone_app.app_window_event("open")
         # A password session ends with its password, whether it sends
@@ -6925,6 +7298,9 @@ class RemoteAccessServer:
                     )
                     await self._shut_out(websocket)
                     break
+                # Whose command this is, as of now: the owner may sign
+                # in to the tunnel server while the connection is open.
+                conn_state["user"] = self._users.user_of(auth.token)
                 try:
                     await self._server_api.dispatch(cmd, ctx)
                 except websockets.exceptions.ConnectionClosed:
@@ -6944,7 +7320,7 @@ class RemoteAccessServer:
                 password_watch.cancel()
             self._password_sessions.pop(websocket, None)
             self._dictation.forget(websocket)
-            conn_id = conn_state["conn_id"]
+            self._printer.guest_conns.discard(conn_id)
             try:
                 if is_local:
                     self._printer.unregister_local_tabs(conn_id)
@@ -6957,6 +7333,7 @@ class RemoteAccessServer:
                     self._agent_server.terminals.viewer_gone,
                     self._server_api.remote_views.viewer_gone,
                     self.user_browser.disconnected,
+                    self.user_chat.viewer_gone,
                 ):
                     try:
                         gone_for(conn_id)
@@ -6970,6 +7347,9 @@ class RemoteAccessServer:
                 self._printer.remove_client(websocket)
                 if app_window:
                     self._app_window_ended(websocket)
+                if page:
+                    self._users.closed(conn_id)
+                    self._users_changed()
 
     @staticmethod
     def _app_window_ended(websocket: ServerConnection) -> None:
@@ -7064,16 +7444,14 @@ class RemoteAccessServer:
             return
         if not isinstance(frame, dict):
             return
-        conn_state: dict[str, Any] = {"password": auth.password}
+        conn_state: dict[str, Any] = {"password": auth.password, "token": auth.token}
         if not self._frame_password_accepted(frame, auth.kind, conn_state):
             await self._shut_out(websocket)
             return
         reply = await asyncio.get_running_loop().run_in_executor(
             _SIMPLEAPP_EXECUTOR, simpleapp.answer, self._local_endpoint_file, frame,
         )
-        if auth.kind == "remote" and not self._password_in_force(
-            conn_state["password"], self._stored_remote_password(), conn_state,
-        ):
+        if auth.kind == "remote" and self._session_ended(conn_state):
             await self._shut_out(websocket)
             return
         await self._printer._timed_send(websocket, json.dumps(reply))
@@ -7122,12 +7500,23 @@ class RemoteAccessServer:
         ``conn_state["password"]`` keeps the stored password the
         connection last presented, for a session that sends nothing
         (:meth:`_password_session_stale`).
+
+        A guest, admitted with the session token of an allowed user
+        (``conn_state["token"]`` holds its digest, see
+        :mod:`kiss.server.users`), sends a token where the others send
+        the password: every frame must carry a token of a session of
+        that same user that still gets a client in
+        (:meth:`_user_session`), which none does once the user is
+        taken off the allowed users or remote access is off.
         """
         client_pw = cmd.pop("password", "")
         if kind != "remote":
             return True
         if not isinstance(client_pw, str):
             client_pw = ""
+        if conn_state["token"]:
+            user = self._users.session_user(self._user_session(client_pw))
+            return bool(user) and user == self._users.session_user(conn_state["token"])
         stored = self._stored_remote_password()
         if not self._password_in_force(client_pw, stored, conn_state):
             return False
@@ -7181,9 +7570,20 @@ class RemoteAccessServer:
         dictionary miss, a password session one ``stat``.
         """
         conn_state = self._password_sessions.get(endpoint)
-        return conn_state is not None and not self._password_in_force(
-            conn_state["password"], self._stored_remote_password(), conn_state,
-        )
+        return conn_state is not None and self._session_ended(conn_state)
+
+    def _session_ended(self, conn_state: dict[str, Any]) -> bool:
+        """Whether the credential a ``"remote"`` connection was admitted with is no longer good.
+
+        Its password (:meth:`_password_in_force`), or for a guest the
+        session token of *conn_state*: that one ends when its user is
+        taken off the allowed users, and is good for nothing while
+        remote access is off (no remote password is stored).
+        """
+        stored = self._stored_remote_password()
+        if conn_state["token"]:
+            return not (stored and self._users.session_user(conn_state["token"]))
+        return not self._password_in_force(conn_state["password"], stored, conn_state)
 
     async def _watch_password_session(self, websocket: ServerConnection) -> None:
         """Shut a password session out soon after its password stopped being in force.
@@ -9966,7 +10366,13 @@ class RemoteAccessServer:
 
         Includes the ``ntfyUrl`` field only when both *url* is
         non-empty and an ntfy topic is configured, matching the
-        contract pinned by the welcome-info and tunnel-restart tests.
+        contract pinned by the welcome-info and tunnel-restart tests:
+        the topic's page is where a phone finds the address of
+        ``cloudflared``'s quick tunnel, which changes with every start.
+        The field is left out while the tunnel of another provider is
+        up: its address stays the same, so the settings panel shows
+        that address itself (the URLs it shows follow the tunneling
+        mode).
         Always carries ``loopbackUrl`` (the ``http://127.0.0.1:PORT``
         address for the local machine) and ``lanUrls`` (the
         ``https://<lan-ip>:PORT`` addresses for other devices on the
@@ -9987,7 +10393,8 @@ class RemoteAccessServer:
         Returns:
             The event dict, ready for :meth:`WebPrinter.broadcast`.
         """
-        ntfy_url = _get_ntfy_url(self._ntfy_base_url) if url else ""
+        stable_address = self._tunnel_backend is not None and url != self._local_url
+        ntfy_url = _get_ntfy_url(self._ntfy_base_url) if url and not stable_address else ""
         msg: dict[str, object] = {
             "type": "remote_url",
             "url": url or "",
@@ -10407,13 +10814,15 @@ class RemoteAccessServer:
         return cleaned
 
     async def _handle_ready(
-        self, cmd: dict[str, Any], websocket: Any) -> None:
+        self, cmd: dict[str, Any], websocket: Any, user: str = "") -> None:
         """Initialize a (re)connecting client from canonical state.
 
         Fans the ``ready`` out into ``getModels`` / ``getInputHistory``
         / ``getConfig`` (each stamped with the sender's ``connId`` so
         the replies reach ONLY the window that just (re)connected),
-        then synchronizes the client with the shared tab registry:
+        then synchronizes the client with the chat tabs of its user in
+        the shared tab registry (the tabs of another user are neither
+        seeded, replayed nor offered to it):
         the client's legacy ``restoredTabs`` are adopted only into an
         EMPTY registry (one-time migration), a canonical ``tabs_state``
         snapshot is broadcast, the tab the client shows (``tabId``) is
@@ -10440,6 +10849,8 @@ class RemoteAccessServer:
                 ``restoredTabs`` already sanitized by
                 :meth:`kiss.server.sorcar.ServerApi.ready`).
             websocket: The client connection (for direct replies).
+            user: Whose chat tabs the connection is told: the guest a
+                session token admitted it for, ``""`` for the owner.
         """
         tab_id = self._cmd_str(cmd, "tabId")
         conn_id = cmd.get("connId", "")
@@ -10490,7 +10901,7 @@ class RemoteAccessServer:
         )
         try:
             bound, adopted = await asyncio.to_thread(
-                self._agent_server.ready_tab_sync, cmd["restoredTabs"],
+                self._agent_server.ready_tab_sync, cmd["restoredTabs"], user,
             )
         except Exception:
             logger.exception("ready tab-registry sync failed")
@@ -10505,10 +10916,10 @@ class RemoteAccessServer:
             # rebound meanwhile was resumed from the stale snapshot, and
             # the replay's publication reopened or rebound it on every
             # surface (A22-1).
-            bound = await asyncio.to_thread(self._agent_server.tab_registry.bound_tabs)
+            bound = await asyncio.to_thread(self._agent_server.tab_registry.bound_tabs, user)
         # The machine every tab is on, before any transcript, and the run
         # state of the tabs that are in none of the replays below.
-        await asyncio.to_thread(self._server_api.remote_tabs.replay_bindings, conn_id)
+        await asyncio.to_thread(self._server_api.remote_tabs.replay_bindings, conn_id, user)
         # Only the tab the client is looking at (``tabId``) gets its
         # transcript now.  The other bound tabs are DEFERRED: the
         # client receives their
@@ -10711,6 +11122,10 @@ class RemoteAccessServer:
             # The page's name for this prompt, echoed in every answer
             # about it (``task_runner._prompt_of``).
             "promptId": cmd.get("promptId"),
+            # Who sent it (``ServerApi.dispatch`` stamped the ``submit``):
+            # the task, or the message to a running one, is recorded
+            # with that user.
+            "user": cmd.get("user", ""),
             "model": cmd.get("model", ""),
             # The submit's own folder: one that names none takes its
             # project's default, else the daemon's
@@ -10998,6 +11413,259 @@ class RemoteAccessServer:
         """
         _post_login_to_message_board(notice, self._ntfy_base_url)
 
+    def _tunnel_status(self) -> dict[str, Any]:
+        """Build the ``tunnelStatus`` event of the Settings sheet.
+
+        What its "Access my machine from the Internet" subpanel shows:
+        the tunneling ``modes`` on offer, the ``mode`` in force,
+        ``locked`` (why the sheet cannot change it; empty when it can)
+        and the public ``url`` of the tunnel that runs (empty when
+        none does, and from the moment a switch to another one is
+        asked for: that tunnel is about to stop); the sign-in every
+        mode needs: the tunnel ``server``'s address, the ``name``, the
+        sign-in ``providers``, the ``account`` signed in, the
+        ``provider`` that signed it in, how the sheet's sign-in stands
+        (``login``, ``loginError``) and ``signInRequired``, true while
+        this server runs with a tunnel and nobody is signed in (it
+        then runs none); of the named Cloudflare tunnel whether
+        its token is configured (``tokenSet``, never the token) and
+        its address (``tunnelUrl``); and who may sign in besides the
+        owner (``allowedUsers``, sorted).  ``isOwner`` says whether the
+        receiver may change any of this: true here, and false in the
+        copy a guest gets (``ServerApi.get_tunnel_status``).  Blocking
+        (reads the settings); runs on a worker thread.
+        """
+        status = tunnel_backends.settings_status()
+        if not self.use_tunnel:
+            status["locked"] = _NO_TUNNEL
+        status["signInRequired"] = self.use_tunnel and not status["account"]
+        # Read in this order: ``_switch_tunnel`` withdraws the URL
+        # before it clears the request.
+        url = "" if self._tunnel_switch_wanted else self._current_tunnel_url() or ""
+        return {
+            "type": "tunnelStatus", **status, "url": url,
+            "allowedUsers": self._users.allowed(), "isOwner": True,
+        }
+
+    def _tunnel_status_with_switch(self) -> dict[str, Any]:
+        """Ask for the running tunnel to be replaced; return the ``tunnelStatus`` of that moment.
+
+        For a command of the Settings sheet, on its worker thread.
+        The status is read before the switch is asked for, so the
+        reply that carries it is on its way at once, ahead of the
+        ``remote_url`` event that withdraws the tunnel's address.
+        Like every status built once a switch is asked for
+        (:meth:`_switch_tunnel_from_thread`) it names no URL.
+        """
+        status = self._tunnel_status()
+        self._switch_tunnel_from_thread()
+        status["url"] = ""
+        return status
+
+    def _set_allowed_users(self, emails: object) -> dict[str, Any]:
+        """Make *emails* the users who may sign in to this machine besides its owner.
+
+        The sessions of the users no longer listed end: their tokens
+        get nobody in any more, their open connections are shut
+        out as ones with a wrong password are
+        (:meth:`_password_session_stale`), and their chat tabs are
+        closed (:meth:`_close_removed_users_tabs`).  Every page is then
+        sent its ``users`` event.  Blocking (writes the settings); runs
+        on a worker thread.
+
+        Args:
+            emails: What the ``setAllowedUsers`` command carries.
+
+        Returns:
+            The ``tunnelStatus`` reply after the change; an ``error``
+            event instead when *emails* is not a list of at most
+            :data:`users.MAX_ALLOWED_USERS
+            <kiss.server.users.MAX_ALLOWED_USERS>` e-mail addresses or
+            the settings could not be written (nothing changed then).
+        """
+        try:
+            self._users.set_allowed(users.checked_allowed_users(emails))
+        except ValueError as exc:
+            return {"type": "error", "text": str(exc)}
+        except OSError as exc:  # a ``TimeoutError`` on the config lock too
+            logger.warning("setAllowedUsers failed", exc_info=True)
+            return {"type": "error", "text": f"Could not save the allowed users: {exc}"}
+        self._close_removed_users_tabs()
+        self._users_changed(always=True)
+        return self._tunnel_status()
+
+    def _add_allowed_user(self, email: object, digest: str) -> dict[str, Any]:
+        """Let the person with the address *email* sign in to this machine, as its owner asks.
+
+        What the ``+`` of the Users subpanel sends.  The address joins
+        the allowed users, nobody's session ends, and every page is
+        sent its ``users`` event, which lists the new user at once.
+        An address that is allowed already changes nothing and is no
+        failure.  Blocking (writes the settings); runs on a worker
+        thread.
+
+        Args:
+            email: What the ``addAllowedUser`` command carries.
+            digest: The digest of the session token that admitted the
+                sender's connection; empty for a connection of the owner.
+
+        Returns:
+            The ``users`` event of the sender's connection after the
+            change, naming the command's ``email`` ("" for one that is
+            no string).  It carries an ``error``, and nothing changed,
+            when the sender is not the owner, nobody is signed in to
+            the tunnel server, *email* is no e-mail address,
+            :data:`users.MAX_ALLOWED_USERS
+            <kiss.server.users.MAX_ALLOWED_USERS>` users are allowed
+            already or the settings could not be written.
+        """
+        error = ""
+        if digest:
+            error = users.OWNER_ONLY
+        elif not self._users.owner():
+            error = users.NO_OWNER
+        else:
+            try:
+                self._users.add_allowed(email)
+            except ValueError as exc:
+                error = str(exc)
+            except OSError as exc:  # a ``TimeoutError`` on the config lock too
+                logger.warning("addAllowedUser failed", exc_info=True)
+                error = f"Could not save the allowed users: {exc}"
+            else:
+                self._users_changed()
+        event = {**self._users_event(digest), "email": email if isinstance(email, str) else ""}
+        if error:
+            event["error"] = error
+        return event
+
+    def _close_removed_users_tabs(self) -> None:
+        """Close the chat tabs of the guests who may no longer sign in to this machine.
+
+        Each is closed as a page's ``closeTab`` closes it: taken off the
+        machine it runs on (:meth:`RemoteTabs.route
+        <kiss.server.remote_tabs.RemoteTabs.route>`), then off the tab
+        registry, its state dropped.  A task that runs in one keeps
+        running, as it does when its tab is closed.  The owner's tabs
+        and those of the allowed users stay.  So does every tab while
+        the settings do not tell who is allowed (:meth:`Users.listed
+        <kiss.server.users.Users.listed>`): a ``config.json`` damaged by
+        a hand edit ends the guests' sessions until it is whole again,
+        and their tabs are there when they come back.  Blocking (the
+        registry's file, a machine's socket); runs on a worker thread.
+        """
+        listed = self._users.listed()
+        if listed is None:
+            return
+        for tab_id in self._agent_server.tab_registry.tabs_of_others({"", *listed}):
+            close = {"type": "closeTab", "tabId": tab_id}
+            # Each on its own, as a page's commands are: a close that
+            # fails costs neither the other tabs theirs nor the caller
+            # (the watch of the settings, ``setAllowedUsers``) what it
+            # does next.  The tab is closed at the next change of the
+            # settings, or when the daemon starts.
+            try:
+                self._server_api.remote_tabs.route(close)
+                self._agent_server._handle_command(close)
+            except Exception:
+                logger.warning("Could not close tab %s of a removed user", tab_id, exc_info=True)
+
+    def _set_tunnel_mode(self, mode: str, token: str = "", url: str = "") -> dict[str, Any]:
+        """Store the tunneling mode a Settings sheet picked and switch to it.
+
+        A mode that is in force already restarts nothing, unless it
+        is the named Cloudflare tunnel with another token or address
+        than the ones in force: the address of a quick tunnel would
+        change for no reason.  Blocking; runs on a worker thread.
+
+        Args:
+            mode: The ``id`` of one of the ``modes`` of :meth:`_tunnel_status`.
+            token: For the named Cloudflare tunnel, its token; empty
+                keeps the configured one.
+            url: For the named Cloudflare tunnel, its public
+                ``https://`` address; empty keeps the configured one.
+
+        Returns:
+            The ``tunnelStatus`` reply, with the ``error`` when *mode*
+            was refused (the mode in force stays).
+        """
+        before = self._tunnel_status()
+        named = _resolve_tunnel_settings()
+        error = before["locked"] or _store_tunnel_mode(mode, token, url)
+        if not error and (mode != before["mode"] or _resolve_tunnel_settings() != named):
+            return self._tunnel_status_with_switch()
+        status = self._tunnel_status()
+        if error:
+            status["error"] = error
+        return status
+
+    def _start_tunnel_login(self, provider: str, server: str, name: str) -> dict[str, Any]:
+        """Start the sign-in to the tunnel server that a Settings sheet asked for.
+
+        Once the user approved it, the settings hold the sign-in, the
+        pages are told who owns the machine now and the tunnel of the
+        mode in force is (re)started with it
+        (:meth:`_tunnel_signed_in`); the sheet learns that
+        from :meth:`_tunnel_status`.  Blocking (the server's client may
+        have to be downloaded, then asks the server); runs on a worker
+        thread.
+
+        Args:
+            provider: Who signs the user in: ``google`` or ``okta``.
+            server: The tunnel server's ``https://`` address; empty
+                for the one this installation is set up for.
+            name: The name to ask the server for; empty for the one
+                this machine has there, else one made from its host name.
+
+        Returns:
+            The ``tunnelLogin`` reply: the ``url`` and the one-time
+            ``code`` the user approves the sign-in with (``completeUrl``
+            has the code filled in), or the ``error``.
+        """
+        if not self.use_tunnel:
+            reply = {"error": _NO_TUNNEL}
+        else:
+            reply = tunnel_backends.start_login(provider, server, name, self._tunnel_signed_in)
+        return {"type": "tunnelLogin", **reply}
+
+    def _tunnel_signed_in(self) -> None:
+        """Follow the sign-in to the tunnel server that a Settings sheet started.
+
+        The machine has an owner now: every page is told who uses it
+        (:meth:`_users_changed`), then the tunnel of the mode in force
+        is (re)started with the sign-in
+        (:meth:`_switch_tunnel_from_thread`).  Runs on the thread that
+        waited for the sign-in.
+        """
+        self._users_changed()
+        self._switch_tunnel_from_thread()
+
+    def _tunnel_logout(self) -> dict[str, Any]:
+        """Sign the Settings sheet's user out; the tunnel stops.
+
+        The tunnel server's token leaves this machine
+        (:func:`tunnel_backends.logout
+        <kiss.server.tunnel_backends.logout>`) and the running tunnel
+        is stopped at once (:meth:`_switch_tunnel_from_thread`; the
+        tunnel check then starts none, because nobody is signed in).
+        The machine has no owner any more, which every page is told
+        (:meth:`_users_changed`).  The remote password stays: devices
+        that know it keep working on the LAN.  Blocking; runs on a
+        worker thread.
+
+        Returns:
+            The ``tunnelStatus`` reply, with the ``error`` when the
+            sign-in could not be deleted (the tunnel then stays).
+        """
+        try:
+            tunnel_backends.logout()
+        except OSError as exc:
+            return {**self._tunnel_status(), "error": f"Could not sign out: {exc}"}
+        self._users_changed()
+        if self.use_tunnel:
+            return self._tunnel_status_with_switch()
+        return self._tunnel_status()
+
     def _start_quick_tunnel(self) -> str | None:
         """Start a quick-tunnel (random ``*.trycloudflare.com`` URL).
 
@@ -11097,6 +11765,96 @@ class RemoteAccessServer:
             )
         return url
 
+    def _start_tunnel_check(self) -> None:
+        """Run the tunnel check in the background unless one is in flight.
+
+        The watchdog's tick, and a Settings sheet that changed the
+        tunnel's settings (:meth:`_request_tunnel_switch`).
+        """
+        if self.use_tunnel and (
+            self._tunnel_check_task is None or self._tunnel_check_task.done()
+        ):
+            self._tunnel_check_task = asyncio.create_task(_logged(
+                self._tunnel_checks(), "Watchdog tunnel check error",
+            ))
+
+    async def _tunnel_checks(self) -> None:
+        """Check the tunnel, and again while a switch was asked for meanwhile.
+
+        A Settings sheet's request that arrives while a check runs is
+        thus honoured as that check ends, not at the watchdog's next
+        tick.  Each check clears the request it honours before it
+        reads the settings (:meth:`_switch_tunnel`), so this ends.
+        """
+        await self._check_and_restart_tunnel()
+        while self._tunnel_switch_wanted and not self._shutdown_initiated:
+            await self._check_and_restart_tunnel()
+
+    def _request_tunnel_switch(self) -> None:
+        """Have the running tunnel replaced by the one the settings name, now.
+
+        On the event loop, when a Settings sheet stored another
+        tunneling mode or its user signed in to the tunnel server
+        (:meth:`_switch_tunnel_from_thread` marked the request).  The
+        tunnel check does the work (:meth:`_switch_tunnel`); it is
+        started here once the watchdog runs (before that
+        :meth:`_setup_server` is starting the first tunnel itself, and
+        starts the check when that start has ended).  The client of
+        another provider is stopped at once: the start that waits for
+        it (a tunnel server's client waits a quarter of an hour for a
+        sign-in that nobody gives it any more) then gives up now.
+        """
+        backend = self._tunnel_backend
+        if backend is not None:
+            asyncio.get_running_loop().run_in_executor(None, backend.stop)
+        if self._watchdog_task is not None:
+            self._start_tunnel_check()
+
+    def _switch_tunnel_from_thread(self) -> None:
+        """Ask for :meth:`_request_tunnel_switch` from a worker thread.
+
+        The thread answers a command of the Settings sheet or follows a
+        sign-in that one started, so the server has started.  The
+        request is marked here, at once: no :meth:`_tunnel_status`
+        built from now on names the tunnel that is to be replaced.
+        """
+        self._tunnel_switch_wanted = True
+        loop = self._loop
+        assert loop is not None
+        with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
+            loop.call_soon_threadsafe(self._request_tunnel_switch)
+
+    async def _switch_tunnel(self) -> None:
+        """Stop the running tunnel and adopt the one the settings name.
+
+        The public URL of the tunnel that runs is withdrawn from the
+        pages and the URL file first: it is about to reach nothing.
+        Only then is the request cleared (:meth:`_tunnel_status` goes
+        on naming no URL), and before the settings are read: a request
+        made from here on is one more switch (:meth:`_tunnel_checks`).
+        The tunnel is then stopped, ``cloudflared`` (one adopted from
+        an earlier daemon too) or the client of another provider, and
+        the named tunnel's token and address are read anew with the
+        mode (:func:`_resolve_tunnel_settings`).  The tunnel check
+        that called this starts the new tunnel as it restarts one
+        that died, without the retry backoff the old one had earned.
+        """
+        await self._show_tunnel_url(None)
+        self._tunnel_switch_wanted = False
+        backend = self._tunnel_backend
+        if backend is not None:
+            await asyncio.to_thread(backend.stop)
+        await asyncio.to_thread(self._terminate_tunnel_proc, True)
+        self._reset_tunnel_backoff_state()
+        self.tunnel_token, self.tunnel_url = await asyncio.to_thread(_resolve_tunnel_settings)
+        backend = self._tunnel_backend = await asyncio.to_thread(_configured_tunnel_backend)
+        if backend is not None:
+            backend.notify = self._post_tunnel_login
+        logger.info(
+            "The tunnel's settings changed; switching to %s",
+            "cloudflared" if backend is None else backend.provider,
+        )
+
     async def _check_and_restart_tunnel(self) -> None:
         """Check tunnel health and restart if dead or deregistered.
 
@@ -11128,6 +11886,10 @@ class RemoteAccessServer:
             # otherwise spawn a fresh cloudflared — orphaning it or
             # rotating the public URL for nothing.
             return
+        if self._tunnel_switch_wanted:
+            # The tunnel of the new settings is then started below, as
+            # one that died is.
+            await self._switch_tunnel()
         proc = self._tunnel_proc
         adopted_pid = self._tunnel_adopted_pid
 
@@ -11150,9 +11912,9 @@ class RemoteAccessServer:
             self._reset_tunnel_proc_state()
             adopted_pid = None
 
-        cfg = await asyncio.to_thread(load_config)
+        refusal = await asyncio.to_thread(_tunnel_refusal)
         if self._shutdown_initiated:
-            # Shutdown may have started while the config read was in
+            # Shutdown may have started while the settings read was in
             # flight (the guard at the top of this method ran before
             # the flag was set) and detached the tunnel for the next
             # daemon to adopt.  Acting on the pre-read snapshot now
@@ -11160,36 +11922,38 @@ class RemoteAccessServer:
             # surviving tunnel.
             return
         backend = self._tunnel_backend
-        if not cfg.get("remote_password", ""):
+        if refusal:
             if backend is not None and backend.is_alive():
                 # The same reasoning as for cloudflared below.
                 logger.warning(
-                    "the remote password was cleared; stopping the %s "
+                    "%s; stopping the %s "
                     "tunnel so the public URL stops reaching this server.",
-                    backend.provider,
+                    refusal, backend.provider,
                 )
                 await asyncio.to_thread(backend.stop)
             if (
                 self._tunnel_proc is not None
                 or self._tunnel_adopted_pid is not None
             ):
-                # The password was cleared while a tunnel was live.
+                # The password was cleared (or the user signed out)
+                # while a tunnel was live.
                 # Refusing (re)starts is not enough: the running
                 # cloudflared keeps the public URL resolving to this
                 # server over loopback, where the empty password
                 # authenticates — so the tunnel itself must go.
                 logger.warning(
-                    "the remote password was cleared; terminating the "
+                    "%s; terminating the "
                     "live cloudflared tunnel so the public URL stops "
                     "reaching this server.",
+                    refusal,
                 )
                 await asyncio.to_thread(self._terminate_tunnel_proc, True)
             if self._current_tunnel_url():
                 # Also withdraw a stale public URL left behind by a
                 # tunnel that died on its own (the dead-proc cleanup
                 # above deliberately leaves the URL for a replacement
-                # tunnel to overwrite — but with no password there
-                # will never be a replacement).
+                # tunnel to overwrite — but with no password or no
+                # sign-in there will never be a replacement).
                 await self._publish_tunnel_url(None)
             return
 
@@ -11296,10 +12060,23 @@ class RemoteAccessServer:
             tunnel_url: The public tunnel URL, or ``None`` when there
                 is no tunnel (the local URL is advertised instead).
         """
+        await self._show_tunnel_url(tunnel_url)
+        await self._post_url_if_changed()
+
+    async def _show_tunnel_url(self, tunnel_url: str | None) -> None:
+        """Advertise *tunnel_url* to the pages and the URL file, not to ntfy.
+
+        :meth:`_publish_tunnel_url` without the post.  Alone it
+        withdraws the URL of a tunnel that :meth:`_switch_tunnel`
+        stopped: the board is told the next tunnel's URL, not the
+        local one in between.
+
+        Args:
+            tunnel_url: As for :meth:`_publish_tunnel_url`.
+        """
         self._active_url = tunnel_url or self._local_url
         await asyncio.to_thread(self._write_url_file_sync)
         await self._broadcast_remote_url(self._active_url)
-        await self._post_url_if_changed()
 
     async def _restart_tunnel_url(self) -> None:
         """Start a fresh tunnel and publish the outcome.
@@ -11517,8 +12294,8 @@ class RemoteAccessServer:
         :func:`~kiss.agents.sorcar.machines.close_links` may wait for a
         dial, so it runs on a worker thread), then sends a ``machines``
         reply (pinged anew) to every connection, so each surface's
-        MACHINES subpanel refreshes and unfolds for a new machine
-        without waiting for its own poll.
+        machine drop-down lists a new machine without waiting for its
+        own poll.
         """
         seen = file_stamp(machines.machines_file())
         while True:
@@ -11532,6 +12309,33 @@ class RemoteAccessServer:
                 await self._server_api.broadcast_machines()
             except Exception:
                 logger.debug("machines registry watch failed", exc_info=True)
+
+    async def _user_settings_watch(self) -> None:
+        """Send the pages their ``users`` event soon after the users changed outside the daemon.
+
+        ``allowed_users`` edited by hand in ``config.json``, or a sign-in
+        to the tunnel server made by another process, changes the
+        roster: a session of a user taken off the list ends at once
+        (:meth:`_session_ended`), and this tells the open pages.  The
+        revision of the two files is read every
+        :data:`REMOTE_PASSWORD_POLL` seconds (two ``stat``); a new one
+        has the roster compared with the one last sent
+        (:meth:`_users_changed`, on a worker thread: it reads the files).
+
+        A user taken off the list loses their chat tabs as well
+        (:meth:`_close_removed_users_tabs`), also one taken off it
+        while the daemon was not running: once when the watch starts,
+        then at every new revision.
+        """
+        seen = self._users.settings_stamp()
+        await asyncio.to_thread(self._close_removed_users_tabs)
+        while True:
+            await asyncio.sleep(REMOTE_PASSWORD_POLL)
+            stamp = self._users.settings_stamp()
+            if stamp != seen:
+                seen = stamp
+                await asyncio.to_thread(self._close_removed_users_tabs)
+                await asyncio.to_thread(self._users_changed)
 
     async def _watchdog(self) -> None:
         """Unified periodic watchdog (runs every :data:`TUNNEL_CHECK_INTERVAL`).
@@ -11582,12 +12386,7 @@ class RemoteAccessServer:
             # inline it held the tick, and the heartbeat ping at its
             # end, past the 45 s after which every idle page drops its
             # socket and reconnects.
-            if self.use_tunnel and (
-                self._tunnel_check_task is None or self._tunnel_check_task.done()
-            ):
-                self._tunnel_check_task = asyncio.create_task(_logged(
-                    self._check_and_restart_tunnel(), "Watchdog tunnel check error",
-                ))
+            self._start_tunnel_check()
             try:
                 await asyncio.to_thread(self._watchdog_check_url_file)
             except Exception:
@@ -11883,6 +12682,7 @@ class RemoteAccessServer:
             self._terminate_tunnel_proc()
             if self._tunnel_backend is not None:
                 self._tunnel_backend.stop()
+        tunnel_backends.cancel_login()
         self._reset_tunnel_backoff_state()
 
     def _detach_tunnel(self) -> None:
@@ -11947,6 +12747,7 @@ class RemoteAccessServer:
             self._reset_tunnel_proc_state()
             if self._tunnel_backend is not None:
                 self._tunnel_backend.stop()
+        tunnel_backends.cancel_login()
         self._reset_tunnel_backoff_state()
 
     @staticmethod
@@ -12094,18 +12895,19 @@ class RemoteAccessServer:
         set_browser_tab_opener(None)
         tab_mirror.unset_mirrors(self._agent_server.browser_tabs)
         # Every loop _bind_listeners armed before it failed (a failure
-        # after the four watchdog-era loops are created — the SEA
+        # after the five watchdog-era loops are created — the SEA
         # watcher's thread start, the reset flag's claim — used to
         # leave them running in an embedder that caught the error).
         for task in (
             self._trusted_clients_task, self._watchdog_task, self._version_check_task,
-            self._machines_watch_task, self._deferred_restart_task,
+            self._machines_watch_task, self._user_settings_watch_task,
+            self._deferred_restart_task,
         ):
             if task is not None:
                 task.cancel()
         self._trusted_clients_task = self._watchdog_task = None
         self._version_check_task = self._machines_watch_task = None
-        self._deferred_restart_task = None
+        self._user_settings_watch_task = self._deferred_restart_task = None
         self._close_ws_listeners()
         self._ws_server = None
         self._ws_loopback_server = None
@@ -12413,8 +13215,13 @@ class RemoteAccessServer:
                     _terminate_orphan_cloudflared, self.port,
                 )
             password = await _wait_for_remote_password(30.0)
+            # A tunnel needs somebody signed in as well, whatever its
+            # mode.  Not waited for: a sign-in is the user's own act in
+            # the Settings sheet, and starts the tunnel when it comes
+            # (``_start_tunnel_login``).
+            signed_in = bool(password) and bool(await asyncio.to_thread(tunnel_backends.account))
             own_tunnel_pid: int | None = None
-            if password and self._tunnel_backend is None:
+            if signed_in and self._tunnel_backend is None:
                 adopted = await asyncio.to_thread(
                     _try_adopt_existing_cloudflared, self.port, self.tunnel_token,
                 )
@@ -12445,6 +13252,24 @@ class RemoteAccessServer:
                     "tunnel disabled and non-localhost connections "
                     "refused.  Set one in Settings > Remote password "
                     "or run install.sh.",
+                    file=sys.stderr,
+                )
+            elif not signed_in:
+                # A cloudflared left by a daemon that was signed in (or
+                # by a release that asked for no sign-in) must not go
+                # on publishing this machine.
+                await asyncio.to_thread(
+                    _terminate_orphan_cloudflared, self.port, _SIGN_IN_FIRST,
+                )
+                logger.warning(
+                    "%s; refusing to start the tunnel.  The machine is "
+                    "reachable on this network only until somebody signs in.",
+                    _SIGN_IN_FIRST,
+                )
+                print(
+                    "Warning: nobody is signed in; tunnel disabled.  Sign in "
+                    "with Google or Okta in Settings > \"Access my machine "
+                    "from the Internet\".",
                     file=sys.stderr,
                 )
             elif tunnel_url is None:
@@ -12484,12 +13309,17 @@ class RemoteAccessServer:
         # welcome info reported no URL yet).
         await self._publish_tunnel_url(tunnel_url)
         self._watchdog_task = asyncio.create_task(self._watchdog())
+        if self._tunnel_switch_wanted:
+            # A Settings sheet changed the tunnel's settings while the
+            # first tunnel was starting above (``_request_tunnel_switch``).
+            self._start_tunnel_check()
         self._version_check_task = asyncio.create_task(
             self._version_check_loop(),
         )
         self._machines_watch_task = asyncio.create_task(
             self._machines_registry_watch(),
         )
+        self._user_settings_watch_task = asyncio.create_task(self._user_settings_watch())
         self._deferred_restart_task = asyncio.create_task(
             self._deferred_restart_loop(),
         )
@@ -13213,7 +14043,8 @@ class RemoteAccessServer:
         as the hand-off target first, so a later hand-off in this process
         falls back to the default browser, then closed rather than
         killed by the driver at process exit), terminal-tab shells (hung
-        up, killed when they ignore it), the streams of tabs running on
+        up, killed when they ignore it), the user chat's event stream and
+        its requests to the tunnel server, the streams of tabs running on
         remote machines, the brand's sign-in hook (SIGTERM, killed when
         it ignores it: its kill thread would not survive the interpreter's
         exit), the brand's ``services.d`` helpers (the same), the talk
@@ -13237,6 +14068,7 @@ class RemoteAccessServer:
         tab_mirror.unset_mirrors(self._agent_server.browser_tabs)
         self._agent_server.browser_tabs.shutdown()
         self._agent_server.terminals.shutdown()
+        self.user_chat.shutdown()
         self._server_api.remote_tabs.close_all()
         self._server_api.remote_views.close_all()
         self._server_api.signin.shutdown()
@@ -13371,6 +14203,8 @@ class RemoteAccessServer:
             self._version_check_task = None
             await _cancel_task(self._machines_watch_task)
             self._machines_watch_task = None
+            await _cancel_task(self._user_settings_watch_task)
+            self._user_settings_watch_task = None
             await _cancel_task(self._deferred_restart_task)
             self._deferred_restart_task = None
             await _cancel_task(self._update_watch_task)
@@ -13478,45 +14312,75 @@ async def _wait_exit(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _resolve_tunnel_settings() -> tuple[str | None, str | None]:
-    """Resolve the named-tunnel token and public URL.
+    """Resolve the token and the public URL of the named tunnel to run.
 
-    Reads the Cloudflare tunnel token from the
-    ``CLOUDFLARE_TUNNEL_TOKEN`` env var first, falling back to the
-    ``tunnel_token`` key in ``$KISS_HOME/config.json``.  The public URL
-    is resolved the same way from ``CLOUDFLARE_TUNNEL_URL`` /
-    ``tunnel_url``.  An env-var value takes precedence over the config
-    value independently for each setting.
+    The Cloudflare tunnel token of the ``CLOUDFLARE_TUNNEL_TOKEN`` env
+    var, else of the ``tunnel_token`` key in ``$KISS_HOME/config.json``,
+    and the public URL likewise from ``CLOUDFLARE_TUNNEL_URL`` /
+    ``tunnel_url`` (:func:`tunnel_backends.named_tunnel
+    <kiss.server.tunnel_backends.named_tunnel>`).  They apply in the
+    tunneling mode ``cloudflare-named`` only, which is also the mode of
+    an installation that has a token and names no mode: in every other
+    mode the daemon runs no named tunnel, whatever token is stored.
 
     Returns:
         A ``(token, url)`` pair where each element is the resolved
-        string or ``None`` when neither env var nor config provides
-        that setting.
+        string, or ``None`` when neither env var nor config provides
+        that setting or the mode in force is another one.
     """
-    token = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN") or None
-    url = os.environ.get("CLOUDFLARE_TUNNEL_URL") or None
-    if token and url:
-        return token, url
-    cfg = load_config()
-    if not token:
-        token = cfg.get("tunnel_token") or None
-    if not url:
-        url = cfg.get("tunnel_url") or None
-    return token, url
+    if tunnel_backends.resolve_provider() != tunnel_backends.CLOUDFLARE_NAMED:
+        return None, None
+    token, url = tunnel_backends.named_tunnel()
+    return token or None, url or None
 
 
 def _configured_tunnel_backend() -> TunnelBackend | None:
     """Return the tunnel the user's settings put in place of ``cloudflared``.
 
     Returns:
-        None, for ``cloudflared``, unless this installation has other
-        tunnel providers (:mod:`kiss.server.tunnel_backends`) and the
-        settings name one of them.
+        None for the two modes that are ``cloudflared``'s, else the
+        tunnel of the mode in force (:mod:`kiss.server.tunnel_backends`).
     """
-    backends = optional_module("kiss.server.tunnel_backends")
-    if backends is None:
-        return None
-    backend: TunnelBackend | None = backends.create(backends.resolve_provider())
-    return backend
+    return tunnel_backends.create(tunnel_backends.resolve_provider())
+
+
+_NO_TUNNEL = "This server runs without a tunnel."
+"""Why the Settings sheet of a server started without a tunnel changes no tunnel setting."""
+
+_SIGN_IN_FIRST = (
+    "nobody is signed in (Settings > \"Access my machine from the Internet\" "
+    "signs in with Google or Okta)"
+)
+"""Why a daemon with a remote password still runs no tunnel, for the log."""
+
+
+def _tunnel_refusal() -> str:
+    """Return why the daemon must run no tunnel right now; empty when it may run one.
+
+    A tunnel, of whatever mode, needs a remote password (without one
+    the visitors it relays over loopback would be let in) and somebody
+    signed in (:func:`tunnel_backends.account
+    <kiss.server.tunnel_backends.account>`).  The watchdog asks at
+    every tick and stops a tunnel that lost either.
+    """
+    if not load_config().get("remote_password", ""):
+        return "the remote password was cleared"
+    if not tunnel_backends.account():
+        return _SIGN_IN_FIRST
+    return ""
+
+
+def _store_tunnel_mode(mode: str, token: str, url: str) -> str:
+    """Store *mode* as the tunneling mode; return why not, empty when it is stored.
+
+    *token* and *url* are the named tunnel's, as
+    :func:`tunnel_backends.set_mode <kiss.server.tunnel_backends.set_mode>`
+    takes them.
+    """
+    try:
+        return tunnel_backends.set_mode(mode, token, url)
+    except OSError as exc:  # a TimeoutError on the settings' lock too
+        return f"Could not save the settings: {exc}"
 
 
 def main() -> None:  # pragma: no cover — CLI entry point

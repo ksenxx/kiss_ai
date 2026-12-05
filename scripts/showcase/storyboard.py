@@ -194,6 +194,11 @@ def fix(film: Film) -> None:
 # True in the chat page once the editor, or the diff editor, shows coloured code.
 EDITOR_PAINTED = "!!document.querySelector('.monaco-editor .view-line span[class*=mtk]')"
 DIFF_PAINTED = "!!document.querySelector('.monaco-diff-editor .view-line span[class*=mtk]')"
+# True once the chat page gave up on the editor and shows the text plain instead: the
+# CDN it loads the editor from did not deliver (``appendCodeFallback`` in ``main.js``).
+EDITOR_MISSING = "!!document.querySelector('.content-code-fallback')"
+# What a scene that needs the editor says then.
+NO_EDITOR = "the editor's CDN did not deliver the editor: the chat page shows plain text instead"
 TERMINAL_OPEN = (
     "!!window.__daemon.content.terminalTab && !!document.querySelector('.xterm-rows')"
 )
@@ -202,6 +207,25 @@ TERMINAL_OPEN = (
 def explorer_row(film: Film, path: str) -> Locator:
     """Return the Explorer's row of ``path``, a path inside the storefront repository."""
     return film.app.locator(f'.explorer-row[data-explorer-path="{world.STOREFRONT}/{path}"]')
+
+
+def settle_painted(film: Film, painted: str) -> None:
+    """Wait, off the film, until the editor shows coloured code.
+
+    The chat page that cannot load the editor shows the text plain, and
+    stays so: waiting on is no use, and the timeout would not say why.
+
+    Args:
+        film: The film.
+        painted: ``EDITOR_PAINTED`` or ``DIFF_PAINTED``.
+
+    Raises:
+        RuntimeError: The chat page shows plain text instead (``NO_EDITOR``).
+        TimeoutError: Neither came in time.
+    """
+    film.settle(f"{painted} || {EDITOR_MISSING}")
+    if not film.app.evaluate(painted):
+        raise RuntimeError(NO_EDITOR)
 
 
 def code(film: Film) -> None:
@@ -213,7 +237,7 @@ def code(film: Film) -> None:
         film.click(explorer_row(film, folder))
         film.hold(100)
     film.click(explorer_row(film, world.CHECKOUT_FILE))
-    film.settle(EDITOR_PAINTED)
+    settle_painted(film, EDITOR_PAINTED)
     film.hold(1000)
     # The file's pane took the right sidebar's place: the sidebar is a drawer now.
     film.click(app.locator("#meta-drawer"))
@@ -225,7 +249,7 @@ def code(film: Film) -> None:
     film.settle("!!document.querySelector('.scm-commit-files .scm-row')")
     film.hold(300)
     film.click(app.locator(".scm-commit-files .scm-row", has_text="coupons.py").first)
-    film.settle(DIFF_PAINTED)
+    settle_painted(film, DIFF_PAINTED)
     film.hold(1300)
     film.click(app.locator("#meta-drawer"))
     film.hold(300)
@@ -244,7 +268,6 @@ YESTERDAY = (world.NOW - timedelta(days=1)).date().isoformat()
 # then goes to (its tooltip tells more), and the film time it rests there.
 PANELS = (
     ("schedule", "#meta-schedule-list li:nth-child(2) .sidebar-panel-sub", 1000),
-    ("machines", "#meta-machines-list li:nth-child(2)", 500),
     ("skills", "#meta-skills-list li:first-child .skill-description", 600),
     ("apps", ".app-tile[data-app='slack']", 700),
     ("spend", f".spend-cell[data-spend-date='{YESTERDAY}']", 1100),
@@ -252,21 +275,44 @@ PANELS = (
 # The close-up they are shown in: the Chats panel leaves the picture, and the
 # chat and the right sidebar fill its width.
 RIGHT_SIDE = stage.close_up(FILM, (FILM.width - FILM.side) / (FILM.window_w - FILM.sidebar_w))
+# The chat header's drop-down of machines, once it offers a registered one after the laptop.
+MACHINES = "#chat-machine:has(option:nth-child(2))"
+
+
+def section(film: Film, name: str, detail: str, ms: int) -> None:
+    """Open the section ``name`` of the right sidebar and rest the pointer on its ``detail``."""
+    app = film.app
+    film.click(app.locator(f"#meta-{name} .meta-section-toggle"))
+    # The whole section is on show before a tooltip covers part of it.
+    film.hold(400)
+    film.point(app.locator(f"#meta-{name} {detail}"))
+    film.hold(ms)
+
+
+def machines(film: Film) -> None:
+    """Rest the pointer on the chat header's drop-down of machines.
+
+    The drop-down stays shut.  Its list is a menu the browser draws outside the
+    page: a photograph shows it on Linux and not on macOS, where headless
+    Chromium opens none, so a film that opened it would differ from one system
+    to the next.
+    """
+    film.point(film.app.locator(MACHINES))
+    film.hold(1000)
 
 
 def panels(film: Film) -> None:
-    """The right sidebar, section by section: jobs, machines, skills, connectors, spend."""
+    """Jobs in the right sidebar, machines in the chat header, then skills, connectors, spend."""
     app = film.app
     # The pane folds away and the sidebar is docked again.
     film.click(app.locator("#content-pane-hide"))
     film.hold(300)
     film.zoom(RIGHT_SIDE, 200)
-    for section, detail, ms in PANELS:
-        film.click(app.locator(f"#meta-{section} .meta-section-toggle"))
-        # The whole section is on show before a tooltip covers part of it.
-        film.hold(400)
-        film.point(app.locator(f"#meta-{section} {detail}"))
-        film.hold(ms)
+    schedule, *others = PANELS
+    section(film, *schedule)
+    machines(film)
+    for other in others:
+        section(film, *other)
     film.zoom(stage.home(FILM), 200)
 
 

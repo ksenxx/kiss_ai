@@ -13,22 +13,36 @@ continuation session restarts both.  The tests drive a real
 :class:`ChatSorcarAgent` against the scripted local model with the
 hooks :func:`evaluate_sea` stages for the bare base, exactly as the
 daemon wires them.
+
+With the settings panel's "Show/hide summaries" off the run has no
+``summary`` tool, so it owes none, and the reminders the bundled SEAs
+add to the prompt are left out of it.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+import pytest
 
 from kiss.agents.seas.base.base_sea import (
     SUMMARY_DUE_NOTE,
     SUMMARY_EVERY_STEPS,
     BaseSea,
 )
+from kiss.agents.seas.bestrouter import bestrouter_sea
+from kiss.agents.seas.git_extract_knowledge import git_extract_knowledge_sea
+from kiss.agents.seas.merge import merge_sea
+from kiss.agents.seas.rsi7d import rsi7d_sea
+from kiss.agents.sorcar import persistence
+from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.sea_commands import evaluate_sea
+from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.llm_reply import LLMReply
 from kiss.tests.agents.seas.conftest import run_sea
-from kiss.tests.agents.seas.sea_contract import tool_results
+from kiss.tests.agents.seas.sea_contract import system_message, tool_names, tool_results
 from kiss.tests.agents.sorcar.local_model_server import finish_body, tool_call_body
 
 
@@ -114,6 +128,60 @@ def test_a_second_run_on_the_same_hooks_starts_its_count_afresh(tmp_path: Path) 
     assert len(results[1]) == 2, results[1]
     assert "step-1" in results[1][0] and "step-2" in results[1][1], results[1]
     assert not [r for r in results[1] if "A summary is due" in r], results[1]
+
+
+class _RestatingSea(BaseSea):
+    """Adds the prompts of the bundled SEAs that restate the cadence, as each of them does."""
+
+    def system_prompt(self, system_prompt: str) -> str:
+        """Append the four prompts to *system_prompt*."""
+        return super().system_prompt(system_prompt) + "".join(
+            module.SYSTEM_PROMPT
+            for module in (bestrouter_sea, merge_sea, rsi7d_sea, git_extract_knowledge_sea)
+        )
+
+
+def test_summaries_off_leaves_no_tool_no_reminder_and_no_debt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off, a twelve-step run under a SEA that restates the rule is never asked for a summary.
+
+    On, the same SEA's prompt names the tool in each of the five
+    reminders its four prompts hold; off, none names it, the reminders'
+    neighbours are still there, no request offers the tool and no tool
+    result carries the note of the root layer.  The run's settings event
+    records that it was made without summaries (what rsi7d reads before
+    it reports one as missing, see ``test_rsi7d_sea.py``).
+    """
+    named = re.compile(r"`summary(?:\(\.\.\.\))?`")
+    run = evaluate_sea([_RestatingSea()], "count to twelve with Bash")
+    _, requests = run_sea(
+        run, [finish_body("<p>on</p>", prompt_tokens=900)], tmp_path, tool_profile="shell+control",
+    )
+    assert "summary" in tool_names(requests[0])
+    assert len(named.findall(system_message(requests[0]))) >= 5
+
+    monkeypatch.setattr(DEFAULT_CONFIG, "summaries", False)
+    script = [_bash(step) for step in range(1, 13)]
+    script.append(finish_body("<p>done</p>", prompt_tokens=900))
+    agent = ChatSorcarAgent("summaries-off")
+    parsed, requests = run_sea(
+        run, script, tmp_path, agent=agent, max_steps=20, tool_profile="shell+control",
+    )
+    assert parsed["success"] is True
+    assert not [r for r in requests if "summary" in tool_names(r)]
+    system = system_message(requests[0])
+    assert not named.search(system)
+    assert "`<scratch dir>/` files before composing." in system  # bestrouter's rule before its own
+    assert "- In a worktree, never put a main-checkout path" in system  # rsi7d's rule after its own
+    results = tool_results(requests[-1])
+    assert len(results) == 12 and "step-12" in results[11], results
+    assert not [r for r in results if "A summary is due" in r], results
+    session = persistence._load_chat_events_by_task_id(agent.last_task_id)
+    assert session is not None
+    events = cast(list[dict[str, Any]], session["events"])
+    settings = [e["settings"] for e in events if e["type"] == "task_settings"]
+    assert len(settings) == 1 and settings[0]["summaries"] is False, settings
 
 
 def summary(description: str) -> str:

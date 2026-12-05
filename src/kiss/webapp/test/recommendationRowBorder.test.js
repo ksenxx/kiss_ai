@@ -5,7 +5,7 @@
 
 // End-to-end test: every suggestion the daemon's `recommendations`
 // reply paints in the RECOMMENDATIONS subpanel sits in its own bordered
-// box (1px solid, rounded), while the neighbouring Machines rows stay
+// box (1px solid, rounded), while the rows of the Users subpanel stay
 // borderless.
 // The page is booted with the real chat.html, main.css and main.js;
 // jsdom cannot resolve var() colours, so the test checks the border's
@@ -29,15 +29,17 @@ const TASKS = [
   'Fix the flaky terminal tab test',
 ];
 
-// The daemon's `machines` row shape (sidebar_panels.py).
-const MACHINES = [
-  {
-    name: 'laptop',
-    address: 'https://10.0.0.5:8787',
-    local: true,
-    status: 'reachable',
-  },
-];
+// The daemon's `users` event: two users, so the Users subpanel shows.
+const USERS = {
+  type: 'users',
+  me: 'ann@example.org',
+  isOwner: true,
+  chat: false,
+  users: [
+    {email: 'ann@example.org', owner: true, online: true, lastLogin: 1},
+    {email: 'bob@example.org', owner: false, online: false, lastLogin: 2},
+  ],
+};
 
 /** Boot a chat page with the remote webapp's real CSS. */
 function makePage() {
@@ -59,7 +61,7 @@ function makePage() {
 function checkSurface() {
   const win = makePage();
   send(win, {type: 'recommendations', generatedAt: Date.now(), tasks: TASKS});
-  send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  send(win, USERS);
   const rows = Array.from(
     win.document.querySelectorAll(
       '#meta-recommendations-list .recommendation-row',
@@ -86,17 +88,10 @@ function checkSurface() {
     assert.strictEqual(cs.marginBottom, '0px', el.id + ' bottom margin');
     assert.strictEqual(cs.paddingBottom, '0px', el.id + ' bottom padding');
   }
-  const machine = win.document.querySelector(
-    '#meta-machines-list .machine-row',
-  );
-  assert.ok(machine, 'a machine row to compare against');
-  assert.ok(
-    !machine.classList.contains('unreachable'),
-    'setup: the row is the reachable machine a user sees',
-  );
-  const machineStyle = win.getComputedStyle(machine);
+  const user = win.document.querySelector('#meta-users-list .user-row');
+  assert.ok(user, 'a user row to compare against');
   assert.strictEqual(
-    machineStyle.borderTopStyle,
+    win.getComputedStyle(user).borderTopStyle,
     'none',
     'the border is specific to recommendation rows',
   );

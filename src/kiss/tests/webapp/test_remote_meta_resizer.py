@@ -34,7 +34,7 @@ import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
 from kiss.server.web_server import MEDIA_DIR, _build_html
-from kiss.tests.conftest import goto_retrying_network_change, mark_version_seen
+from kiss.tests.conftest import PageServer, goto_retrying_network_change, mark_version_seen
 
 # --sidebar-min-w / --chat-min-w from remote-codex.css: the sliver a
 # drag may collapse either docked panel down to, and the chat width
@@ -91,7 +91,7 @@ def _serve(directory: Path) -> Iterator[str]:
         http.server.SimpleHTTPRequestHandler,
         directory=str(directory),
     )
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    httpd = PageServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
