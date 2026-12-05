@@ -14,12 +14,16 @@ registered as machine ``box``, and a client on the local connection:
 * ``getMyModels`` / ``saveMyModel`` / ``deleteMyModel`` stamped
   ``machine`` read and write the machine's custom models, which this
   daemon's own list never shows;
+* ``getTunnelStatus`` / ``setTunnelMode`` / ``startTunnelLogin`` stamped
+  ``machine`` are answered by the machine's daemon (the sheet's "Access
+  my machine from the Internet" subpanel);
 * an unknown machine answers with an ``error`` reply of the right type.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import shutil
 import tempfile
@@ -30,15 +34,31 @@ from unittest import IsolatedAsyncioTestCase
 from websockets.sync.client import connect as ws_connect
 
 from kiss.agents.sorcar import machines as mach
+from kiss.agents.sorcar.sea_commands import MODEL_CHECK_TIMEOUT_SECONDS
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
-from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
+from kiss.tests.local_ws import LocalReader, _generate_self_signed_cert, open_local_connection
 from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.server.pause import Pause, Pauses
 
 # How long a test waits for a reply: twice the longest a machine's answer
 # is waited for by the daemon (its app probe, 53 s), far below the test
 # run's own timeout.
 REPLY_SECONDS = 120.0
+
+# A SEA that is a model-picker entry and takes ``{seconds}`` to say so.
+_PICKER_SEA = (
+    "import time\n\n"
+    "from kiss.agents.seas.base.base_sea import BaseSea\n\n\n"
+    "class Sea(BaseSea):\n"
+    "    def description(self):\n        return 'a model-picker entry'\n\n"
+    "    def register_as_model(self):\n        time.sleep({seconds})\n        return True\n"
+)
+
+
+def _sends(kind: str, local: dict[str, Any]) -> bool:
+    """Pause matcher at ``MachineLink.request`` or ``_exchange``: the link's *kind* command."""
+    return bool(local["cmd"].get("type") == kind)
 
 
 def _as_another_client(url: str, commands: list[dict[str, Any]], reply_type: str) -> None:
@@ -114,8 +134,12 @@ class RemoteMachineCase(IsolatedAsyncioTestCase):
         await self._send(cmd)
         return await self._next(reply_type)
 
-    async def _next(self, reply_type: str, forwarded: bool | None = None) -> dict[str, Any]:
-        """The next *reply_type* message (with the given ``forwarded`` stamp, when asked).
+    async def _next(
+        self, reply_type: str, forwarded: bool | None = None,
+        reader: LocalReader | None = None,
+    ) -> dict[str, Any]:
+        """The next *reply_type* message (with the given ``forwarded`` stamp, when asked),
+        of this client or of another local connection's *reader*.
 
         It is waited for :data:`REPLY_SECONDS` in all, whatever else
         arrives meanwhile.  The wait was a minute for each message, of
@@ -127,7 +151,7 @@ class RemoteMachineCase(IsolatedAsyncioTestCase):
         try:
             async with asyncio.timeout(REPLY_SECONDS):
                 while True:
-                    line = await self.reader.readline()
+                    line = await (reader or self.reader).readline()
                     assert line, "local connection closed"
                     msg: dict[str, Any] = json.loads(line.decode("utf-8"))
                     if msg.get("type") != reply_type:
@@ -164,11 +188,76 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         self.assertEqual(saved["config"]["max_budget"], 77.0)
         # The save landed on the machine, not here.
         again = await self._ask_box({"type": "getConfig"}, "configData")
+        self.assertEqual(again.get("error", ""), "")
         self.assertEqual(again["config"]["max_budget"], 77.0)
         mine = await self._ask({"type": "getConfig"}, "configData")
         self.assertNotIn("forwarded", mine)
         self.assertEqual(mine["config"]["work_dir"], str(self.home_work))
         self.assertNotEqual(mine["config"].get("max_budget"), 77.0)
+
+    async def test_a_save_sets_the_machines_default_folder_model_and_budget(self) -> None:
+        """The sheet's three defaults of ``box``: a forwarded save changes
+        them on the box and none of them here, and a folder or a model
+        the box cannot use is not adopted."""
+        other = Path(self.tmpdir) / "box-other"
+        other.mkdir()
+        await self._ask_box(
+            {"type": "saveMyModel", "name": "box-model", "endpoint": "http://box:1/v1"},
+            "myModelsData",
+        )
+        await self._send({"type": "getModels"})
+        mine = await self._next("models", forwarded=False)
+        saved = await self._ask_box({
+            "type": "saveConfig",
+            "config": {"work_dir": str(other), "default_model": "box-model", "max_budget": 21.0},
+        }, "configData")
+        self.assertEqual((saved.get("error", ""), saved.get("notice", "")), ("", ""))
+        config = saved["config"]
+        self.assertEqual(
+            (config["work_dir"], config["default_model"], config["max_budget"]),
+            (str(other), "box-model", 21.0),
+        )
+        self.assertIn(str(other), [row["path"] for row in config["recent_work_dirs"]])
+        # What the chats headed to the box start with: its model list
+        # names the new default, its folders the new folder and budget.
+        models = await self._ask_box({"type": "getModels"}, "models")
+        self.assertEqual(models["selected"], "box-model")
+        dirs = await self._ask(
+            {"type": "getMachineWorkDirs", "machine": "box"}, "machineWorkDirs",
+        )
+        self.assertEqual((dirs["workDir"], dirs["maxBudget"]), (str(other), 21.0))
+        # This daemon keeps its own three.
+        here = await self._ask({"type": "getConfig"}, "configData")
+        self.assertEqual(here["config"]["work_dir"], str(self.home_work))
+        self.assertNotEqual(here["config"].get("max_budget"), 21.0)
+        await self._send({"type": "getModels"})
+        after = await self._next("models", forwarded=False)
+        self.assertEqual(after["selected"], mine["selected"])
+
+        # The box tells its own pages of a refusal with a ``notice``
+        # frame, which the link skips: the forwarded reply says it.
+        kept = await self._ask_box({
+            "type": "saveConfig",
+            "config": {"work_dir": str(other / "gone"), "default_model": "no-such-model"},
+        }, "configData")
+        self.assertEqual(
+            (kept["config"]["work_dir"], kept["config"]["default_model"]),
+            (str(other), "box-model"),
+        )
+        self.assertEqual(
+            kept["notice"],
+            f"{other / 'gone'} cannot be used as the working directory; keeping {other}."
+            ' No model is available under the name "no-such-model".',
+        )
+        # A save whose settings are no object, and one no machine answered.
+        empty = await self._ask_box({"type": "saveConfig", "config": []}, "configData")
+        self.assertEqual((empty["config"]["work_dir"], "notice" in empty), (str(other), False))
+        lost = await self._ask(
+            {"type": "saveConfig", "machine": "nowhere", "config": {"work_dir": str(other)}},
+            "configData",
+        )
+        self.assertIn("no machine named 'nowhere'", lost["error"])
+        self.assertNotIn("notice", lost)
 
     async def test_custom_models_are_the_machines(self) -> None:
         empty = await self._ask_box({"type": "getMyModels"}, "myModelsData")
@@ -228,6 +317,128 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         self.assertEqual(again.get("error", ""), "")
         self.assertEqual(again["config"]["remote_password"], "pw-new")
 
+    async def _box_with_picker_seas(self, *names: str) -> list[Path]:
+        """Give the box SEAs *names*, each a model-picker entry, and return their scripts
+        once the box offers them: they are in its registry then, and its verdict on
+        every other script is cached."""
+        seas = Path(self.tmpdir) / "box-seas"
+        scripts = [seas / name / f"{name}_sea.py" for name in names]
+        for script in scripts:
+            script.parent.mkdir(parents=True)
+            script.write_text(_PICKER_SEA.format(seconds=0), encoding="utf-8")
+        (self.remote.home / "SEAS.md").write_text(f"{seas}\n", encoding="utf-8")
+        async with asyncio.timeout(REPLY_SECONDS):
+            while True:
+                models = await self._ask_box({"type": "getModels"}, "models")
+                offered = [model["name"] for model in models["models"]]
+                if set(names) <= set(offered):
+                    return scripts
+                if not offered and not models.get("error"):
+                    # Only on a machine with no model credential (no test double puts one there).
+                    self.skipTest("the box can run no model: it asks no SEA whether it is one")
+                await asyncio.sleep(0.5)
+
+    async def test_a_save_is_answered_before_the_machine_lists_its_models(self) -> None:
+        """Two SEAs of the box take 13 s each to say whether they are a
+        model: a listing takes 26 s, past the 23 s a save's answer is
+        waited for.  A save is answered before the listing, so the new
+        password comes back sooner than one SEA answers and is
+        adopted.  Answered after it, the save the box had applied was
+        reported as unanswered and this daemon kept the old password,
+        which the box rejected from then on.  A save that names one of
+        the SEAs as the default model waits for that SEA alone, past the
+        usual budget, and never for the other.  The box lists on the
+        connection the save came in on: the link's next request, one
+        that waited for the link's turn while the save had it too,
+        travels on another connection and is answered meanwhile."""
+        scripts = await self._box_with_picker_seas("pickone", "picktwo")
+        # Another revision of each script: the box asks both again at its next listing.
+        slow = MODEL_CHECK_TIMEOUT_SECONDS - 2
+        for script in scripts:
+            script.write_text(_PICKER_SEA.format(seconds=slow), encoding="utf-8")
+        clock = asyncio.get_running_loop().time
+        # A save that leaves the password alone, so the link stays the
+        # one it is, while the Machines panel's ping waits for the
+        # link's turn.  Sent on the save's connection, the ping waited
+        # behind the box's listing: the box was reported as not
+        # answering and backed off, which failed the sheet's next
+        # request too.
+        pinging = Pause(mach.MachineLink.request.__code__, functools.partial(_sends, "ping"))
+        saving = Pause(mach.MachineLink._exchange.__code__, functools.partial(_sends, "saveConfig"))
+        started = clock()
+        with Pauses(pinging, saving):
+            await self._send({"type": "getMachines", "refresh": True})
+            self.assertTrue(await asyncio.to_thread(pinging.paused.wait, REPLY_SECONDS))
+            await self._send(
+                {"type": "saveConfig", "machine": "box", "config": {"max_budget": 77.0}},
+            )
+            self.assertTrue(await asyncio.to_thread(saving.paused.wait, REPLY_SECONDS))
+            # The ping is a few bytecodes away from waiting for the link's
+            # turn; the save, let go as the block ends, a round trip to
+            # the box away from giving that turn up.
+            pinging.release()
+        saved = await self._next("configData", forwarded=True)
+        again = await self._ask_box({"type": "getConfig"}, "configData")
+        self.assertEqual((saved.get("error", ""), again.get("error", "")), ("", ""))
+        self.assertEqual(again["config"]["max_budget"], 77.0)
+        # The rows of the ping that waited, from the report's cache.
+        report = await self._ask({"type": "getMachines", "generation": 7}, "machines")
+        while report.get("generation") != 7:
+            report = await self._next("machines")
+        self.assertEqual(
+            [(row["status"], row["error"]) for row in report["machines"] if row["name"] == "box"],
+            [("reachable", "")],
+        )
+        self.assertLess(clock() - started, mach.REQUEST_TIMEOUT)
+        started = clock()
+        saved = await self._ask_box(
+            {"type": "saveConfig", "config": {"remote_password": "pw-new"}}, "configData",
+        )
+        self.assertEqual(saved.get("error", ""), "")
+        self.assertLess(clock() - started, slow)
+        (entry,) = [m for m in mach.load_machines() if m.name == "box"]
+        self.assertEqual(entry.password, "pw-new")
+        started = clock()
+        saved = await self._ask_box({
+            "type": "saveConfig",
+            "config": {"remote_password": "pw-newer", "default_model": "picktwo"},
+        }, "configData")
+        self.assertEqual((saved.get("error", ""), saved.get("notice", "")), ("", ""))
+        self.assertEqual(saved["config"]["default_model"], "picktwo")
+        self.assertGreater(clock() - started, mach.REQUEST_TIMEOUT)
+        (entry,) = [m for m in mach.load_machines() if m.name == "box"]
+        self.assertEqual(entry.password, "pw-newer")
+
+    async def test_a_slow_listing_of_the_machines_models_is_waited_for(self) -> None:
+        """A SEA of the box takes a second longer than a request is
+        waited for to say whether it is a model, as all of them
+        together do on a busy box that has just started.  The picker's
+        ``getModels`` comes back with the list all the same, and the
+        sheet's request is answered while that one has its link's
+        turn: a listing travels on a link lane of its own.  Given up
+        on when the usual 8 s were up, the box was reported as not
+        answering and backed off for every request."""
+        (script,) = await self._box_with_picker_seas("pickslow")
+        script.write_text(
+            _PICKER_SEA.format(seconds=mach.REQUEST_TIMEOUT + 1), encoding="utf-8",
+        )
+        sheet, writer = await open_local_connection(self.server)
+        self.addCleanup(writer.close)
+        listing = Pause(mach.MachineLink._exchange.__code__, functools.partial(_sends, "getModels"))
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        with listing:
+            await self._send({"type": "getModels", "machine": "box"})
+            self.assertTrue(await asyncio.to_thread(listing.paused.wait, REPLY_SECONDS))
+            writer.write(json.dumps({"type": "getConfig", "machine": "box"}).encode() + b"\n")
+            await writer.drain()
+            config = await self._next("configData", forwarded=True, reader=sheet)
+        self.assertEqual(config.get("error", ""), "")
+        models = await self._next("models", forwarded=True)
+        self.assertEqual(models.get("error", ""), "")
+        self.assertIn("pickslow", [model["name"] for model in models["models"]])
+        self.assertGreater(clock() - started, mach.REQUEST_TIMEOUT)
+
     async def test_a_password_changed_behind_the_link_is_a_rejection_not_a_reply(self) -> None:
         """The box's password changes through another client (not the
         sheet): the link's next frame is refused, and that refusal is an
@@ -249,3 +460,24 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         await self._send({"type": "getMyModels", "machine": "nowhere"})
         models = await self._next("myModelsData", forwarded=True)
         self.assertIn("no machine named 'nowhere'", models["error"])
+        await self._send({"type": "startTunnelLogin", "provider": "google", "machine": "nowhere"})
+        login = await self._next("tunnelLogin", forwarded=True)
+        self.assertIn("no machine named 'nowhere'", login["error"])
+
+    async def test_tunnel_commands_are_the_machines(self) -> None:
+        """The tunnel subpanel of ``box`` asks the box: its status, its mode and its sign-in."""
+        no_tunnel = "This server runs without a tunnel."  # as the box's daemon is started
+        status = await self._ask_box({"type": "getTunnelStatus"}, "tunnelStatus")
+        self.assertEqual((status["machine"], status["forwarded"]), ("box", True))
+        self.assertEqual((status["url"], status["locked"]), ("", no_tunnel))
+        self.assertIn("cloudflare", [mode["id"] for mode in status["modes"]])
+        refused = await self._ask_box(
+            {"type": "setTunnelMode", "mode": "tailscale"}, "tunnelStatus",
+        )
+        self.assertEqual((refused["machine"], refused["error"]), ("box", no_tunnel))
+        login = await self._ask_box(
+            {"type": "startTunnelLogin", "provider": "google"}, "tunnelLogin",
+        )
+        self.assertEqual((login["machine"], login["error"]), ("box", no_tunnel))
+        signed_out = await self._ask_box({"type": "tunnelLogout"}, "tunnelStatus")
+        self.assertEqual((signed_out["machine"], signed_out["account"]), ("box", ""))

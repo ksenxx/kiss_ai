@@ -498,3 +498,64 @@ class TestSaveFile:
         other = harness.work_dir / "after_fifo.txt"
         other.write_text("a\n")
         assert _save(harness, {"path": str(other), "content": "b\n"})["ok"] is True
+
+
+def _new_prompt_file(harness: _ServerHarness, folder: object, name: str, token: str) -> dict:
+    """Send the dialog's ``fsAction`` ``newFile`` for *name* in *folder*; return its reply."""
+    payload = {
+        "type": "fsAction", "action": "newFile", "path": str(folder), "name": name,
+        "workDir": str(folder), "tabId": "chat-1", "token": token,
+    }
+    return harness.run(_first_reply(harness, payload, "fsResult"))
+
+
+class TestSavePromptCommands:
+    """The commands of the composer's "Save Prompt" dialog, as ``media/main.js`` sends them.
+
+    The dialog has the daemon create the file (``fsAction`` ``newFile``,
+    which refuses a name that is taken) and then write the prompt into
+    it (``saveFile`` with ``force``), both under the dialog's token.
+    The folder is the one the dialog lists, anywhere on the machine: it
+    is the command's ``workDir``, not the daemon's.  (Resolved here, as
+    ``fileSaved`` reports the path it resolved.)
+    """
+
+    def test_new_file_then_forced_save_writes_the_prompt_as_typed(
+        self, harness, tmp_path,
+    ) -> None:
+        folder = tmp_path.resolve()
+        target = folder / "notes" / "plan one.md"
+        prompt = "Fix the flaky test\r\n  then run the suite \u2713"  # no newline at its end
+        created = _new_prompt_file(harness, folder, "notes/plan one.md", "prompt:1")
+        assert created == {
+            "type": "fsResult", "workDir": str(folder), "tabId": "chat-1", "token": "prompt:1",
+            "action": "newFile", "path": str(target), "ok": True,
+        }
+        assert target.read_bytes() == b""
+        write = {"content": prompt, "force": True, "tabId": "chat-1"}
+        saved = _save(harness, {"path": created["path"], "token": "prompt:1", **write})
+        assert saved["ok"] is True and "error" not in saved, saved
+        assert (saved["path"], saved["token"]) == (str(target), "prompt:1")
+        assert target.read_bytes() == prompt.encode()
+
+        # The name is taken now: refused, and the file is as it was until
+        # the dialog's Replace writes over it.
+        taken = _new_prompt_file(harness, folder, "notes/plan one.md", "prompt:2")
+        assert (taken["token"], taken["exists"]) == ("prompt:2", True), taken
+        assert taken["error"] == "A file or folder notes/plan one.md already exists"
+        assert target.read_bytes() == prompt.encode()
+        write["content"] = "second"
+        replaced = _save(harness, {"path": str(target), "token": "prompt:3", **write})
+        assert (replaced["ok"], replaced["token"]) == (True, "prompt:3"), replaced
+        assert target.read_bytes() == b"second"
+
+    def test_a_name_that_leaves_the_folder_is_refused_and_creates_nothing(
+        self, harness, tmp_path,
+    ) -> None:
+        folder = tmp_path.resolve() / "picked"
+        folder.mkdir()
+        refused = _new_prompt_file(harness, folder, "../outside.md", "prompt:4")
+        assert refused["token"] == "prompt:4" and "exists" not in refused, refused
+        assert refused["error"] == "Not a valid name: '../outside.md'"
+        assert not os.path.lexists(folder.parent / "outside.md")
+        assert os.listdir(folder) == []

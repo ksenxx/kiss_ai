@@ -27,6 +27,8 @@ import time
 import unittest
 from pathlib import Path
 
+import pytest
+
 import kiss.server.web_server as ws
 from kiss.tests.server.test_f9_web_server_audit import _LoopbackServerCase
 from kiss.tests.server.test_tunnel_grace_and_backoff import (
@@ -39,6 +41,7 @@ FAKE_RESTART_SECONDS = 4.0
 
 
 @_FAKE_CLOUDFLARED_IS_A_SHELL_SCRIPT
+@pytest.mark.usefixtures("signed_in")
 class TestHungTunnelRestartKeepsTheHeartbeat(_LoopbackServerCase):
     """Pings go out on every tick while a tunnel restart is in flight."""
 
@@ -74,6 +77,8 @@ class TestHungTunnelRestartKeepsTheHeartbeat(_LoopbackServerCase):
 
     async def test_heartbeat_arrives_while_the_restart_runs(self) -> None:
         client, _endpoint = await self._connect()
+        # The machine is signed in, so its owner coming online is told to the page.
+        self.assertEqual((await self._recv(client))["type"], "users")
         self._tunnel_has_died()
         started = time.monotonic()
         self.server._watchdog_task = asyncio.create_task(self.server._watchdog())

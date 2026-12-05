@@ -75,6 +75,7 @@ Usage::
 import argparse
 import asyncio
 import contextlib
+import functools
 import importlib
 import json
 import logging
@@ -87,6 +88,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -1593,6 +1595,21 @@ def _communicate(proc: subprocess.Popen, timeout: float) -> tuple[str, str]:
     return texts[0], texts[1]
 
 
+def _command_path() -> str:
+    """Return the ``PATH`` a command job runs with.
+
+    The scheduler's own search path, then the scripts folder of its
+    interpreter: the channel CLIs a gateway job runs (``kiss-slack``,
+    see :func:`gateway_command`) are console scripts of the environment
+    the scheduler runs in, and a daemon started by its full path has
+    that folder on no ``PATH``.  The folder comes last, so a program the
+    scheduler's ``PATH`` already finds is still the one that runs.
+    """
+    return os.pathsep.join(
+        [os.environ.get("PATH") or os.defpath, sysconfig.get_path("scripts")]
+    )
+
+
 def _run_command_job(
     job: dict[str, Any], run_dir: Path, timeout: float,
 ) -> tuple[str, str | None]:
@@ -1610,7 +1627,8 @@ def _run_command_job(
     says it is a cron run (``KISS_CRON_JOB=1``,
     :data:`~kiss.agents.sorcar.daemon_client.CRON_JOB_ENV`): a task the
     command starts through :func:`~kiss.agents.sorcar.daemon_client.run`
-    is recorded as one.
+    is recorded as one.  Its ``PATH`` also reaches this interpreter's
+    console scripts (:func:`_command_path`).
 
     Args:
         job: The job dict (uses ``command``).
@@ -1654,6 +1672,7 @@ def _run_command_job(
                 cwd=str(run_dir),
                 env={
                     **os.environ,
+                    "PATH": _command_path(),
                     "KISS_HOME": str(kiss_home()),
                     CRON_JOB_ENV: "1",
                     mark: "1",
@@ -3154,6 +3173,7 @@ def cron_job(
     })
 
 
+@functools.cache
 def _channel_cli_name(channel: str) -> str:
     """Return the console-script name of a channel agent's CLI.
 
@@ -3161,7 +3181,10 @@ def _channel_cli_name(channel: str) -> str:
     ``console_scripts`` entry points (``kiss-telegram`` for
     ``telegram``, but ``kiss-gchat`` for ``googlechat`` and ``kiss-ha``
     for ``homeassistant``), falling back to ``kiss-<channel>`` when
-    the package is not installed as a distribution.
+    the package is not installed as a distribution.  Looked up once per
+    process: :func:`gateway_target` asks for every channel's name on
+    each Connectors reply, and a scan of the entry points takes
+    milliseconds.
 
     Args:
         channel: The channel's module short name (``"telegram"``).
@@ -3205,17 +3228,155 @@ def _describes_gateway(prompt: str) -> bool:
     return all(words.search(prompt) for words in _GATEWAY_PROMPT_WORDS)
 
 
-def _is_gateway_command(command: str) -> bool:
-    """Return whether *command* is a channel CLI's gateway tick.
+_VARIABLE = r"\$\w+(?!\w)|\$\{\w+\}"
+_WORD_END = r"(?=[ \t\n;|&()]|[<>](?!\()|\Z)"
+_SHELL_WORD = (
+    r"(?!#|(?:\d+|\{\w+\})[<>])(?:"
+    r"""[^\s'"\\`$;|&<>()]"""
+    rf"|{_VARIABLE}"
+    r"|\\[^\n]"
+    r"|'[^']*'"
+    rf'|"(?:[^"\\`$]|{_VARIABLE}|\\[^\n`$])*"'
+    rf")+{_WORD_END}"
+)
+"""A word of a bash command that the gateway reader understands.
 
-    True when the command's program (its first shell word, bare or with
-    any path prefix — also a ``$(...)`` lookup of the launcher by path
-    or by name, ``$(command -v kiss-slack)``) is
-    a ``kiss-<channel>`` launcher and a later word is ``--channel`` or
-    ``--channel=...``, i.e. what :func:`gateway_command` builds, with or
-    without extra flags such as ``--allow-users``.  A command that
-    merely mentions a launcher as data (``printf 'kiss-slack
-    --channel=X'``) is not a gateway.
+Literal characters, plain variable references (``$HOME``, ``${HOME}``),
+backslash escapes and quoted strings that hold no substitution, up to a
+blank, a newline, a shell operator or the end (:data:`_WORD_END`: a
+``<(`` or ``>(`` continues the word with a process substitution).  It
+begins no comment and is not the descriptor of a redirection (``2>``,
+``{fd}>``).  Bash and ``shlex`` read such text alike: the same words,
+and the same text once their quotes are removed.  Anything else
+(``$(...)``, backquotes, ``${X:-...}``, ``$'...'``, an escaped ``$`` or
+backquote inside double quotes, a line continuation, other white
+space) is not read, so no word is cut where bash would not cut it.
+"""
+
+_SHELL_WORDS = re.compile(rf"[ \t]*{_SHELL_WORD}(?:[ \t]+{_SHELL_WORD})*")
+"""The words (:data:`_SHELL_WORD`) a simple command begins with."""
+
+_ASSIGNMENT = r"[A-Za-z_]\w*(?:\[|\+?=)"
+_RESERVED = (
+    r"(?:!|\{|\}|\[\[|\]\]|case|coproc|do|done|elif|else|esac|fi|for|function|if|in|select|then"
+    rf"|time|until|while){_WORD_END}"
+)
+_COMMAND_WORD = rf"(?!{_RESERVED}|{_ASSIGNMENT}){_SHELL_WORD}"
+_REDIRECTION = rf"[ \t]*\d*(?:<<<|>>|>\||<>|[<>])[ \t]*{_SHELL_WORD}"
+_LOOKUP = re.compile(
+    rf'("?)\$\([ \t]*({_COMMAND_WORD}(?:[ \t]+{_SHELL_WORD})*)(?:{_REDIRECTION})*'
+    rf"(?:[ \t]*\|[ \t]*{_COMMAND_WORD}(?:[ \t]+{_SHELL_WORD}|{_REDIRECTION})*)*"
+    rf"[ \t]*\)\1{_WORD_END}"
+)
+"""A program looked up by a command: ``$(...)`` or ``"$(...)"`` as a whole word.
+
+Group 1 is the quote of a quoted lookup.  The substitution holds one
+pipeline of simple commands on one line: the finder with its arguments
+(group 2, :data:`_SHELL_WORD` words), then its redirections, then the
+commands it is piped through (``|``, not ``||``), each a word followed
+by words and redirections.  A redirection is an operator that takes a
+word (``2>``, ``>>``, ``<``, ``<<<``, ``<>``, ``>|``) and that word.
+No argument of the finder follows a redirection, so group 2 holds all
+its arguments.  No command is a bash reserved word (``if``, ``{``,
+``case``, whose patterns end with a ``)``) or begins like a variable
+assignment (``A=1``; ``a[``, whose subscript bash reads up to its
+``]``, blanks and parentheses included): bash parses such text as
+this pattern does, and ends the substitution at the same ``)``.
+"""
+
+_LAUNCHER = re.compile(rf"(?!{_ASSIGNMENT})(?:.*/)?(kiss-[a-z0-9]+)(?:\.exe)?", re.DOTALL)
+"""A program path whose last component is a ``kiss-<name>`` launcher (group 1).
+
+``.exe`` is its suffix on Windows.  A word that begins like a variable
+assignment, a name followed by ``=``, ``+=`` or ``[``, is no program
+(``TOOL=/opt/kiss-slack``; ``a[1?1:2/kiss-slack ]=x``, whose subscript
+bash reads up to its ``]``, the blank included); an ``=`` further on
+(``/opt/a=b/kiss-slack``) is part of the path.
+"""
+
+
+def _command_words(text: str) -> list[str]:
+    """Return the words of the simple command that *text* begins with.
+
+    The reading stops at the first shell operator, newline, comment or
+    text that is no :data:`_SHELL_WORD`.
+
+    Args:
+        text: A shell command, or the rest of one.
+
+    Returns:
+        The words, quotes removed; ``[]`` when *text* begins with none.
+    """
+    words = _SHELL_WORDS.match(text)
+    return shlex.split(words.group()) if words else []
+
+
+def _gateway_tick(command: str) -> tuple[str, str] | None:
+    """Return the launcher and the chat of a channel CLI's gateway tick.
+
+    *command* is one when the simple command bash starts it with runs a
+    ``kiss-<name>`` launcher with a ``--channel`` argument, i.e. what
+    :func:`gateway_command` builds, with or without other arguments.
+    Nothing is expanded or run, and only the words that bash and this
+    reader split alike are read (:func:`_command_words`):
+
+    - The first word is the program.  It names the launcher when it is
+      a path to it (:data:`_LAUNCHER`: ``kiss-slack``,
+      ``"/my tools/kiss-slack.exe"``), or a lookup (:data:`_LOOKUP`:
+      ``"$(command -v kiss-slack)"``, ``$(ls -d ~/ext/*/kiss-slack |
+      tail -n1)``) whose finder is given, options aside, one or more
+      such paths, all to the same launcher.  What a lookup prints is
+      not known without running it: its finder is trusted to print
+      paths it was given, or nothing.  Bash splits what an unquoted
+      lookup prints at white space and, when it prints nothing, takes
+      the next word for the program: there, each part of a path with
+      a blank and the next word, unless it is an option, must be such
+      a path too.
+    - A later word is ``--channel`` or ``--channel=<chat>``.
+
+    So a program whose name or folder only begins like a launcher's
+    (``kiss-slack-export``, ``"/opt/kiss-slack archive/bin/backup"``),
+    a launcher mentioned as data (``printf 'kiss-slack --channel=X'``)
+    and the ``--channel`` of another command (``kiss-slack --version;
+    backup --channel=X``) make no gateway tick: the Connectors subpanel
+    removes the jobs this function finds.
+
+    Args:
+        command: The shell command of a job (empty for a prompt job).
+
+    Returns:
+        ``(launcher, chat)``, e.g. ``("kiss-slack", "#eng")``, the chat
+        being the value of the first ``--channel`` word (``""`` when no
+        word follows a bare ``--channel``), or ``None`` when *command*
+        is no gateway tick.
+    """
+    command = command.lstrip(" \t\n")
+    lookup = _LOOKUP.match(command)
+    if lookup:
+        finder = shlex.split(lookup.group(2))
+        arguments = _command_words(command[lookup.end():])
+        named = finder[1:]
+        if not lookup.group(1):
+            named = [*" ".join(named).split(), *arguments[:1]]
+        named = [word for word in named if not word.startswith("-")]
+    else:
+        words = _command_words(command)
+        named, arguments = words[:1], words[1:]
+    names = [_LAUNCHER.fullmatch(word) for word in named]
+    launchers = {name.group(1) for name in names if name}
+    if len(launchers) != 1 or not all(names):
+        return None
+    launcher = launchers.pop()
+    for index, word in enumerate(arguments):
+        if word.startswith("--channel="):
+            return launcher, word.removeprefix("--channel=")
+        if word == "--channel":
+            return launcher, arguments[index + 1] if index + 1 < len(arguments) else ""
+    return None
+
+
+def _is_gateway_command(command: str) -> bool:
+    """Return whether *command* is a channel CLI's gateway tick (see :func:`_gateway_tick`).
 
     Args:
         command: The shell command of a job to create (empty for a
@@ -3224,19 +3385,33 @@ def _is_gateway_command(command: str) -> bool:
     Returns:
         ``True`` for a gateway tick command.
     """
-    # A ``"$(...)"`` launcher lookup is one shell word even when the
-    # quotes nested inside it (a path with spaces) would confuse shlex.
-    lookup = re.match(r'\s*"?(\$\(.*?\))"?(\s|$)', command, re.DOTALL)
-    try:
-        if lookup:
-            words = [lookup.group(1), *shlex.split(command[lookup.end():])]
-        else:
-            words = shlex.split(command)
-    except ValueError:
-        return False
-    if not words or not re.search(r"(^|[/\s])kiss-[a-z0-9]+\b", words[0]):
-        return False
-    return any(word == "--channel" or word.startswith("--channel=") for word in words[1:])
+    return _gateway_tick(command) is not None
+
+
+def gateway_target(command: str) -> tuple[str, str] | None:
+    """Return the channel and the chat that the gateway tick *command* serves.
+
+    The inverse of :func:`gateway_command`, for the stored jobs: the
+    Connectors subpanel marks a connector whose gateway is scheduled.
+
+    Args:
+        command: The shell command of a job (empty for a prompt job).
+
+    Returns:
+        ``(channel, chat)``, e.g. ``("googlechat", "spaces/AAA")`` for a
+        ``kiss-gchat --channel=spaces/AAA`` tick, or ``None`` when
+        *command* is no gateway tick of an installed channel.
+    """
+    from kiss.agents.sorcar.agent_dispatch import available_channels
+
+    tick = _gateway_tick(command)
+    if tick is None:
+        return None
+    launcher, chat = tick
+    for channel in available_channels():
+        if _channel_cli_name(channel) == launcher:
+            return channel, chat
+    return None
 
 
 def _gateway_delivery(command: str, deliver: str) -> str:
@@ -3279,6 +3454,7 @@ def _has_channel_target(deliver: str) -> bool:
 
 def gateway_command(
     channel: str, chat: str, pairing: bool = True, workspace: str = "",
+    allow_users: str = "",
 ) -> str:
     """Build the shell command for one always-on gateway tick of a messaging channel.
 
@@ -3294,13 +3470,18 @@ def gateway_command(
     prints nothing and is silent; one that served messages or failed
     is logged locally only — ``cron_job`` stores a gateway job with
     ``deliver`` ``none`` whatever was requested, so no tick ever posts
-    status chatter into the chat it serves.
+    status chatter into the chat it serves.  Who is served: with
+    *allow_users* and no *pairing*, those senders only (everyone else
+    is ignored); with *pairing*, those senders plus the ones the owner
+    approved, while anyone else gets the approval code; with neither,
+    everyone who can write in the chat.
 
     Args:
         channel: Channel name, e.g. "telegram", "slack", "Google Chat" (case/spaces ignored).
         chat: Chat id; a chat/room NAME works only on Slack, Discord, Matrix and Google Chat.
         pairing: Whether unknown senders get a one-time approval code instead of service.
         workspace: Account identifier for multi-account channels; empty = default account.
+        allow_users: Comma-separated sender ids or usernames to serve; empty = no allow list.
 
     Returns:
         The command line to schedule (e.g.
@@ -3322,6 +3503,8 @@ def gateway_command(
     if not chat.strip():
         return "error: chat is required (a chat id or channel name)"
     parts = [_channel_cli_name(channel), f"--channel={shlex.quote(chat.strip())}"]
+    if allow_users.strip():
+        parts.append(f"--allow-users={shlex.quote(allow_users.strip())}")
     if pairing:
         parts.append("--pairing")
     if workspace.strip():

@@ -62,7 +62,7 @@ You can ask a question about the current task or the last task by prefixing the 
 
 **What `autorouter` does.** Frontier models cost 40 to 100 times more per token than small models, while most agent tokens go to exploration, file reads, test output, and mechanical edits that a small model handles as well. `autorouter` splits the task into units of work that each have a mechanical acceptance check, classifies every unit into a `small`, `medium`, or `frontier` tier with the cheap non-generative `decide` tool, dispatches each unit to the cheapest model of that tier that your installation can run, verifies the result through the acceptance check, and escalates one tier up on a verified failure. Its objective is cost per accepted task, not cost per token. Every routing decision is appended to the ledger `~/{{HOME_DIR}}/MODEL_DECISIONS.md`, and `/rsi7d all` refreshes the router's per-model cost, speed, and reliability evidence from your own task history into `~/{{HOME_DIR}}/AUTOROUTER.md`, which the router reads on every run.
 
-**What `bestrouter` does.** It answers simple questions and queries on `claude-opus-5-5-medium` and runs every other task, including software development, on `claude-fable-5-2-max`, then dispatches `gpt-6-astra-xhigh` through a non-blocking `run_agent` for a read-only review and debugging pass over that work, on at most 75% of the task budget. Use it when quality matters more than cost; it needs both `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` set in Settings.
+**What `bestrouter` does.** It answers simple questions and queries on `claude-opus-5-5-high`, writes the documents, reports and results a human reads (the final summary included) on `gemini-4-neon-high`, and runs every other task, including software development, on `claude-fable-5-2-xhigh`, then dispatches `gpt-6-astra-high` through a non-blocking `run_agent` for a read-only review and debugging pass over that work, on at most 75% of the task budget. Use it when quality matters more than cost; it needs `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`, set in Settings.
 
 
 # Tip
@@ -110,9 +110,9 @@ While a spoken task is running, you can also steer it and ask for its status usi
 
 ## To Use the {{PRODUCT_NAME}} Remote Web/Mobile App
 
-Go to the Settings panel and copy the URL at the top. This URL contains a message showing the latest cloudflared URL where you can find the {{PRODUCT_NAME}} web app. Send the URL from the Settings page to your mobile device. Also view or set the remote password on the Settings page. You can SMS, Slack, or email the URL to the mobile device.
+Go to the Settings panel and open **Access my machine from the Internet**. Sign in with Google or Okta there; nothing is published until you do. Then pick a tunneling mode (the free Cloudflare tunnel is the default; the others are a Cloudflare tunnel of your own, Tailscale Funnel and the KISS tunnel server) and copy the URL shown. With the free Cloudflare tunnel, this URL contains a message showing the latest cloudflared URL where you can find the {{PRODUCT_NAME}} web app; with any other tunneling mode it is the web app's own address. Send the URL to your mobile device: you can SMS, Slack, or email it. View or set the remote password in the same subpanel.
 
-Open the URL in a browser on the mobile device and enter your remote password. You will see the same chat interface as on your desktop.
+Open the URL in a browser on the mobile device and sign in with the same Google or Okta account, or enter your remote password. You will see the same chat interface as on your desktop.
 
 On a phone the four desktop panes are four screens: swipe left or right to move between your chats, the chat, the open file, and the Task Info panel. The file screen is skipped while no file is open.
 

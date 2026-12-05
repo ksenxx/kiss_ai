@@ -30,6 +30,10 @@ const PAGE_SCRIPTS = [
   'connectorLogos.js',
   'mobileSwipe.js',
   'appWindow.js',
+  'audioPrefs.js',
+  'userChatEmoji.js',
+  'userChatFormat.js',
+  'userChat.js',
   'main.js',
   'voice.js',
 ];

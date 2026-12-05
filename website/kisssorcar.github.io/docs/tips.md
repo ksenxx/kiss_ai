@@ -66,9 +66,9 @@ You can also steer the agent's execution and ask for status when an agent is run
 
 ## Use the KISS Sorcar Remote Web/Mobile App
 
-Go to the Settings panel and copy the URL at the top. This URL contains a message showing the latest cloudflared URL where you can find the KISS Sorcar web app. Send the URL from the Settings page to your mobile device. Also view or set the remote password on the Settings page. You can SMS, Slack, or email the URL to the mobile device.
+Go to the Settings panel and open **Access my machine from the Internet**. Sign in with Google or Okta there; nothing is published until you do. Then pick a tunneling mode (the free Cloudflare tunnel is the default; the others are a Cloudflare tunnel of your own, Tailscale Funnel and the KISS tunnel server) and copy the URL shown. With the free Cloudflare tunnel, this URL contains a message showing the latest cloudflared URL where you can find the KISS Sorcar web app; with any other tunneling mode it is the web app's own address. Send the URL to your mobile device: you can SMS, Slack, or email it. View or set the remote password in the same subpanel.
 
-Open the URL in a browser on the mobile device and enter your remote password. You will see your familiar Codex-like chat interface.
+Open the URL in a browser on the mobile device and sign in with the same Google or Okta account, or enter your remote password. You will see your familiar Codex-like chat interface.
 
 ## Run Tasks from Python Scripts
 

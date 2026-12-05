@@ -51,7 +51,7 @@ class _WireCapturingWebPrinter(WebPrinter):
         self.wire: list[str] = []
         self._wire_lock = threading.Lock()
 
-    def _send_to_ws_clients(self, data: Payload, tab_id: str = "") -> None:
+    def _send_to_ws_clients(self, data: Payload, tab_id: str = "", about: str = "") -> None:
         # A replay slot (``replay_snapshot``) is never sent here: these
         # tests do not replay a running task.
         assert isinstance(data, str)

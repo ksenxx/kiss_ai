@@ -475,9 +475,12 @@ class TestCachePricing:
         )
 
     def test_image_model_prices_updated_to_current_text_defaults(self):
-        assert MODEL_INFO["gpt-image-1-mini"].input_price_per_1M == pytest.approx(2.00)
-        assert MODEL_INFO["gpt-image-1-mini"].output_price_per_1M == pytest.approx(8.00)
-        assert MODEL_INFO["gpt-image-1.5"].output_price_per_1M == pytest.approx(32.00)
+        # gpt-image-1-mini and gpt-image-1.5 left the catalog on 2026-12-02, when
+        # OpenAI stopped listing them: gpt-image-2 and its snapshot are the image
+        # models priced here, text tokens at $5.00 / $30.00 per 1M.
+        for name in ("gpt-image-2", "gpt-image-2-2026-04-21"):
+            assert MODEL_INFO[name].input_price_per_1M == pytest.approx(5.00)
+            assert MODEL_INFO[name].output_price_per_1M == pytest.approx(30.00)
 
 
 @requires_anthropic_api_key

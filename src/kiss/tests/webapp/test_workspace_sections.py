@@ -173,7 +173,8 @@ def _fold_section(page, section_id: str) -> None:
 
 def test_workspace_sections_sit_in_the_task_info_panel(browser, harness):
     """The task-info panel stacks Task Info, (Task update,) Explorer,
-    Source Control, Schedule, Machines, Skills, Connectors (the section
+    Source Control, Schedule, Users (always there, also on this daemon
+    where nobody has signed in), Skills, Connectors (the section
     with the id ``meta-apps``), Spend and Recommendations (hidden while
     it has no task, as on this daemon); the history panel on the left
     holds the Chats view alone, with no activity bar."""
@@ -186,7 +187,7 @@ def test_workspace_sections_sit_in_the_task_info_panel(browser, harness):
         )
         assert ids == [
             "meta-section-info", "meta-info", "meta-explorer", "meta-scm",
-            "meta-schedule", "meta-machines", "meta-skills", "meta-apps", "meta-spend",
+            "meta-schedule", "meta-users", "meta-skills", "meta-apps", "meta-spend",
         ]
         # Recommendations ends the stack, hidden: nothing is suggested yet.
         assert page.eval_on_selector(

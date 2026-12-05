@@ -13,6 +13,12 @@
   const dictateBtn = document.getElementById('dictate-btn');
   const inp = document.getElementById('task-input');
   if (!btn || !dictateBtn || !inp) return;
+  // The microphone, the speaker and the mute the user chose in the
+  // Settings sheet (media/audioPrefs.js).  Undefined on a page without
+  // that sheet (the simple app's wake.js), which listens on the
+  // browser's default microphone and plays the ack on its default
+  // speaker, unmuted.
+  const audioPrefs = window.KissAudio;
 
   // The wake phrase "Hey Sorcar" (mirrors WAKE_PHRASE in
   // kiss/server/speech.py).  "Sorcar" is not in the Vosk model's
@@ -690,10 +696,11 @@
   }
 
   function speakWorkingOnIt() {
+    if (audioPrefs && audioPrefs.muted()) return;
     try {
       if (cfg.ackAudioUrl && typeof window.Audio === 'function') {
         const audio = new window.Audio(cfg.ackAudioUrl);
-        const p = audio.play();
+        const p = audioPrefs ? audioPrefs.play(audio) : audio.play();
         if (p && typeof p.catch === 'function') {
           p.catch(() => {});
         }
@@ -1057,6 +1064,29 @@
   }
 
   /**
+   * Open the microphone *deviceId*, the one the user chose in Settings
+   * ('' for the browser's default one).  A chosen microphone that is
+   * not there any more (unplugged: OverconstrainedError, NotFoundError
+   * in Safari) gives way to the default one; any other failure (a
+   * refusal, a microphone in use) is the request's.
+   */
+  function openMicrophone(deviceId) {
+    const audio = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      channelCount: 1,
+    };
+    if (!deviceId) return navigator.mediaDevices.getUserMedia({audio});
+    return navigator.mediaDevices
+      .getUserMedia({audio: {deviceId: {exact: deviceId}, ...audio}})
+      .catch(err => {
+        if (err.name !== 'OverconstrainedError' && err.name !== 'NotFoundError')
+          throw err;
+        return openMicrophone('');
+      });
+  }
+
+  /**
    * Ask for the microphone, never hanging: the request is raced against
    * MODEL_LOAD_TIMEOUT_MS (a permission prompt nobody answers keeps
    * getUserMedia pending for ever, and the browser offers no way to
@@ -1067,13 +1097,7 @@
    * over and is released at once.
    */
   function requestMicrophone() {
-    const request = navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        channelCount: 1,
-      },
-    });
+    const request = openMicrophone(audioPrefs ? audioPrefs.micId() : '');
     return new Promise((resolve, reject) => {
       let expired = false;
       const timer = setTimeout(() => {
@@ -1892,6 +1916,30 @@
       // tableak-coverage:end
     }
   });
+
+  /**
+   * The user chose another microphone (audioPrefs.js): what listens,
+   * dictation or the voice trigger, starts over on it.  The trigger
+   * stays on while its pipeline is replaced: as when the microphone is
+   * lost (failLivePipeline), the rounds whose audio was already posted
+   * keep their owners and their transcripts still stand.
+   */
+  function reopenMicrophone() {
+    if (dictation) {
+      stopDictation();
+      startDictation();
+    } else if (enabled) {
+      // A start still in flight (`busy`) stands down on the new
+      // generation, and its settle handler starts the pipeline again.
+      ++voiceGen;
+      stopBrowserPipeline();
+      flashPendingRounds();
+      if (!busy) startBrowserPipeline();
+      else setUi('loading');
+    }
+  }
+
+  window.addEventListener('kiss-audio-mic', reopenMicrophone);
 
   setUi('off');
   if (wasEnabled()) {

@@ -818,13 +818,14 @@ def _run_unnamed(
     return (*agent.started[-1], told)
 
 
-def test_a_runs_folder_and_model_are_its_own_then_its_projects_then_the_defaults(
+def test_a_runs_folder_is_its_projects_else_its_own_then_its_tabs_and_its_model_its_own_first(
     daemon: tuple[AgentServer, _CapturePrinter], tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     server, printer = daemon
-    usual, papers, own = (tmp_path / name for name in ("usual", "papers", "own"))
-    for folder in (usual, papers, own):
+    usual, papers, own, picked = (
+        tmp_path / name for name in ("usual", "papers", "own", "picked"))
+    for folder in (usual, papers, own, picked):
         folder.mkdir()
     with config_module.run_overlay() as overlay:
         overlay["ANTHROPIC_API_KEY"] = _PAPER_KEY
@@ -837,6 +838,7 @@ def test_a_runs_folder_and_model_are_its_own_then_its_projects_then_the_defaults
     keys = {"api_keys": {"ANTHROPIC_API_KEY": _PAPER_KEY}}
     paper = _new_project(server, "Paper", keys | {
         "default_work_dir": str(papers), "default_model": paper_model})
+    notes = _new_project(server, "Notes", keys)
     agent = _RecordingAgent()
 
     # A new chat is shown the default model, and its task takes the defaults.
@@ -844,54 +846,86 @@ def test_a_runs_folder_and_model_are_its_own_then_its_projects_then_the_defaults
     server._handle_command({"type": "newChat", "tabId": "proj-one"})
     assert [e["model"] for e in printer.events if e["type"] == "showWelcome"] == [usual_model]
     assert _run_unnamed(daemon, agent) == (str(usual), usual_model, str(usual))
-    # In a project (the one the command names, then the one its chat is in): the project's.
-    for fields in ({"projectId": paper}, {}):
+    # In no project the folder is the one the command names, else the one picked
+    # in the tab, which changes no default.
+    assert _run_unnamed(daemon, agent, workDir=str(own)) == (str(own), usual_model, str(own))
+    server._handle_command({"type": "pickWorkDir", "tabId": "proj-one", "workDir": str(picked)})
+    assert _run_unnamed(daemon, agent) == (str(picked), usual_model, str(picked))
+    assert _run_unnamed(daemon, agent, workDir=str(own)) == (str(own), usual_model, str(own))
+    assert (server.work_dir, load_config()["work_dir"]) == (str(usual), str(usual))
+    # In a project (the one the command names, then the one its chat is in: a project
+    # that is gone, or junk for an id, leaves the chat there) the folder is the project's,
+    # whatever the tab picked and the command names; so is the model while neither names one.
+    in_paper: tuple[dict[str, Any], ...] = (
+        {"projectId": paper}, {}, {"projectId": "no-such-project"}, {"projectId": 7},
+        {"workDir": str(own)})
+    for fields in in_paper:
         assert _run_unnamed(daemon, agent, **fields) == (str(papers), paper_model, str(papers))
-    # A project that is gone leaves the chat, and its defaults, where they are.
-    assert _run_unnamed(daemon, agent, projectId="no-such-project") == (
-        str(papers), paper_model, str(papers))
-    # A command that names one of the two takes the other from the project.
-    assert _run_unnamed(daemon, agent, workDir=str(own)) == (str(own), paper_model, str(own))
+    chat = agent.chat_id
+    assert th._chat_project(chat) == paper
+    # The model the command names comes first, then the one picked in the tab,
+    # which changes no default either.
     assert _run_unnamed(daemon, agent, model=own_model) == (str(papers), own_model, str(papers))
-    # What the command names itself comes first.
-    assert _run_unnamed(daemon, agent, workDir=str(own), model=own_model) == (
-        str(own), own_model, str(own))
-    # So does the model picked in the tab, which changes no default.
     server._handle_command({"type": "selectModel", "tabId": "proj-one", "model": own_model})
     assert _run_unnamed(daemon, agent) == (str(papers), own_model, str(papers))
+    assert _run_unnamed(daemon, agent, workDir=str(own), model=usual_model) == (
+        str(papers), usual_model, str(papers))
     stored = load_config()
     assert (server._default_model, stored["default_model"], stored["last_model"]) == (
         usual_model, usual_model, "")
-    # And the folder picked in the tab; what the command names still comes first.
-    server._handle_command({"type": "pickWorkDir", "tabId": "proj-one", "workDir": str(own)})
-    assert _run_unnamed(daemon, agent) == (str(own), own_model, str(own))
-    assert _run_unnamed(daemon, agent, workDir=str(usual), model=usual_model) == (
-        str(usual), usual_model, str(usual))
-    assert (server.work_dir, load_config()["work_dir"]) == (str(usual), str(usual))
-    # A daemon started anew on this home has the tab's picks: its tasks take them.
-    printer_anew = _CapturePrinter()
-    restarted = (AgentServer(printer=printer_anew), printer_anew)
-    assert _run_unnamed(restarted, agent) == (str(own), own_model, str(own))
-    # A model picked for a registered machine is none of a task of this machine,
-    # and the folder the defaults give the chat is no pick.
-    server._handle_command({
-        "type": "selectModel", "tabId": "proj-one", "model": usual_model, "machine": "box"})
-    server._handle_command({
-        "type": "pickWorkDir", "tabId": "proj-one", "workDir": str(own), "isDefault": True})
-    assert _run_unnamed(daemon, agent) == (str(papers), paper_model, str(papers))
-    server._handle_command({"type": "selectModel", "tabId": "proj-one", "model": own_model})
+    # A sub-agent of a task of the chat runs where its calling task sends it,
+    # on the project's model.
+    _start(server, agent, "proj-sub", own, model="", chatId=chat,
+           parentTaskId=str(agent._last_task_id))
+    _wait_idle("proj-sub")
+    assert agent.started[-1] == (str(own), paper_model)
+    # A script (SEA) that names its own folder runs there all the same: a
+    # relative one is under the project's folder, not the command's.  In a
+    # chat of its own: a chat keeps the script of its last task.
+    (papers / "drafts").mkdir()
+    script = tmp_path / "sea.py"
+    for written, folder in (("drafts", papers / "drafts"), (str(own), own)):
+        script.write_text(
+            "from kiss.agents.seas.base.base_sea import BaseSea\n\n\n"
+            "class Sea(BaseSea):\n"
+            "    def settings(self, settings):\n"
+            f"        return settings | {{'work_dir': {written!r}}}\n",
+            encoding="utf-8",
+        )
+        _start(server, agent, "proj-sea", picked, model="", projectId=paper, seaPath=str(script))
+        _wait_idle("proj-sea")
+        assert agent.started[-1] == (str(folder), paper_model)
     # A project folder that is gone, a root, or named from where the daemon was
-    # started (a relative path) is passed over for the default one.
+    # started (a relative path) is passed over for the daemon's, not for the
+    # command's or the tab's.
     for unusable in (str(tmp_path / "gone"), os.path.abspath(os.sep), os.path.relpath(papers)):
         _set_stored_settings(paper, json.dumps(keys | {"default_work_dir": unusable}))
         caplog.clear()
         with caplog.at_level("WARNING", logger="kiss.server.task_runner"):
-            assert _run_unnamed(daemon, agent) == (str(usual), own_model, str(usual))
+            assert _run_unnamed(daemon, agent, workDir=str(own)) == (
+                str(usual), own_model, str(usual))
         assert f"default folder {unusable} cannot be used" in caplog.text
-    # Out of its project, the chat is back on the defaults; its tab keeps its pick.
-    _set_stored_settings(paper, json.dumps(keys | {"default_work_dir": str(papers)}))
-    assert _run_unnamed(daemon, agent, projectId="") == (str(usual), own_model, str(usual))
+    # A project that names no folder runs its tasks in the daemon's as well.
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="kiss.server.task_runner"):
+        assert _run_unnamed(daemon, agent, projectId=notes, workDir=str(own)) == (
+            str(usual), own_model, str(usual))
+    assert "cannot be used" not in caplog.text
+    # Out of its project the chat runs where its tab's picks say again, on this
+    # daemon and on one started anew on this home.
+    assert _run_unnamed(daemon, agent, projectId="") == (str(picked), own_model, str(picked))
+    printer_anew = _CapturePrinter()
+    restarted = (AgentServer(printer=printer_anew), printer_anew)
+    assert _run_unnamed(restarted, agent) == (str(picked), own_model, str(picked))
+    # A model picked for a registered machine is none of a task of this machine,
+    # and the folder the defaults give the chat is no pick.
+    server._handle_command({
+        "type": "selectModel", "tabId": "proj-one", "model": own_model, "machine": "box"})
+    server._handle_command({
+        "type": "pickWorkDir", "tabId": "proj-one", "workDir": str(own), "isDefault": True})
+    assert _run_unnamed(daemon, agent) == (str(usual), usual_model, str(usual))
     # A new chat in the tab has no pick: it is on the default model again.
+    server._handle_command({"type": "selectModel", "tabId": "proj-one", "model": own_model})
     server._handle_command({"type": "pickWorkDir", "tabId": "proj-one", "workDir": str(own)})
     assert server.tab_registry.picks("proj-one") == (str(own), own_model)
     server._handle_command({"type": "newChat", "tabId": "proj-one"})

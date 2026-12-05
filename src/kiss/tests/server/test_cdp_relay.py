@@ -412,7 +412,24 @@ def test_a_change_of_the_pages_size_or_scale_spares_what_agents_do_meanwhile(
             done.result(timeout=60)
         rounds = viewing.result(timeout=60)
 
-    _wait(lambda: len(_evaluate(service, tab.tab_id, "order")) == 2 * rounds, "the viewer's keys")
+    try:
+        _wait(
+            lambda: len(_evaluate(service, tab.tab_id, "order")) == 2 * rounds, "the viewer's keys"
+        )
+    except AssertionError as timed_out:
+        # What did come tells a press that missed its mark (it is not counted, so the
+        # wait can not end) from a browser that is still behind.
+        order = _evaluate(service, tab.tab_id, "order")
+        strays = [
+            down
+            for down in _evaluate(service, tab.tab_id, "downs")
+            if down not in ([250, 150], [100, 300])
+        ]
+        timed_out.add_note(
+            f"{rounds} rounds of the viewer, {len(order)} of their presses and keys came;"
+            f" presses off their mark: {strays}"
+        )
+        raise
     assert _evaluate(service, tab.tab_id, "order") == "dk" * rounds
     downs = _evaluate(service, tab.tab_id, "downs")
     assert len(downs) > 50

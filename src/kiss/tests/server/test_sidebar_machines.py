@@ -2,9 +2,9 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests of the right sidebar's MACHINES subpanel data and the
-Schedule subpanel's action buttons, over the local connection of a real
-daemon.
+"""End-to-end tests of the machine list (``getMachines``, ``machineAction``)
+and the Schedule subpanel's action buttons, over the local connection of
+a real daemon.
 
 * ``getMachines`` lists the local machine first (always reachable, at
   the daemon's own address and port) and then every registered
@@ -207,8 +207,8 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
         self.assertEqual(len(reply["machines"]), 1, "only the local row to begin with")
         # Another process registers a machine: the daemon notices the
         # rewritten machines.json and sends the fresh list without a
-        # getMachines, so each surface's MACHINES subpanel refreshes
-        # and unfolds for the newcomer.
+        # getMachines, so each surface's list of machines takes in
+        # the newcomer.
         await asyncio.to_thread(mach.add_machine, "box", self.remote.url, "pw-remote")
         pushed = await self._next_pushed("machines", 15.0)
         self.assertEqual((pushed["action"], pushed["error"]), ("", ""))

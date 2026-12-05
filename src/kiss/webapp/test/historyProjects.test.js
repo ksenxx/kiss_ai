@@ -422,6 +422,18 @@ test('a project is a foldable panel of the list: unfolding lists its chats, its 
   assert.deepStrictEqual(marked(), ['p2']);
   selectFilter(win, 'chat-project', '');
   assert.deepStrictEqual(marked(), []);
+
+  // The header's new chat is a chat of this machine, whose projects
+  // these are, whatever machine the header's drop-down shows: here the
+  // new chat on screen, which was gpu-box's, is brought home.
+  pickMachine(win, 'gpu-box');
+  assert.ok(byId(win, 'chat-project-wrap').hidden);
+  click(win, panelOf(win, 'p2').querySelector('.history-project-header'));
+  assert.strictEqual(win._testApi.getActiveTabId(), inPaper);
+  assert.strictEqual(byId(win, 'chat-machine').value, '');
+  assert.ok(!byId(win, 'chat-project-wrap').hidden);
+  assert.strictEqual(byId(win, 'chat-project').value, 'p2');
+  assert.deepStrictEqual(marked(), ['p2']);
 });
 
 test('"Pin project" and "Unpin project" of a project\u2019s menu tell the daemon, whose list of the projects moves the panel', () => {

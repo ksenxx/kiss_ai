@@ -222,13 +222,14 @@ def test_task_info_section_headers_are_a_fifth_shorter(browser, harness):
         assert button["svg"] <= button["h"], button
 
         # Collapsed, the Schedule section keeps no gap under its header:
-        # from its header's top to the next header's top there is only
-        # the header row and the separator (9px line inside 2px margins).
+        # from its header's top to the next header's top (Users, which
+        # is always in the panel) there is only the header row and the
+        # separator (9px line inside 2px margins).
         page.locator("#meta-schedule .meta-section-toggle").click()
         page.wait_for_selector("#meta-schedule.collapsed", state="attached", timeout=5000)
         collapsed = page.evaluate(
             "() => { const hdr = document.querySelector('#meta-schedule .meta-section-hdr');"
-            " const next = document.querySelector('#meta-machines .meta-section-hdr');"
+            " const next = document.querySelector('#meta-users .meta-section-hdr');"
             " return {row: hdr.getBoundingClientRect().height,"
             " gap: parseFloat(getComputedStyle(hdr).marginBottom),"
             " pitch: next.getBoundingClientRect().top - hdr.getBoundingClientRect().top}; }"

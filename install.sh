@@ -2344,14 +2344,13 @@ open_webapp() {
     echo "Waiting for the kiss-web daemon..."
     while :; do
         [ -n "$kiss_web" ] || kiss_web="$(find_kiss_web || true)"
+        # The daemon writes the file once its tunnel is settled: with
+        # the tunnel's URL, or without one when it runs no tunnel
+        # (nobody signed in, no password, or cloudflared failed).
         if [ -n "$kiss_web" ] && [ -s "$url_file" ]; then
             tunnel="$(url_file_field "$url_file" tunnel)"
             loopback="$(url_file_field "$url_file" loopback)"
-            # A remote machine needs the cloudflared URL, which the daemon
-            # adds to the file a little after its Local URL.
-            if [ "$remote" = 0 ] || [ -n "$tunnel" ]; then
-                break
-            fi
+            break
         fi
         if [ "$waited" -ge "$KISS_WEBAPP_WAIT_SECS" ]; then
             echo "   The kiss-web daemon did not come up within ${KISS_WEBAPP_WAIT_SECS}s."
@@ -2367,10 +2366,20 @@ open_webapp() {
         fi
     done
 
-    if [ "$remote" = 1 ]; then
+    if [ "$remote" = 1 ] && [ -n "$tunnel" ]; then
         echo ""
         echo "This machine is remote; open the webapp on your own device at:"
         echo "    $tunnel"
+        return 0
+    fi
+    if [ "$remote" = 1 ]; then
+        echo ""
+        echo "The kiss-web daemon is running, but it has no Internet tunnel yet."
+        echo "From a device on this machine's network, open the webapp at:"
+        # The ``lan`` array, one quoted URL per line.
+        sed -n '/"lan":/,/]/s/^[[:space:]]*"\(https:[^"]*\)".*/    \1/p' "$url_file"
+        echo "To reach it from anywhere, sign in there under Settings >"
+        echo "\"Access my machine from the Internet\"; then KISS_HOME='$app_home' '$kiss_web' --url prints the public URL."
         return 0
     fi
     if [ -z "$loopback" ]; then

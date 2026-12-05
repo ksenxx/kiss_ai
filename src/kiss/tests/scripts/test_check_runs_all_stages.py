@@ -273,13 +273,31 @@ def test_a_stage_is_over_when_its_process_exits_whoever_holds_its_output(
 @leashed
 @pytest.mark.parametrize("how", ["SIGINT", "SIGKILL"], ids=["interrupted", "killed"])
 def test_a_stage_dies_with_the_check_that_runs_it(held: tuple[Path, int], how: str) -> None:
-    """Audit B/X1-F4: interrupted or killed, ``check`` left its stage running."""
+    """Audit B/X1-F4: interrupted or killed, ``check`` left its stage running.
+
+    The stage is forking when ``check`` ends, and each fork takes milliseconds (it copies
+    20,000 mappings).  On macOS one kill of the stage's group passes over the child being
+    forked at that instant: the leash killed once, and that child ran on (2 of 48 runs with
+    a stage that forked a single ``sleep``, nearly every run with this one).
+    """
     path, fifo = held
+    stage = (  # the mappings alternate in protection: alike, macOS forks several times faster
+        "import mmap, os, sys, time\n"
+        "held = os.open(sys.argv[1], os.O_WRONLY)\n"
+        "slow = [mmap.mmap(-1, mmap.PAGESIZE, prot=mmap.PROT_READ | (i % 2 and mmap.PROT_WRITE))\n"
+        "        for i in range(20000)]\n"
+        "print('up', flush=True)\n"
+        "for _ in range(40):\n"
+        "    if os.fork() == 0:\n"
+        "        time.sleep(60)\n"
+        "        os._exit(0)\n"
+        "time.sleep(60)\n"
+    )
     code = (  # a test run in the background of a shell hands its children an ignored SIGINT
         "import signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler)\n"
         f"sys.path.insert(0, {str(Path(check.__file__).parents[2])!r})\n"
         "from kiss.scripts.check import run_command\n"
-        """run_command(['sh', '-c', 'exec 3>"$0"; echo up; sleep 60', sys.argv[1]], 'stage')\n"""
+        f"run_command([sys.executable, '-c', {stage!r}, sys.argv[1]], 'stage')\n"
     )
     with subprocess.Popen(
         [sys.executable, "-c", code, str(path)],

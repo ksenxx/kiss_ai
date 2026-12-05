@@ -1837,6 +1837,7 @@ class TestRemoteAccessServerTLS(IsolatedAsyncioTestCase):
             self.assertEqual(resp["type"], "auth_ok")
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestTunnelWatchdog(IsolatedAsyncioTestCase):
     """Test the tunnel watchdog that restarts dead tunnel processes."""
 
@@ -2411,6 +2412,35 @@ class TestHandleReadyRestoredTabs(IsolatedAsyncioTestCase):
             f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(), max_size=_MAX_LINE_BYTES
         )
 
+    async def _ready_event_types(self, ws: Any, ready: dict[str, Any]) -> list[str]:
+        """Send the *ready* command on *ws* and return the types of the events that answer it.
+
+        The daemon handles the commands of a connection one after the
+        other, so the reply to a ``getModels`` sent behind the ``ready``
+        (told from the ready's own ``models`` by its ``generation``)
+        ends the ready's events.  A pause does not: the daemon answers a
+        ``ready`` only once it has listed its models, and a process's
+        first listing imports every SEA script that may be a model
+        (``sea_commands.model_seas``: 1.5 s on an idle machine, 4 s and
+        more beside the other splits of a full run), which the 2 s
+        without an event this used to wait for took for the end.  A
+        reply that never comes ends the wait after a minute with the
+        types received, for the caller's assertion to report.
+        """
+        await ws.send(json.dumps(ready))
+        await ws.send(json.dumps({"type": "getModels", "generation": 1}))
+        types: list[str] = []
+        try:
+            async with asyncio.timeout(60):
+                while True:
+                    event = json.loads(await ws.recv())
+                    if event.get("type") == "models" and event.get("generation") == 1:
+                        break
+                    types.append(event.get("type"))
+        except TimeoutError:
+            pass
+        return types
+
     async def test_ready_with_restored_tabs(self) -> None:
         """ready command with restoredTabs triggers resumeSession for each."""
         async with self._connect() as ws:
@@ -2418,26 +2448,14 @@ class TestHandleReadyRestoredTabs(IsolatedAsyncioTestCase):
             resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
             self.assertEqual(resp["type"], "auth_ok")
 
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "ready",
-                        "tabId": "t1",
-                        "restoredTabs": [
-                            {"chatId": "chat-123", "tabId": "t2"},
-                            {"chatId": "chat-456", "tabId": "t3"},
-                        ],
-                    }
-                )
-            )
-            events: list[dict] = []
-            for _ in range(20):
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=2)
-                    events.append(json.loads(raw))
-                except TimeoutError:
-                    break
-            types = [e.get("type") for e in events]
+            types = await self._ready_event_types(ws, {
+                "type": "ready",
+                "tabId": "t1",
+                "restoredTabs": [
+                    {"chatId": "chat-123", "tabId": "t2"},
+                    {"chatId": "chat-456", "tabId": "t3"},
+                ],
+            })
             self.assertIn("models", types)
             self.assertIn("focusInput", types)
 
@@ -2458,15 +2476,7 @@ class TestHandleReadyRestoredTabs(IsolatedAsyncioTestCase):
             resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
             self.assertEqual(resp["type"], "auth_ok")
 
-            await ws.send(json.dumps({"type": "ready", "tabId": "t1"}))
-            events: list[dict] = []
-            for _ in range(20):
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=2)
-                    events.append(json.loads(raw))
-                except TimeoutError:
-                    break
-            types = [e.get("type") for e in events]
+            types = await self._ready_event_types(ws, {"type": "ready", "tabId": "t1"})
             self.assertIn(
                 "tasks_updated",
                 types,
@@ -2490,15 +2500,9 @@ class TestHandleReadyRestoredTabs(IsolatedAsyncioTestCase):
                 resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
                 self.assertEqual(resp["type"], "auth_ok")
 
-            await ws_ready.send(json.dumps({"type": "ready", "tabId": "t1"}))
-
-            ready_types: list[str] = []
-            for _ in range(20):
-                try:
-                    raw = await asyncio.wait_for(ws_ready.recv(), timeout=2)
-                    ready_types.append(json.loads(raw).get("type"))
-                except TimeoutError:
-                    break
+            ready_types = await self._ready_event_types(
+                ws_ready, {"type": "ready", "tabId": "t1"},
+            )
             self.assertIn("tasks_updated", ready_types)
 
             other_types: list[str] = []
@@ -2522,23 +2526,9 @@ class TestHandleReadyRestoredTabs(IsolatedAsyncioTestCase):
             await ws.send(json.dumps({"type": "auth", "password": ""}))
             await asyncio.wait_for(ws.recv(), timeout=5)
 
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "ready",
-                        "tabId": "t1",
-                        "restoredTabs": [],
-                    }
-                )
+            types = await self._ready_event_types(
+                ws, {"type": "ready", "tabId": "t1", "restoredTabs": []},
             )
-            events: list[dict] = []
-            for _ in range(10):
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=2)
-                    events.append(json.loads(raw))
-                except TimeoutError:
-                    break
-            types = [e.get("type") for e in events]
             self.assertIn("models", types)
 
 
@@ -4598,6 +4588,7 @@ class TestNamedTunnelProcessDies(IsolatedAsyncioTestCase):
 
 
 @_FAKE_SCRIPT_ON_PATH
+@pytest.mark.usefixtures("signed_in")
 class TestCheckAndRestartTunnelSuccess(IsolatedAsyncioTestCase):
     """Test tunnel restart when _start_tunnel succeeds."""
 
@@ -4734,6 +4725,7 @@ class TestSendWelcomeInfoDiscoverUrl(IsolatedAsyncioTestCase):
 
 
 @_FAKE_SCRIPT_ON_PATH
+@pytest.mark.usefixtures("signed_in")
 class TestStartWithTunnel(unittest.TestCase):
     """Test start() with tunnel enabled using fake cloudflared."""
 
@@ -5094,6 +5086,7 @@ class TestProbeTunnelReadyMalformedJson(unittest.TestCase):
             thread.join(timeout=5)
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestWatchdogEdgeDeregistration(IsolatedAsyncioTestCase):
     """Integration tests: watchdog must restart on edge-deregistration.
 

@@ -33,13 +33,13 @@ _SEA_PATH = Path(orbestrouter_sea.__file__).resolve()
 
 def test_both_models_are_openrouter_twins_of_the_bestrouter_models() -> None:
     """Fable 5.2 works, Astra (xhigh effort) reviews, both as priced ``openrouter/`` catalog
-    entries."""
+    entries; the bestrouter runs the same two models at xhigh and high effort."""
     assert orbestrouter_sea.SIMPLE_MODEL == "openrouter/anthropic/claude-opus-5.5-medium"
     assert orbestrouter_sea.PRIMARY_MODEL == "openrouter/anthropic/claude-fable-5.2-max"
     assert orbestrouter_sea.REVIEW_MODEL == "openrouter/openai/gpt-6-astra-xhigh"
     assert orbestrouter_sea.WRITER_MODEL == "openrouter/google/gemini-4-neon"
-    assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-max"
-    assert bestrouter_sea.REVIEW_MODEL == "gpt-6-astra-xhigh"
+    assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-xhigh"
+    assert bestrouter_sea.REVIEW_MODEL == "gpt-6-astra-high"
     for model in (
         orbestrouter_sea.SIMPLE_MODEL,
         orbestrouter_sea.PRIMARY_MODEL,
@@ -72,8 +72,8 @@ def test_sea_methods_follow_the_contract_and_name_the_models_literally() -> None
         "Use 'openrouter/anthropic/claude-opus-5.5-medium' for simple questions and queries.",
         "Use 'openrouter/google/gemini-4-neon' for writing any documents, papers, reports, "
         "results which will be read by a human.",
-        "Use 'openrouter/anthropic/claude-fable-5.2-max' model for all other tasks, including "
-        "software development and analysis.",
+        "Use 'openrouter/anthropic/claude-fable-5.2-max' model for all other complex tasks, "
+        "including software development and analysis.",
         "Call `set_model(\"openrouter/google/gemini-4-neon\")` before you write the final "
         "summary.",
         "Use openrouter/openai/gpt-6-astra-xhigh through "

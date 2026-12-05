@@ -645,7 +645,7 @@ A chat can be in a project (the web app's Projects page; table
 whose chat is in one reads the project's settings before
 `config.json` and the key store.  A project can override
 `default_work_dir`, `default_model`, `max_budget`, `use_web_browser`,
-`use_memory`, `compaction`, `chrome_bridge`,
+`use_memory`, `compaction`, `summaries`, `chrome_bridge`,
 `claude_code_use_subscription` and `codex_use_subscription`
 (`projects.CONFIG_KEYS`) and any variable of
 the key store (`API_KEY_ENV_VARS`); it stores only what differs from
@@ -657,14 +657,31 @@ written the SEA's settings on the command), so a `run()` argument, a
 the project wins over the Settings sheet: a `maxBudget` or
 `useWebTools` the command does not carry is the project's
 (`projects.config_with`), and so is an absent `useMemory`.  The
-Compaction switch, the API keys and the two subscription switches are
+Compaction switch, the "Show/hide summaries" switch, the API keys and
+the two subscription switches are
 not carried on the command: the run reads them through a `Config`
 overlay (`kiss.core.config.run_overlay`, filled from
 `projects.overlay_fields`; a context variable, so two tasks of
 different projects use different keys at the same time).  A project's
 Compaction switch therefore stands in for the daemon's global one for
 that run, which compacts only while that switch is on and its own
-`compaction` is not `false`; the run's model is built anew when the
+`compaction` is not `false`; a project's `summaries` decides the same
+way whether its runs are offered the `summary` tool and told its
+10-step rule (off: neither, so no token is spent on a summary;
+`SorcarAgent.run` reads `summaries` once, under the overlay, builds
+no `summary` tool, takes the name out of a tool profile's offer and
+strips the rule from the run's system prompt with
+`sorcar_agent.without_summary_rules`: the "Periodic Activity
+Summaries" section of `SYSTEM.md` and every bullet of a SEA's prompt
+that names both the `Steps:` footer and the `summary` tool, as the
+routers, `merge`, `rsi7d` and `git_extract_knowledge` word it; such
+a run records `summaries: false` in its `task_settings` event, which
+is why `rsi7d` raises no `no_summary` signal for it; the global
+switch is `summaries` in `config.json`, applied as
+`DEFAULT_CONFIG.summaries` by `apply_config_to_env`, and its default
+is seeded from `KISS_SUMMARIES`, so `=0` in the environment opts out
+until the switch is saved from the panel); the
+run's model is built anew when the
 overlay differs from the one the agent's model was built under; and
 its shell commands and CLI children (`cc/`, `codex/`) find the
 project's keys in their environment in place of the daemon's
@@ -677,14 +694,27 @@ that is gone leaves the chat where it is), and names none for a task
 of a registered `machine`: projects are each daemon's own.  A
 headless `run_sea()` and a library run read no project.
 The daemon resolves both working directory and model on every run
-(`TaskRunner._enter_project` and `_apply_project_defaults`): an
-explicit `workDir` or `model` on the command wins first, then any
-chat-level pick kept on the tab in `TabRegistry` (`pickedWorkDir`,
-`pickedModel`, `pickedModelMachine`, broadcast in `tabs_state` and
-cleared when the tab switches to another chat), then the chat's
-project (`default_work_dir`, `default_model`), then the Settings
-sheet's global defaults (`work_dir` and `default_model` in
-`config.json`).  At daemon start, `user_config.startup_work_dir`
+(`TaskRunner._enter_project` and `_apply_project_defaults`).  The
+model: an explicit `model` on the command wins first, then the
+chat-level pick kept on the tab in `TabRegistry` (`pickedModel`,
+`pickedModelMachine`, broadcast in `tabs_state` and cleared when the
+tab switches to another chat), then the chat's project
+(`default_model`), then the Settings sheet's global `default_model`
+in `config.json`.  The folder of a task in no project: an explicit
+`workDir` on the command, then the tab's `pickedWorkDir`, then the
+global `work_dir`.  A task in a project runs in the project's
+`default_work_dir`, else in the global `work_dir`, whatever folder
+its command names or its tab picked (`projects.run_project` tells a
+project that overrides nothing from no project); only a sub-agent
+dispatch (`parentTaskId`) keeps the folder its command names.  The
+page shows the same rule: the folder drop-down of a project's chat is
+locked on that folder.  A `submit` for a registered `machine` names
+the folder the page's header shows for that machine as
+`machineWorkDir`: the forwarder sends it on as the command's
+`workDir` (`RemoteTab._frame`) and drops a `workDir` of the page,
+which is a path of this machine.  A SEA's own `work_dir` setting
+still replaces the settled folder; a relative one is anchored at it
+(`sea_apply.calling_work_dir`).  At daemon start, `user_config.startup_work_dir`
 resolves `--workdir`, stored `work_dir` (first folding in and
 removing the retired `default_work_dir` key via
 `_fold_default_work_dir_locked`), `$KISS_WORKDIR`, and then the user's
@@ -998,8 +1028,9 @@ to `finish` plus what its `tools()` returns, as on the daemon.  It first imports
 missing store is empty, so keys already in the environment serve),
 then applies the settings saved in `$KISS_HOME/config.json` as the
 daemon does at start-up (`apply_config_to_env(load_config())`: the
-default `max_budget`, the Claude Code / Codex subscription switches
-and the global Compaction switch, `compaction`), so a headless run
+default `max_budget`, the Claude Code / Codex subscription switches,
+the global Compaction switch, `compaction`, and the global
+"Show/hide summaries" switch, `summaries`), so a headless run
 honours what the user saved instead of the declared defaults.
 It returns a `SeaRunResult`: the
 `result` text, `success`, the `error` that ended the run (`""` when it
@@ -1285,7 +1316,11 @@ top-level `task_history` prompts and `steer_inputs`
 symbols; a background thread brings the index up to date, and a
 completion request only wakes it when SQLite's `PRAGMA data_version`
 moved: the request itself never reads the history, so the words of a
-prompt are offered a moment after it is stored),
+prompt are offered a moment after it is stored; the composer's "Turn
+off autocomplete" button, left of Save, is the page's own, kept per
+browser as `kissAutocomplete` in `localStorage`: turned off, the page
+sends no `complete` for the ghost text and the suggestion list, while
+the `@` file list and the `/` command list still ask),
 so a prompt or a `/ask` line typed there would otherwise be forgotten;
 a `run` and a `userAnswer` are not recorded, and a refused local write
 is logged as a warning rather than failing the command).  What
@@ -1302,9 +1337,9 @@ inherited (its model, budget share, prompt suffixes and model
 configuration are).  The forwarded `parentTaskId`/`parentTabId` make
 it a sub-agent run on the remote daemon too: no top-level tab on
 either daemon, the `new_tab` it broadcasts is relayed (once the run's
-own frames have told its task id, since the remote announces every
-sub-agent run to every client) under the caller's tab, so every
-surface here opens the nested sub-agent tab,
+own frames have told its task id, since the remote announces other
+sub-agent runs on the same stream) under the caller's tab, so every
+surface of that tab's user here opens the nested sub-agent tab,
 streams its transcript (a forwarded `resumeSession`) and closes it on
 the relayed `subagentDone` (a link lost meanwhile, or the caller's
 tab leaving the stream on a `newChat`, a re-bind or a resume into it,
@@ -1528,7 +1563,7 @@ commands and runs that already carry an `seaPath` keep their agent,
 with the picker's methods folded in first (see
 [Extending a SEA](#extending-a-sea-python-inheritance)).  The bundled
 `autorouter`, `bestrouter`, its OpenRouter-only twin
-`orbestrouter` and its copy `ksrouter`, `ccxbestrouter` (the bestrouter on `cc/` and `codex/`
+`orbestrouter` and its sibling `ksrouter`, `ccxbestrouter` (the bestrouter on `cc/` and `codex/`
 models) and `brbestrouter` (the bestrouter on Amazon Bedrock models) are
 such SEAs; `bestrouter` is three methods besides `description()`:
 
@@ -1754,14 +1789,28 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   a page finds the chat's project with it, whether or not it holds the
   launching tab, and that project's own "Play chat send/receive
   sounds" setting, when the project has one, decides instead of the
-  browser's.  The
+  browser's.  The Settings sheet's "Voice and Speech" subpanel is
+  the page's own too (`media/audioPrefs.js`, `window.KissAudio`): the
+  microphone the voice trigger and dictation listen on, the speaker
+  the sounds and the `talk` clips play on and "Mute sounds and
+  speech" are kept per browser in `localStorage` (`kissAudioMic`,
+  `kissAudioSpeaker`, `kissAudioMuted`), never sent to the daemon,
+  and a mute silences the sounds and the speech whatever that
+  checkbox or a project says.  The
   unattended verdict is decided on the text as submitted
   (plus `appendToPrompt`), before the SEA a `/xxx` prompt turns into
   can replace the text (the scheduled `/recommendations now` does),
   and stamped on the
   agent as `is_unattended` (read by `cron_agent.is_unattended`, which
   makes `ask_user_question` refuse); `is_cron_job` is stamped from the
-  wire flag.  No SEA setting.
+  wire flag.  No SEA setting.  A cron run is recorded without a user
+  (`task_history.user` is empty): no signed-in person sent it.  So is
+  every run sent from a process of a command job, whatever `cron_job`
+  says (wire field `noUser`, set from `KISS_CRON_JOB`): the tasks of
+  a messaging channel's scheduled tick, which pass `cron_job=False`,
+  are nobody's too.  The daemon takes this from a program only (the
+  local Python client, another daemon's link); a page's task is its
+  user's whatever it sends.
 - **`attachments`** — the files sent with the prompt (an image or
   PDF the user attached), each `{"mimeType", "data"}` with base64
   `data`, the webapp's `submit` wire shape; sent as the wire field
@@ -1789,8 +1838,9 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   the follow-up run's attachments (one entry per block), and leftover
   prompts re-submitted after the run keep theirs
   (`task_runner._redispatch_leftover_prompts`: consecutive plain
-  messages become one prompt joined by blank lines with their files
-  pooled, a `<task>` message is a re-run of its own with its own
+  messages of one user become one prompt joined by blank lines with
+  their files pooled, a message of another user starts a prompt of
+  its own, a `<task>` message is a re-run of its own with its own
   files, the first re-run is the tab's next run and the rest are
   submitted to it one by one as if typed while it runs; a run that returned before its
   subtask loop — a `/xxx help` answer, a run refused for want of a
@@ -2176,7 +2226,14 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   otherwise block `sendall` for good), the call fails with `the
   extension stopped reading; '<cmd>' could not be sent within the Ns
   left of its timeout`, and the watchdog is cancelled once the write
-  returned so it never cuts a later, healthy connection.  The
+  returned so it never cuts a later, healthy connection.  A command
+  that gets the connection with less than `_SEND_MIN_SECS` (0.05 s) of
+  its timeout left is not written at all (the wait for a busy
+  connection can end late and still get it; a watchdog of nothing
+  would cut a healthy connection and lose every answer in flight): it
+  fails with `the extension connection stayed busy past Ns; '<cmd>'
+  was not sent`, the connection stays, and a detach is asked for
+  again.  The
   bridge's locks are reentrant and taken through
   `kiss.core.locked.locked_call`, so a Stop landing right after an
   acquire cannot leave a lock held by a dead thread.  On the
@@ -5005,6 +5062,25 @@ result2 = sorcar.run(
 
 An SEA can also force a specific chat via `settings()["chat_id"]`.
 
+On a machine several people sign in to, every user has chat tabs of
+their own.  The daemon keeps one registry of tabs (`TabRegistry`,
+`tabs.json`); a tab belongs to the guest whose page opened it, and
+every other tab to the machine's owner: one opened from the machine
+itself, with the remote password, or by a program (`sorcar.run()`,
+the CLI, a channel, a scheduled job).  A page is sent the tabs of its
+user (`tabs_state`) and the events of those tabs, nothing of another
+user's.  The rule of one tab per chat and the limit of 512 tabs hold
+per user, so two users can have the same chat open, each in a tab of
+their own: a task either of them starts there runs live in both.  A
+chat of a registered machine can be open in a tab of each user too:
+the stream of a guest's tab names the guest in what it forwards
+(`tabUser`), and the machine's daemon keeps that tab under a user of
+that guest alone (`peer <address>` in its `tabs.json`), beside the tab
+of this machine's owner on the chat.  A machine whose daemon predates
+this keeps one tab per chat for all who reach it through this one.  A
+guest the owner no longer allows loses their tabs; a task running in
+one goes on, as it does when its tab is closed.
+
 
 ## Model configuration
 
@@ -5298,9 +5374,16 @@ family's multiples of its own short-context rates: Claude Sonnet 4.5
 bills a single request whose prompt exceeds 200,000 tokens at 2x the
 input and cache rates and 1.5x the output rate, Haiku 5.5 one over
 100,000 at 5x every rate, GPT-5.4 through GPT-6.2 (every GPT-6 point
-release; not the 5.4 mini and nano) one over 272,000 and Gemini 2.5
-and 3.1 Pro one over
-200,000 at 2x input and cache and 1.5x output.  Neither rule applies
+release; not the 5.4 mini and nano) one over 272,000 and Gemini 3.1
+Pro one over 200,000 at 2x input and cache and 1.5x output (direct
+`gemini-2.5-pro` no longer has a long-context uplift because Google
+routes it to `gemini-3.8-flash` at flat rates, whereas OpenRouter's
+`openrouter/google/gemini-2.5-pro-preview` carries its own 200K
+`prompt_tiers`).  In `calculate_cost`, written cache tokens on a
+model with no separate `cache_write_price_per_1M` default to the
+input rate (and 1-hour cache writes default to
+`cache_write_price_per_1M`), rather than $0.  Neither long-prompt
+rule applies
 to summed multi-request counts (`single_request=False`), which bill
 every token at the short-context rates, and the name-based rule is
 not applied to a decisions-only entry (`dec` without `gen`, such as
@@ -5317,7 +5400,23 @@ output, $0.60 cache read, $7.50 and $12 cache writes).  Sonnet 4.6
 and every other Claude model bill long prompts at their standard
 rates.
 
-The catalog holds standard rates.  When the response says the call
+The catalog holds standard rates (for `bedrock/` names resolved from
+a direct Claude or GPT entry, `_lookup_model_info` scales every
+per-1M price by `bedrock_price_factor`: in commercial regions, 1.1x
+(`_BEDROCK_GEO_PRICE_FACTOR`) for geographic or in-region profiles
+of Claude 4.5+ or OpenAI GPT models and for every profile of GPT
+models sold at one rate (`_BEDROCK_OPENAI_ONE_RATE`: `gpt-5.5`,
+`gpt-5.4`); in AWS GovCloud (US) (`_bedrock_in_govcloud`: a
+`us-gov.` profile, an `arn:aws-us-gov:` ARN, or an in-region id
+called in a `us-gov-*` region), 1.2x for Claude
+(`_BEDROCK_GOVCLOUD_CLAUDE_FACTOR`) and 1.32x for OpenAI GPT
+(`_BEDROCK_GOVCLOUD_OPENAI_FACTOR`: the AWS price list's rate, 1.2x
+the commercial in-region one; the model cards print 1.35x).  Both
+Bedrock adapters call
+`bedrock_rebill_for_region` when building or reusing their client so
+a saved `AWS_REGION` change updates pricing for in-region ids, and
+unlisted `bedrock/<id>-<level>` effort aliases resolve to their base
+entry via `_unlisted_alias_base`).  When the response says the call
 was served at another rate, the agent multiplies the `calculate_cost`
 estimate by the adapter's `cost_multiplier_for_response`; a cost the
 provider reports itself is taken as reported.  For OpenAI the factor
@@ -5330,15 +5429,24 @@ one of OpenAI's ten regional data-residency hosts,
 `<region>.api.openai.com` (`_OPENAI_REGIONAL_HOSTS`), bills GPT-5.4
 and later 10% more, and its FedRAMP host `gov.api.openai.com` every
 model 10% more, so a SEA whose `model_config` names such a
-`base_url` is charged that rate.  For Anthropic it is fast mode
-(`usage.speed` `fast`, 2x) and US-only inference
-(`usage.inference_geo` `us`, 1.1x on Claude 4.6 and later), which
-stack and never apply on Bedrock (`anthropic_model.price_modifier_factor`).
-For Gemini it is the service tier that served the call, or the
-`service_tier` the `model_config` asked for when the response names
-none (Priority 1.8x, Flex 0.5x; cached input has its own factor on
-the models of `gemini_model._TIER_CACHED_INPUT`, where Flex leaves it
-at the standard price on the Gemini 2.5 and 3 models and on 3.1 Pro).
+`base_url` is charged that rate.  For Anthropic, a refusal before
+any output outside `BILLED_REFUSAL_CATEGORIES` (`bio`,
+`frontier_llm`, `reasoning_extraction`) returns 0.0
+(`anthropic_model.is_unbilled_refusal`, on both the API and Bedrock,
+and shared per request by `claude_code_model`); any other direct API
+response stacks fast mode (`usage.speed` `fast`, 2x) and US-only
+inference (`usage.inference_geo` `us`, 1.1x on Claude 4.6 and
+later), which never apply on Bedrock
+(`anthropic_model.price_modifier_factor`).  For Gemini it is the
+service tier that served the call, or the `service_tier` the
+`model_config` asked for when the response names none (Priority
+1.8x, Flex 0.5x; cached input has its own factor on the models of
+`gemini_model._TIER_CACHED_INPUT`, where Flex leaves it at the
+standard price on the Gemini 2.5 and 3 models and on 3.1 Pro, and
+`gemini-3.5-flash-lite` uses its explicit Flex/Priority cached-input
+ratios; deprecated ids in `gemini_model._ROUTED_TO` —
+`gemini-2.5-pro` -> `gemini-3.8-flash` and `gemini-2.5-flash` ->
+`gemini-3.5-flash-lite` — follow their serving model's tier rules).
 
 A `cc/*` entry's catalog price is zero, which is what a turn the
 Claude subscription paid for is billed; a turn an API credential
@@ -5385,7 +5493,7 @@ environment carries `-mid_conv_system` in front of whatever
 that capability the CLI's one conversation cache breakpoint is on
 the last transcript block instead of on a system message the CLI
 appends after it, and an entry the user set in that variable, coming
-later, still wins.
+later, takes precedence over it.
 
 An `openrouter/*` entry holds the prices of the model's record in
 OpenRouter's `/api/v1/models` listing, with two exceptions.  The
@@ -5416,7 +5524,9 @@ left alone.  For an
 shows and the estimate used when a response reports no cost; the cost
 recorded for a call is the one OpenRouter reports for it
 (`usage.cost`, plus `usage.cost_details.upstream_inference_cost` when
-`usage.is_byok` is true: `extract_cost_from_response`).
+`usage.is_byok` is true: `extract_cost_from_response`, shared in the
+same form with `_usd_amount` validation by
+`DecisionsModel.extract_cost_from_response` for `decide` calls).
 
 `$KISS_HOME/MY_MODELS.json` is the custom-model registry the
 settings panel's Add / Edit / Delete buttons maintain
@@ -5821,8 +5931,8 @@ carries what it reported so far); and `RunRefusedError` when the
 daemon turns the `run` down with an `error` event of `code:
 "prompt_refused"` (a self-update being installed is the case an API
 client can hit; so is `Cannot start task: the tab limit is
-reached.`, a run whose tab the shared registry would not register
-because `tab_registry._MAX_TABS`, 512, are open, the admitted task
+reached.`, a run whose tab the tab registry would not register
+because `tab_registry._MAX_TABS`, 512, are open for that user, the admitted task
 unregistered again before it starts): nothing ran or was spent, so the wait ends at once
 with the daemon's reason instead of lasting the whole `timeout`;
 and `CancelledError` when the caller sets the `cancel` event: the
@@ -6166,25 +6276,32 @@ event of which carries a cost.
   whole once and appended under an exclusive file lock held for that
   one line, so the sub-agents of one run cannot overwrite each other's
   rows, Windows's seek-then-write emulation of `O_APPEND` included), `/bestrouter` (its
-  `settings()` starts every task of the tab on `claude-opus-5-5-medium`
+  `settings()` starts every task of the tab on `claude-opus-5-5-high`
   (`bestrouter_sea.SIMPLE_MODEL`), which answers simple questions and
   queries itself; its routing protocol (`SYSTEM_PROMPT`, shared with
-  the four routers below through `routing_prompt(router, simple,
-  primary, review, writer)`) tells the agent to use
+  `/orbestrouter`, `/ccxbestrouter` and `/brbestrouter` below through
+  `routing_prompt(router, simple, primary, review, writer)`) tells the agent to use
   `gemini-4-neon-high` (`WRITER_MODEL`) for the documents,
   papers, reports and results a human reads, the final summary included,
-  `claude-fable-5-2-max` (`PRIMARY_MODEL`, a `set_model` call away) for
+  `claude-fable-5-2-xhigh` (`PRIMARY_MODEL`, a `set_model` call away) for
   every other task, software development and analysis included, and to have
-  `gpt-6-astra-xhigh` (`REVIEW_MODEL`) review the work of both read-only, dispatched
+  `gpt-6-astra-high` (`REVIEW_MODEL`) review the work of both read-only, dispatched
   with a non-blocking `run_agent(model=..., tool_profile="review",
   wait="false")` on at most 75% of the budget and collected with
-  `agent_job`), `/orbestrouter` and its copy `/ksrouter`
+  `agent_job`), `/orbestrouter`
   (the bestrouter with every candidate taken from the OpenRouter vendor:
   it starts on
   `openrouter/anthropic/claude-opus-5.5-medium`, works on
   `openrouter/anthropic/claude-fable-5.2-max`, writes on
   `openrouter/google/gemini-4-neon` and is reviewed by
-  `openrouter/openai/gpt-6-astra-xhigh`), `/ccxbestrouter` (the bestrouter on
+  `openrouter/openai/gpt-6-astra-xhigh`) and its sibling `/ksrouter`
+  (an OpenRouter router that keeps its own copy of the protocol in
+  `ksrouter_sea.SYSTEM_PROMPT`, so its models and rules change without
+  touching the others: it starts on
+  `openrouter/anthropic/claude-opus-5.5-high`, works on
+  `openrouter/anthropic/claude-fable-5.2-max`, writes on
+  `openrouter/google/gemini-4-neon-xhigh` and is reviewed by
+  `openrouter/openai/gpt-6.2-astra-xhigh`), `/ccxbestrouter` (the bestrouter on
   the Claude Code and Codex CLIs, so a Claude subscription and a ChatGPT
   subscription run it without API tokens: `ccxbestrouter_sea.SIMPLE_MODEL`
   is `cc/claude-opus-5-5-medium`, `PRIMARY_MODEL` `cc/claude-fable-5-2-max`,
@@ -6193,9 +6310,10 @@ event of which carries a cost.
   `routing_prompt(...)` with those names), `/brbestrouter`
   (the bestrouter on Amazon Bedrock, so one set of AWS credentials runs it:
   `brbestrouter_sea.SIMPLE_MODEL` is
-  `bedrock/global.anthropic.claude-opus-5-5-medium`, `PRIMARY_MODEL` and
-  `WRITER_MODEL` `bedrock/global.anthropic.claude-opus-5-5-max` and `REVIEW_MODEL`
-  `bedrock/global.anthropic.claude-fable-5-1-max`), the hidden
+  `bedrock/global.anthropic.claude-opus-5-5-medium`, `PRIMARY_MODEL`
+  `bedrock/global.anthropic.claude-fable-5-2`, `WRITER_MODEL`
+  `bedrock/global.anthropic.claude-opus-5-5` and `REVIEW_MODEL`
+  `bedrock/global.openai.gpt-6.2-astra`), the hidden
   `coding` SEA (unattended coding in a Docker container, or on a
   remote sandbox through an `exec:<url>` bridge, for benchmark
   trials; its `settings()` is `{"hidden": True}`, so there is no
@@ -6925,9 +7043,8 @@ event of which carries a cost.
   echo the stamp, read by `commands.request_generation` for
   `myModelsData`, `machines` and `taskTags` and by the `models` and
   `history` handlers themselves; a page stamps
-  some of its own requests the same way — its machine adds, whose
-  answers the Machines subpanel tells apart by generation, and its
-  history and model-list requests — and a command that carries none
+  some of its own requests the same way (its machine requests, and its
+  history and model-list requests) and a command that carries none
   gets its reply unstamped (a `history` reply says `generation: 0`);
   the stamp is echoed to the
   requester only, links and pages each counting from 0), after which a
@@ -7000,16 +7117,15 @@ event of which carries a cost.
   (30) or more, shuts down every cached socket, kills the ssh forwards
   that are not mid-login and clears the back-offs, so the first request
   after a wake dials afresh instead of hanging for its whole budget on a
-  dead socket; the Machines subpanel's report is cached for
+  dead socket; the `getMachines` report is cached for
   `sidebar_panels.MACHINES_STATUS_TTL_SECONDS` (60), or
   `MACHINES_DOWN_TTL_SECONDS` (10) while any machine is unreachable,
-  and the next panel request after that, the page's 30 s poll or the
-  panel's refresh button, re-pings them),
+  and the next `getMachines` request after that re-pings them),
   and clicking one resumes that chat in a local tab bound to the machine,
   the transcript area saying `Loading the chat from <machine>…` under
   the task panel until the tab's first `status`, its transcript or an
   error arrives (`main.js` `showRemoteChatLoader`; the line is removed
-  from a parked tab too; the bind publishes the tab in the shared
+  from a parked tab too; the bind publishes the tab in the user's tab
   registry with no chat or task of this daemon's, `RemoteTabs._publish`,
   dropping the local chat the tab showed before with its chat view, task
   pin and printer subscriptions, so a local task it was streaming is no
@@ -7033,8 +7149,9 @@ event of which carries a cost.
   (`tabMachine`) before its transcript, as the bound tab's is, so the
   drop-down shows the machine for the sub-agent tab as for its parent
   (the announcement is delivered under the stream's lock that made the
-  tab one of its own, to every client, so no frame of the tab can
-  overtake it; a sub-agent tab that leaves the stream for a chat, a
+  tab one of its own, to every client that is sent the tab's frames,
+  so no frame of the tab can overtake it; a sub-agent tab that leaves
+  the stream for a chat, a
   `resumeSession` with a `chatId`, has the binding announced gone the
   same way, while a `scoped` resume of the task the sub-agent tab is
   named after is the tab's own fetch of its deferred transcript and is
@@ -7235,25 +7352,47 @@ event of which carries a cost.
   other XML type), `size`, `base64` and `download: true`, which the
   tab shows as a `Download <name>` link, and for a larger one with
   `File too large to display: <path>`; the composer's Save button
-  keeps one text for every chat, window and browser in
-  `$KISS_HOME/saved_input.txt` of the daemon the page talks to
-  (`input_draft.save_reply`, `read_reply`; never forwarded to a
-  machine): `saveInputDraft` (`text`, the list `was`, the sender's
-  `seq`) writes the text, or with an empty `text` (sent when the saved
-  text is submitted or cleared) deletes the file only while it holds
-  one of the texts in `was`, so what another browser saved since
-  stays, and `getInputDraft`, which a starting page sends unless it
-  still owes a save, reads it; both are answered to the sender alone
-  with `inputDraft` (`text`, what the file holds now, and `path`; a
-  save's echoes its `seq` and carries an `error` when the file is as
-  it was: a text over `MAX_INPUT_DRAFT_BYTES`, 1,000,000 UTF-8 bytes,
-  gets `Not saved: the text is longer than 1 MB.`); the page keeps a
-  copy in `localStorage` (`kiss-saved-input`), posts a save the daemon
-  has not answered again when the connection is back, and puts the
-  text back once per page load, into an empty prompt box only; the
+  opens the folder dialog as "Save Prompt" (its `save` mode: a
+  "File name" box under the folder list, `prompt.md` at first), on the
+  machine and in the folder the Explorer shows, and saves the prompt
+  as the composer held it when the button was pressed with two
+  commands of the Explorer: `fsAction` with `newFile` in the folder
+  picked (`workDir` that folder, `name` the file's, which may hold
+  folders to create, a token `prompt:<n>`), which refuses a name that
+  is taken (`exists`: the dialog then shows `<path> already exists.`
+  with a Replace button), then `saveFile` (`path` the new file, or
+  the one to replace, `content`, `force: true`, the same kind of
+  token); `fileSaved` closes the dialog with the notification
+  `Prompt saved to <path>`, a refusal of either command stays in the
+  dialog, and no save is started while the daemon is unreachable; the
   settings sheet opens for the machine too, so its commands
   (`getConfig`, `saveConfig`, `getMyModels`, `getClaudeCodeStatus`,
   `getCodexStatus`, `startCodexLogin`, `saveMyModel`, `deleteMyModel`,
+  the five of its "Access my machine from the Internet" subpanel:
+  `getTunnelStatus`, `setTunnelMode` (`mode`, one of `cloudflare`,
+  `cloudflare-named`, `tailscale` and `kiss-relay`; for the named
+  Cloudflare tunnel also its `token` and `url`), `setAllowedUsers`
+  (`emails`: a list of up to 100 e-mail addresses, stored lower-cased;
+  a list that is not valid or cannot be saved is answered with an
+  `error` event instead) and
+  `tunnelLogout`, each answered with `tunnelStatus` (the `modes` on
+  offer, the `mode` in force, `locked`, the tunnel's public `url`,
+  the tunnel `server` and `name`, the sign-in `providers`, the
+  `account` signed in and its `provider`, `login`, `loginError`,
+  `signInRequired`, `tokenSet` (never the token), `tunnelUrl`,
+  `allowedUsers` and `isOwner`, plus an `error` when the change was
+  refused), and `startTunnelLogin` (`provider`, `google` or `okta`,
+  with an optional `server` and `name`), answered with `tunnelLogin`
+  (the approval page's `url`, its one-time `code` and `completeUrl`,
+  or an `error`); guest sessions are refused on the
+  `sorcar.OWNER_ONLY_COMMANDS` (`setAllowedUsers`, `addAllowedUser`,
+  `setTunnelMode`, `startTunnelLogin`, `tunnelLogout`) and any
+  `saveConfig` touching `users.OWNER_SETTINGS` before local handling
+  or forwarding (a guest's `addAllowedUser` is answered, as the
+  command always is, with a `users` event, whose `error` then carries
+  the refusal, so the Users subpanel shows it where the address was
+  typed; the others get an `error` event), and `_for_guest` clears `remote_password` in
+  `configData` and sets `isOwner: false` in `tunnelStatus` --
   and `getClaudeCodeUsage`, which the model picker's tooltip sends for
   a `cc/` model and `claude_code_usage.claude_usage` answers as
   `claudeCodeUsage` with the Claude plan's `plan`, `available`,
@@ -7263,14 +7402,40 @@ event of which carries a cost.
   and `forwarded`, a machine's `error` frame coming back as the reply's
   `error`, and a `saveConfig` that changes a password-registered
   machine's remote password to another non-empty one re-registers the
-  machine with it (an emptied password is not adopted); an open sheet
+  machine with it (an emptied password is not adopted; a daemon
+  answers a save, `remotePasswordChanged` then `configData`, before
+  the `models` reply that follows it, and a save that names a
+  `default_model` first asks the SEA of that name alone whether it is
+  a model, so the answer waits for no listing of the models: it is
+  waited for `_SAVE_CONFIG_REPLY_SECONDS`, 15 s, longer than the
+  link's usual budget, the time of that one check; the machine lists
+  its models on the connection the save came in on and reads that
+  connection's next frame only afterwards, so the link drops its
+  socket in the turn the answer arrives,
+  `MachineLink.request(close_after=True)`, and its next request, the
+  Machines panel's ping included, opens a connection of its own
+  instead of being reported as unanswered behind that listing; the
+  sheet of a registered machine shows and saves that machine's Max
+  budget per task, Default model and Default working directory, and
+  since a daemon refuses a `work_dir` it cannot run tasks in or a
+  `default_model` it does not offer with a `notice` frame the link
+  skips, `sidebar_panels._refused_defaults` compares the asked
+  `config` with the one the machine's `configData` reply kept and puts
+  the refusal in the reply's `notice`, "<folder> cannot be used as the
+  working directory; keeping <folder>." or "No model is available
+  under the name "<model>"."); an open sheet
   whose drop-down machine changes (a tab switch, the daemon's binding,
   another surface's pick) drops an unsaved in-place custom-model
   edit, saves the edited settings fields to the machine they were
   made for, then loads the new machine's settings (`main.js`
   `syncSettingsMachine`); the chat input's model picker is that
   machine's picker too: `getModels` and `selectModel` stamped `machine`
-  (`sidebar_panels.machine_models_reply`; `selectModel` is no longer
+  (`sidebar_panels.machine_models_reply`; a `getModels` travels on a
+  `models` lane of its own and is waited for `_MODELS_REPLY_SECONDS`,
+  15 s, longer than the usual budget, because a daemon's first listing
+  imports every SEA script and a slow SEA is waited for, and a machine
+  that is only slow to list must not be backed off as not answering;
+  `selectModel` is no longer
   in `remote_tabs.FORWARDED_COMMANDS`, which holds the tab commands a
   bound tab sends to its machine instead of running here: `submit`,
   `run`, `stop`, `userAnswer`, `appendUserMessage`, `interruptTool`,
@@ -7329,7 +7494,8 @@ event of which carries a cost.
   Schedule, Machines, Skills · Extensions · Plugins, Connectors (the
   `appsStatus` reply), Spend and Recommendations subpanels show
   the machine too, their commands (`getCronJobs`, `cronAction`,
-  `getMachines`, `machineAction`, `getAppsStatus`, `getSkills`,
+  `getMachines`, `machineAction`, `getAppsStatus`, `appAction`,
+  `getSkills`,
   `searchSkills`, `installSkill`, `deleteSkill`, `getPackages`,
   `searchPackages`, `installPackage`, `deletePackage`,
   `getSpendReport`,
@@ -7346,7 +7512,32 @@ event of which carries a cost.
   15 s) and a `skillInstall` or `packageInstall` reply 900 s longer,
   `_SKILL_REPLY_SECONDS`, each on
   a lane named like the reply, so that neither the other subpanels'
-  polls nor a search during an install wait for it), an unreachable
+  polls nor a search during an install wait for it; an `appAction`,
+  the Stop channel or Disconnect button of a connected app's popup in
+  the Connectors subpanel, which removes the app's gateway jobs from
+  the machine's cron store and, for a disconnect, runs the app's
+  `clear_*_auth` tool in a subprocess and probes the apps again, is
+  waited for two probe timeouts longer on the `appAction` lane, and
+  its `appsStatus` reply repeats the `action` and the `app` and carries
+  the `error`, "" when it went through (the page shows the action as
+  under way until that reply, so `sidebar_panels.app_action` returns
+  one also after an action that raised: the `error` alone, without
+  `apps`, as nothing was read); every `appsStatus` reply with apps
+  names the `run` of the daemon that read them and its `serial`, the
+  count of that run's replies in the order the apps were read in
+  (`sidebar_panels.apps_reply`: the probe when one is due, the channel
+  jobs and the number are taken under one hold of `_apps_lock`, which
+  `app_action` holds from before the action to the end of its reading;
+  a refresh's request is timed before it waits for the lock, so
+  refreshes that overlap share one probe, and an action's reading asks
+  after the disconnect, so no probe begun before it answers it), and
+  the page paints no apps of a reply of the run it shows with a lower
+  serial than the one shown, since replies may arrive in another order
+  than they were read in (a poll's and an action's are made by two
+  background tasks and travel on two lanes): such a poll's reply is
+  dropped whole, and such an action's reply still ends the action,
+  tells its `error` and has the Schedule asked again
+  (`handleAppsStatus` in `media/main.js`)), an unreachable
   or refusing machine answering with an empty
   reply of the expected type plus the `error` (a `cronAction`'s,
   `machineAction`'s, `searchSkills`'s or `searchPackages`'s reply,
@@ -7359,10 +7550,11 @@ event of which carries a cost.
   Skills · Extensions · Plugins
   subpanel stamps each
   search with one and shows the answer to its newest search only,
-  since two searches may ask for the same text), so the Machines subpanel
-  shows and edits the registry of the machine it shows while the chat
-  header's drop-down keeps listing this daemon's registry (the page
-  asks an unstamped `getMachines` for it beside the forwarded one);
+  since two searches may ask for the same text), so `getMachines` and
+  `machineAction` can target a remote machine while the chat header's
+  drop-down keeps listing this daemon's registry via an unstamped
+  `getMachines` (the Machines subpanel was removed on 12-04 and
+  replaced in the right sidebar by Users);
   the Skills · Extensions · Plugins subpanel has eight commands; the
   four of its Skills tab are `getSkills` (optional
   `workDir`, else the daemon's work dir), answered with `skills` (rows
@@ -7884,3 +8076,226 @@ event of which carries a cost.
   same `apply_sea` as any `seaPath` run, so a broken
   script fails the run with an `SeaError` before the agent
   starts.
+- Several users may sign in to one machine (`users.py`,
+  `visitor_login.py`, `sorcar.py`, `web_server.py`).  The machine's
+  owner is the Google or Okta account stored in
+  `$KISS_HOME/relay/credentials.json` (lower-cased; empty when signed
+  out); connections authenticated as `local`, `loopback`, or `remote`
+  with `remote_password` act as the owner.  The owner can allow up to
+  `users.MAX_ALLOWED_USERS` (100) additional Google or Okta e-mail
+  addresses under `allowed_users` in `$KISS_HOME/config.json`, edited
+  immediately from Settings (**People who can sign in**) via
+  `setAllowedUsers` (never `saveConfig`).  A visiting browser unlocks
+  with one button per provider in `auth_required.signInProviders`
+  (the owner's provider alone while `allowed_users` is empty; both
+  Google and Okta once any allowed user is listed): `transport.js`
+  calls `GET /api/sign-in/start?provider=<provider>` and
+  `GET /api/sign-in/poll` with the `X-Kiss-Sign-In` header
+  (`visitor_login.py`: 3 starts per IP in 10 minutes, 32 pending
+  total), forwarding `{"any_account": true, "provider": ...}` to the
+  KISS tunnel server.  When approved, the daemon returns
+  `remote_password` to the owner and a fresh **user session token**
+  (32-byte url-safe base64) to an allowed guest (both in the
+  `password` field alongside `user`), storing only the token's
+  SHA-256 hash and when each user last signed in (`lastLogin`) in
+  `$KISS_HOME/users.json` (mode
+  `0600`), up to `users.MAX_SESSIONS` (20) tokens per user (evicting
+  the oldest on further sign-in) so daemon restarts keep sessions
+  alive; any other account is refused (`users.NOT_ALLOWED`) and
+  counted toward the per-IP auth lockout.  The **roster**
+  (`Users.roster`) is the owner, while somebody is signed in to the
+  tunnel server, and then every allowed user ordered by address, also
+  one who never signed in (`online: false`, `lastLogin: 0`).  Every `remote` frame is
+  checked against `remote_password` or `users.json`: changing
+  `remote_password` drops password sessions at their next frame while
+  guest session tokens remain valid, whereas clearing
+  `remote_password` disables all remote access including guest
+  tokens.  A guest connection (`conn_state["token"]` set) is refused
+  with `error` (`"Only the owner of this machine can change this."`) on
+  `setAllowedUsers`, `setTunnelMode`, `startTunnelLogin`,
+  `tunnelLogout` (and on `addAllowedUser`, with that text as the
+  `error` of the `users` event that answers it) and any `saveConfig`
+  containing a key of
+  `users.OWNER_SETTINGS` (`remote_password`, `allowed_users`,
+  `tunnel_provider`, `tunnel_token`, `tunnel_url`, `kiss_relay_url`,
+  `kiss_relay_name`, `kiss_relay_mode`, `kiss_relay_login_provider`),
+  before local execution or remote-machine forwarding; `_for_guest`
+  clears `remote_password` in `configData` and sets `isOwner: false`
+  in `tunnelStatus` and in a forwarded `users`.  `addAllowedUser`
+  (`email`; the `+` of the Users subpanel) appends one address to
+  `allowed_users` without ending anybody's session: the sender is
+  answered with its `users` event, which repeats the `email` and
+  lists the new user at once, and every page gets the `users`
+  broadcast; an address that is allowed already
+  changes nothing, and a refusal (not an e-mail address, 100 users
+  already, nobody signed in to the tunnel server, a guest, settings
+  that cannot be written) is that `users` event with an `error`.
+  Removing an address via `setAllowedUsers`
+  revokes its tokens, closes its open WebSocket connections, closes
+  its chat tabs (tasks already running continue), drops it from the
+  roster and broadcasts updated `users` events.  Every signed-in user
+  can still run tasks with the owner's full machine access, including
+  reading its password and keys: attribution is an audit record, not
+  a security boundary, and Settings advises changing the password too
+  if a removed user should not come back.  On every command,
+  `ServerApi.dispatch` stamps `cmd["user"]` from the connection's
+  authenticated user (daemon links keep a peer-stamped `user` when
+  present; unattended cron and `noUser` runs stamp `""`).  `history.db`
+  records that address in `task_history.user` (sub-agents inherit
+  their parent task's `user`) and in the `user` field of the stored
+  `prompt` events (the task's prompt and, with `steer`, every message
+  typed into the running task) and of the `tool_result` event of an
+  answered question.  `getUsers`, `addAllowedUser` and
+  `setAllowedUsers` emit `users` (`me`, `isOwner`, `chat`, and
+  `users: [{email, owner, online, lastLogin}]`, where
+  `online` means at least one browser page connected: a local Python
+  client, a daemon link and a forwarded user-browser stream do not
+  count).  A `getUsers` or an owner's `addAllowedUser` that names a
+  registered `machine` is forwarded to that machine's daemon
+  (`sidebar_panels.MACHINE_PANEL_REPLIES`), whose `users` reply comes
+  back stamped `machine` and `forwarded`; a machine that does not
+  answer, or whose daemon is from before these commands and refuses
+  them, yields `users: []` (`me: ""`, `isOwner: false`, `chat: false`)
+  with an `error`.  In the web
+  app, the right sidebar's **Users** subpanel (`#meta-users`,
+  replacing **Machines**) is always there and lists the users of this
+  daemon and of every reachable registered machine, one row per
+  address: the page sends a forwarded `getUsers` for each such
+  machine at every `machines` reply, and the rows name their machines
+  once the users of more than one machine are known.  With more than
+  one user listed, `body.several-users` also turns on the `User` row
+  in Task Info and sender labels on prompt and question-answer
+  headers (omitted in exported chats).  Each Users row shows a
+  presence dot, e-mail address with tooltip, `(you)` on self, an
+  `owner` badge and an unread count badge (the folded section header
+  shows total unread); while signed in to the KISS tunnel server
+  (`users.chat` true), clicking a row opens or focuses the direct
+  chat editor tab with that user (closing the phone's right-sidebar
+  drawer first) and the user's own row opens their notes (a tab
+  titled **Notes**), whereas signing out of the tunnel server makes
+  rows non-clickable, clears unread counts and shows
+  `"Chat needs a sign-in to the KISS Tunnel Server in Settings."`.
+  The header's `+` (`#meta-users-add`), shown to the owner of the
+  machine in the chat header's drop-down once that machine lists an
+  owner, opens a form in the subpanel that sends `addAllowedUser` for
+  that machine and shows a refusal's `error` under the address.
+- Direct user-to-user chat (`user_chat.py`, `link_preview.py`,
+  `http_deadline.py`, and `webapp/media/userChat.js`,
+  `userChatFormat.js`, `userChatEmoji.js`, `userChat.css`) opens an
+  editor tab in the content pane per peer (one tab per e-mail
+  address) when the machine is signed in to the KISS tunnel server.
+  A `userChatOpen` takes as `peer` the user themself (their notes: a
+  conversation of kind `note` whose only member is the user, listed by
+  `userChatList` with `peer` equal to the user and `unread` 0), a
+  user of this machine's roster, the partner of a conversation the
+  user already has, or a user of a registered machine signed in with
+  the same account (every machine of one account shares one workspace
+  on the tunnel server; the machine is asked with a forwarded
+  `getUsers`, remembered for `MACHINE_USERS_SECONDS = 5`); anybody
+  else is refused (`forbidden`).
+  `user_chat.py` bridges 12 WebSocket commands (`userChatList`,
+  `userChatOpen`, `userChatHistory`, `userChatSend`, `userChatEdit`,
+  `userChatDelete`, `userChatReact`, `userChatRead`,
+  `userChatTyping`, `userChatUpload`, `userChatUploadCancel`,
+  `userChatDownload`) to `/v1/chat/*` on the tunnel server and emits
+  11 events (`userChatConversations`, `userChatOpened`,
+  `userChatHistory`, `userChatSent`, `userChatEvent`,
+  `userChatTyping`, `userChatUploadAck`, `userChatUploaded`,
+  `userChatFile`, `userChatResync`, `userChatError`) across thread
+  pools (`WORKERS = 8`, `TRANSFERS = 4`, `LOOKUPS = 2`).  File
+  uploads and downloads stream over WebSocket in `CHUNK_BYTES = 196608`
+  (192 KiB raw) base64 chunks (up to `UPLOADS_PER_CONNECTION = 3`
+  files of a connection at once, counted from a file's first chunk
+  until the tunnel server has it, or, for a file cancelled while it
+  is sent on, until that request has ended; the first chunk of a
+  fourth is refused with `rate`, so the web app sends three files of
+  a page at a time, shows the others as `Waiting…` and begins one
+  that was refused all the same again a second later; cancellable via
+  `userChatUploadCancel`); `userChatTyping` is fanned
+  out directly to the peer's open connections on this daemon and never
+  stored (the tunnel server is asked only for the members of a
+  conversation not opened since the daemon started; a failure is
+  silent).  While the machine is signed in to the tunnel server and
+  a connection that sent a `userChat*` command is open (one user is
+  enough; the web app sends `userChatList` as soon as its `users`
+  event says `chat`, and a client that never uses the chat has the
+  tunnel server asked nothing), a background
+  long-poll reads `GET /v1/chat/events?wait=25` (with 1 s to 60 s
+  backoff on error), pushes events to open connections of the
+  conversation's members and sends `userChatResync` to the
+  connections that asked for a chat when it starts or has fallen
+  behind.  Errors emit `userChatError` (`signed_out`, `unavailable`,
+  `forbidden`, `not_found`, `too_large`, `quota`, `rate`, `invalid`),
+  mapping an older tunnel server's 404 (without a JSON `error` body)
+  or 405 to `"This KISS tunnel server has no chat yet."`, and its
+  400 for a user's notes to `"This KISS tunnel server keeps no notes
+  yet."`.  Once a
+  message is sent, `link_preview.LinkPreviews.previews` fetches Open
+  Graph and HTML title, description and site name for its external
+  HTTP/HTTPS links when it has at most 5 of them, and stores them
+  with the message through an `edit` (a deadline of 5 s per link via
+  `http_deadline.py`, which also ends the requests of
+  `visitor_login.py` and `user_chat.py` at one deadline once their
+  connection exists; a name lookup and a connection attempt are not
+  cut short; 512 KiB/page, 3 redirects, 300 chars/field, 8 KiB
+  encoded total; ignores code spans and fenced blocks; resolves DNS
+  first, rejects non-global addresses, judging an IPv4 address mapped
+  into IPv6 or behind the NAT64 prefix `64:ff9b::/96` as that IPv4
+  address, and connects directly to the resolved IP against DNS
+  rebinding).
+  In the browser, `userChat.js` renders Slack-style formatting
+  directly to DOM nodes (never `innerHTML`): `*bold*` (`**bold**`),
+  `_italic_`, `__underline__`, `~strike~`, inline and fenced code via
+  highlight.js, nested `> ` block quotes (depth 4) and lists (depth
+  6), `/me` and `/shrug`, formatting toolbar and keyboard shortcuts,
+  `http`/`https`/`mailto` links with sender-removable preview cards,
+  `@` mentions (`@here`, `@channel`, members), Unicode / `:shortcode:`
+  with skin tones / emoticons / 1,906-entry emoji picker (bottom
+  sheet below 640 px) / jumbo emoji-only rendering (up to 23) /
+  reactions, multiple attachments via button, drag-and-drop or paste
+  displayed through a strict MIME allow-list of Blob object URLs
+  (PNG/JPEG/GIF/WebP/AVIF/BMP lightbox, audio and video players,
+  collapsible text previews, download cards; never SVG or HTML),
+  22-language titled collapsible snippets (`meta.snippet`),
+  `MediaRecorder` audio, video and screen clips up to 300 s, threaded
+  replies in a side pane (full-pane overlay below 640 px), editing
+  (`Up` arrow in an empty composer edits the last own message;
+  `(edited)` mark), deletion tombstones, quoting, copying, Retry and
+  Delete on failed sends, header presence dot and typing status, date
+  dividers, `New` unread divider and "Mark unread from here"
+  (`userChatRead`).  The view keeps one map `v.known` keyed by
+  message id where higher monotonic `rev` wins (thread reply counts
+  come from the root's `edit` event, never local addition) and
+  `client_id` deduplicates retries.
+- On the KISS tunnel server (`projects/relay/`), `login.go` extends
+  `POST /v1/visit/start` with optional `{"any_account": true,
+  "provider": "google"|"okta"}` (absent or false keeps owner-only
+  sign-in for older daemons) and has `POST /v1/visit/poll` return
+  `{"email", "provider", "owner": true|false}` (audit-logging
+  non-owner approvals) so each machine's daemon enforces its own
+  allow-list (a missing `owner` field from an older tunnel server is
+  read as `true`).  `api.go`, `chatapi.go` and `chatstore.go` serve
+  11 tenant-token-authenticated routes under `/v1/chat/*` (`POST`
+  `open`, `list`, `history`, `send`, `edit`, `delete`, `react`,
+  `read`, `files`; `GET` `files/{id}` and `events` long-polling up to
+  25 s with `after=-1` starting at the tip) backed by SQLite WAL
+  storage (`chat.db`, schema v2, exclusive `chat.db.lock`, mode
+  `0600`) grouped by **workspace** (`<provider>:<subject>` of the
+  tenant's owner, or `tenant:<name>` without one) so all machines of
+  one owner share chat history.  Conversations store `kind` (`"dm"`)
+  and separate `members` rows; every send, edit, delete, react, and
+  thread reply (or reply delete, which bumps the root and appends a
+  root `edit` event) advances message `rev`; files are stored in
+  256 KiB chunks, deletion leaves a **tombstone** (a placeholder
+  keeping the id and thread while clearing text, previews and
+  reactions) and frees file bytes, and unattached uploads and events
+  older than 24 h are pruned.  `kiss-relay server` (`main.go`) adds
+  `-chat-max-file-mb` (default 25 MiB per file) and `-chat-quota-mb`
+  (default 1024 MiB of files per workspace, with non-file rows capped
+  at the same size), alongside fixed limits of 40,000 characters,
+  10 files, 5 previews (8 KiB), 50 distinct reaction emoji (1 to 64
+  bytes), 1,000 conversations per user, 256 KiB JSON request body,
+  1 MiB response budget, per-tenant rate limit of 20 req/s (burst
+  200, 32 in-flight) and a 512 MiB global in-flight memory cap.  The
+  tunnel server must run this version before guests can sign in with
+  their own accounts or users can chat through it.

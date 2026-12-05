@@ -1184,6 +1184,11 @@ def _prune_dead_thread_conns() -> None:
 #: One ``_attached_shm`` entry: ``(db_file_id, shm_file_id)``.
 _ShmMapping = tuple[tuple[int, int], tuple[int, int]]
 
+#: The ``shm_file_id`` recorded for a mapping whose ``-shm`` was unlinked
+#: before the connection that created it was registered.  No file has
+#: it, so :func:`_sidecars_orphaned` finds that mapping dead.
+_SHM_DELETED: tuple[int, int] = (-2, -2)
+
 
 def _sidecars_orphaned(
     current_path: str, current_id: tuple[int, int] | None, attached: _ShmMapping,
@@ -1415,7 +1420,7 @@ _HISTORY_SELECT = (
     "model, work_dir, version, tokens, cost, steps, "
     "is_parallel, "
     "start_ts, end_ts, is_favorite, parent_task_id, max_budget, "
-    "is_side_channel, tags, sea, success, is_cron, machine, is_pinned "
+    "is_side_channel, tags, sea, success, is_cron, machine, is_pinned, user "
     "FROM task_history "
 )
 
@@ -1515,7 +1520,7 @@ def _row_to_extra_json(row: sqlite3.Row) -> str:
         payload["is_favorite"] = bool(row["is_favorite"])
         # Only when set, so a row without them reads exactly as before
         # the columns existed.
-        for key in ("tags", "sea"):
+        for key in ("tags", "sea", "user"):
             if row[key]:
                 payload[key] = _safe_str(row[key])
         if row["is_cron"]:
@@ -1741,7 +1746,12 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             -- panel (_set_task_tags): the tags are the user's from
             -- then on, and nothing derives them again
             -- (task_metadata.write_task_tags).
-            tags_edited INTEGER DEFAULT 0
+            tags_edited INTEGER DEFAULT 0,
+            -- The user whose command started the task: the e-mail
+            -- address that user signed in with (kiss.server.users), ''
+            -- while nobody is signed in on the machine.  A sub-agent's
+            -- row carries its parent's (_add_task).
+            user TEXT DEFAULT ''
         );
         -- One row per chat: a 6-8 word summary of what the chat's tasks
         -- did, the launch instant (epoch ms) of its latest task and
@@ -2553,7 +2563,7 @@ def _register_new_conn(conn: _LockedConnection, current_path: str) -> None:
     wal_deadline = time.monotonic() + 30.0
     while True:
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            journal_mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
             break
         except sqlite3.OperationalError as exc:
             code = getattr(exc, "sqlite_errorcode", None)
@@ -2581,6 +2591,12 @@ def _register_new_conn(conn: _LockedConnection, current_path: str) -> None:
     )
     db_id = _db_file_identity(current_path)
     shm_id = _db_file_identity(current_path + "-shm")
+    if shm_id is None and journal_mode == "wal":
+        # The statements above mapped a -shm that is gone by now: the
+        # sidecars were unlinked while this connection was set up.
+        # Left unrecorded, no ``_get_db()`` looked for them again and
+        # every new connection failed with ``disk I/O error``.
+        shm_id = _SHM_DELETED
     attached = _attached_shm.get(current_path)
     if (
         db_id is not None
@@ -2778,13 +2794,19 @@ def _add_task(
             if parent_task_id
             else _chat_parent_locked(db, chat_id, payload.get("chat_parent_id"))
         )
+        # A sub-agent runs for the user of the task that started it,
+        # whichever connection its own command came over.
+        parent = db.execute(
+            "SELECT user FROM task_history WHERE id = ?", (parent_task_id,),
+        ).fetchone() if parent_task_id else None
+        user = _safe_str(payload.get("user", "") or "") if parent is None else parent[0] or ""
         db.execute(
             "INSERT INTO task_history (id, timestamp, task, chat_id, result, "
             "model, work_dir, version, tokens, cost, steps, is_parallel, "
             "start_ts, end_ts, is_favorite, "
             "parent_task_id, max_budget, owner, is_side_channel, sea, is_cron, "
-            "chat_parent_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "chat_parent_id, user) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 task_id, time.time(), task, chat_id,
                 "Agent Failed Abruptly",
@@ -2805,10 +2827,24 @@ def _add_task(
                 _safe_str(payload.get("sea", "") or ""),
                 1 if payload.get("is_cron") else 0,
                 chat_parent_id,
+                user,
             ),
         )
     _invalidate_chat_context_cache(chat_id)
     return task_id, chat_id
+
+
+def _task_user(task_id: str, unknown: str = "") -> str:
+    """Return the user the task *task_id* runs for: the ``user`` of its row.
+
+    Empty for a task nobody signed in started; *unknown* for an id that
+    names no row (a sub-task's parent that ran on another machine).
+    """
+    with _rw_lock.read_lock():
+        row = _get_db().execute(
+            "SELECT user FROM task_history WHERE id = ?", (task_id,),
+        ).fetchone()
+    return str(row[0] or "") if row is not None else unknown
 
 
 def _allocate_chat_id() -> str:

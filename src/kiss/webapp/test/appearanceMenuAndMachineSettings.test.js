@@ -65,13 +65,17 @@ function testBedrockSubpanel() {
   assert.deepStrictEqual(
     subpanels,
     [
+      'internet-access-toggle',
+      'voice-speech-toggle',
       'api-keys-toggle',
       'custom-models-toggle',
       'bedrock-toggle',
       'claude-code-toggle',
       'codex-toggle',
     ],
-    'Bedrock is the subpanel after Custom Models, Claude Code after it, Codex last',
+    'Internet access opens the form; Voice and Speech is the first subpanel under ' +
+      'the divider, Bedrock the one after Custom Models, Claude Code after it, ' +
+      'Codex last',
   );
   const bedrockBody = byId(win, 'bedrock-body');
   const apiKeysBody = byId(win, 'api-keys-body');
@@ -474,7 +478,7 @@ function testRemoteSheetKeepsThisDaemonsStateApart() {
   // This daemon: web tools off, two custom models.
   send(win, {
     type: 'configData',
-    config: {use_web_browser: false, use_memory: true},
+    config: {use_web_browser: false, use_memory: true, summaries: false},
     apiKeys: {},
     machine: 'laptop',
   });
@@ -509,7 +513,7 @@ function testRemoteSheetKeepsThisDaemonsStateApart() {
     type: 'configData',
     forwarded: true,
     machine: 'gpu-box',
-    config: {use_web_browser: true, use_memory: false},
+    config: {use_web_browser: true, use_memory: false, summaries: true},
     apiKeys: {},
   });
   assert.strictEqual(
@@ -517,6 +521,7 @@ function testRemoteSheetKeepsThisDaemonsStateApart() {
     true,
     "gpu-box's toggle",
   );
+  assert.strictEqual(byId(win, 'cfg-summaries').checked, true, "gpu-box's");
   assert.strictEqual(
     byId(win, 'cfg-use-memory').checked,
     false,
@@ -543,6 +548,7 @@ function testRemoteSheetKeepsThisDaemonsStateApart() {
     true,
     "this daemon's toggle is back",
   );
+  assert.strictEqual(byId(win, 'cfg-summaries').checked, false, 'and this one');
   assert.strictEqual(
     win.document.querySelectorAll('#custom-models-list .custom-model-name')
       .length,

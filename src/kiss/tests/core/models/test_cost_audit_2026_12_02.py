@@ -16,8 +16,11 @@ Each test states the vendor's published figure it was read from on
   (https://ai.google.dev/gemini-api/docs/deprecations and the release
   notes of that day); KISS still billed the retired rates.
 * AWS GovCloud (US) bills Claude at 1.2x the global Bedrock rate and
-  OpenAI GPT at 1.35x OpenAI's list (the AWS price list of us-gov-west-1
-  and the GPT model cards); KISS billed the commercial 1.1x.
+  OpenAI GPT at 1.32x OpenAI's list (the AWS price list of
+  us-gov-west-1); KISS billed the commercial 1.1x.  (The GPT figure was
+  1.35x, read from the model cards, until the 2026-12-05 audit found the
+  GPT usage types in the price list:
+  ``test_cost_audit_2026_12_05.py``.)
 * AWS sells GPT-5.5 and GPT-5.4 at one on-demand rate (1.1x OpenAI's
   list): no ``global`` rate exists for them, yet KISS billed their
   ``global.`` profile at OpenAI's list price.
@@ -110,8 +113,10 @@ def test_no_runnable_model_of_a_paid_vendor_is_left_unpriced() -> None:
 
     ``update_models.py`` adds a vendor-listed model that OpenRouter does
     not list at $0 / $0 with the comment ``NEW: needs pricing``; a run on
-    it is then shown as free.  Subscription CLIs (``cc/``, ``codex/``)
-    and OpenRouter's free models are $0 by design.
+    it is then shown as free.  One whose name extends a priced entry gets
+    that sibling's prices under ``NEW: needs pricing (priced as <sibling>)``:
+    an estimate, to be replaced by the vendor's price as well.  Subscription
+    CLIs (``cc/``, ``codex/``) and OpenRouter's free models are $0 by design.
     """
     catalog = json.loads(PACKAGE_MODEL_INFO_PATH.read_text())
     free_by_design = ("openrouter/", "cc/", "codex/")
@@ -121,7 +126,7 @@ def test_no_runnable_model_of_a_paid_vendor_is_left_unpriced() -> None:
         if not name.startswith(free_by_design)
         and entry.get("gen", True)
         and (
-            entry.get("comment") == "NEW: needs pricing"
+            str(entry.get("comment") or "").startswith("NEW: needs pricing")
             or (not entry.get("input_price_per_1M") and not entry.get("output_price_per_1M"))
         )
     )
@@ -251,15 +256,15 @@ def test_govcloud_arn_and_configured_region_are_govcloud(monkeypatch: pytest.Mon
     assert bedrock_price_factor("bedrock/global.anthropic.claude-haiku-5-5-v1:0") == 1.0
 
 
-def test_govcloud_gpt_profiles_bill_the_model_card_rates() -> None:
-    """GPT-5.6 Terra, AWS GovCloud "Geo CRIS": $2.70 / $3.375 write / $0.27 read / $16.20."""
+def test_govcloud_gpt_profiles_bill_the_price_list_rates() -> None:
+    """GPT-5.6 Terra, AWS GovCloud (US-West): $2.64 / $3.30 write / $0.264 read / $15.84."""
     name = "bedrock/us-gov.openai.gpt-5.6-terra"
-    assert bedrock_price_factor(name) == 1.35
-    assert _rates(name)[:4] == pytest.approx((2.70, 16.20, 0.27, 3.375))
-    # Long context (more than 272K input tokens): $5.40 input, $24.30 output.
+    assert bedrock_price_factor(name) == 1.32
+    assert _rates(name)[:4] == pytest.approx((2.64, 15.84, 0.264, 3.30))
+    # Long context (more than 272K input tokens): $5.28 input, $23.76 output.
     long = calculate_cost(name, 300_000, 10_000)
-    assert long == pytest.approx((300_000 * 5.40 + 10_000 * 24.30) / _M)
-    assert bedrock_price_factor(name + "-high") == 1.35
+    assert long == pytest.approx((300_000 * 5.28 + 10_000 * 23.76) / _M)
+    assert bedrock_price_factor(name + "-high") == 1.32
     assert bedrock_price_factor("bedrock/us.openai.gpt-5.6-terra") == 1.1
     assert bedrock_price_factor("bedrock/global.openai.gpt-5.6-terra") == 1.0
 
@@ -522,7 +527,7 @@ def test_an_in_region_gpt_id_bills_the_region_its_client_was_built_for(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # GPT-5.6 Terra: $2.20 / $13.20 in a commercial region (1.1x OpenAI's
-    # $2 / $12), $2.70 / $16.20 in AWS GovCloud (1.35x).
+    # $2 / $12), $2.64 / $15.84 in AWS GovCloud (1.32x).
     name = "bedrock/openai.gpt-5.6-terra"
     monkeypatch.delenv(BASE_URL_ENV_VAR, raising=False)
     _set_bedrock(monkeypatch, "us-east-1")
@@ -531,7 +536,7 @@ def test_an_in_region_gpt_id_bills_the_region_its_client_was_built_for(
     _set_bedrock(monkeypatch, "us-gov-west-1")
     model.initialize("hi")
     assert "us-gov-west-1" in str(model.client.base_url)
-    assert calculate_cost(model, 10_000, 10_000) == pytest.approx((2.7 + 16.2) / 100)
+    assert calculate_cost(model, 10_000, 10_000) == pytest.approx((2.64 + 15.84) / 100)
 
 
 def test_a_profile_id_keeps_its_price_whatever_region_is_configured(

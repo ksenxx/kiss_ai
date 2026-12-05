@@ -262,18 +262,40 @@ def test_headless_linux_counts_as_remote(tmp_path: Path) -> None:
     assert _TUNNEL in proc.stdout
 
 
-def test_remote_waits_for_tunnel_url_then_gives_hint_on_timeout(tmp_path: Path) -> None:
-    """Remote + URL file without a tunnel yet: wait, then print the hint."""
+def test_remote_daemon_without_tunnel_prints_lan_urls_at_once(tmp_path: Path) -> None:
+    """Remote + URL file without a tunnel: the daemon is up, so no wait and no "did not come up".
+
+    The 2026-12-03 s10s install: the daemon ran no tunnel (nobody signed
+    in) and the installer waited 120 s for one, then said the daemon
+    did not come up.
+    """
     sb = _Sandbox(tmp_path)
     sb.stub_kiss_web()
-    sb.url_file.write_text(_url_json(loopback=_LOOPBACK))
-    proc = sb.run(wait_secs=5)
+    lan = ["https://10.0.0.5:8787", "https://192.168.1.9:8787"]
+    sb.url_file.write_text(json.dumps({"local": "http://localhost:8787", "loopback": _LOOPBACK,
+                                       "lan": lan, "localCa": True}, indent=2))
+    started = time.monotonic()
+    proc = sb.run(wait_secs=60)
+    assert time.monotonic() - started < 30
     assert proc.returncode == 0, proc.stderr
     assert sb.kiss_web_calls() == []
-    assert "did not come up within 5s" in proc.stdout
+    assert "did not come up" not in proc.stdout
+    assert "still waiting" not in proc.stdout
+    assert "The kiss-web daemon is running, but it has no Internet tunnel yet." in proc.stdout
+    printed = [line.strip() for line in proc.stdout.splitlines() if line.startswith("    https:")]
+    assert printed == lan
     # The hint names the binary that was found, since it is rarely on PATH.
-    kiss_web = sb.bin / "kiss-web"
-    assert f"'{kiss_web}' --url" in proc.stdout
+    assert f"KISS_HOME='{sb.kiss_home}' '{sb.bin / 'kiss-web'}' --url" in proc.stdout
+
+
+def test_no_url_file_times_out_with_hint(tmp_path: Path) -> None:
+    """No URL file at all: wait, then say the daemon did not come up and name kiss-web."""
+    sb = _Sandbox(tmp_path)
+    sb.stub_kiss_web()
+    proc = sb.run(wait_secs=5)
+    assert proc.returncode == 0, proc.stderr
+    assert "did not come up within 5s" in proc.stdout
+    assert f"'{sb.bin / 'kiss-web'}' --url" in proc.stdout
     assert "--trust-ca" not in proc.stdout
 
 

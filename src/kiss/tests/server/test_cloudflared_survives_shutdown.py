@@ -44,6 +44,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
+import pytest
+
 import kiss.server.web_server as ws_mod
 from kiss.core.processes import pid_alive
 from kiss.core.user_config import CONFIG_PATH, save_config
@@ -337,6 +339,7 @@ _FAKE_CLOUDFLARED = (
 )
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestCancelledAsyncStartupStopsItsTunnel(IsolatedAsyncioTestCase):
     """The embedder path is the opposite of ``start()``: a cancelled ``start_async``
     must not leave the ``cloudflared`` it spawned running with no listener and no

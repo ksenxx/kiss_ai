@@ -52,6 +52,7 @@ ADDED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("chat_parent_id", "TEXT DEFAULT ''"),
     ("is_pinned", "INTEGER DEFAULT 0"),
     ("tags_edited", "INTEGER DEFAULT 0"),
+    ("user", "TEXT DEFAULT ''"),
 )
 """Columns of ``task_history`` added after the first release, oldest first.
 

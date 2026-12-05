@@ -5,7 +5,9 @@
 """Tests for task history: SQLite storage, events, model/file usage, cleanup."""
 
 import json
+import re
 import shutil
+import sqlite3
 import tempfile
 import time
 from pathlib import Path
@@ -42,6 +44,48 @@ class TestTaskHistory:
     def test_prefix_match_tasks_empty_query(self):
         th._add_task("anything")
         assert th._prefix_match_tasks("", limit=1) == []
+
+    def test_a_task_is_recorded_with_its_user_and_a_sub_agent_with_its_parents(self):
+        """The ``user`` of a row is its command's sender; a sub-agent's is its parent task's."""
+        parent_id, chat_id = th._add_task("parent", extra={"user": "ann@example.org"})
+        child_id, _ = th._add_task(
+            "child", chat_id=chat_id,
+            extra={"user": "bob@example.org", "subagent": {"parent_task_id": parent_id}},
+        )
+        # A sub-agent whose parent ran on another machine has no parent row here.
+        far_id, _ = th._add_task(
+            "far child",
+            extra={"user": "bob@example.org", "subagent": {"parent_task_id": "elsewhere"}},
+        )
+        nobodys_id, _ = th._add_task("nobody's")
+        ids = (parent_id, child_id, far_id, nobodys_id, "no-such-task")
+        assert [th._task_user(task_id) for task_id in ids] == [
+            "ann@example.org", "ann@example.org", "bob@example.org", "", "",
+        ]
+        listed = {entry["task"]: entry["user"] for entry in th._load_history()}
+        assert listed == {
+            "parent": "ann@example.org", "far child": "bob@example.org", "nobody's": "",
+        }
+
+    def test_a_database_from_before_users_is_given_the_column(self):
+        """The tasks of an older database are nobody's; the next one is recorded with its user."""
+        th._add_task("anything")  # creates the database
+        th._close_thread_db()
+        # The table as it was: its own definition with the column (and the comment above
+        # it) cut out.  ``DROP COLUMN`` trips over the commas of that comment.
+        legacy = sqlite3.connect(str(th._DB_PATH), isolation_level=None)
+        (sql,) = legacy.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'task_history'"
+        ).fetchone()
+        before_users = re.sub(r",\s*(?:--[^\n]*\n\s*)*user TEXT DEFAULT ''", "", sql)
+        assert "user TEXT" not in before_users
+        legacy.execute("DROP TABLE task_history")
+        legacy.execute(before_users)
+        legacy.execute("INSERT INTO task_history (id, timestamp, task) VALUES ('old', 1.0, 'old')")
+        legacy.close()
+        th._add_task("new", extra={"user": "ann@example.org"})
+        listed = {entry["task"]: entry["user"] for entry in th._load_history()}
+        assert listed == {"old": "", "new": "ann@example.org"}
 
 
 class TestChatEvents:

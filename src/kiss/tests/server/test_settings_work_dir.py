@@ -351,7 +351,7 @@ class _WireCapturingWebPrinter(WebPrinter):
     def _send_to_conn(self, conn_id: str, data: Payload, ahead: bool = False) -> None:
         self._capture(data)
 
-    def _send_to_ws_clients(self, data: Payload, tab_id: str = "") -> None:
+    def _send_to_ws_clients(self, data: Payload, tab_id: str = "", about: str = "") -> None:
         self._capture(data)
 
     def _capture(self, data: Payload) -> None:

@@ -1608,7 +1608,7 @@ class MachineLink:
 
     def request(
         self, cmd: dict[str, Any], reply_type: str, timeout: float = REQUEST_TIMEOUT,
-        *, errors: bool = False,
+        *, errors: bool = False, close_after: bool = False,
     ) -> dict[str, Any]:
         """Send *cmd* and return the first *reply_type* event answering it.
 
@@ -1654,6 +1654,15 @@ class MachineLink:
         caller allowed for.  That failure starts no back-off: the
         machine is not down.
 
+        With *close_after*, the socket is closed once the answer has
+        arrived, in the same turn: for a command the daemon goes on
+        working on after its answer (a ``saveConfig``: it lists its
+        models), on the connection the command came in on, whose next
+        frame it reads only when that work has ended.  The request
+        that has the link's next turn, one that waited for this turn
+        included, opens a connection of its own instead of waiting
+        there for its whole budget.
+
         Raises:
             MachineError: When the daemon is unreachable, rejects the
                 password, does not answer within *timeout* seconds,
@@ -1667,6 +1676,7 @@ class MachineLink:
                 reply_type,
                 timeout,
                 errors,
+                close_after,
                 acquire_timeout=timeout,
             )
         except LockTimeoutError:
@@ -1677,6 +1687,7 @@ class MachineLink:
 
     def _request_locked(
         self, cmd: dict[str, Any], reply_type: str, timeout: float, errors: bool,
+        close_after: bool,
     ) -> dict[str, Any]:
         """:meth:`request`'s body, under the lock.
 
@@ -1704,6 +1715,9 @@ class MachineLink:
         edge of a loop is not always inside the exception table of a
         ``try`` around the loop (see ``local_endpoint._await``), and
         an exception raised there reaches a caller's handler only.
+
+        With *close_after* the socket is closed before the lock is
+        given up, so no other request is sent on it (:meth:`request`).
         """
         # A dial runs the sleep check itself (``_check_available``)
         # and opens the forward again; only a kept socket needs
@@ -1736,6 +1750,9 @@ class MachineLink:
         except BaseException:
             self._discard()
             raise
+        finally:
+            if close_after:
+                self._drop()
 
     def _forward_gone(self) -> bool:
         """Return whether the kept socket's ssh forward is no longer the machine's live one.

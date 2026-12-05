@@ -428,12 +428,34 @@ class TestDmPairing:
         assert load_channel_state(state_path)["pending_pairing"] == {}
 
     def test_effective_allow_unions_approved_users(self, tmp_path: Path) -> None:
-        """allow_users is extended by the state's approved_users."""
+        """With pairing on, allow_users is extended by the state's approved_users."""
         backend = RecordingBackend()
-        runner = _make_runner(backend, tmp_path / "s.json", allow_users=["alice"])
+        runner = _make_runner(
+            backend, tmp_path / "s.json", allow_users=["alice"], dm_pairing=True
+        )
         runner._state = default_channel_state()
         runner._state["approved_users"] = ["bob"]
         assert runner._effective_allow() == {"alice", "bob"}
+
+    def test_allow_list_without_pairing_serves_no_approved_user(
+        self, tmp_path: Path, launch_daemon: RecordingDaemon
+    ) -> None:
+        """An allow list without --pairing is exact.
+
+        A sender approved while an earlier gateway of the chat had
+        pairing on is not served by one set up for the listed senders
+        only; the approval is kept for a gateway with pairing.
+        """
+        state_path = tmp_path / "channel_state_default_gen.json"
+        state = default_channel_state()
+        state["approved_users"] = ["bob"]
+        save_channel_state(state_path, state)
+        backend = RecordingBackend(messages=[{"user": "bob", "text": "hi", "ts": "10.0"}])
+        runner = _make_runner(backend, state_path, allow_users=["alice"])
+        assert runner.run_once() == 0
+        assert launch_daemon.run_commands == []
+        assert backend.sent == []
+        assert load_channel_state(state_path)["approved_users"] == ["bob"]
 
     def test_no_allow_list_means_everyone_allowed(self, tmp_path: Path) -> None:
         """Without allow_users (and no pairing) the allow set is None."""

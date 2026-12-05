@@ -47,7 +47,7 @@ _SPOOL_CLI = """#!/usr/bin/env python3
 import os
 import sys
 args = sys.argv[1:]
-if args[:1] == ["-u"]:
+while args[:1] in (["-u"], ["-o"]):
     args = args[2:]
 cmd = args[0] if args else ""
 if cmd == "receive":

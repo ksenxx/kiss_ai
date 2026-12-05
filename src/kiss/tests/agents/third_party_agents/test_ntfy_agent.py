@@ -53,7 +53,11 @@ class _NtfyHandler(RecordingHandler):
 
     POST ``/{topic}`` stores the body as a message (403 for the topic
     ``forbidden``); GET ``/{topic}/json`` returns an ``open`` event
-    followed by stored messages newer than ``since`` as JSON lines.
+    followed by the stored messages ``since`` selects as JSON lines.
+    As ntfy.sh answers (checked against it on 2026-12-03): a unix time
+    selects the messages at or after it, that second's included; a
+    message id the ones after that message; ``all``, or an id the
+    cache does not hold, every message.
     Records every Authorization header it sees.
     """
 
@@ -85,7 +89,7 @@ class _NtfyHandler(RecordingHandler):
         self._json(200, msg)
 
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
-        """Stream the topic's messages newer than ``since`` as JSON lines."""
+        """Stream the topic's messages that ``since`` selects as JSON lines."""
         emulator = self.server
         emulator.auth_headers.append(self.headers.get("Authorization", ""))
         parsed = urlparse(self.path)
@@ -97,8 +101,11 @@ class _NtfyHandler(RecordingHandler):
         since = parse_qs(parsed.query).get("since", ["all"])[0]
         with emulator._lock:
             stored = list(emulator.messages.get(topic, []))
-        if since != "all":
-            stored = [m for m in stored if m["time"] > int(since)]
+        ids = [m["id"] for m in stored]
+        if since in ids:
+            stored = stored[ids.index(since) + 1:]
+        elif since.isdigit():
+            stored = [m for m in stored if m["time"] >= int(since)]
         lines = [json.dumps({"id": "open1", "time": 0, "event": "open", "topic": topic})]
         lines.extend(json.dumps(m) for m in stored)
         self._reply(200, "\n".join(lines) + "\n", "application/x-ndjson")
@@ -177,8 +184,9 @@ def test_publish_then_poll_end_to_end(emulator: _NtfyServer) -> None:
     assert msg["title"] == "Build"
     assert msg["user"] == "alerts"
     assert msg["channel_id"] == "alerts"
-    assert msg["ts"] == newest
-    assert isinstance(newest, str) and int(newest) > 0
+    assert int(msg["ts"]) > 0
+    # The cursor of the next poll is the message's id, not its time.
+    assert newest == result["id"]
     assert "kiss-sorcar" in msg["tags"]
 
     # The non-message "open" event emitted by the emulator was filtered out.
@@ -188,15 +196,46 @@ def test_publish_then_poll_end_to_end(emulator: _NtfyServer) -> None:
 
 
 def test_incremental_poll_with_since_cursor(emulator: _NtfyServer) -> None:
-    """Polling with the returned newest cursor yields only newer messages."""
+    """Polling with the returned newest cursor yields only newer messages.
+
+    A gateway tick stores that cursor and the next tick polls with it:
+    a message served again would be run as a task and answered again.
+    """
     agent = _authenticated_agent(emulator)
     agent._backend.send_message("", "first")
     _, newest = agent._backend.poll_messages("", "")
     agent._backend.send_message("", "second")
     messages, newer = agent._backend.poll_messages("", newest)
     assert [m["text"] for m in messages] == ["second"]
-    assert int(newer) > int(newest)
+    assert newer != newest
     assert agent._backend.poll_messages("", newer) == ([], newer)
+    # A poll cut short by its limit goes on after the last message it returned.
+    first, cursor = agent._backend.poll_messages("", "", limit=1)
+    assert [m["text"] for m in first] == ["first"]
+    assert agent._backend.poll_messages("", cursor, limit=1) == (messages, newer)
+
+
+def test_cursor_of_an_older_version_serves_no_message_again(emulator: _NtfyServer) -> None:
+    """A tick that finds an older version's cursor runs no task a second time.
+
+    That cursor is the unix time of the newest message the older
+    version had seen, and ntfy serves that second's messages again.
+    """
+    agent = _authenticated_agent(emulator)
+    requests.post(f"{emulator.base_url}/alerts", data=b"handled", timeout=10)
+    handled = emulator.messages["alerts"][0]
+    legacy = str(handled["time"])
+    # Nothing newer: the tick serves nothing and goes on from the message's id.
+    assert agent._backend.poll_messages("", legacy) == ([], handled["id"])
+    requests.post(f"{emulator.base_url}/alerts", data=b"new", timeout=10)
+    messages, cursor = agent._backend.poll_messages("", legacy)
+    assert [m["text"] for m in messages] == ["new"]
+    assert cursor == emulator.messages["alerts"][1]["id"]
+    # A first tick ("0", no cursor yet) serves the topic's cache.
+    assert [m["text"] for m in agent._backend.poll_messages("", "0")[0]] == ["handled", "new"]
+    # The agent's own tool still reads from that second on.
+    listed = json.loads(agent._backend.poll_topic(since=legacy))
+    assert [m["text"] for m in listed["messages"]] == ["handled", "new"]
 
 
 def test_echo_tagged_messages_are_from_bot(emulator: _NtfyServer) -> None:

@@ -42,6 +42,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 
+import pytest
+
 import kiss.server.web_server as ws_mod
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server.web_server import (
@@ -225,6 +227,7 @@ class TestProbeAgainstRealCloudflaredWireFormat(unittest.TestCase):
             self.assertIs(self._probe(ready_status=200, ready_body=body), None, body)
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestWatchdogRestartsDeregisteredTunnel(IsolatedAsyncioTestCase):
     """E2E: the watchdog must replace a tunnel whose ``/ready`` is 503.
 

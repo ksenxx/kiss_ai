@@ -66,16 +66,3 @@ def test_web_app_without_the_view_it_can_switch_to(tmp_path: Path) -> None:
             assert _status(daemon.port, path)[0] == 404, path
     finally:
         daemon.stop()
-
-
-@pytest.mark.skipif(
-    optional_module("kiss.server.tunnel_backends") is not None,
-    reason="this installation has other tunnel providers",
-)
-def test_tunnel_is_cloudflared_whatever_provider_is_asked_for(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Without other providers ``kiss-web`` runs ``cloudflared``, whatever the settings name."""
-    for provider in ("", "cloudflare", "another-provider"):
-        monkeypatch.setenv("KISS_TUNNEL_PROVIDER", provider)
-        assert web_server._configured_tunnel_backend() is None, provider

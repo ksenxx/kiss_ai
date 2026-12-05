@@ -111,6 +111,7 @@ class TestBackoffDelaySchedule(unittest.TestCase):
         )
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestStartupGracePeriod(unittest.IsolatedAsyncioTestCase):
     """During the startup grace window, unhealthy ticks must not advance.
 
@@ -174,6 +175,7 @@ class TestStartupGracePeriod(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.server._tunnel_unhealthy_ticks, 1)
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestRestartBackoff(unittest.IsolatedAsyncioTestCase):
     """Failed restarts must schedule exponentially-growing retry delays.
 
@@ -264,6 +266,7 @@ class TestRestartBackoff(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(srv._tunnel_proc)
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestSuccessfulRestartResetsBackoff(unittest.IsolatedAsyncioTestCase):
     """A successful restart must reset the failure counter."""
 

@@ -32,6 +32,7 @@ from collections.abc import Callable
 from typing import Any
 
 from kiss.core import stop_signal
+from kiss.core.models.model import collect_transcription_fees, open_transcription_fees
 from kiss.core.models.model_info import _lookup_model_info
 from kiss.core.tool_interrupt import call_without_injection
 
@@ -154,6 +155,12 @@ class PromptCacheKeepAlive:
     (:func:`~kiss.core.stop_signal.set_thread_stop_event`), so the
     model's request watchdog aborts a ping in flight the moment the task
     is stopped instead of letting it run to its deadline.
+
+    A ping converts the conversation again, and audio in it whose
+    transcript is no longer remembered is transcribed again, a paid
+    call: the thread joins the transcription-fee collector the creating
+    thread has open (``collect_transcription_fees``), so that fee is
+    billed with the task's others.
     """
 
     def __init__(
@@ -177,6 +184,7 @@ class PromptCacheKeepAlive:
         self._may_ping = may_ping
         self._stop = threading.Event()
         self._owner_stop = stop_signal.get_thread_stop_event()
+        self._owner_fees = open_transcription_fees()
         self._thread = threading.Thread(
             target=self._run, name="prompt-cache-keepalive", daemon=True
         )
@@ -216,6 +224,12 @@ class PromptCacheKeepAlive:
         # The model's request watchdog reads this thread's stop event:
         # the task's, so a Stop aborts a ping in flight at once.
         stop_signal.set_thread_stop_event(self._owner_stop)
+        # What a ping pays for a transcription goes to the owner's collector.
+        with collect_transcription_fees(self._owner_fees):
+            self._ping()
+
+    def _ping(self) -> None:
+        """Send the pings, each one interval after the cache was last touched."""
         next_ping_at = self._cache_touched_at + self._interval
         for _ in range(self._max_pings):
             if self._stop.wait(max(0.0, next_ping_at - time.time())):

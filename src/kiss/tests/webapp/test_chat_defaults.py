@@ -6,13 +6,16 @@
 #   and used by parameter name)
 """E2E tests in a real browser of the folder and the model a chat runs with.
 
-A chat runs in a folder and on a model of its own.  Each is, in this
-order: what the user picked for the chat (the working directory
-drop-down of the chat header, the model picker under the text box), the
-default of the chat's project, the default of the Settings sheet.
+A chat runs on a model of its own: the one the user picked for it in
+the model picker under the text box, else the default of the chat's
+project, else the default of the Settings sheet.  Its folder is the
+one picked for it in the working directory drop-down of the chat
+header, else the default of the Settings sheet, while it is in no
+project; in a project it is the project's default, else the default of
+the Settings sheet, whatever was picked in the header.
 
-* The three levels of the folder, as the header shows them and as the
-  daemon gets them with a prompt.
+* The folder of a chat in no project and of a chat in a project, as the
+  header shows it and as the daemon gets it with a prompt.
 * Two chats keep their folders across tab switches and a reload.  A new
   "Default working directory" saved in the Settings sheet moves the chat
   that picked no folder and leaves the other one alone.
@@ -20,14 +23,12 @@ default of the chat's project, the default of the Settings sheet.
   chat's tab, so a second browser shows it at once, sends its prompts
   with it and offers the folder to its other chats, a reload keeps it,
   and the default picked again in either browser takes it back in both.
-* The Settings sheet's folder drop-down: a root is refused in the folder
+* The Settings sheet's folder list: a root is refused in the folder
   dialog, a cancelled dialog saves nothing, and a folder the daemon
   refuses is said and not adopted.
-* The same three levels and the same two chats for the model, with the
+* The three levels of the model and two chats that keep theirs, with the
   "Default model" of a project panel and of the Settings sheet, whose
   list is the picker under the text box.
-* On a phone the model list of a "Default model" button is no wider than
-  the button it hangs under.
 * A daemon started for the first time works in the home directory, which
   the header shows selected.
 
@@ -58,14 +59,15 @@ from kiss.tests.server.test_explorer_scm_commands import (
 from kiss.tests.webapp.test_projects_page import (
     _NEW,
     _NO_CONTENT_TAB_JS,
+    _open_list,
     _open_projects,
     _pick_folder,
     _save_settings,
+    _shown,
     _stored_projects,
 )
 from kiss.tests.webapp.test_workspace_sections import (
     _open_page,
-    _open_page_mobile,
     _sent,
     _set_work_dir,
     browser,  # noqa: F401  (module fixture used by param name)
@@ -77,8 +79,8 @@ _ACTIVE_TAB_JS = "() => window._testApi.getActiveTabId()"
 _HAS_TAB_JS = "id => window._testApi.openTabs().some(tab => tab.id === id)"
 # Whether the header's drop-down shows folder *dir* selected.
 _HEADER_FOLDER_IS_JS = "dir => document.getElementById('chat-workdir').value === dir"
-# The entries of a folder drop-down, the marks that keep a path left to
-# right on a phone left out.
+# The entries of the header's folder drop-down, the marks that keep a path
+# left to right on a phone left out.
 _FOLDER_ENTRIES_JS = """select => Array.from(
   select.options, o => o.textContent.replace(/\\u200e/g, ''),
 )"""
@@ -96,7 +98,6 @@ _LIST_BOX_JS = """button => {
     inside: list.left >= 0 && list.top >= 0 &&
       list.right <= window.innerWidth && list.bottom <= window.innerHeight,
     below: list.top >= under.bottom - 1,
-    withinButton: list.left >= under.left - 1 && list.right <= under.right + 1,
     rows: document.querySelectorAll('#model-list .model-item').length,
   };
 }"""
@@ -256,7 +257,7 @@ def _open_settings(page) -> None:
     page.click("#settings-btn")
     page.wait_for_selector("#settings-panel.open", state="visible")
     page.wait_for_function(
-        "() => document.getElementById('cfg-default-work-dir').value !== ''", timeout=15000,
+        "() => !!document.getElementById('cfg-default-work-dir').dataset.value", timeout=15000,
     )
 
 
@@ -266,10 +267,10 @@ def _close_settings(page) -> None:
     page.wait_for_selector("#settings-panel:not(.open)", state="attached")
 
 
-def test_a_chats_folder_is_its_own_pick_else_its_projects_else_the_default_of_settings(
+def test_a_chats_folder_is_its_own_pick_in_no_project_and_its_projects_default_in_a_project(
     browser, harness,
 ):
-    """The three levels, in the header's drop-down and in what a prompt is sent with."""
+    """The folder in the header's drop-down and in what a prompt is sent with."""
     context, page, frames = _open_in_a_new_chat(browser, harness)
     repo, plain = str(harness.work_dir), str(harness.plain_dir)
     nested = str(harness.work_dir / "dir")
@@ -283,16 +284,29 @@ def test_a_chats_folder_is_its_own_pick_else_its_projects_else_the_default_of_se
         assert _header_folder(page) == repo
         assert _prompt_file(page, frames, "main-only.txt")["workDir"] == repo
 
-        # Put in the project, the chat is in the project's folder at once.
-        page.select_option("#chat-project", label="Runs in plain")
-        page.wait_for_function(_HEADER_FOLDER_IS_JS, arg=plain)
-        sent = _prompt_file(page, frames, "only.txt")
-        assert (sent["workDir"], sent["projectId"]) == (plain, project["id"])
-
         # A folder picked in the header is the chat's own and comes first.
         _set_work_dir(page, nested)
         assert _header_folder(page) == nested
         assert _prompt_file(page, frames, "nested.py")["workDir"] == nested
+
+        # Put in the project, the chat is in the project's folder at once,
+        # whatever was picked for it: the drop-down is locked on that folder
+        # and says why.
+        page.select_option("#chat-project", label="Runs in plain")
+        page.wait_for_function(_HEADER_FOLDER_IS_JS, arg=plain)
+        assert page.is_disabled("#chat-workdir")
+        assert page.get_attribute("#chat-workdir", "title") == (
+            f"This chat runs in the default working directory of its project: {plain}"
+        )
+        sent = _prompt_file(page, frames, "only.txt")
+        assert (sent["workDir"], sent["projectId"]) == (plain, project["id"])
+
+        # Out of the project, the chat is back in the folder picked for it.
+        page.select_option("#chat-project", label="Default")
+        page.wait_for_function(_HEADER_FOLDER_IS_JS, arg=nested)
+        assert page.is_enabled("#chat-workdir")
+        back = _prompt_file(page, frames, "nested.py")
+        assert back["workDir"] == nested and "projectId" not in back
 
         # None of it moved the daemon's own folder, the default of every other chat.
         assert not _sent(frames, "setWorkDir")
@@ -324,7 +338,7 @@ def test_two_chats_keep_their_folders_and_the_one_without_a_pick_follows_a_new_d
 
         # The Settings sheet shows the default in use and saves the one picked there.
         _open_settings(page)
-        assert page.eval_on_selector("#cfg-default-work-dir", "el => el.value") == repo
+        assert _shown(page, "#cfg-default-work-dir") == repo
         _pick_folder(page, "#cfg-default-work-dir", new_default)
         _close_settings(page)
         assert wait_for(lambda: harness.server._agent_server.work_dir == new_default)
@@ -353,13 +367,17 @@ def test_settings_default_folder_refuses_a_root_saves_nothing_cancelled_and_says
     os.makedirs(doomed)
     try:
         _open_settings(page)
-        # There always is a default folder: the list has no entry for none.
-        entries = page.eval_on_selector("#cfg-default-work-dir", _FOLDER_ENTRIES_JS)
-        assert entries[0] == repo and entries[-1] == "Choose ..."
-        assert "Same as KISS Sorcar" not in entries
+        # There always is a default folder: the button's list marks it, has no
+        # entry for none and ends with the two ways to the folder dialog.
+        _open_list(page, "#cfg-default-work-dir")
+        rows = page.locator("#model-list .model-item")
+        entries = [text.replace("\u200e", "") for text in rows.all_inner_texts()]
+        assert page.locator("#model-list .model-item.active").get_attribute("title") == repo
+        assert entries[-2:] == ["Choose ...", "New folder ..."]
+        assert all(os.path.isabs(entry) for entry in entries[:-2]), entries
 
         # A file-system root is refused in the dialog, which stays open.
-        page.select_option("#cfg-default-work-dir", label="Choose ...")
+        rows.filter(has_text="Choose ...").click()
         page.wait_for_selector("#folder-picker:not([hidden])", timeout=15000)
         page.fill("#folder-picker .folder-picker-input", os.path.abspath(os.sep))
         page.click("#folder-picker .folder-picker-select")
@@ -368,12 +386,12 @@ def test_settings_default_folder_refuses_a_root_saves_nothing_cancelled_and_says
             ".textContent === text",
             arg=_ROOT_REFUSED,
         )
-        # Cancelled, the dialog leaves the drop-down as it was and the sheet
+        # Cancelled, the dialog leaves the button as it was and the sheet
         # has nothing to save.  The sheet opened again asks the daemon for its
         # settings: its answer is behind whatever the page sent before.
         page.click("#folder-picker .folder-picker-cancel")
         page.wait_for_selector("#folder-picker", state="hidden", timeout=15000)
-        assert page.eval_on_selector("#cfg-default-work-dir", "el => el.value") == repo
+        assert _shown(page, "#cfg-default-work-dir") == repo
         _close_settings(page)
         _open_settings(page)
         assert not _sent(frames, "saveConfig")
@@ -393,7 +411,7 @@ def test_settings_default_folder_refuses_a_root_saves_nothing_cancelled_and_says
         assert harness.server._agent_server.work_dir == repo
         assert _header_folder(page) == repo
         _open_settings(page)
-        assert page.eval_on_selector("#cfg-default-work-dir", "el => el.value") == repo
+        assert _shown(page, "#cfg-default-work-dir") == repo
     finally:
         context.close()
 
@@ -552,29 +570,10 @@ def test_a_model_picked_in_one_browser_is_the_chats_in_every_browser(browser, ha
         other_context.close()
 
 
-def test_on_a_phone_the_model_list_is_no_wider_than_the_default_model_button(browser, harness):
-    """The Settings sheet and a project panel of a phone are narrower than the list's own cap."""
-    context, page, _ = _open_page_mobile(browser, harness)
-    try:
-        # The Settings button is a swipe away on a phone; its sheet is what is looked at.
-        page.evaluate("() => document.getElementById('settings-btn').click()")
-        page.wait_for_selector("#settings-panel.open", state="visible")
-        box = _list_box_under(page, "#cfg-default-model")
-        assert box["inside"] and box["below"] and box["withinButton"], box
-        _close_settings(page)
-
-        _open_projects(page)
-        page.click(".projects-new-btn")
-        box = _list_box_under(page, f"{_NEW} .project-model")
-        assert box["inside"] and box["below"] and box["withinButton"], box
-    finally:
-        context.close()
-
-
 def test_a_first_start_works_in_the_home_folder_which_the_header_shows_selected(
     browser, tmp_path,
 ):
-    """A daemon given no folder that has none stored: the home directory, in every drop-down."""
+    """A daemon given no folder that has none stored: the home directory, in header and sheet."""
     home = (tmp_path / "home").resolve()
     home.mkdir()
     kiss_home = tmp_path / "kiss-home"
@@ -592,7 +591,7 @@ def test_a_first_start_works_in_the_home_folder_which_the_header_shows_selected(
             ]
             assert _header_folder(page) == str(home)
             _open_settings(page)
-            assert page.eval_on_selector("#cfg-default-work-dir", "el => el.value") == str(home)
+            assert _shown(page, "#cfg-default-work-dir") == str(home)
         finally:
             context.close()
     finally:

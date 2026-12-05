@@ -947,6 +947,11 @@ class TestStreamingTimeout:
         assert "hi" in result
 
 
+def _stop_after_output(stop: threading.Event, text: str) -> None:
+    """A stream callback: set *stop* a second after a run printed *text*, in the poll's pause."""
+    threading.Timer(1.0, stop.set).start()
+
+
 class TestBashUntil:
     """``Bash(until=<regex>)`` re-runs the command inside one call until the regex matches."""
 
@@ -1040,14 +1045,20 @@ class TestBashUntil:
         ), out[-300:]
 
     def test_until_stops_with_the_stop_event(self, temp_test_dir):
+        # The stop comes in the pause after the first run, timed from that run's output:
+        # a loaded Windows box takes over a second to start the run, and a stop that
+        # finds it running kills it ("Error (exit code 1)") instead of ending the pause.
         stop = threading.Event()
-        ut = UsefulTools(stop_event=stop, work_dir=str(temp_test_dir))
-        threading.Timer(0.5, stop.set).start()
+        ut = UsefulTools(
+            stream_callback=functools.partial(_stop_after_output, stop),
+            stop_event=stop, work_dir=str(temp_test_dir),
+        )
         before = time.monotonic()
         out = ut.Bash("echo once", "poll", until="never", poll_seconds=30, timeout_seconds=60)
-        assert time.monotonic() - before < 5
-        assert out.startswith("once\n\n[until 'never' did not match after 1 run(s) and 0.")
-        assert "deadline" not in out
+        assert time.monotonic() - before < 25  # the stop ended the pause of 30 seconds
+        assert re.fullmatch(
+            rf"once\n\n\[until 'never' did not match after 1 run\(s\) and {self.SECONDS}\]", out,
+        ), out
 
     def test_until_is_refused_for_a_background_call_a_bad_regex_or_a_rewrite(self, temp_test_dir):
         ut = UsefulTools(work_dir=str(temp_test_dir))

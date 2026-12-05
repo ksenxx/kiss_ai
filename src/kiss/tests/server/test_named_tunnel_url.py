@@ -36,7 +36,7 @@ from pathlib import Path
 
 import pytest
 
-from kiss.server import web_server as ws
+from kiss.core.user_config import save_config
 from kiss.server.web_server import (
     RemoteAccessServer,
     _resolve_tunnel_settings,
@@ -154,14 +154,21 @@ class TestStartNamedTunnelUsesConfiguredUrl(unittest.TestCase):
 
 
 class TestResolveTunnelSettings(unittest.TestCase):
-    """_resolve_tunnel_settings reads env var first, config as fallback."""
+    """_resolve_tunnel_settings reads env var first, config as fallback.
+
+    Each test has a KISS home of its own, whose ``config.json`` it writes.
+    """
 
     def setUp(self) -> None:
+        self._home = tempfile.TemporaryDirectory()
         self._saved_env = {
             k: os.environ.pop(k, None)
-            for k in ("CLOUDFLARE_TUNNEL_TOKEN", "CLOUDFLARE_TUNNEL_URL")
+            for k in (
+                "CLOUDFLARE_TUNNEL_TOKEN", "CLOUDFLARE_TUNNEL_URL",
+                "KISS_TUNNEL_PROVIDER", "KISS_HOME",
+            )
         }
-        self._saved_loader = ws.load_config
+        os.environ["KISS_HOME"] = self._home.name
 
     def tearDown(self) -> None:
         for k, v in self._saved_env.items():
@@ -169,36 +176,38 @@ class TestResolveTunnelSettings(unittest.TestCase):
                 os.environ[k] = v
             else:
                 os.environ.pop(k, None)
-        ws.load_config = self._saved_loader  # type: ignore[assignment]
+        self._home.cleanup()
 
     def test_env_var_overrides_config(self) -> None:
         """CLOUDFLARE_TUNNEL_URL env var wins over config file value."""
         os.environ["CLOUDFLARE_TUNNEL_TOKEN"] = "from-env"
         os.environ["CLOUDFLARE_TUNNEL_URL"] = "https://from-env"
-        ws.load_config = lambda: {  # type: ignore[assignment]
-            "tunnel_token": "from-cfg",
-            "tunnel_url": "https://from-cfg",
-        }
+        save_config({"tunnel_token": "from-cfg", "tunnel_url": "https://from-cfg"})
         token, url = _resolve_tunnel_settings()
         self.assertEqual(token, "from-env")
         self.assertEqual(url, "https://from-env")
 
     def test_falls_back_to_config_when_env_unset(self) -> None:
         """When env var is absent, the config file value is used."""
-        ws.load_config = lambda: {  # type: ignore[assignment]
-            "tunnel_token": "tok-cfg",
-            "tunnel_url": "https://cfg-only",
-        }
+        save_config({"tunnel_token": "tok-cfg", "tunnel_url": "https://cfg-only"})
         token, url = _resolve_tunnel_settings()
         self.assertEqual(token, "tok-cfg")
         self.assertEqual(url, "https://cfg-only")
 
     def test_returns_none_when_neither_set(self) -> None:
         """Both env vars unset and config empty returns (None, None)."""
-        ws.load_config = lambda: {}  # type: ignore[assignment]
         token, url = _resolve_tunnel_settings()
         self.assertIsNone(token)
         self.assertIsNone(url)
+
+    def test_token_applies_in_the_named_tunnel_mode_only(self) -> None:
+        """A stored token runs no named tunnel once another mode is picked."""
+        save_config({"tunnel_token": "tok-cfg", "tunnel_url": "https://cfg-only"})
+        for mode in ("cloudflare", "tailscale", "kiss-relay"):
+            save_config({"tunnel_provider": mode})
+            self.assertEqual(_resolve_tunnel_settings(), (None, None), mode)
+        save_config({"tunnel_provider": "cloudflare-named"})
+        self.assertEqual(_resolve_tunnel_settings(), ("tok-cfg", "https://cfg-only"))
 
 
 if __name__ == "__main__":

@@ -75,8 +75,6 @@
     }
     return event;
   }
-  // src/kiss/server/input_draft.py: read_reply; main.js: handleInputDraft.
-  function getInputDraft() { return {type: 'inputDraft', text: '', path: data.inputDraftPath}; }
   // src/kiss/server/web_server.py: _send_welcome_info/_remote_url_message;
   // main.js: remote_url message case, showWelcomeScreen.
   function getWelcomeInfo() { return Object.assign({}, data.welcomeInfo); }
@@ -117,7 +115,7 @@
     }
     return events;
   }
-  const handlers = {ready, complete, getInputHistory, getInputDraft, getWelcomeInfo, newChat,
-    openTab, closeTab};
+  const handlers = {ready, complete, getInputHistory, getWelcomeInfo, newChat, openTab,
+    closeTab};
   for (const name of Object.keys(handlers)) daemon.on(name, handlers[name]);
 })();

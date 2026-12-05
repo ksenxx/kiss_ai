@@ -542,6 +542,13 @@ body {
   appearance: none;
 }
 
+/* A locked drop-down (the folder of a chat in a project, which runs
+   in its project's default folder: main.js renderChatWorkDir) offers
+   nothing to pick: no chevron, no hand. */
+.chat-header-select:has(> select:disabled)::after { display: none; }
+
+#chat-workdir:disabled { cursor: default; }
+
 /* The select's own focus ring is as transparent as the select: the
    span wears the keyboard-focus ring in its place. */
 .chat-header-select:has(> select:focus-visible) {
@@ -549,9 +556,8 @@ body {
   outline-offset: 1px;
 }
 
-/* A remote pick is led by a status dot, green like the reachability
-   dot of the Machines subpanel; red, like that dot of a machine that
-   is down, once the daemon has reported the pick down. */
+/* A remote pick is led by a status dot: green, and red once the
+   daemon has reported the pick down. */
 #chat-machine-wrap:has(> .remote) { color: var(--status-ok); }
 #chat-machine-wrap:has(> .remote.down) { color: var(--status-fail); }
 #chat-machine-wrap:has(> .remote) > .chat-header-select-label { color: var(--fg); }
@@ -664,6 +670,46 @@ body.content-tab-open #chat-header { display: none; }
   margin: calc((1lh - 13px) / 2) 0 0;
   font: inherit;
 }
+
+/* The defaults of a settings form (the Settings sheet, a project's
+   panel) share a row: the budget, then "Default model" and "Default
+   working directory", one widget at one width.  A label may run to
+   two lines in a narrow sheet, so the boxes stand on the row's bottom
+   edge.  The row is the containing block of the list a button of it
+   opens (.pick-field). */
+.config-defaults-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 2fr) minmax(0, 2fr);
+  align-items: end;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.config-defaults-row > .config-label { margin-bottom: 0; }
+
+/* The note under the budget box (main.js syncMaxBudgetNote) takes the
+   line under the three boxes. */
+.config-defaults-row > .config-field-note { grid-column: 1 / -1; grid-row: 2; }
+
+/* The check boxes of a settings form, two to a row: three rows.  The
+   first column is as wide as its longest label, up to half the form. */
+.config-toggles {
+  display: grid;
+  grid-template-columns: fit-content(50%) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-3) var(--space-6);
+  margin-bottom: var(--space-3);
+}
+
+.config-toggles > .config-label,
+.config-toggles > .config-help-row { margin-bottom: 0; }
+
+/* A select on its label's line ("Auto submit spoken task"): as wide
+   as its text, and under the label where the line holds only one. */
+.config-inline-field { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
+
+.config-inline-field select { width: auto; max-width: 100%; margin-top: 0; }
 
 /* A box with a "?" next to its label (chat.html#cfg-chrome-bridge): the
    label keeps to the width of its text, the button follows it on its
@@ -849,6 +895,18 @@ body.content-tab-open #chat-header { display: none; }
 
 .config-update-btn svg { flex-shrink: 0; }
 
+/* A button of the row with nothing left to do ("List devices", once
+   the browser names its devices): the display set above would show
+   it all the same. */
+.config-update-btn[hidden] { display: none; }
+
+/* A toggle of the row that is on ("Mute sounds and speech"). */
+.config-update-btn[aria-pressed="true"],
+.config-update-btn[aria-pressed="true"]:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
 .config-update-btn.has-update {
   border-color: color-mix(in srgb, var(--status-ok) 60%, var(--border));
   background: color-mix(in srgb, var(--status-ok) 10%, transparent);
@@ -862,6 +920,53 @@ body.content-tab-open #chat-header { display: none; }
 .config-update-btn .update-available-icon {
   color: var(--status-ok);
 }
+
+/* The "Access my machine from the Internet" subpanel: the line under
+   its sign-in buttons (tunnelLogin / tunnelStatus replies), who is
+   signed in (the address wraps before it pushes Sign out off a phone's
+   sheet), and the parts a status leaves out, whose classes
+   (.config-label, .config-update-btn above) set a display that would
+   otherwise win over `hidden`.  While nobody is signed in the header
+   folds nothing (main.js pinInternetAccessPanel) and says so. */
+.tunnel-login-status { line-height: 1.4; overflow-wrap: anywhere; }
+.tunnel-login-status code { user-select: all; }
+.tunnel-login-ok { color: var(--green); }
+.tunnel-login-error { color: var(--error); }
+#tunnel-account { min-width: 0; overflow-wrap: anywhere; }
+#internet-access-body [hidden] { display: none; }
+.config-subpanel-toggle[aria-disabled="true"] { cursor: default; }
+
+/* "People who can sign in" (main.js renderAllowedUsers): its title
+   sits on the list as a field's label sits on its box; a row is an
+   address, which wraps before it pushes its trash button off a phone's
+   sheet, and that button; the box that adds an address shares its row
+   with Add.  An empty list takes no room. */
+#allowed-users-label { margin-bottom: var(--space-1); }
+
+#allowed-users-list { margin: 0 0 var(--space-1-5); padding: 0; list-style: none; }
+
+#allowed-users-list:empty { display: none; }
+
+.allowed-user {
+  display: flex; align-items: center; gap: var(--space-2);
+  padding: var(--space-1) var(--space-1-5) var(--space-1) var(--space-2-5);
+  border-radius: var(--radius-md);
+  font-size: var(--fs-base); color: var(--fg);
+}
+
+.allowed-user:hover { background: var(--hover); }
+
+.allowed-user-email { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+
+.allowed-users-add-row { display: flex; align-items: center; gap: var(--space-2); }
+
+.allowed-users-add-row input[type="text"] { flex: 1 1 auto; width: auto; min-width: 0; margin-top: 0; }
+
+/* The logo of a sign-in provider in its button: a symbol of chat.html
+   #brand-logos, in the brand's own colours on either theme.  The
+   sprite itself takes no room in the page. */
+#brand-logos { position: absolute; }
+.brand-logo { flex: none; width: 1.25em; height: 1.25em; }
 
 .config-password-wrap { position: relative; margin-top: var(--space-1); }
 .config-password-wrap input { margin-top: 0 !important; padding-right: var(--space-8) !important; }
@@ -1201,7 +1306,8 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 #welcome h2 { font-size: var(--fs-2xl); font-weight: 600; color: var(--fg); margin-bottom: var(--space-1); }
 #welcome p { font-size: var(--fs-base); color: var(--dim); margin-bottom: var(--space-3); }
 
-#remote-url { width: 100%; margin-bottom: var(--space-2-5); }
+#remote-url,
+#tunnel-machine-url { width: 100%; margin-bottom: var(--space-2-5); }
 
 /* "Settings of <machine>": the settings sheet is for the chat
    header's remote machine (see renderSettingsMachine in main.js). */
@@ -1724,16 +1830,16 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
    wrap it with overflow-wrap: break-word, while the overlay would
    inherit any letter-spacing set on the page and start the ghost off
    the last typed characters.  The right padding (the same as #task-input's)
-   keeps the text clear of the two 24px buttons (save, clear) over the
-   box's right end, else a click on the last characters of a full line
-   saves or clears the draft instead of moving the caret. */
+   keeps the text clear of the three 24px buttons (autocomplete, save,
+   clear) over the box's right end, else a click on the last characters
+   of a full line presses one of them instead of moving the caret. */
 #ghost-overlay,
 #dictation-preview {
   position: absolute; top: 0; left: 0; right: 0;
   pointer-events: none; white-space: pre-wrap; overflow-wrap: break-word;
   font-family: inherit; font-size: var(--fs-base); line-height: 1.5; letter-spacing: normal;
   color: transparent;
-  padding: var(--space-0-5) calc(2 * var(--space-6) + var(--space-1)) var(--space-0-5) var(--space-0-5);
+  padding: var(--space-0-5) calc(3 * var(--space-6) + var(--space-1)) var(--space-0-5) var(--space-0-5);
   max-height: 50vh; overflow: hidden; scrollbar-gutter: stable;
 }
 
@@ -1880,7 +1986,7 @@ body.remote-chat.ask-answering #input-container:focus-within {
   width: 100%; background: transparent; border: none; color: var(--fg);
   font-size: var(--fs-base); line-height: 1.5;
   resize: none; outline: none;
-  padding: var(--space-0-5) calc(2 * var(--space-6) + var(--space-1)) var(--space-0-5) var(--space-0-5);
+  padding: var(--space-0-5) calc(3 * var(--space-6) + var(--space-1)) var(--space-0-5) var(--space-0-5);
   max-height: 50vh; overflow-y: auto; scrollbar-gutter: stable;
 }
 
@@ -1889,9 +1995,11 @@ body.remote-chat.ask-answering #input-container:focus-within {
    the input and move the caret instead of clearing.  The same control
    clears the input and the sidebar's search boxes; only its anchor in
    the box differs.  The input's save button is its twin, one button
-   to the left. */
+   to the left, and the button that turns the autocomplete off and on
+   the next one. */
 #input-clear-btn,
 #input-save-btn,
+#input-autocomplete-btn,
 .search-clear-btn {
   position: absolute; z-index: var(--z-float-top);
   background: none; border: none; color: var(--faint);
@@ -1902,15 +2010,22 @@ body.remote-chat.ask-answering #input-container:focus-within {
 }
 #input-clear-btn { top: 0; right: 0; }
 #input-save-btn { top: 0; right: var(--space-6); }
+#input-autocomplete-btn { top: 0; right: calc(2 * var(--space-6)); }
 
 /* The save keeps a prompt in the making.  An answer to an agent's
-   question is not one: the answer box offers no save. */
+   question is not one: the answer box offers no save, and the
+   autocomplete button takes its place. */
 body.ask-answering #input-save-btn { display: none; }
+body.ask-answering #input-autocomplete-btn { right: var(--space-6); }
+
+/* Turned off, the autocomplete button's icon is struck through. */
+#input-autocomplete-btn:not(.is-off) .autocomplete-off-mark { display: none; }
 
 .search-clear-btn { top: 50%; right: 5px; transform: translateY(-50%); }
 
 #input-clear-btn:hover,
 #input-save-btn:hover,
+#input-autocomplete-btn:hover,
 .search-clear-btn:hover { color: var(--fg); background: var(--hover-strong); }
 
 #input-actions { display: flex; gap: var(--space-2); align-items: center; flex-shrink: 0; }
@@ -2061,32 +2176,58 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
 #model-search::placeholder { color: var(--faint); }
 #model-list { overflow-y: auto; overflow-x: hidden; flex: 1; }
 
-/* A "Default model" button (the Settings sheet, a project's panel):
-   it looks like the selects of the form it is in and opens the model
-   list under itself (wireModelField in main.js moves #model-dropdown
-   into this wrapper), from its left edge downwards. */
-.model-field { position: relative; }
-
-.model-field-btn {
-  display: block; width: 100%; margin-top: var(--space-1);
+/* The "Default model" and "Default working directory" buttons of a
+   settings form (the Settings sheet, a project's panel): one widget
+   (wirePickField in main.js).  The button looks like the text boxes
+   of the form it is in, ends in the chevron of the chat header's
+   drop-downs and opens the picker's list under itself (#model-dropdown
+   moves into the button's wrapper, .pick-field). */
+.pick-field-btn {
+  display: flex; align-items: center; gap: var(--space-1);
+  width: 100%; margin-top: var(--space-1);
   padding: var(--space-1-5) var(--space-2-5); min-height: calc(1lh + 2 * var(--space-1-5) + 2px);
   font-size: var(--fs-base); text-align: left;
   background: var(--surface2); border: 1px solid var(--border-input);
   border-radius: var(--radius-lg); color: var(--fg); cursor: pointer;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.model-field-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
+.pick-field-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
 
-/* Never wider than the button: a phone's sheet is narrower than the
-   list's own caps, and a list sticking out would scroll it sideways. */
-.model-field > #model-dropdown {
+.pick-field-btn::after {
+  content: '';
+  flex: none;
+  width: 0.4em;
+  height: 0.4em;
+  border-right: 1.5px solid var(--faint);
+  border-bottom: 1.5px solid var(--faint);
+  transform: translateY(-20%) rotate(45deg);
+}
+
+/* The value, on one line.  One too long for the button loses its
+   beginning, not its end (the last folder of a path, the name of a
+   model after its provider): the line runs right to left, between
+   left-to-right marks that keep a leading "/" in front. */
+.pick-field-value {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  direction: rtl; text-align: left;
+}
+
+.pick-field-value::before,
+.pick-field-value::after { content: '\200e'; }
+
+/* Open for such a button the list lies in the row the button is in
+   (.config-defaults-row, its containing block), under the button
+   (positionModelDD in main.js) and never wider than the row: a
+   phone's sheet is narrower than the list's own caps, and a list
+   sticking out would scroll it sideways. */
+.pick-field > #model-dropdown {
   top: 100%; bottom: auto; left: 0; right: auto;
   min-width: min(280px, 100%); max-width: min(380px, 100%);
   margin: var(--space-1) 0 0;
 }
 
 /* The form's rule for its own text boxes gives them a top margin. */
-.model-field #model-search { margin-top: 0; }
+.pick-field #model-search { margin-top: 0; }
 
 .model-item {
   padding: var(--space-1-5) var(--space-2); font-size: var(--fs-base); color: var(--icon);
@@ -2524,7 +2665,7 @@ body.meta-section-resizing {
 
 .meta-info-status:empty { display: none; }
 
-/* The example line of the Schedule and Machines sections is the first
+/* The example line of the Schedule section is the first
    thing in the section's body, over the list: it scrolls away with
    the rows, so it takes none of the height the panel's headers and
    status lines need (a short panel has none to spare).  Set like a
@@ -2576,9 +2717,9 @@ body.meta-section-resizing {
 
 .meta-info-pending { color: var(--faint); }
 
-/* Schedule and Machines rows (every surface).  A row is a name with an
+/* Schedule and Users rows (every surface).  A row is a name with an
    optional badge, over a dim second line (a job's schedule and next
-   run).
+   run; a user's row has none).
    The task-info panel is set like the Chats sidebar (.history-chat-header
    and .history-day-sep): a row's text has a chat summary's size, weight
    and line height, what is secondary to it (a second line, a badge, a
@@ -2598,7 +2739,7 @@ body.meta-section-resizing {
 }
 
 .sched-row,
-.machine-row,
+.user-row,
 .recommendation-row {
   display: flex;
   flex-direction: column;
@@ -2608,19 +2749,19 @@ body.meta-section-resizing {
   transition: background var(--dur-base), border-color var(--dur-base);
 }
 
-/* The fill of a Schedule or Machines row reaches out of the panel's
+/* The fill of a Schedule or Users row reaches out of the panel's
    column (--meta-bleed) and its padding puts the text back at the
    column's edge, under the section's chevron. */
 .sched-row,
-.machine-row {
+.user-row {
   margin-inline: calc(-1 * var(--meta-bleed, 0px));
   padding-inline: var(--meta-bleed, var(--space-1-5));
 }
 
 .sched-row:hover,
 .sched-row:focus-visible,
-.machine-row:hover,
-.machine-row:focus-visible,
+.user-row.can-chat:hover,
+.user-row.can-chat:has(> button:focus-visible),
 .recommendation-row:hover,
 .recommendation-row:focus-visible {
   background: var(--hover);
@@ -2636,17 +2777,13 @@ body.meta-section-resizing {
 .sched-row .sidebar-item-copy,
 .sched-row .sidebar-item-edit,
 .sched-row .sidebar-item-delete,
-.machine-row .sidebar-item-copy,
-.machine-row .sidebar-item-edit,
-.machine-row .sidebar-item-delete,
 .skill-row .sidebar-item-delete,
 .skill-found-row .sidebar-item-edit { margin-left: 0; }
 
-/* A disabled row button (a running job's Run, the local machine's
-   Delete, the + of a skill being checked) is dimmed and keeps its
+/* A disabled row button (a running job's Run, the + of a skill being
+   checked) is dimmed and keeps its
    resting look under the pointer. */
 .sched-row .sidebar-item-edit:disabled,
-.machine-row .sidebar-item-delete:disabled,
 .skill-found-row .sidebar-item-edit:disabled {
   opacity: 0.4;
   cursor: default;
@@ -2797,21 +2934,112 @@ body.meta-section-resizing {
   overflow-wrap: anywhere;
 }
 
-.machine-row.unreachable .sidebar-panel-name { opacity: 0.6; }
+/* A Users row is one line: the presence dot, the e-mail address,
+   "(you)" on the page's own user, the owner's badge and the count of
+   unread messages; a second line names the user's machines once the
+   users of several are listed.  Only a row that opens a chat (main.js
+   gives it `can-chat`) can be clicked: it has the pointer and the
+   fill under it, and its line is a button, bare of a button's own
+   look, whose keyboard focus shows as the row's fill. */
+.user-row.can-chat { cursor: pointer; }
 
-/* The reachability dot before a machine's name.  With the line's gap
-   the 2px margin makes the dot's slot as wide as a section header's
-   chevron slot, so the name starts under the section's title. */
-.machine-status {
+.user-row > button {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: inherit;
+}
+
+.user-row > button:focus-visible { outline: none; }
+
+/* The presence dot before a user's address: filled while the user
+   has a page of this machine open, a hollow ring otherwise.  With the
+   line's gap the 2px margin makes the dot's slot as wide as a section
+   header's chevron slot, so the address starts under the section's
+   title. */
+.user-presence {
   flex: 0 0 auto;
+  box-sizing: border-box;
   width: 8px;
   height: 8px;
   margin-right: var(--space-0-5);
+  border: 1px solid var(--faint);
   border-radius: var(--radius-round);
+}
+
+.user-presence.online {
+  border-color: transparent;
   background: var(--status-ok);
 }
 
-.machine-status.unreachable { background: var(--status-fail); }
+/* The address gives way (an ellipsis) before "(you)" does. */
+.user-row .sidebar-panel-name { flex: 0 1 auto; }
+
+.user-you {
+  flex: 0 0 auto;
+  color: var(--dim);
+}
+
+/* The unread count, at the row's right edge: a pill in the primary
+   button's colours, which read on every theme. */
+.user-unread {
+  flex: 0 0 auto;
+  margin-left: auto;
+  min-width: 1.35em;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-round);
+  background: var(--primary-bg);
+  color: var(--primary-fg);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  text-align: center;
+}
+
+/* The same pill in the section's header counts the unread messages of
+   all the users (main.js renderUsers) while the section is folded and
+   its rows cannot say it.  It is as large as a header's icon button
+   (a circle around one digit) and stands before the header's buttons
+   (the + of an owner, then the refresh button), so its coming and
+   going changes nothing of the header's height. */
+#meta-users-unread {
+  box-sizing: border-box;
+  min-width: var(--meta-hdr-row);
+  padding: 0 var(--space-0-5);
+  line-height: var(--meta-hdr-row);
+}
+
+#meta-users:not(.collapsed) #meta-users-unread { display: none; }
+
+/* The form the header's + opens (main.js toggleUsersAdd), above the
+   rows: the fields and buttons of the Schedule row editor
+   (.sidebar-inline-form). */
+#meta-users-add-form { margin: 0 0 var(--space-2); }
+
+/* Why the address was not added, under its box. */
+.user-add-error {
+  color: var(--status-fail);
+  overflow-wrap: anywhere;
+}
+
+/* The machines a user is of, under the address and in line with it
+   (past the presence dot's slot): small, dim, a middle dot between
+   two names. */
+.user-machines {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-1);
+  padding-left: calc(8px + var(--space-0-5) + var(--space-1-5));
+  font-size: var(--fs-md);
+  color: var(--dim);
+}
+
+.user-machine { overflow-wrap: anywhere; }
+
+.user-machine + .user-machine::before { content: '\00B7\00A0'; }
 
 /* The in-place editor of a Schedule row: labelled inputs stacked
    under the row, then Save / Cancel. */
@@ -2897,7 +3125,7 @@ body.meta-section-resizing {
   overflow-wrap: anywhere;
 }
 
-/* A filled badge ("local", "paused"); the transparent border gives
+/* A filled badge ("owner", "paused"); the transparent border gives
    it a pixel of height above and below its text.  A running job's
    badge is in the working colour, its text in --running-fg. */
 .sidebar-panel-badge {
@@ -2926,13 +3154,15 @@ body.meta-section-resizing {
    grid's padding takes back: the outer logos stand at the edges of
    the panel's column.  That padding replaces the one every body has
    (#meta-panel .meta-section-body, above), so its rule names the
-   panel too. */
+   panel too.  The flow is dense for the question about an app
+   (.app-ask, below), which takes a row of its own. */
 .app-grid {
   --app-tile: 2.25rem;
   --app-tile-inset: var(--space-0-5);
 
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(var(--app-tile), 100%), 1fr));
+  grid-auto-flow: dense;
   align-content: start;
   list-style: none;
   font-size: var(--fs-base);
@@ -3009,9 +3239,11 @@ button.app-tile-main:disabled {
 .app-tile.connected .app-monogram,
 .app-tile.connected .app-pictogram { color: var(--bg2); }
 
-/* The tile of an app that can be connected lights up under the
-   pointer and with the keyboard focus, whose ring goes around the
-   logo (the cell's own would be cut by the grid's edges). */
+/* A tile lights up under the pointer and with the keyboard focus,
+   whose ring goes around the logo (the cell's own would be cut by the
+   grid's edges): the greyed tile of an app that can be connected
+   takes the hover fill, and a connected app's keeps its brand's
+   colours inside a hairline at full strength. */
 .app-tile-main:focus-visible { outline: none; }
 
 .app-tile-main:focus-visible .app-logo {
@@ -3019,28 +3251,60 @@ button.app-tile-main:disabled {
   outline-offset: 1px;
 }
 
-button.app-tile-main:focus-visible .app-logo {
+.app-tile:not(.connected) .app-tile-main:focus-visible .app-logo {
   border-color: var(--border-hover);
   background: var(--hover-strong);
   color: var(--fg);
 }
 
+.app-tile.connected .app-tile-main:focus-visible .app-logo { border-color: var(--fg); }
+
 @media (hover: hover) {
-  button.app-tile-main:hover .app-logo {
+  .app-tile:not(.connected) .app-tile-main:hover .app-logo {
     border-color: var(--border-hover);
     background: var(--hover-strong);
     color: var(--fg);
   }
+
+  .app-tile.connected .app-tile-main:hover .app-logo { border-color: var(--fg); }
 }
 
 /* A finger cannot hover: its tap points at a tile (main.js
    `.is-tapped`, which names it in the status line).  The tile is drawn
-   selected, and the next tap on it connects its app. */
+   selected, and the next tap on it connects its app, or asks what to
+   do with a connected one. */
 .app-tile.is-tapped .app-logo { outline: 2px solid var(--fg); }
 
-.app-tile.is-tapped button:enabled .app-logo {
+.app-tile.is-tapped:not(.connected) button:enabled .app-logo {
   background: var(--hover-strong);
   color: var(--fg);
+}
+
+/* A connected app that takes tasks from a chat (main.js appTile): a
+   badge on the corner of its logo, a speech bubble on the colour of
+   "all is well", or on the error colour when the channel's last check
+   failed (`.is-failing`).  A ring in the panel's colour parts it from
+   the logo. */
+.app-channel-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  display: grid;
+  place-items: center;
+  width: 13px;
+  height: 13px;
+  border-radius: var(--radius-round);
+  background: var(--status-ok);
+  box-shadow: 0 0 0 1.5px var(--bg2);
+  color: var(--ink);
+}
+
+.app-channel-badge.is-failing { background: var(--error); }
+
+.app-channel-badge svg {
+  width: 8px;
+  height: 8px;
+  fill: currentcolor;
 }
 
 /* An app whose state could not be checked: a dot in the warning
@@ -3353,8 +3617,11 @@ a.sidebar-panel-name:focus-visible {
    found, and where in the files) and, for a row a person may still
    add, the secondary buttons "Add anyway" and "Cancel" side by side
    (.sidebar-inline-form-buttons); a box too narrow for both puts one
-   under the other, each label whole. */
-.skill-verdict {
+   under the other, each label whole.  The question the Connectors
+   grid asks about a connected app (.app-ask, main.js askAboutApp)
+   wears the same box: the app's name, the question, its choices. */
+.skill-verdict,
+.app-ask {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -3370,9 +3637,27 @@ a.sidebar-panel-name:focus-visible {
 
 .skill-verdict-message:empty { display: none; }
 
-.skill-verdict .sidebar-inline-form-buttons { flex-wrap: wrap; }
+.skill-verdict .sidebar-inline-form-buttons,
+.app-ask .sidebar-inline-form-buttons { flex-wrap: wrap; }
 
-.skill-verdict .sidebar-inline-form-buttons button { white-space: nowrap; }
+.skill-verdict .sidebar-inline-form-buttons button,
+.app-ask .sidebar-inline-form-buttons button { white-space: nowrap; }
+
+/* The question's box is an item of the Connectors grid that follows
+   the tile of its app and is as wide as the grid: it lies under the
+   row of that tile, whose remaining cells the tiles after it fill
+   (the grid's dense flow), so asking moves no tile sideways.  It is
+   inset like a logo, reads at the panel's line height (a tile's is
+   1) and keeps the line breaks of its question. */
+.app-ask {
+  grid-column: 1 / -1;
+  margin: var(--space-1) var(--app-tile-inset);
+  line-height: 1.35;
+}
+
+.app-ask-title { font-weight: 600; }
+
+.app-ask-message { white-space: pre-line; }
 
 .skill-findings {
   list-style: none;
@@ -3761,11 +4046,9 @@ a.sidebar-panel-name:focus-visible {
 
 /* A remote machine's settings sheet (renderSettingsMachine in main.js):
    this daemon's URLs and its Update / Reset Server / Update Models
-   buttons act here, not on that machine, so they are not offered; nor
-   are the default working directory and the default model, a folder
-   and a model of this machine. */
-#settings-panel.for-machine #cfg-default-work-dir-row,
-#settings-panel.for-machine #cfg-default-model-row,
+   buttons act here, not on that machine, so they are not offered.
+   The budget, the default model and the default working directory are
+   that machine's own (main.js pickFieldMachine). */
 #settings-panel.for-machine #remote-url,
 #settings-panel.for-machine #cfg-update-btn,
 #settings-panel.for-machine #cfg-server-reset-btn,
@@ -4747,7 +5030,8 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 }
 
 .folder-picker-input,
-.folder-picker-new-name {
+.folder-picker-new-name,
+.folder-picker-file-name {
   flex: 1 1 auto;
   min-width: 0;
   padding: var(--space-1-5) var(--space-2-5);
@@ -4759,7 +5043,8 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 }
 
 .folder-picker-input:focus,
-.folder-picker-new-name:focus {
+.folder-picker-new-name:focus,
+.folder-picker-file-name:focus {
   outline: none;
   border-color: var(--ring-focus);
 }
@@ -4847,10 +5132,34 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 
 .folder-picker-new[hidden] { display: none; }
 
+/* "Save Prompt": the row that names the file, under the folder list,
+   and the question about a file of that name that exists, with its
+   Replace button. */
+.folder-picker-file,
+.folder-picker-replace {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4) 0;
+  font-size: var(--fs-md);
+  white-space: nowrap;
+}
+
+.folder-picker-file[hidden],
+.folder-picker-replace[hidden] { display: none; }
+
+.folder-picker-replace-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .folder-picker-actions .folder-picker-new-btn { margin-right: auto; }
 
 /* Cancel is the secondary button, Select the primary one. */
 .folder-picker-new-create,
+.folder-picker-replace-btn,
 .folder-picker-actions button {
   padding: var(--space-1-5) var(--space-3);
   border: 1px solid var(--border-input);
@@ -4863,6 +5172,7 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 }
 
 .folder-picker-new-create:hover,
+.folder-picker-replace-btn:hover,
 .folder-picker-actions button:hover {
   background: var(--hover);
   border-color: var(--border-hover);
@@ -6033,6 +6343,19 @@ body.remote-chat .running-item.history-active-task:hover {
 #auth-modal .auth-modal-input { margin-bottom: 0; }
 #auth-modal-error { margin-bottom: var(--space-3); }
 
+/* The password prompt's sign-in button (transport.js, shown when the
+   daemon names a provider): the secondary button at the width of the
+   box, the provider's logo before its text, and under it the page to
+   open and the code to enter there. */
+.auth-modal-sign-in {
+  display: flex; align-items: center; justify-content: center; gap: var(--space-2);
+  width: 100%; padding: var(--space-2) var(--space-3);
+}
+.auth-modal-sign-in + .auth-modal-sign-in { margin-top: var(--space-2); }
+.auth-modal-sign-in:disabled { opacity: 0.4; cursor: not-allowed; }
+#auth-modal-sign-in-note { margin: var(--space-2) 0 var(--space-3); line-height: 1.4; overflow-wrap: anywhere; }
+#auth-modal-sign-in-note code { color: var(--fg); user-select: all; }
+
 .auth-modal-actions,
 .server-reset-confirm-actions {
   display: flex; justify-content: flex-end; gap: var(--space-2);
@@ -6357,6 +6680,20 @@ code { font-family: var(--font-mono); }
   flex: 0 1 auto; min-width: 0;
 }
 .collapsed .collapse-preview { display: block; }
+
+/* Who sent a prompt (the login e-mail address a `prompt` event names),
+   after the title of its panel's header.  Shown while several users
+   have signed in to the machine (main.js keeps `several-users` on the
+   body with the Users subpanel): to a lone user it says nothing new. */
+.prompt-user {
+  display: none;
+  flex: none;
+  color: var(--faint);
+  font-size: var(--fs-md);
+  font-weight: 400;
+}
+
+body.several-users .prompt-user { display: block; }
 
 .llm-panel-hdr {
   padding: var(--space-0-5) var(--space-8) var(--space-0-5) 0;
@@ -7170,11 +7507,6 @@ body.remote-mobile .project-pin-btn::after { content: ''; position: absolute; in
 
 /* The first row, the project's name, leaves the corner to the pin. */
 .project-pin-btn + .config-label { margin-right: calc(28px + var(--space-3)); }
-
-/* The folder drop-down and "New folder" share a line. */
-.project-workdir-row { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-1); }
-
-.project-workdir-row > select { flex: 1 1 auto; min-width: 0; margin-top: 0; }
 
 .project-error { margin: var(--space-2) 0; font-size: var(--fs-md); color: var(--error); }
 

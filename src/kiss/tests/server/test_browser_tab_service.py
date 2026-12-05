@@ -1463,8 +1463,14 @@ def test_a_hand_off_tab_that_is_closing_is_not_taken(
     tab_id = _handed_over(service, printer, page_server)
 
     # A page that closed by itself is gone before the service has dropped its tab.
+    # It closes once it has loaded: Chromium swallows a close that reaches it within
+    # some 10 ms of the navigation's commit (see _close_page), where a machine with
+    # three times as much work as cores put this one in 8 of 40 runs, and nothing
+    # closes this page through DevTools then, as the service does for its own closes.
     gone = page_server + "?gone"
-    page = service._pages[_handed_over(service, printer, gone)].page
+    gone_id = _handed_over(service, printer, gone)
+    _wait(lambda: _events(printer, "browserState", tab_id=gone_id, title="Tall"), "the page")
+    page = service._pages[gone_id].page
     loop = service._loop
     assert loop is not None
     with Pause(BrowserTabService._on_page_closed.__code__, lambda local: True) as dropping:
@@ -2150,12 +2156,24 @@ class _Viewer:
         asking again: the first frame of a page Chrome draws at a new
         scale is the page as it was painted before, stretched, and the
         first of a new document may be blank.
+
+        A wait that runs out names the frames that did come since the
+        report: none at all (the screencast cast nothing, or its frames
+        were held back) is another failure than frames of another size.
         """
-        found: dict[str, Any] = _wait(
-            lambda: self._frame_since_report(pixels, page),
-            f"a frame of {pixels} pixels showing a page of {page} CSS px",
-            timeout=60,
-        )
+        try:
+            found: dict[str, Any] = _wait(
+                lambda: self._frame_since_report(pixels, page),
+                f"a frame of {pixels} pixels showing a page of {page} CSS px",
+                timeout=60,
+            )
+        except AssertionError as timed_out:
+            came = [
+                (picture(frame).size, (frame["width"], frame["height"]))
+                for frame in self.frames()[self._reported_at :]
+            ]
+            timed_out.add_note(f"frames since the report, as (pixels, page): {came}")
+            raise
         return found
 
 

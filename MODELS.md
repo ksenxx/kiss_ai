@@ -1,30 +1,30 @@
 # Models in the bundled catalog
 
-KISS Sorcar ships a catalog of **1153 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
+KISS Sorcar ships a catalog of **1147 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
 
-The Amazon Bedrock entries (`bedrock/<Bedrock model or inference-profile id>`, such as `bedrock/us.anthropic.claude-opus-4-6-v1`, `bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0` or `bedrock/us.openai.gpt-6-astra`) are the Claude and OpenAI GPT ids the updater found in its AWS region (`AWS_REGION`, default `us-east-1`): the system-defined cross-region inference profiles and any Claude foundation model id that accepts on-demand calls there. Each one is a copy of its `claude-*` or `gpt-*` entry (same context length, capabilities and effort suffixes: `-low`/`-medium`/`-high`/`-max` for Claude, `-low`/`-medium`/`-high`/`-xhigh` for GPT) with the prices scaled by Bedrock's regional premium: a `global.` profile costs the same as the direct entry, a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region (`anthropic.`, `openai.`) id of a Claude 4.5-or-later model or of a GPT model 10% more. GPT-5.5 and GPT-5.4 have one Bedrock on-demand rate (the 10%-higher one) on every profile, `global.` included. In AWS GovCloud (US), Claude costs 20% more and OpenAI GPT 35% more than the direct entry. Configure `AWS_BEARER_TOKEN_BEDROCK` or an `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` pair, plus `AWS_REGION`, to use them; re-running the updater on a machine in another region relists the ids that region serves. An id the region serves that is not in the catalog can still be used by name or added under Settings → Custom Models.
+The Amazon Bedrock entries (`bedrock/<Bedrock model or inference-profile id>`, such as `bedrock/us.anthropic.claude-opus-4-6-v1`, `bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0` or `bedrock/us.openai.gpt-6-astra`) are the Claude and OpenAI GPT ids the updater found in its AWS region (`AWS_REGION`, default `us-east-1`): the system-defined cross-region inference profiles and any Claude foundation model id that accepts on-demand calls there. Each one is a copy of its `claude-*` or `gpt-*` entry (same context length, capabilities and effort suffixes: `-low`/`-medium`/`-high`/`-max` for Claude, `-low`/`-medium`/`-high`/`-xhigh` for GPT) with the prices scaled by Bedrock's regional premium: a `global.` profile costs the same as the direct entry, a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region (`anthropic.`, `openai.`) id of a Claude 4.5-or-later model or of a GPT model 10% more. GPT-5.5 and GPT-5.4 have one Bedrock on-demand rate (the 10%-higher one) on every profile, `global.` included. In AWS GovCloud (US), Claude costs 20% more and OpenAI GPT 32% more than the direct entry. Configure `AWS_BEARER_TOKEN_BEDROCK` or an `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` pair, plus `AWS_REGION`, to use them; re-running the updater on a machine in another region relists the ids that region serves. An id the region serves that is not in the catalog can still be used by name or added under Settings → Custom Models.
 
 | Provider category | Catalog entries |
 |---|---:|
-| OpenAI | 119 |
+| OpenAI | 117 |
 | Anthropic | 80 |
 | Amazon Bedrock (`bedrock/*`) | 256 |
 | Gemini | 63 |
-| OpenRouter | 544 |
+| OpenRouter | 540 |
 | Claude Code CLI (`cc/*`) | 78 |
 | Codex CLI (`codex/*`) | 13 |
 
 Current catalog capability totals:
 
-- **1102** generation-capable models
-- **972** function-calling-capable models
+- **1096** generation-capable models
+- **971** function-calling-capable models
 - **6** embedding models
 - **38** decision models
 
 Full model list:
 
 <details>
-<summary><strong>OpenAI (119)</strong></summary>
+<summary><strong>OpenAI (117)</strong></summary>
 
 - `gpt-4.1`
 - `gpt-4.1-2025-04-14`
@@ -136,8 +136,6 @@ Full model list:
 - `gpt-audio-2025-08-28`
 - `gpt-audio-mini`
 - `gpt-audio-mini-2025-12-15`
-- `gpt-image-1-mini`
-- `gpt-image-1.5`
 - `gpt-image-2`
 - `gpt-image-2-2026-04-21`
 - `o3`
@@ -566,7 +564,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>OpenRouter (544)</strong></summary>
+<summary><strong>OpenRouter (540)</strong></summary>
 
 - `openrouter/aion-labs/aion-2.0`
 - `openrouter/aion-labs/aion-3.0`
@@ -574,12 +572,12 @@ Full model list:
 - `openrouter/aion-labs/aion-3.5`
 - `openrouter/aion-labs/aion-3.5-mini`
 - `openrouter/aion-labs/aion-rp-llama-3.1-8b`
+- `openrouter/amazon/ergo-1.0`
 - `openrouter/amazon/nova-2-lite-v1`
 - `openrouter/amazon/nova-lite-v1`
 - `openrouter/amazon/nova-micro-v1`
 - `openrouter/amazon/nova-premier-v1`
 - `openrouter/amazon/nova-pro-v1`
-- `openrouter/anthracite-org/magnum-v4-72b`
 - `openrouter/anthropic/claude-3.7-sonnet:thinking`
 - `openrouter/anthropic/claude-fable-5`
 - `openrouter/anthropic/claude-fable-5-high`
@@ -771,7 +769,6 @@ Full model list:
 - `openrouter/inclusionai/ling-3.0-flash-vl`
 - `openrouter/inclusionai/ling-3.1-flash`
 - `openrouter/inclusionai/ling-3.2-air`
-- `openrouter/inclusionai/ling-3.2-flash`
 - `openrouter/inclusionai/lingsante-3.1-air-vl`
 - `openrouter/inference-net/schematron-v2-small`
 - `openrouter/inference-net/schematron-v2-turbo`
@@ -783,7 +780,6 @@ Full model list:
 - `openrouter/liquid/d1.3-ultra`
 - `openrouter/liquid/lfm-2.5-24b-a2b`
 - `openrouter/liquid/lfm-3-1.7b`
-- `openrouter/mancer/weaver`
 - `openrouter/meta-llama/llama-3.1-70b-instruct`
 - `openrouter/meta-llama/llama-3.1-8b-instruct`
 - `openrouter/meta-llama/llama-3.2-3b-instruct`
@@ -820,7 +816,6 @@ Full model list:
 - `openrouter/mistralai/mixtral-8x22b-instruct`
 - `openrouter/mistralai/pixtral-large-2502`
 - `openrouter/mistralai/voxtral-small-24b-2507`
-- `openrouter/moonshotai/kimi-k2-0905`
 - `openrouter/moonshotai/kimi-k2.5`
 - `openrouter/moonshotai/kimi-k2.6`
 - `openrouter/moonshotai/kimi-k2.7-code`
@@ -990,6 +985,7 @@ Full model list:
 - `openrouter/qwen/qwen3.8-max-0902`
 - `openrouter/qwen/qwen3.8-max-prime`
 - `openrouter/qwen/qwen3.8-omni-flash`
+- `openrouter/qwen/qwen4-35b-a3b`
 - `openrouter/radixark/daisyrose-27b`
 - `openrouter/reflection/beam-1.0-501b-a23b`
 - `openrouter/rekaai/reka-edge`
@@ -1006,7 +1002,6 @@ Full model list:
 - `openrouter/scaledown/summarize`
 - `openrouter/stepfun/step-3.7-flash`
 - `openrouter/stepfun/step-5`
-- `openrouter/stepfun/step-5-preview`
 - `openrouter/tencent/hy-mt2-1.8b`
 - `openrouter/tencent/hy-mt2-30b-a3b`
 - `openrouter/tencent/hy-mt2-7b`
@@ -1025,11 +1020,9 @@ Full model list:
 - `openrouter/togethercomputer/tev1-4b-experimental`
 - `openrouter/typesafe/jev-1.13`
 - `openrouter/typesafe/jev-1.14`
-- `openrouter/undi95/remm-slerp-l2-13b`
 - `openrouter/upstage/solar-decide`
 - `openrouter/upstage/solar-decide-flash`
 - `openrouter/upstage/solar-mini-4-5`
-- `openrouter/upstage/solar-mini4`
 - `openrouter/upstage/solar-pro-4-contributor`
 - `openrouter/upstage/solar-pro4`
 - `openrouter/writer/palmyra-x5`
@@ -1067,6 +1060,7 @@ Full model list:
 - `openrouter/z-ai/glm-5.3-flashx`
 - `openrouter/z-ai/glm-5.3-flashx-legal`
 - `openrouter/z-ai/glm-5.3-prime`
+- `openrouter/z-ai/glm-5.4`
 - `openrouter/z-ai/glm-5v-turbo`
 - `openrouter/~anthropic/claude-fable-latest`
 - `openrouter/~anthropic/claude-haiku-latest`

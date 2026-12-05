@@ -68,6 +68,7 @@ class TestSecondRotationEndsTheAllowance(_ServerCase):
         self.assertEqual(changed["type"], "remotePasswordChanged", changed)
         self.assertEqual(changed["password"], new)
         self.assertEqual((await self._recv_until(ws, "configData"))["type"], "configData")
+        await self._recv_until(ws, "models")  # the save's last reply
 
     async def test_stale_frames_are_refused_after_an_unrelated_rotation(self) -> None:
         session_a = await self._authed(self.password)

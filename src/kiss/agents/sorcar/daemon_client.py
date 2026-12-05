@@ -58,7 +58,11 @@ The scheduler sets it to ``1`` in the environment of the command it
 starts (:func:`kiss.agents.sorcar.cron_agent._run_command_job`), so
 every process of that command inherits it.  :func:`run` reads it when
 its *cron_job* argument is left out: a task that a scheduled script
-starts is then a cron row without the script saying so.
+starts is then a cron row without the script saying so.  Whatever that
+argument says, :func:`run` tells the daemon that nobody sent the task
+(wire field ``noUser``): no signed-in person started what the scheduler
+did, the tasks of a messaging channel's scheduled tick included, so the
+daemon records such a task without a user instead of as the owner's.
 """
 
 _MAX_LINE_BYTES = 64 * 1024 * 1024
@@ -1215,6 +1219,7 @@ def run_command(
     attachments: list[dict[str, str]] | None = None,
     budget_cap: float | None = None,
     model_owns_endpoint: bool | None = None,
+    no_user: bool = False,
 ) -> dict[str, Any]:
     """Encode a run's arguments as the ``run`` command :func:`run` sends the daemon.
 
@@ -1254,6 +1259,9 @@ def run_command(
         attachments: The prompt's files, each ``{"mimeType", "data"}``
             with base64 *data* (wire field ``attachments``, set only
             when non-empty).
+        no_user: Whether no signed-in person sent the run: a process of
+            a cron command job does (wire field ``noUser``, set only
+            when true; see :data:`CRON_JOB_ENV`).
 
     Returns:
         The command dict.
@@ -1304,6 +1312,8 @@ def run_command(
         cmd["budgetCap"] = budget_cap
     if model_owns_endpoint is not None:
         cmd["modelOwnsEndpoint"] = model_owns_endpoint
+    if no_user:
+        cmd["noUser"] = True
     return cmd
 
 
@@ -1409,7 +1419,9 @@ def run(
             true when :data:`CRON_JOB_ENV` is ``1``, which the scheduler
             sets for every command job.  Persisted as the history row's
             ``is_cron`` flag, which the CHATS list hides unless its Cron
-            chip is on; no SEA setting.
+            chip is on; no SEA setting.  A cron run is recorded without
+            a user, and so is every run sent from inside a command job,
+            whatever this argument says (see :data:`CRON_JOB_ENV`).
         model: Model name; the daemon's selected default when empty.
         chat_id: Optional existing chat session id to continue.  Pass
             the ``chat_id`` of a previous :class:`TaskResult` to run
@@ -1850,8 +1862,9 @@ def run(
     """
     if not prompt or not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
+    scheduled = os.environ.get(CRON_JOB_ENV) == "1"
     if cron_job is None:
-        cron_job = os.environ.get(CRON_JOB_ENV) == "1"
+        cron_job = scheduled
     sea_file = resolve_sea_path(sea_path)
     tab_id = f"api-{uuid.uuid4().hex}"
     # Client-minted per-submission run token.  Echoed on the run's
@@ -1912,6 +1925,7 @@ def run(
             attachments=attachments,
             budget_cap=budget_cap,
             model_owns_endpoint=model_owns_endpoint,
+            no_user=scheduled,
         )
         try:
             local_endpoint.send(inbox.ws, json.dumps(cmd))

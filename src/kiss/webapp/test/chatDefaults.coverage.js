@@ -9,13 +9,17 @@
 // `// chatdefaults-coverage:end` must have run, so an untaken arm of a
 // `?:`, `||` or `&&` fails the gate as an untested line does.
 //
-// That code is the rule itself -- the chat's own pick, else its
-// project's default, else the default of the Settings sheet -- with
-// where a pick is kept (with the chat's tab in the daemon's registry,
-// which every surface follows), what a submit names and the "Default
-// model" button of the Settings sheet.  An unexecuted byte there is an
-// untested claim about where a task runs.  (What only a project's
-// panel runs of it is fenced for projects.coverage.js.)
+// That code is the rule itself -- the model is the chat's own pick,
+// else its project's default, else the default of the Settings sheet;
+// the folder is the default folder of the chat's project, its own or
+// else the one of the Settings sheet, and for a chat in no project the
+// chat's own pick, else that default -- with where a pick is kept
+// (with the chat's tab in the daemon's registry, which every surface
+// follows), what a submit names and the button that the Settings
+// sheet's "Default model" and "Default working directory" share.  An
+// unexecuted byte there is an untested claim about where a task runs.
+// (What only a project's panel runs of it is fenced for
+// projects.coverage.js.)
 //
 // The four functional jsdom suites are run in turn and their coverage
 // is added up: test/chatFolderRule.test.js (the folder),
@@ -37,5 +41,5 @@ gateRegions({
   mark: 'chatdefaults',
   label: 'chat defaults',
   everyByte: true,
-  targets: [{file: 'main.js', sourceUrl: 'chatdefaults-main.js', regions: 21}],
+  targets: [{file: 'main.js', sourceUrl: 'chatdefaults-main.js', regions: 22}],
 });

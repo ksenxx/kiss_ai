@@ -87,7 +87,9 @@ def test_sea_methods_follow_the_user_contract() -> None:
         "Update `<scratch dir>/PROGRESS.md`\neach round. Git add the paper directory",
     ):
         assert phrase in prompt, phrase
-    assert "tmp" not in prompt and "tmp" not in sea._WRITER_RULES
+    # (The paths of the two SEAs are this checkout's, which may itself be in one.)
+    told = prompt.replace(sea.WRITE_PAPER_SEA, "").replace(sea.REVIEW_PAPER_SEA, "")
+    assert "tmp" not in told and "tmp" not in sea._WRITER_RULES
     names = [t.__name__ for t in agent.tools([print])]
     assert names == ["print", "writer_task", "reviewer_task", "loop_status"]
     assert agent.settings({}) == {

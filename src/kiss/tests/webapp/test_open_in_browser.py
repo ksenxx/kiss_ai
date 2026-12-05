@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import os
 import re
 import stat
@@ -32,7 +33,7 @@ from pathlib import Path
 
 import pytest
 
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import goto_retrying_network_change, posix_only
 from kiss.tests.server.test_content_tab_file_links import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
@@ -103,6 +104,38 @@ def _commands(sent: list[dict]) -> list[str]:
     ]
 
 
+def _note_aborted_navigation(aborted: list[str], request) -> None:
+    """Add the address of *request* to *aborted* when a network change ended its navigation."""
+    if request.is_navigation_request() and "net::ERR_NETWORK_CHANGED" in str(request.failure):
+        aborted.append(request.url)
+
+
+def _view_tab(context, page):
+    """Click the button and return the browser tab it opens, on the address the page gave it.
+
+    The tab's request waits at the daemon for the document, and
+    Chromium aborts a request in flight when a network link of the
+    host comes or goes (``net::ERR_NETWORK_CHANGED``): the tab then
+    shows the browser's error page.  9 of 570 tabs did, beside Docker
+    containers that start and end, as those of the suite's Docker tests
+    do all the time.  Such a tab is sent to its address again, as its
+    user reloads it: the document stays staged at the daemon.
+    """
+    aborted: list[str] = []
+    note = functools.partial(_note_aborted_navigation, aborted)
+    context.on("requestfailed", note)
+    try:
+        with context.expect_page() as opened:
+            page.click(_BUTTON)
+        view = opened.value
+        view.wait_for_load_state()
+        if aborted and view.url.startswith("chrome-error://"):
+            goto_retrying_network_change(view, aborted[-1])
+        return view
+    finally:
+        context.remove_listener("requestfailed", note)
+
+
 def test_the_button_opens_the_document_in_a_sandboxed_browser_tab(
     browser, harness, report: str,
 ) -> None:
@@ -116,9 +149,7 @@ def test_the_button_opens_the_document_in_a_sandboxed_browser_tab(
         ]
         _uncover_pane(page)
         _dismiss_toasts(page)
-        with context.expect_page() as opened:
-            page.click(_BUTTON)
-        view = opened.value
+        view = _view_tab(context, page)
         marker = view.locator("#marker")
         marker.wait_for(timeout=30000)
         assert re.fullmatch(
@@ -179,9 +210,7 @@ def test_a_browser_that_fails_to_start_slowly_asks_for_a_second_click(
             )
             assert len(context.pages) == 1, "no tab is opened once the click is spent"
             assert _commands(sent) == ["openInBrowser"]
-            with context.expect_page() as opened:
-                page.click(_BUTTON)
-            opened.value.locator("#marker").wait_for(timeout=30000)
+            _view_tab(context, page).locator("#marker").wait_for(timeout=30000)
             assert _commands(sent) == ["openInBrowser", "stageHtmlView"]
         finally:
             context.close()

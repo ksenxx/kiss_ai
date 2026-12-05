@@ -147,6 +147,15 @@ DEFAULTS: dict[str, Any] = {
     # KISS_TOOL_OUTPUT_COMPACTION flag as ``Config`` seeds the default, so
     # an environment opt-out holds until the panel's switch is saved.
     "compaction": _env_flag("KISS_TOOL_OUTPUT_COMPACTION", True),
+    # Periodic activity summaries (the ``summary`` tool of
+    # kiss.agents.sorcar.sorcar_agent), on by default: every agent recaps
+    # its work every 10 steps.  The settings panel's "Show/hide summaries"
+    # checkbox toggles it; mirrored into ``DEFAULT_CONFIG.summaries`` by
+    # :func:`apply_config_to_env`, which a run reads once, when it starts.
+    # Off, a run gets neither the tool nor the rules that ask for it, so
+    # it spends no token on summaries.  The same KISS_SUMMARIES flag as
+    # ``Config`` seeds the default.
+    "summaries": _env_flag("KISS_SUMMARIES", True),
     # Chrome bridge (kiss.agents.sorcar.chrome_bridge): the daemon starts
     # the loopback server for the "KISS Sorcar Bridge" extension at boot,
     # so the user's everyday Chrome is reachable (``use_my_chrome``) from
@@ -2416,8 +2425,8 @@ def apply_config_to_env(cfg: dict[str, Any]) -> None:
     """Apply loaded config values to the running process.
 
     Sets ``max_budget``, ``claude_code_use_subscription``,
-    ``codex_use_subscription`` and ``compaction`` (as
-    ``tool_output_compaction``) on the default config.
+    ``codex_use_subscription``, ``compaction`` (as
+    ``tool_output_compaction``) and ``summaries`` on the default config.
 
     A junk value (boolean, non-numeric, or non-finite) falls back to
     ``DEFAULTS['max_budget']``: the value can come from the
@@ -2446,6 +2455,9 @@ def apply_config_to_env(cfg: dict[str, Any]) -> None:
     config_module.DEFAULT_CONFIG.tool_output_compaction = bool(
         cfg.get("compaction", DEFAULTS["compaction"])
     )
+    # The global "Show/hide summaries" switch: every run reads it when it
+    # starts (``SorcarAgent.run``).
+    config_module.DEFAULT_CONFIG.summaries = bool(cfg.get("summaries", DEFAULTS["summaries"]))
 
 
 def _parse_custom_headers(raw_headers: str) -> dict[str, str]:

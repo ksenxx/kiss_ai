@@ -136,6 +136,10 @@ def test_the_rehearsal_plays_the_stills_and_the_whole_tour_and_writes_nothing(
     if not _editor_cdn_answers():
         pytest.skip("the tour's editor scene needs the editor's CDN")
     done = _run(tmp_path, "--rehearse")
+    if done.returncode != 0 and _script_module("showcase.storyboard").NO_EDITOR in done.stderr:
+        # The CDN answered above and not the chat page since: a busy machine's
+        # network changes (containers coming and going) abort the page's requests.
+        pytest.skip("the editor's CDN stopped answering during the tour")
     assert done.returncode == 0, done.stderr
     tour, verdict = done.stdout.splitlines()
     assert re.fullmatch(r"tour: (\d+) of \1 scenes, \d+ frames, \d+\.\d s", tour)
@@ -268,3 +272,33 @@ def test_a_wait_for_what_never_comes_ends_in_a_timeout() -> None:
             browser.close()
     finally:
         server.shutdown()
+
+
+def test_a_scene_whose_editor_never_comes_stops_and_says_why() -> None:
+    """Without the editor's CDN the chat page shows a file plain: the scene says so, at once.
+
+    The wait for the editor's coloured code would else last its whole
+    timeout and name a selector, not the cause.
+    """
+    sync_api = pytest.importorskip("playwright.sync_api")
+    shots = _script_module("ui_theme_screenshots")
+    app_page = _script_module("showcase.app_page")
+    stage = _script_module("showcase.stage")
+    storyboard = _script_module("showcase.storyboard")
+    layout = storyboard.FILM
+    server, base = shots.start_media_server()
+    try:
+        with sync_api.sync_playwright() as playwright:
+            browser = _launch(playwright)
+            context = app_page.new_context(browser, layout.width, layout.height, 1)
+            page, app = stage.open_stage(context, base, layout, "dark", 1, False)
+            context.route("https://cdn.jsdelivr.net/**", lambda route: route.abort())
+            film = stage.Film(page, app, layout, None)
+            with pytest.raises(RuntimeError, match=re.escape(storyboard.NO_EDITOR)):
+                storyboard.code(film)
+            assert app.evaluate(storyboard.EDITOR_MISSING)
+            assert not app.evaluate(storyboard.EDITOR_PAINTED)
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()

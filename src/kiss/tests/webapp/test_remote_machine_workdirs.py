@@ -18,10 +18,11 @@ machine ``box``, driven by headless Chromium:
 * picking one of box's directories makes it box's working directory
   (persisted there) and leaves this daemon's alone; "Choose ..." opens
   the folder picker on box's folders and a pick there is adopted by box;
-* a machine registered behind the daemon's back (as ``/machine add``
-  does) brings the Machines subpanel on screen once the daemon reports
-  it;
-* the phone layout keeps both drop-downs at the top of the chat.
+* the phone layout keeps both drop-downs at the top of the chat;
+* the Settings sheet opened on a chat of ``box`` shows box's default
+  working directory, default model and budget, among box's folders and
+  models, and saves them on box, never here; a folder box refuses is
+  said and not adopted.
 """
 
 from __future__ import annotations
@@ -38,8 +39,11 @@ from kiss.tests.conftest import goto_retrying_network_change
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
+    _request,
     harness,  # noqa: F401  (module fixture)
 )
+from kiss.tests.webapp.test_chat_defaults import _PILL_IS_JS, _pick_model
+from kiss.tests.webapp.test_projects_page import _open_list, _shown
 
 
 @pytest.fixture(scope="module")
@@ -100,6 +104,11 @@ def box(harness: ExplorerHarness):
 WORKDIR_OPTIONS = (
     "() => [...document.querySelectorAll('#chat-workdir option')].map(o => o.value)"
 )
+# Whether the Settings sheet shows this default folder, default model and budget.
+_SHEET_SHOWS_JS = """([folder, model, budget]) =>
+  document.getElementById('cfg-default-work-dir').dataset.value === folder &&
+  document.getElementById('cfg-default-model').dataset.value === model &&
+  document.getElementById('cfg-max-budget').value === budget"""
 
 
 def _open(browser: Browser, harness: ExplorerHarness, width: int = 1280) -> Page:
@@ -218,40 +227,6 @@ def test_pick_on_the_machine_adopts_there_and_leaves_this_daemon_alone(
         page.context.close()
 
 
-def test_new_machine_reveals_the_machines_section(
-    browser: Browser, harness: ExplorerHarness, box: Box,
-) -> None:
-    page = _open(browser, harness)
-    try:
-        # The Machines subpanel lists the registry of the machine the
-        # drop-down shows, and an earlier test may leave one of box's
-        # chats open: show this daemon's.
-        page.select_option("#chat-machine", "")
-        collapsed = (
-            "() => document.getElementById('meta-machines').classList.contains('collapsed')"
-        )
-        page.wait_for_selector(
-            "#meta-machines .machine-row[data-machine='box']", state="attached", timeout=15000,
-        )
-        # Folded (a fresh page folds it; otherwise the chevron does).
-        if not page.evaluate(collapsed):
-            page.click("#meta-machines .meta-section-toggle")
-        assert page.evaluate(collapsed)
-        # Registered behind the daemon's back, as `/machine add` does.
-        mach.add_machine("box2", box.daemon.url, "pw-box")
-        try:
-            page.click("#meta-machines-refresh")
-            # Visible: the section unfolded to show the new row.
-            page.wait_for_selector(
-                "#meta-machines .machine-row[data-machine='box2']", timeout=15000,
-            )
-            assert not page.evaluate(collapsed)
-        finally:
-            mach.remove_machine("box2")
-    finally:
-        page.context.close()
-
-
 def test_phone_layout_keeps_machine_and_workdir_at_the_top(
     browser: Browser, harness: ExplorerHarness, box: Box,
 ) -> None:
@@ -281,5 +256,123 @@ def test_phone_layout_keeps_machine_and_workdir_at_the_top(
         same_row = machine[0] + machine[2] <= workdir[0]
         second_line = workdir[1] >= machine[1] + machine[3]
         assert same_row or second_line, rects
+    finally:
+        page.context.close()
+
+
+def _stored_defaults(box: Box) -> tuple[object, object, object]:
+    """The default folder, default model and budget box's daemon persisted."""
+    config = json.loads((box.home / "config.json").read_text(encoding="utf-8"))
+    return config.get("work_dir"), config.get("default_model"), config.get("max_budget")
+
+
+def _own_defaults(harness: ExplorerHarness) -> tuple[object, object, object]:
+    """The default folder, default model and budget of this daemon."""
+    agent_server = harness.server._agent_server
+    config = _request(harness, {"type": "getConfig"}, "configData")["config"]
+    return agent_server.work_dir, agent_server._default_model, config["max_budget"]
+
+
+def _open_box_sheet(page: Page, folder: str, model: str, budget: str) -> None:
+    """Open the Settings sheet on a chat of box and wait for these three defaults in it."""
+    page.click("#settings-btn")
+    page.wait_for_selector("#settings-panel.open.for-machine", state="visible")
+    page.wait_for_function(_SHEET_SHOWS_JS, arg=[folder, model, budget], timeout=15000)
+
+
+def _choose_folder_on_box(page: Page, folder: str) -> None:
+    """Give the sheet's default folder *folder* in the dialog "Choose ..." opens on box."""
+    page.locator("#model-list .model-item", has_text="Choose ...").click()
+    page.wait_for_selector("#folder-picker:not([hidden])", timeout=15000)
+    assert "on box" in str(page.text_content("#folder-picker-title"))
+    page.fill("#folder-picker .folder-picker-input", folder)
+    page.click("#folder-picker .folder-picker-select")
+    page.wait_for_selector("#folder-picker", state="hidden", timeout=15000)
+    assert _shown(page, "#cfg-default-work-dir") == folder
+
+
+def test_the_settings_sheet_of_the_machine_shows_and_saves_its_three_defaults(
+    browser: Browser, harness: ExplorerHarness, box: Box,
+) -> None:
+    """Settings on a chat of box: box's default folder, model and budget, saved on box alone."""
+    # Two models only box offers (no provider credential is needed for them),
+    # the first one its default model, and a budget of its own.
+    for name in ("box-first", "box-model"):
+        _request(
+            harness,
+            {"type": "saveMyModel", "machine": "box", "name": name, "endpoint": "http://box:1/v1"},
+            "myModelsData",
+        )
+    seeded = _request(
+        harness,
+        {"type": "saveConfig", "machine": "box",
+         "config": {"default_model": "box-first", "max_budget": 11}},
+        "configData",
+    )
+    assert (seeded["config"]["default_model"], seeded.get("notice")) == ("box-first", None)
+    own = _own_defaults(harness)
+    folder, picked = box.work_dir(), str(box.work / "sub-b")
+    doomed = Path(harness.tmpdir) / "box-doomed"
+    doomed.mkdir()
+    page = _open(browser, harness)
+    try:
+        page.select_option("#chat-machine", "box")
+        label = page.eval_on_selector("#chat-machine", "el => el.selectedOptions[0].textContent")
+        # The sheet says whose it is; the three defaults are on show, and box's.
+        _open_box_sheet(page, folder, "box-first", "11")
+        assert page.inner_text("#settings-machine") == f"Settings of {label}"
+        for field in ("#cfg-default-work-dir", "#cfg-default-model", "#cfg-max-budget"):
+            assert page.locator(field).is_visible(), field
+
+        # The folder list is box's: its default marked, this daemon's folder not in it.
+        _open_list(page, "#cfg-default-work-dir")
+        rows = page.locator("#model-list .model-item")
+        entries = [text.replace("\u200e", "") for text in rows.all_inner_texts()]
+        assert page.locator("#model-list .model-item.active").get_attribute("title") == folder
+        assert str(box.other) in entries and str(harness.work_dir) not in entries
+        _choose_folder_on_box(page, picked)
+        # The model list is box's too: it has the model no other machine offers.
+        _pick_model(page, "#cfg-default-model", "box-model")
+        page.fill("#cfg-max-budget", "21")
+
+        # Closed, the sheet saves the three on box: the chat headed there is in
+        # the new folder and on the new model, and this daemon keeps its own.
+        page.click("#settings-panel-close")
+        page.wait_for_function(
+            "dir => document.getElementById('chat-workdir').value === dir",
+            arg=picked,
+            timeout=15000,
+        )
+        page.wait_for_function(_PILL_IS_JS, arg="box-model", timeout=15000)
+        assert _stored_defaults(box) == (picked, "box-model", 21)
+        assert _own_defaults(harness) == own
+
+        # The sheet opened again shows what box stored.  A folder that is gone
+        # when the sheet is saved: box refuses it and the page says so.
+        _open_box_sheet(page, picked, "box-model", "21")
+        _open_list(page, "#cfg-default-work-dir")
+        _choose_folder_on_box(page, str(doomed))
+        doomed.rmdir()
+        page.click("#settings-panel-close")
+        refusal = f"{label}: {doomed} cannot be used as the working directory; keeping {picked}."
+        page.wait_for_function(
+            "text => [...document.querySelectorAll('.kiss-notification')]"
+            ".some(note => note.textContent.includes(text))",
+            arg=refusal,
+            timeout=15000,
+        )
+        assert _stored_defaults(box) == (picked, "box-model", 21)
+        assert page.eval_on_selector("#chat-workdir", "el => el.value") == picked
+
+        # Back on this machine the sheet is this daemon's again.
+        page.select_option("#chat-machine", "")
+        page.click("#settings-btn")
+        page.wait_for_selector("#settings-panel.open:not(.for-machine)", state="visible")
+        page.wait_for_function(
+            "dir => document.getElementById('cfg-default-work-dir').dataset.value === dir",
+            arg=own[0],
+            timeout=15000,
+        )
+        assert page.locator("#settings-machine").is_hidden()
     finally:
         page.context.close()

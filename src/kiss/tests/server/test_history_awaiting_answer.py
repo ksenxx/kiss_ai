@@ -56,11 +56,11 @@ class TestHistoryAwaitingAnswer(unittest.TestCase):
         self.events_lock = threading.Lock()
         original_send = self.printer._send_to_ws_clients
 
-        def capture(data: Payload, tab_id: str = "") -> None:
+        def capture(data: Payload, tab_id: str = "", about: str = "") -> None:
             if isinstance(data, str):
                 with self.events_lock:
                     self.events.append(json.loads(data))
-            original_send(data, tab_id)
+            original_send(data, tab_id, about)
 
         self.printer._send_to_ws_clients = capture  # type: ignore[method-assign]
         self.stop = threading.Event()

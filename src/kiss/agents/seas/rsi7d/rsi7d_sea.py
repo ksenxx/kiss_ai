@@ -905,6 +905,20 @@ def _signal(index: int, kind: str, detail: str) -> dict[str, Any]:
     return {"entry": index, "kind": kind, "detail": task_digest.clip(detail, 240)}
 
 
+def _summaries_on(events: list[dict[str, Any]]) -> bool:
+    """Return whether the run of *events* was asked for summaries.
+
+    A run made with the settings panel's "Show/hide summaries" off has
+    no ``summary`` tool and says so in its ``task_settings`` event
+    (``summaries: False``).
+    """
+    return not any(
+        event.get("type") == "task_settings"
+        and (event.get("settings") or {}).get("summaries") is False
+        for event in events
+    )
+
+
 def _run_findings(task_id: str) -> dict[str, Any] | str:
     """Return the deterministic mistake signals of one persisted run.
 
@@ -915,8 +929,9 @@ def _run_findings(task_id: str) -> dict[str, Any] | str:
     ``timeout``, ``stall_or_retry``, ``reviewer_misuse``,
     ``repeated_call``, ``huge_result``, ``shell_fetch`` (informational:
     curl/wget of a URL is fine for downloading a file, a mistake when it
-    replaces ``go_to_url`` for research), ``no_summary``, ``error_event``,
-    ``not_successful``.  Returns an error string when
+    replaces ``go_to_url`` for research), ``no_summary`` (never for a
+    run made with summaries switched off, see :func:`_summaries_on`),
+    ``error_event``, ``not_successful``.  Returns an error string when
     the task is unknown.
     """
     task = task_digest.load_task(task_id)
@@ -961,7 +976,11 @@ def _run_findings(task_id: str) -> dict[str, Any] | str:
             detail = f"{name} x{len(idxs)} at {idxs}: {text}"
             signals.append(_signal(idxs[-1], "repeated_call", detail))
     steps = sum(1 for e in entries if e.kind in ("TOOL CALL", "SUMMARY", "FINISH"))
-    if steps >= 10 and not any(e.kind == "SUMMARY" for e in entries):
+    if (
+        steps >= 10
+        and _summaries_on(task["events"])
+        and not any(e.kind == "SUMMARY" for e in entries)
+    ):
         detail = f"{steps} steps without a summary call"
         signals.append(_signal(len(entries) - 1, "no_summary", detail))
     final = _final_success([task_id]).get(task_id)

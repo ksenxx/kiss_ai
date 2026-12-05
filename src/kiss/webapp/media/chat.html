@@ -9,6 +9,8 @@
   <meta name="theme-color" content="#fafafa">
   {{HEAD_SCRIPT}}
   <link href="{{STYLE_HREF}}" rel="stylesheet">
+  <!-- The chat between two users of the machine (media/userChat.js). -->
+  <link href="{{USER_CHAT_STYLE_HREF}}" rel="stylesheet">
   <link id="hljs-theme" href="{{HLJS_CSS_HREF}}" rel="stylesheet">
   <link rel="icon" type="image/svg+xml" href="{{ICON_SVG_HREF}}">
   <link rel="icon" type="image/png" sizes="512x512" href="{{ICON_PNG_HREF}}">
@@ -32,6 +34,25 @@
       <div id="kiss-server-loading-msg" class="kiss-server-loading-msg">{{PRODUCT_NAME}} Server is starting ...</div>
     </div>
   </div>
+  <!-- The logos of the two sign-in providers, drawn where a button
+       names one (svg.brand-logo > use): the Settings subpanel "Access
+       my machine from the Internet" below and the password dialog's
+       sign-in button (transport.js).  Google: the four-colour "G" of
+       Google's sign-in branding.  Okta: the ring of Simple Icons
+       16.39.0, icons/okta.svg, in that brand's colour.  The logos are
+       trademarks of their owners, used only to name the account a
+       button signs in with. -->
+  <svg id="brand-logos" width="0" height="0" aria-hidden="true" focusable="false">
+    <symbol id="brand-logo-google" viewBox="0 0 24 24">
+      <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+      <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+      <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
+      <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+    </symbol>
+    <symbol id="brand-logo-okta" viewBox="0 0 24 24">
+      <path fill="#007DC1" d="M12 0C5.389 0 0 5.35 0 12s5.35 12 12 12 12-5.35 12-12S18.611 0 12 0zm0 18c-3.325 0-6-2.675-6-6s2.675-6 6-6 6 2.675 6 6-2.675 6-6 6z"/>
+    </symbol>
+  </svg>
   <div id="app" style="display:none;">
     <!-- The chat on screen is the one picked in the Chats panel: there
          is no row of chat tabs.  The GROUP strip (see renderTabBar in
@@ -53,7 +74,7 @@
          surface: "machine > working directory", on one line at every
          width.  The machine drop-down
          lists this daemon's machine (configData.machine) and the
-         reachable registered machines (the MACHINES subpanel); main.js
+         reachable registered machines (the `machines` reply); main.js
          sends the pick as `machine` with every submit, so it can be
          changed while a task runs: that task stays put, the next one
          goes to the pick.  The working
@@ -112,7 +133,11 @@
             <div id="dictation-preview"></div>
             <div id="listening-overlay">Listening ...</div>
             <textarea id="task-input" placeholder="{{INPUT_PLACEHOLDER}}" rows="1" {{ENTERKEYHINT}}></textarea>
-            <button id="input-save-btn" type="button" data-tooltip="Save this text so it survives a crash or a lost connection" aria-label="Save input" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg></button>
+            <!-- The label and the tooltip say what a press does: they
+                 read "Turn on autocomplete" while it is off, and the
+                 icon is then struck through (renderAutocompleteBtn). -->
+            <button id="input-autocomplete-btn" type="button" data-tooltip="Turn off autocomplete" aria-label="Turn off autocomplete" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/><line class="autocomplete-off-mark" x1="4" y1="4" x2="20" y2="20"/></svg></button>
+            <button id="input-save-btn" type="button" data-tooltip="Save this prompt to a file" aria-label="Save prompt to a file" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg></button>
             <button id="input-clear-btn" aria-label="Clear input" style="display:none;">&times;</button>
           </div>
         </div>
@@ -411,7 +436,10 @@
           <li class="meta-item"><span class="meta-label">Machine:</span><span id="meta-machine" class="meta-value">&mdash;</span></li>
           <li class="meta-item"><span class="meta-label">Workdir:</span><span id="meta-workdir" class="meta-value">&mdash;</span></li>
           <li class="meta-item"><span class="meta-label">Max budget:</span><span id="meta-max-budget" class="meta-value">&mdash;</span></li>
-          <!-- The task's own settings (a task_settings event). -->
+          <!-- The task's own settings (a task_settings event).  The
+               user whose command started the task (`user`, a login
+               e-mail address) is hidden for a task that names none. -->
+          <li class="meta-item" id="meta-user-item" hidden><span class="meta-label">User:</span><span id="meta-user" class="meta-value">&mdash;</span></li>
           <li class="meta-item"><span class="meta-label">Date:</span><span id="meta-date" class="meta-value">&mdash;</span></li>
           <li class="meta-item"><span class="meta-label">Base model:</span><span id="meta-model" class="meta-value">&mdash;</span></li>
           <li class="meta-item"><span class="meta-label">Chat id:</span><span id="meta-chat-id" class="meta-value">&mdash;</span></li>
@@ -489,21 +517,36 @@
         </div>
       </section>
       <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Source Control section" aria-controls="scm-body" tabindex="0"></div>
-      <!-- Schedule, Machines, Skills · Extensions · Plugins and Connectors
+      <!-- Schedule, Users, Skills · Extensions · Plugins and Connectors
            sections: global,
            not per task (the sidebarpanels block of main.js polls the
            daemon for them).  Schedule lists the scheduled cron jobs, each with
            edit / run / pause / copy / delete buttons, and its header's
-           + opens an in-place form that schedules a new job; Machines lists
-           the local machine and every registered remote one with its
-           reachability.  The body of each of the two starts with a
+           + opens an in-place form that schedules a new job.  Its body
+           starts with a
            line that gives an example of the slash command that does
            what the + does (.meta-section-example): it scrolls away
            with the list under it, so it takes none of the panel's
            height (a body with no more than a row's room shows its
            rows instead: main.css), and its command inserts itself
            into the message box on a click, Enter or Space, as an id
-           of the Task Info list does (data-insert-id).  Skills
+           of the Task Info list does (data-insert-id).  Users lists
+           the people who can sign in to this machine and to every
+           registered machine that answers (the daemons' `users`
+           events, the userspanel block of main.js): always there, a
+           row per user with a presence dot, the e-mail address, the
+           machines the user is of when there are several and the
+           count of unread messages.  A click on a row opens the chat
+           with that user in an editor tab (media/userChat.js), the
+           page's own row a notepad only its user reads.  The
+           header's + (#meta-users-add), which the owner of the
+           machine in the chat header's drop-down has, opens a form
+           in place that lets one more person sign in to that
+           machine by e-mail address.  The header's refresh button
+           (#meta-users-refresh) asks every machine for its users
+           again.  While
+           the section is folded its header counts the unread messages
+           of all the users (#meta-users-unread).  Skills
            Extensions Plugins (the #meta-skills section) has a tab for
            each of the three: the skills, the Gemini CLI extensions
            and the Claude Code plugins the agent can use.  A tab's
@@ -519,8 +562,10 @@
            logos (media/connectorLogos.js, a monogram for an agent
            without one): in its brand's colour when the agent is
            connected, greyed out when it is not, and then a click on
-           it launches a new task that connects it.  The status line
-           names the logo under the pointer. -->
+           it launches a new task that connects it.  A click on a
+           connected one asks what to do with it in the grid itself,
+           in a box under the logo's row, not in a notification.  The
+           status line names the logo under the pointer. -->
       <section class="meta-section" id="meta-schedule" aria-label="Schedule">
         <div class="sidebar-hdr meta-section-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-schedule-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Schedule</span></button>
@@ -533,18 +578,19 @@
         </div>
       </section>
       <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Schedule section" aria-controls="meta-schedule-body" tabindex="0"></div>
-      <section class="meta-section" id="meta-machines" aria-label="Machines">
+      <section class="meta-section" id="meta-users" aria-label="Users">
         <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-machines-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Machines</span></button>
-          <button type="button" id="meta-machines-refresh" class="meta-section-refresh" title="Check the machines again" aria-label="Refresh machines"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
+          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-users-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Users</span></button>
+          <span id="meta-users-unread" class="user-unread" role="img" hidden></span>
+          <button type="button" id="meta-users-add" class="meta-section-refresh" title="Add a user" aria-label="Add a user" aria-expanded="false" aria-controls="meta-users-body" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M8 3v10M3 8h10"/></svg></button>
+          <button type="button" id="meta-users-refresh" class="meta-section-refresh" title="Reload the users" aria-label="Refresh users"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
         </div>
-        <div id="meta-machines-status" class="meta-info-status" aria-live="polite">Checking&hellip;</div>
-        <div id="meta-machines-body" class="meta-section-body">
-          <div class="meta-section-example">Example: <span class="meta-example-cmd" role="button" tabindex="0" data-insert-id="/machine add user@host" data-tooltip="Insert into the message box" aria-label="/machine add user@host: insert into the message box">/machine add user@host</span></div>
-          <ul id="meta-machines-list" class="sidebar-panel-list"></ul>
+        <div id="meta-users-status" class="meta-info-status" aria-live="polite"></div>
+        <div id="meta-users-body" class="meta-section-body">
+          <ul id="meta-users-list" class="sidebar-panel-list"></ul>
         </div>
       </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Machines section" aria-controls="meta-machines-body" tabindex="0"></div>
+      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Users section" aria-controls="meta-users-body" tabindex="0"></div>
       <section class="meta-section" id="meta-skills" aria-label="Skills &middot; Extensions &middot; Plugins">
         <div class="sidebar-hdr meta-section-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-skills-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Skills &middot; Extensions &middot; Plugins</span></button>
@@ -714,49 +760,177 @@
              forwards the form's loads and saves there), hidden for
              this daemon. -->
         <div id="settings-machine" class="settings-machine" hidden></div>
-        <div id="remote-url"></div>
         <div>
+          <!-- How the web app of the machine the sheet is for is
+               reached from other devices: the Google or Okta sign-in
+               that Internet access requires, how the machine is
+               published, its URLs and its remote password.  A subpanel
+               like the ones at the end of the form (main.js
+               CONFIG_SUBPANELS): collapsed on every open, but held
+               open while nobody is signed in (main.js
+               pinInternetAccessPanel). -->
+          <div class="config-subpanel">
+            <button type="button" id="internet-access-toggle" class="config-subpanel-toggle" aria-expanded="false" aria-controls="internet-access-body"><svg class="config-subpanel-chevron" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Access my machine from the Internet</span></button>
+            <div id="internet-access-body" class="config-subpanel-body" hidden>
+          <!-- The sign-in and the tunnel that publishes the web app,
+               painted by main.js (renderTunnelSettings) from the
+               daemon's tunnelStatus and tunnelLogin replies; hidden
+               until a status lists the modes, which a daemon older
+               than the command never does.  These controls act at
+               once: they are not fields of the form and saveConfig
+               never carries them.  Only the owner of the machine may
+               use them: the page of a user the owner let sign in
+               (tunnelStatus.isOwner false) shows who the owner is and
+               none of the controls, nor the remote password below. -->
+          <div id="tunnel-controls" hidden>
+            <!-- Nobody is signed in (tunnelStatus.signInRequired): the
+                 machine is not published, and only the sign-in
+                 buttons below are offered. -->
+            <div id="tunnel-sign-in-note" class="config-field-note" hidden>Sign in to reach this machine from the Internet. Nothing is published until you do.</div>
+            <!-- Who is signed in, and the way out. -->
+            <div id="tunnel-account-row" class="config-label codex-login-row" hidden>
+              <span id="tunnel-account" class="tunnel-login-ok"></span>
+              <button type="button" id="tunnel-logout" class="config-update-btn" title="Sign this machine out: it is no longer reachable from the Internet until someone signs in again.">Sign out</button>
+            </div>
+            <!-- Why the page of a user who is not the owner has none
+                 of the controls. -->
+            <div id="tunnel-guest-note" class="config-field-note" hidden>Only the owner can change how this machine is reached and who can sign in.</div>
+            <!-- How the machine is published; hidden while nobody is
+                 signed in. -->
+            <div id="tunnel-mode-fields">
+              <label class="config-label">Tunneling mode
+                <select id="cfg-tunnel-mode" aria-describedby="tunnel-mode-note" title="How this machine's web app is published to the Internet. A change takes effect at once."></select>
+              </label>
+              <div id="tunnel-mode-note" class="config-field-note" aria-live="polite" hidden></div>
+              <!-- Shown to a page that reached its daemon through the
+                   tunnel these controls replace. -->
+              <div id="tunnel-cut-note" class="config-field-note" hidden>This page is connected through the tunnel: changing the mode, signing in again or signing out cuts it off. The new address is then shown in Settings on the machine itself.</div>
+              <!-- Shown while the selected mode is a Cloudflare tunnel
+                   of the user's own account: its token (never sent
+                   back by the daemon, which only says whether one is
+                   stored) and its public address.  Sent by the button,
+                   with the mode. -->
+              <div id="tunnel-token-fields" hidden>
+                <label class="config-label">Tunnel token
+                  <input type="password" id="cfg-tunnel-token" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="tunnel-token-hint">
+                </label>
+                <label class="config-label">Tunnel address
+                  <input type="text" id="cfg-tunnel-url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://kiss.example.com" aria-describedby="tunnel-token-hint">
+                </label>
+                <div id="tunnel-token-hint" class="config-field-note">The token of a tunnel made in your Cloudflare account (Zero Trust &gt; Networks &gt; Tunnels) and the public address that tunnel routes to this machine.</div>
+                <div class="config-label codex-login-row">
+                  <button type="button" id="tunnel-token-apply" class="config-update-btn">Use this tunnel</button>
+                </div>
+              </div>
+              <!-- Shown while the selected mode goes through a tunnel
+                   server: that server's address and the name asked of
+                   it by the next sign-in.  While nobody is signed in
+                   that is the sign-in buttons below; signed in, those
+                   are gone and the button here signs the account in
+                   again, with the provider it signed in with. -->
+              <div id="tunnel-server-fields" hidden>
+                <label class="config-label">Tunnel server address
+                  <input type="text" id="cfg-tunnel-server" autocomplete="off" autocapitalize="off" spellcheck="false">
+                </label>
+                <label class="config-label">Name
+                  <input type="text" id="cfg-tunnel-name" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="tunnel-name-hint">
+                </label>
+                <div id="tunnel-name-hint" class="config-field-note">The machine's address becomes https://&lt;name&gt;.&lt;the server's domain&gt;. Leave the name empty to let the server choose one. A change of the server or the name takes a new sign-in.</div>
+                <div id="tunnel-server-apply-row" class="config-label codex-login-row" hidden>
+                  <button type="button" id="tunnel-server-apply" class="config-update-btn" title="Sign in again, with the account that is signed in, for the server and the name above.">Use this server and name</button>
+                </div>
+              </div>
+            </div>
+            <!-- The sign-in, for a machine nobody is signed in on: all
+                 there is while its tunnel waits for one.  Hidden once
+                 an account is signed in.  The logos are the symbols
+                 of #brand-logos. -->
+            <div id="tunnel-login-row" class="config-label codex-login-row" hidden>
+              <button type="button" id="tunnel-login-google" class="config-update-btn" data-provider="google"><svg class="brand-logo" aria-hidden="true" focusable="false"><use href="#brand-logo-google"/></svg>Sign in with Google</button>
+              <button type="button" id="tunnel-login-okta" class="config-update-btn" data-provider="okta"><svg class="brand-logo" aria-hidden="true" focusable="false"><use href="#brand-logo-okta"/></svg>Sign in with Okta</button>
+            </div>
+            <div id="tunnel-login-status" class="config-label tunnel-login-status" aria-live="polite" hidden></div>
+          </div>
+          <!-- This daemon's URLs (remote_url events), then the public
+               URL of the registered machine the sheet is for (its
+               tunnelStatus), where this daemon's are hidden. -->
+          <div id="remote-url"></div>
+          <div id="tunnel-machine-url" hidden></div>
           <!-- remote_password: the plaintext remote access password
-               (the first install chooses a random one; updates keep
-               it).  Editable: saved with the rest of the form through
-               saveConfig and in force from the daemon's next frame;
-               empty disables remote access.  main.js
+               (a sign-in or the first install chooses a random one;
+               updates keep it).  Editable: saved with the rest of the
+               form through saveConfig and in force from the daemon's
+               next frame; empty disables remote access.  main.js
                (setupRemotePasswordField) masks the box, adds the eye
                toggle (#cfg-remote-password-toggle) and a refresh
                button (#cfg-remote-password-refresh) that fills in a
                new random 20-character password. -->
-          <label class="config-label">Remote password
-            <input type="text" id="cfg-remote-password" autocomplete="off" spellcheck="false" aria-label="Remote password" title="The remote access password: type it in the web app on another device. Edit it to change it; leave it empty to disable remote access.">
+          <label id="remote-password-row" class="config-label">Remote password
+            <input type="text" id="cfg-remote-password" autocomplete="off" spellcheck="false" aria-label="Remote password" aria-describedby="cfg-remote-password-note" title="The remote access password: type it in the web app on another device. Edit it to change it; leave it empty to disable remote access.">
           </label>
+          <div id="cfg-remote-password-note" class="config-field-note">A device on which you sign in with your own Google or Okta account gets this password automatically. Changing it signs out every device that got in with it; the people you let sign in with their own account stay signed in until you remove them.</div>
+          <!-- allowed_users: the people who get in by signing in with
+               a Google or Okta account of their own, painted by
+               main.js (renderAllowedUsers) from tunnelStatus
+               (allowedUsers).  On show only to the owner of a machine
+               that is signed in to the tunnel server.  A change acts
+               at once (setAllowedUsers carries the whole new list):
+               saveConfig never carries it. -->
+          <div id="allowed-users" hidden>
+            <div id="allowed-users-label" class="config-label">People who can sign in</div>
+            <ul id="allowed-users-list" aria-labelledby="allowed-users-label"></ul>
+            <div class="config-label allowed-users-add-row">
+              <input type="text" id="allowed-users-new" inputmode="email" maxlength="254" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="name@example.com" aria-label="E-mail address of a person who can sign in" aria-describedby="allowed-users-error allowed-users-note">
+              <button type="button" id="allowed-users-add" class="config-update-btn">Add</button>
+            </div>
+            <div id="allowed-users-error" class="config-field-note config-field-note-error" aria-live="polite" hidden></div>
+            <div id="allowed-users-note" class="config-field-note">They sign in with their own Google or Okta account and can do everything on this machine that you can, including reading its password and keys. Removing someone ends their sessions; change the password too if they should not come back.</div>
+          </div>
+            </div>
+          </div>
+          <div class="config-divider"></div>
           <template id="secret-toggle-template">
             <button type="button" class="config-password-toggle" aria-label="Show" aria-pressed="false" title="Show">
               <svg class="icon-eye" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
               <svg class="icon-eye-off" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none;"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a19.7 19.7 0 0 1 4.22-5.06"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 4c7 0 11 7 11 7a19.7 19.7 0 0 1-3.16 4.19"/><path d="M14.12 14.12A3 3 0 0 1 9.88 9.88"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
             </button>
           </template>
-          <!-- work_dir: the folder a chat's tasks run in unless its
-               project names another one or the user picks one at the
-               top of the chat.  The list is the chat header's (the
-               folders selected so far, then "Choose ...").  A setting
-               of this machine: hidden while the sheet shows a
-               registered machine's settings. -->
-          <label class="config-label" id="cfg-default-work-dir-row">Default working directory:
-            <select id="cfg-default-work-dir" class="default-workdir-select" title="The folder a chat's tasks run in. A project's default folder and the folder picked at the top of a chat come before it."></select>
-          </label>
-          <!-- default_model: the model a chat's tasks run on unless its
-               project names another one or the user picks one in the
-               composer.  The button opens the composer's model list
-               under itself (main.js wireModelField).  Not a <label>:
-               a press on a row of the list would press the button
-               again.  A setting of this machine, like the folder. -->
-          <div class="config-label" id="cfg-default-model-row">Default model:
-            <div class="model-field">
-              <button type="button" id="cfg-default-model" class="model-field-btn" aria-haspopup="true" aria-label="Default model" title="The model a chat's tasks run on. A project's default model and the model picked under a chat's text box come before it."></button>
+          <!-- The defaults of a chat's tasks, in one row.
+               max_budget: what a task may spend.
+               default_model: the model a chat's tasks run on unless
+               its project names another one or the user picks one in
+               the composer.
+               work_dir: the folder a chat's tasks run in unless its
+               project names another one or, for a chat in no project,
+               the user picks one at the top of the chat.
+               The model and the folder are one widget (main.js
+               wirePickField): a button that shows the value and opens
+               the picker's drop-down under itself, with the models,
+               or with the folders selected so far, "Choose ..." and
+               "New folder ...".  Neither is a <label>: a press on a
+               row of the list would press the button again.  The
+               sheet of a registered machine shows and saves that
+               machine's three: its budget, its default model among
+               its models and its default folder among its folders
+               (main.js pickFieldMachine). -->
+          <div class="config-defaults-row">
+            <label class="config-label">Max budget per task ($)
+              <input type="number" id="cfg-max-budget" min="0" step="1">
+            </label>
+            <div class="config-label" id="cfg-default-model-row">Default model
+              <div class="pick-field">
+                <button type="button" id="cfg-default-model" class="pick-field-btn" aria-haspopup="true" aria-label="Default model" title="The model a chat's tasks run on. A project's default model and the model picked under a chat's text box come before it."></button>
+              </div>
+            </div>
+            <div class="config-label" id="cfg-default-work-dir-row">Default working directory
+              <div class="pick-field">
+                <button type="button" id="cfg-default-work-dir" class="pick-field-btn" aria-haspopup="true" aria-label="Default working directory" title="The folder a chat's tasks run in. A project's default folder comes before it, and so does the folder picked at the top of a chat that is in no project."></button>
+              </div>
             </div>
           </div>
-          <label class="config-label">Max budget per task ($)
-            <input type="number" id="cfg-max-budget" min="0" step="1">
-          </label>
+          <!-- The check boxes, two to a row: three rows (main.css
+               .config-toggles). -->
+          <div class="config-toggles">
           <label class="config-label config-checkbox">
             <input type="checkbox" id="cfg-use-web-tools" checked>
             Use web tools
@@ -773,6 +947,14 @@
             <input type="checkbox" id="cfg-compaction" checked>
             Compaction
           </label>
+          <!-- summaries: the global switch of the agents' periodic
+               summaries (config key ``summaries``, user_config.DEFAULTS).
+               Off, no run is offered the ``summary`` tool or told its
+               10-step rule, so no token is spent on a summary. -->
+          <label class="config-label config-checkbox" title="Ticked: every agent sums up its work in the chat after every 10 steps. Clear: tasks started from then on write no summary and spend no token on one.">
+            <input type="checkbox" id="cfg-summaries" checked>
+            Show/hide summaries
+          </label>
           <!-- chrome_bridge: ticked, the daemon starts the bridge that the
                extension connects to at boot and right after the save
                (the sheet saves when it closes), which is also what
@@ -787,13 +969,19 @@
                the configData of the daemon the sheet is for names its
                own (main.js populateConfigForm); data-default is the
                folder of a daemon too old to name one, which keeps the
-               extension in its state directory. -->
+               extension in its state directory.  The popover follows
+               the grid of the boxes, so that it takes no cell of it. -->
           <div class="config-help-row">
             <label class="config-label config-checkbox" title="Ticked: the bridge that the &quot;{{PRODUCT_NAME}} Bridge&quot; extension connects to runs from daemon start. Clear: an agent's first use of your Chrome starts it.">
               <input type="checkbox" id="cfg-chrome-bridge">
               Drive my Chrome
             </label>
             <button type="button" class="config-help-btn" popovertarget="cfg-chrome-bridge-help" title="How to set up Drive my Chrome" aria-label="How to set up Drive my Chrome">?</button>
+          </div>
+          <label class="config-label config-checkbox">
+            <input type="checkbox" id="cfg-chat-sounds" checked>
+            Play chat send/receive sounds
+          </label>
           </div>
           <div id="cfg-chrome-bridge-help" class="config-help auth-modal-content" popover role="dialog" aria-labelledby="cfg-chrome-bridge-help-title" aria-describedby="cfg-chrome-bridge-help-text">
             <div id="cfg-chrome-bridge-help-title" class="auth-modal-title">Drive my Chrome</div>
@@ -802,22 +990,6 @@
               <button type="button" class="auth-modal-btn auth-modal-ok" popovertarget="cfg-chrome-bridge-help" popovertargetaction="hide">Close</button>
             </div>
           </div>
-          <label class="config-label config-checkbox">
-            <input type="checkbox" id="cfg-chat-sounds" checked>
-            Play chat send/receive sounds
-          </label>
-          <label class="config-label">Auto submit spoken task
-            <select id="cfg-voice-auto-submit">
-              <option value="on">Yes &mdash; send it right away</option>
-              <option value="off">No &mdash; insert it at the cursor</option>
-            </select>
-          </label>
-          <label class="config-label">Wake phrase ("Hey Sorcar") sensitivity
-            <div class="config-sensitivity-row">
-              <input type="range" id="cfg-voice-sensitivity" min="0" max="100" step="5" value="80">
-              <span id="cfg-voice-sensitivity-value" class="config-sensitivity-value">80</span>
-            </div>
-          </label>
           <div class="config-update-row">
             <button type="button" id="tips-btn" class="config-update-btn" data-tooltip="Show tips" aria-label="Show tips">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>
@@ -838,10 +1010,49 @@
           </div>
 
           <div class="config-divider"></div>
-          <!-- Collapsible subpanels (API Keys, Custom Models, Bedrock, Claude Code):
+          <!-- Collapsible subpanels (Voice and Speech, API Keys, Custom
+               Models, Bedrock, Claude Code):
                same toggle pattern as the history panel's Filters drawer;
                main.js re-collapses all of them every time the settings
                panel opens, so they always START collapsed. -->
+          <!-- Voice and Speech: what the microphone hears and where the
+               page's sounds go, all kept per browser (localStorage).
+               voice.js owns the first two fields; audioPrefs.js the
+               devices, which it lists, and the mute. -->
+          <div class="config-subpanel">
+            <button type="button" id="voice-speech-toggle" class="config-subpanel-toggle" aria-expanded="false" aria-controls="voice-speech-body"><svg class="config-subpanel-chevron" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Voice and Speech</span></button>
+            <div id="voice-speech-body" class="config-subpanel-body" hidden>
+          <label class="config-label config-inline-field">Auto submit spoken task
+            <select id="cfg-voice-auto-submit">
+              <option value="on">Yes &mdash; send it right away</option>
+              <option value="off">No &mdash; insert it at the cursor</option>
+            </select>
+          </label>
+          <label class="config-label">Wake phrase ("Hey Sorcar") sensitivity
+            <div class="config-sensitivity-row">
+              <input type="range" id="cfg-voice-sensitivity" min="0" max="100" step="5" value="80">
+              <span id="cfg-voice-sensitivity-value" class="config-sensitivity-value">80</span>
+            </div>
+          </label>
+          <label class="config-label" title="The microphone the voice trigger and dictation listen on.">Microphone
+            <select id="cfg-audio-mic"><option value="">System default</option></select>
+          </label>
+          <label class="config-label" title="The speaker that speech and the chat sounds play on.">Speaker
+            <select id="cfg-audio-speaker"><option value="">System default</option></select>
+          </label>
+          <div class="config-update-row">
+            <button type="button" id="cfg-audio-devices" class="config-update-btn" title="A browser names its microphones and speakers only to a page that may use the microphone: this asks for it once." hidden>List devices</button>
+            <!-- A toggle (aria-pressed): pressed, nothing of the page
+                 sounds, whatever the check box of the chat sounds or
+                 a project says. -->
+            <button type="button" id="cfg-audio-mute" class="config-update-btn" aria-pressed="false" title="Pressed: this page plays no chat sound and speaks nothing aloud.">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+              <span>Mute sounds and speech</span>
+            </button>
+          </div>
+          <div id="cfg-audio-note" class="config-field-note config-field-note-error" role="status" hidden></div>
+            </div>
+          </div>
           <div class="config-subpanel">
             <button type="button" id="api-keys-toggle" class="config-subpanel-toggle" aria-expanded="false" aria-controls="api-keys-body"><svg class="config-subpanel-chevron" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>API Keys</span></button>
             <div id="api-keys-body" class="config-subpanel-body" hidden>
@@ -1031,6 +1242,16 @@
   <!-- The macOS standalone window (kiss-app, a popup opened by
        appWindow.html): keeps its bounds for the next launch. -->
   <script src="{{APP_WINDOW_SRC}}"></script>
+  <!-- The microphone, the speaker and the mute the user chose (the
+       Settings sheet's "Voice and Speech"): main.js and voice.js ask
+       it before they start a clip or open the microphone. -->
+  <script src="{{AUDIO_PREFS_SRC}}"></script>
+  <!-- The chat between two users of the machine, which a click on a
+       row of the Users subpanel opens as a tab: the emoji table, the
+       message formatter, then the view (window.UserChatView). -->
+  <script src="{{USER_CHAT_EMOJI_SRC}}"></script>
+  <script src="{{USER_CHAT_FORMAT_SRC}}"></script>
+  <script src="{{USER_CHAT_SRC}}"></script>
   <script src="{{MAIN_SRC}}"></script>
   <script>window.__VOICE__ = {{VOICE_CONFIG}};</script>
   <script src="{{VOICE_SRC}}"></script>

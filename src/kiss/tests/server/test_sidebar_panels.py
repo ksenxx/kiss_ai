@@ -12,18 +12,30 @@
 * :mod:`kiss.agents.third_party_agents.auth_status` probes the real
   channel agents: a Brave Search key written to the store turns that
   app "connected", every other app stays "not connected".
-* :func:`kiss.server.sidebar_panels.apps_status` runs the probe
-  subprocess and caches its answer.
-* ``getCronJobs`` / ``getAppsStatus`` / ``getSpendReport`` /
-  ``getRecommendations`` are answered over the local connection of a
-  real :class:`RemoteAccessServer`.
+* :func:`kiss.server.sidebar_panels.apps_reply` runs the probe
+  subprocess and caches its answer (refreshes that overlap share one
+  probe, a failed one too); each app carries its task channel, the
+  gateway jobs of the cron store, read on every call, and the replies
+  are numbered in the order they were read in.
+* :func:`kiss.server.sidebar_panels.app_action` applies the popup of a
+  connected tile: it stops an app's task channel, and disconnects the
+  app by running its real ``clear_*_auth`` tool in a subprocess.
+* ``getCronJobs`` / ``getAppsStatus`` / ``appAction`` /
+  ``getSpendReport`` / ``getRecommendations`` are answered over the
+  local connection of a real :class:`RemoteAccessServer`.
 
-Not covered in-process: the probe-failure branch of
-``auth_status.probe_statuses`` (the subprocess crashing, timing out or
-printing no JSON) cannot be
-forced without replacing the interpreter or the probe module;
+Not covered in-process: of the ways the subprocess of
+``auth_status.probe_statuses`` and ``auth_status.disconnect`` fails
+(crashing, timing out, printing no JSON), the crash alone is forced,
+by a ``PYTHONHOME`` no interpreter starts from: the other two end in
+the same ``except`` and need the interpreter or the probe module
+replaced;
+``sidebar_panels._apply_app_action`` passes on the refusal of a
+removal, which takes a gateway job that goes between its listing and
+its removal;
 ``auth_status.main`` only runs as the probe subprocess (it ends in
-``os._exit``) and is exercised through ``apps_status``; the
+``os._exit``) and is exercised through ``apps_status`` and
+``app_action``; the
 Muse-auth-on branch of ``vault_services`` needs the credential daemon,
 which the suite switches off (``KISS_MUSE_AUTH=0`` in conftest); and
 the ``except Exception`` of ``ServerApi._reply_from_thread``, the
@@ -91,6 +103,22 @@ def _expire_apps_cache() -> None:
     """
     sidebar_panels._apps_attempted_at = -math.inf
     sidebar_panels._apps_cache = []
+
+
+def _restore_when_removed(path: Path, text: str, stop: threading.Event) -> None:
+    """Write *text* back to *path* whenever it is gone, until *stop* is set."""
+    while not stop.wait(0.005):
+        if not path.exists():
+            path.write_text(text)
+
+
+def _refresh_apps_together(
+    gate: threading.Barrier, replies: list[tuple[float, dict[str, Any]]],
+) -> None:
+    """Ask for a re-probed reply together with *gate*'s other callers; note it and when."""
+    gate.wait()
+    reply = sidebar_panels.apps_reply(refresh=True)
+    replies.append((time.monotonic(), reply))
 
 
 def _step_wall_clock_back(seconds: float) -> None:
@@ -363,13 +391,19 @@ class TestAuthStatusProbe(_StoreTestCase):
         self.assertEqual(by_name["github"]["label"], "GitHub")
         self.assertEqual(by_name["homeassistant"]["label"], "Home Assistant")
         for status in statuses:
-            self.assertEqual(set(status), {"name", "label", "authenticated", "error"})
+            self.assertEqual(
+                set(status), {"name", "label", "authenticated", "error", "gateway"}
+            )
+        # A channel with a poll backend can take tasks from one of its chats.
+        self.assertIs(by_name["slack"]["gateway"], True)
+        self.assertIs(by_name["brave"]["gateway"], False)
 
     def test_a_broken_channel_reports_unknown(self) -> None:
         status = auth_status.channel_status("no_such_channel")
         self.assertIsNone(status["authenticated"])
         self.assertIn("ModuleNotFoundError", status["error"])
         self.assertEqual(status["label"], "No_such_channel")
+        self.assertIs(status["gateway"], False)
 
     def test_a_module_without_an_agent_class_reports_unknown(self) -> None:
         # The module lives in an extra directory of the package's import
@@ -423,6 +457,24 @@ class TestAuthStatusProbe(_StoreTestCase):
         self.assertTrue(timed_out)
         for status in timed_out:
             self.assertIsNone(status["authenticated"])
+            self.assertIs(status["gateway"], False)
+
+    def test_disconnect_channel_forgets_the_stored_sign_in(self) -> None:
+        self.write_brave_key()
+        self.assertEqual(auth_status.disconnect_channel("brave"), "")
+        self.assertFalse(_brave_config().exists())
+        self.assertIs(auth_status.channel_status("brave")["authenticated"], False)
+        self.assertEqual(
+            auth_status.disconnect_channel("no_such_channel"),
+            "unknown connector 'no_such_channel'",
+        )
+        # A credential the tool cannot remove is its answer, not a crash.
+        _brave_config().mkdir()
+        try:
+            error = auth_status.disconnect_channel("brave")
+        finally:
+            _brave_config().rmdir()
+        self.assertRegex(error, r"^\w+Error: .*config\.json")
 
     def test_class_derived_labels(self) -> None:
         class ExampleThingAgent:
@@ -464,6 +516,247 @@ class TestAppsStatus(_StoreTestCase):
         _step_wall_clock_back(3600.0)
         apps = sidebar_panels.apps_status(refresh=True)
         self.assertIs({a["name"]: a for a in apps}["brave"]["authenticated"], True)
+
+    def test_each_app_carries_its_task_channel(self) -> None:
+        cron_agent.save_jobs([
+            {"id": "gw1", "name": "gw", "schedule": "every 1m",
+             "command": cron_agent.gateway_command("slack", "#eng", allow_users="U1")},
+            {"id": "gw2", "name": "gw paused", "schedule": "every 1m", "enabled": False,
+             "command": "kiss-slack --channel=C2 --quiet"},
+            {"id": "tg", "name": "tg", "schedule": "every 1m", "enabled": False,
+             "command": "kiss-telegram --channel=-1 --quiet"},
+            {"id": "p1", "name": "Nightly", "schedule": "0 2 * * *", "prompt": "p"},
+        ])
+        by_name = {a["name"]: a for a in sidebar_panels.apps_status()}
+        # The chats of the scheduled gateways; a paused one is no channel.
+        self.assertEqual(by_name["slack"]["channel"], {"chats": ["#eng"], "error": ""})
+        self.assertIsNone(by_name["telegram"]["channel"])
+        self.assertIsNone(by_name["brave"]["channel"])
+        probed = sidebar_panels._apps_attempted_at
+
+        # The cron store is read on every call, with no new probe: a tick
+        # that failed shows with what it said, or with a default.
+        jobs = cron_agent.load_jobs()
+        jobs[0].update(last_status="error", last_summary="not_in_channel")
+        jobs[1].update(enabled=True, last_status="error", last_summary="")
+        cron_agent.save_jobs(jobs)
+        channel = {a["name"]: a for a in sidebar_panels.apps_status()}["slack"]["channel"]
+        self.assertEqual(sidebar_panels._apps_attempted_at, probed)
+        self.assertEqual(channel, {"chats": ["#eng", "C2"], "error": "not_in_channel"})
+        jobs[0].update(last_status="ok")
+        cron_agent.save_jobs(jobs)
+        channel = {a["name"]: a for a in sidebar_panels.apps_status()}["slack"]["channel"]
+        self.assertEqual(channel, {"chats": ["#eng", "C2"], "error": "the last check failed"})
+
+    def test_app_action_stops_the_channel_and_disconnects(self) -> None:
+        self.write_brave_key()
+        cron_agent.save_jobs([
+            {"id": "gw1", "name": "gw", "schedule": "every 1m",
+             "command": "kiss-slack --channel=C1 --quiet"},
+            {"id": "gw1", "name": "gw copy", "schedule": "every 1m", "enabled": False,
+             "command": "kiss-slack --channel=C2 --quiet"},
+            {"id": "tg", "name": "tg", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-1 --quiet"},
+            {"id": "p1", "name": "Nightly", "schedule": "0 2 * * *", "prompt": "p"},
+        ])
+        # Stop: the app's gateways go, a paused one and one that shares an
+        # id (a store edited by hand) too; nothing else does.
+        reply = sidebar_panels.app_action("stopChannel", "slack")
+        self.assertEqual(
+            (reply["type"], reply["action"], reply["app"], reply["error"]),
+            ("appsStatus", "stopChannel", "slack", ""),
+        )
+        by_name = {a["name"]: a for a in reply["apps"]}
+        self.assertIsNone(by_name["slack"]["channel"])
+        self.assertEqual(by_name["telegram"]["channel"], {"chats": ["-1"], "error": ""})
+        self.assertIs(by_name["brave"]["authenticated"], True)
+        self.assertEqual([job["id"] for job in cron_agent.load_jobs()], ["tg", "p1"])
+        # An app without a channel has nothing to stop; an unknown button is refused.
+        self.assertEqual(sidebar_panels.app_action("stopChannel", "brave")["error"], "")
+        self.assertEqual(
+            sidebar_panels.app_action("explode", "telegram")["error"], "unknown action 'explode'"
+        )
+        self.assertEqual([job["id"] for job in cron_agent.load_jobs()], ["tg", "p1"])
+
+        # Disconnect: the stored sign-in goes and the apps are probed again;
+        # the app's channel stops with it.
+        probed = sidebar_panels._apps_attempted_at
+        reply = sidebar_panels.app_action("disconnect", "brave")
+        self.assertEqual(
+            (reply["action"], reply["app"], reply["error"]), ("disconnect", "brave", "")
+        )
+        self.assertGreater(sidebar_panels._apps_attempted_at, probed)
+        self.assertIs({a["name"]: a for a in reply["apps"]}["brave"]["authenticated"], False)
+        self.assertFalse(_brave_config().exists())
+        reply = sidebar_panels.app_action("disconnect", "telegram")
+        self.assertEqual(reply["error"], "")
+        self.assertIsNone({a["name"]: a for a in reply["apps"]}["telegram"]["channel"])
+        self.assertEqual([job["id"] for job in cron_agent.load_jobs()], ["p1"])
+        # What the disconnect answers is the error.
+        self.assertEqual(
+            sidebar_panels.app_action("disconnect", "no_such_app")["error"],
+            "unknown connector 'no_such_app'",
+        )
+
+    def test_a_disconnect_reports_an_app_still_found_connected(self) -> None:
+        # Another program keeps the sign-in (here one that writes the key
+        # back as soon as it is gone): the probe after the disconnect
+        # finds the app connected again.
+        self.write_brave_key()
+        stop = threading.Event()
+        writer = threading.Thread(
+            target=_restore_when_removed,
+            args=(_brave_config(), _brave_config().read_text(), stop),
+        )
+        writer.start()
+        try:
+            reply = sidebar_panels.app_action("disconnect", "brave")
+        finally:
+            stop.set()
+            writer.join()
+        self.assertEqual(
+            reply["error"], "Brave Search still shows as connected after the disconnect."
+        )
+        self.assertIs({a["name"]: a for a in reply["apps"]}["brave"]["authenticated"], True)
+
+    def test_a_disconnect_is_not_answered_by_a_probe_that_began_before_it(self) -> None:
+        # A poll's probe under way when the sign-in goes may have read it
+        # already: the disconnect waits for that probe, then probes
+        # itself.  Whenever the disconnect begins during the probe.
+        for delay in (0.1, 0.2, 0.3, 0.4):
+            self.write_brave_key()
+            _expire_apps_cache()
+            poll = threading.Thread(target=sidebar_panels.apps_status)
+            poll.start()
+            time.sleep(delay)
+            reply = sidebar_panels.app_action("disconnect", "brave")
+            poll.join()
+            self.assertEqual(reply["error"], "", delay)
+            self.assertIs({a["name"]: a for a in reply["apps"]}["brave"]["authenticated"], False)
+
+    def test_replies_are_numbered_in_the_order_they_were_read(self) -> None:
+        # Replies may reach a page in another order than they were made
+        # in (a remote machine's poll and its action travel on different
+        # lanes): each names the daemon's run and its number in it, so
+        # that the page keeps to the newest.
+        cron_agent.save_jobs([
+            {"id": "gw1", "name": "gw", "schedule": "every 1m",
+             "command": "kiss-slack --channel=C1 --quiet"},
+        ])
+        poll = sidebar_panels.apps_reply()
+        stopped = sidebar_panels.app_action("stopChannel", "slack")
+        later = sidebar_panels.apps_reply(refresh=True)
+        self.assertEqual(poll["type"], "appsStatus")
+        self.assertEqual(
+            {a["name"]: a for a in poll["apps"]}["slack"]["channel"],
+            {"chats": ["C1"], "error": ""},
+        )
+        self.assertIsNone({a["name"]: a for a in later["apps"]}["slack"]["channel"])
+        self.assertTrue(poll["run"])
+        self.assertEqual((stopped["run"], later["run"]), (poll["run"], poll["run"]))
+        self.assertLess(poll["serial"], stopped["serial"])
+        self.assertLess(stopped["serial"], later["serial"])
+
+    def test_simultaneous_refreshes_share_one_probe(self) -> None:
+        # Refreshes that overlap (the refresh buttons of several pages)
+        # are all answered by the one probe that finishes after they
+        # asked: none probes again behind it, so a popup's action waits
+        # for one probe, not for one each.
+        self.write_brave_key()
+        before = sidebar_panels.apps_reply()
+        _brave_config().unlink()
+        gate = threading.Barrier(4)
+        replies: list[tuple[float, dict[str, Any]]] = []
+        callers = [
+            threading.Thread(target=_refresh_apps_together, args=(gate, replies))
+            for _ in range(4)
+        ]
+        for caller in callers:
+            caller.start()
+        for caller in callers:
+            caller.join()
+        cron_agent.save_jobs([
+            {"id": "gw1", "name": "gw", "schedule": "every 1m",
+             "command": "kiss-slack --channel=C1 --quiet"},
+        ])
+        after = sidebar_panels.apps_reply()
+        # One probe: it had finished when the first caller returned, and
+        # every caller is told what it found (the key gone).
+        self.assertLessEqual(sidebar_panels._apps_attempted_at, min(at for at, _ in replies))
+        for _, reply in replies:
+            by_name = {a["name"]: a for a in reply["apps"]}
+            self.assertIs(by_name["brave"]["authenticated"], False)
+            self.assertIsNone(by_name["slack"]["channel"])
+        # The replies are still numbered in the order they were read in:
+        # each has its own number, between those of the reading before
+        # them and of the one after, which alone shows the new channel.
+        serials = sorted(reply["serial"] for _, reply in replies)
+        self.assertEqual(len(set(serials)), 4)
+        self.assertLess(before["serial"], serials[0])
+        self.assertLess(serials[-1], after["serial"])
+        self.assertEqual(
+            {a["name"]: a for a in after["apps"]}["slack"]["channel"],
+            {"chats": ["C1"], "error": ""},
+        )
+
+    def test_a_probe_that_fails_keeps_the_apps_and_is_shared_too(self) -> None:
+        # No interpreter starts from this PYTHONHOME, so the subprocess
+        # of the probe (and of a disconnect) dies before it prints
+        # anything.  The apps stay those of the last probe that
+        # answered (the key, removed since, still shows), and the
+        # failed probe answers every refresh that waited for it.
+        self.write_brave_key()
+        shown = sidebar_panels.apps_reply()["apps"]
+        _brave_config().unlink()
+        gate = threading.Barrier(4)
+        replies: list[tuple[float, dict[str, Any]]] = []
+        callers = [
+            threading.Thread(target=_refresh_apps_together, args=(gate, replies))
+            for _ in range(4)
+        ]
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("PYTHONHOME", os.devnull)
+            started = time.monotonic()
+            for caller in callers:
+                caller.start()
+            for caller in callers:
+                caller.join()
+            probed_at = sidebar_panels._apps_attempted_at
+            failed = sidebar_panels.app_action("disconnect", "brave")
+        self.assertLess(started, probed_at)
+        self.assertLessEqual(probed_at, min(at for at, _ in replies))
+        self.assertEqual([reply["apps"] for _, reply in replies], [shown] * 4)
+        # The disconnect says that it did not run, with the apps as they were.
+        self.assertEqual(failed["error"], "the disconnect did not finish")
+        self.assertEqual(failed["apps"], shown)
+        # With an interpreter again, the next probe finds the key gone.
+        by_name = {a["name"]: a for a in sidebar_panels.apps_reply(refresh=True)["apps"]}
+        self.assertIs(by_name["brave"]["authenticated"], False)
+
+    def test_an_action_that_raises_is_answered_with_its_error(self) -> None:
+        # The cron store cannot be written, so removing the channel's job
+        # raises: its folder is read-only, where POSIX creates nothing,
+        # and so is the file, which Windows does not replace (a folder's
+        # read-only bit means nothing there; the write gives up after
+        # ``SHARING_RETRY_SECONDS``).  The page shows the action
+        # as under way until its reply: one is returned all the same,
+        # with what was raised and without apps, as none were read.
+        cron_agent.save_jobs([
+            {"id": "gw1", "name": "gw", "schedule": "every 1m",
+             "command": "kiss-slack --channel=C1 --quiet"},
+        ])
+        store = cron_agent._jobs_path()
+        store.chmod(0o400)
+        store.parent.chmod(0o500)
+        try:
+            reply = sidebar_panels.app_action("stopChannel", "slack")
+        finally:
+            store.parent.chmod(0o700)
+            store.chmod(0o600)
+        error = reply.pop("error")
+        self.assertEqual(reply, {"type": "appsStatus", "action": "stopChannel", "app": "slack"})
+        self.assertTrue(error.startswith("PermissionError: "), error)
+        self.assertEqual([job["id"] for job in cron_agent.load_jobs()], ["gw1"])
 
 
 class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
@@ -532,6 +825,33 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         self.assertEqual(event["type"], "appsStatus")
         by_name = {a["name"]: a for a in event["apps"]}
         self.assertIs(by_name["brave"]["authenticated"], True)
+        self.assertEqual(set(event), {"type", "apps", "run", "serial"})
+
+    def test_app_action(self) -> None:
+        cron_agent.save_jobs([
+            {"id": "gw1", "name": "gw", "schedule": "every 1m",
+             "command": "kiss-slack --channel=C1 --quiet"},
+        ])
+        (listed,) = self._ask({"type": "getAppsStatus"})
+        slack = {a["name"]: a for a in listed["apps"]}["slack"]
+        self.assertEqual(slack["channel"], {"chats": ["C1"], "error": ""})
+        self.assertIs(slack["gateway"], True)
+        # The stop is answered from a background task, the command without
+        # its app at once: the two replies come in either order.
+        replies = {event["type"]: event for event in self._ask(
+            {"type": "appAction", "action": "stopChannel", "app": "slack"},
+            {"type": "appAction", "action": "stopChannel"},
+        )}
+        stopped = replies["appsStatus"]
+        self.assertEqual(
+            (stopped["action"], stopped["app"], stopped["error"]), ("stopChannel", "slack", "")
+        )
+        self.assertIsNone({a["name"]: a for a in stopped["apps"]}["slack"]["channel"])
+        self.assertEqual(cron_agent.load_jobs(), [])
+        self.assertEqual(replies["error"]["text"], "Invalid appAction command: missing app")
+        # The action's reply is the newer of the two for the page.
+        self.assertEqual(stopped["run"], listed["run"])
+        self.assertGreater(stopped["serial"], listed["serial"])
 
     def test_skills_are_searched_checked_installed_listed_and_deleted(self) -> None:
         """The four Skills commands against a local registry, archive host and judge."""

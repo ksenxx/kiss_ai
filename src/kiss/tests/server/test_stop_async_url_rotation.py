@@ -43,6 +43,8 @@ import unittest
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
+import pytest
+
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server import web_server as ws
 from kiss.server.web_server import RemoteAccessServer
@@ -77,6 +79,7 @@ class _MetricsHandler(http.server.BaseHTTPRequestHandler):
         """Silence per-request logging."""
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestAdoptedTunnelUrlStableAcrossStopAsync(IsolatedAsyncioTestCase):
     """An adopted cloudflared's URL survives a full stop_async() cycle."""
 

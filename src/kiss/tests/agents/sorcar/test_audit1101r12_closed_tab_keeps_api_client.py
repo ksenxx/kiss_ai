@@ -81,9 +81,9 @@ class _Surface:
         printer: Any = case.server._agent_server.printer  # a WebPrinter
         original = printer._send_to_remote_clients
 
-        def recording_send(data: Any) -> None:
+        def recording_send(data: Any, tab_id: str = "") -> None:
             self.remote_payloads.append(data)
-            original(data)
+            original(data, tab_id)
 
         printer._send_to_remote_clients = recording_send
         case.addCleanup(setattr, printer, "_send_to_remote_clients", original)

@@ -238,13 +238,14 @@ function testAMachinesReplyRelabelsTheChipsAndTheFilter() {
 // The daemon's `history` reply itself names the labels (`machineLabels`,
 // the host names its history fetches learnt), so the filter and the
 // chips read `box-host` on the very reply that draws them, with no
-// `machines` reply (a history panel has no Machines subpanel), and the
-// chat header's drop-down follows.
+// `machines` reply (a history panel does not ask for the machines), and
+// the chat header's drop-down follows.
 function testTheHistoryReplysLabelsNameTheFilterAndTheChips() {
   const {win, posted} = makePage();
   send(win, {type: 'configData', config: {}, machine: 'myhost'});
   // An older daemon's `machines` rows carry no label: they say nothing
-  // about it, so the Machines subpanel shows the registered name ...
+  // about it, so the chat header's drop-down shows the registered
+  // name ...
   send(win, {
     type: 'machines',
     machines: [
@@ -253,17 +254,17 @@ function testTheHistoryReplysLabelsNameTheFilterAndTheChips() {
     ],
     checkedAt: 1,
   });
-  const subpanelNames = () =>
-    Array.from(
-      win.document.querySelectorAll('#meta-machines-list .sidebar-panel-name'),
-    ).map(el => el.textContent);
-  assert.deepStrictEqual(subpanelNames(), ['myhost', 'box']);
+  const dropDownNames = () =>
+    Array.from(win.document.getElementById('chat-machine').options).map(
+      o => o.textContent,
+    );
+  assert.deepStrictEqual(dropDownNames(), ['myhost', 'box']);
   send(
     win,
     historyReply(posted, SESSIONS, MACHINES, {box: 'box-host', lab: 'lab'}),
   );
-  // ... until the history reply names it, which repaints the subpanel.
-  assert.deepStrictEqual(subpanelNames(), ['myhost', 'box-host']);
+  // ... until the history reply names it, which repaints the drop-down.
+  assert.deepStrictEqual(dropDownNames(), ['myhost', 'box-host']);
   assert.deepStrictEqual(options(win), [
     ['', 'All'],
     ['__local__', 'myhost (this machine)'],

@@ -31,6 +31,7 @@ seeded git repository, ...); test files import them with
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import ssl
 import subprocess
@@ -43,7 +44,8 @@ import pytest
 import yaml
 
 from kiss.agents.sorcar import persistence
-from kiss.server import agent_state
+from kiss.core.config import kiss_home as kiss_home_dir
+from kiss.server import agent_state, tunnel_backends
 from kiss.tests.conftest import find_free_port as find_free_port
 from kiss.tests.persistence_helpers import close_db
 
@@ -319,6 +321,40 @@ def kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home.mkdir()
     monkeypatch.setenv("KISS_HOME", str(home))
     return home
+
+
+def sign_in(
+    home: str | Path,
+    relay: str = tunnel_backends.DEFAULT_RELAY_URL,
+    name: str = "box",
+    email: str = "owner@example.com",
+) -> None:
+    """Sign the KISS home *home* in to *relay*, as the tunnel server's client leaves it.
+
+    A daemon runs a tunnel only while somebody is signed in: this writes
+    the ``relay/credentials.json`` that a login of *email* under *name*
+    saves, with the token ``tenant-token``.
+    """
+    saved = {"relay": relay, "name": name, "email": email, "token": "tenant-token"}
+    credentials = Path(home) / "relay" / "credentials.json"
+    credentials.parent.mkdir(parents=True, exist_ok=True)
+    credentials.write_text(json.dumps(saved))
+
+
+@pytest.fixture
+def signed_in() -> Iterator[None]:
+    """Run the test with somebody signed in to the KISS home in force, signed out after it.
+
+    For a test whose daemon is to run a tunnel in the session's home:
+    ``@pytest.mark.usefixtures("signed_in")``.  A test that points
+    ``KISS_HOME`` at a home of its own calls :func:`sign_in` on it instead.
+    """
+    home = kiss_home_dir()
+    sign_in(home)
+    try:
+        yield
+    finally:
+        (home / "relay" / "credentials.json").unlink(missing_ok=True)
 
 
 @contextlib.contextmanager

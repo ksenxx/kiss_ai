@@ -41,7 +41,7 @@ from kiss.core.user_config import save_config
 from kiss.server.web_server import RemoteAccessServer, _get_machine_topic
 from kiss.tests.conftest import posix_only
 from kiss.tests.server._ntfy_emulator import NtfyServerContext, unroutable_base_url
-from kiss.tests.server.conftest import find_free_port
+from kiss.tests.server.conftest import find_free_port, sign_in
 
 
 def _production_default_home_topic() -> str:
@@ -127,6 +127,7 @@ class TestTunnelRestartPostsToInjectedEndpoint(IsolatedAsyncioTestCase):
         self._old_kiss_home = os.environ.get("KISS_HOME")
         os.environ["KISS_HOME"] = self._kiss_home
         save_config({"remote_password": "test-pw"})
+        sign_in(self._kiss_home)
         self.ntfy = NtfyServerContext()
         self._tmpdir = tempfile.mkdtemp(prefix="kiss-ntfy-e2e-bin-")
         self._old_path = os.environ.get("PATH", "")

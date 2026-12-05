@@ -2,16 +2,16 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Bedrock bestrouter — the ``/bestrouter`` protocol on Amazon Bedrock's Claude models.
+"""Bedrock bestrouter — the ``/bestrouter`` protocol on Amazon Bedrock's models.
 
 Same protocol as :mod:`kiss.agents.seas.bestrouter.bestrouter_sea` (one
 frontier model does the work, a second one reviews it read-only through
 a non-blocking ``run_agent`` on at most 75% of the budget), with every model taken from
 Amazon Bedrock's global cross-region inference profiles: :data:`SIMPLE_MODEL` is
 Claude Opus 5.5 (medium effort) for simple questions, :data:`PRIMARY_MODEL` is
-Claude Opus 5.5 (max effort) and :data:`REVIEW_MODEL` is Claude Fable 5.1 (max
-effort), all as ``bedrock/global.anthropic...`` catalog entries, so one set of
-AWS credentials runs the whole session.
+Claude Fable 5.2, :data:`REVIEW_MODEL` is GPT-6.2 Astra and :data:`WRITER_MODEL` is
+Claude Opus 5.5 (the last three at their default effort), all as ``bedrock/global....``
+names, so one set of AWS credentials runs the whole session.
 
 Three ways to run it::
 
@@ -34,15 +34,15 @@ SIMPLE_MODEL = "bedrock/global.anthropic.claude-opus-5-5-medium"
 """The model a tab starts on: Claude Opus 5.5 at medium effort via Bedrock."""
 
 PRIMARY_MODEL = "bedrock/global.anthropic.claude-fable-5-2"
-"""The model for every other task: Claude Opus 5.5 at max effort via Bedrock."""
+"""The model for every other task: Claude Fable 5.2 at its default effort via Bedrock."""
 
 REVIEW_MODEL = "bedrock/global.openai.gpt-6.2-astra"
-"""The model that reviews and debugs the primary model's work: Claude Fable 5.1 at max
-effort via Bedrock."""
+"""The model that reviews and debugs the primary model's work: GPT-6.2 Astra at its
+default effort via Bedrock."""
 
 WRITER_MODEL = "bedrock/global.anthropic.claude-opus-5-5"
-"""The model that writes documents, papers, reports and results: Claude Opus 5.5 at max
-effort via Bedrock."""
+"""The model that writes documents, papers, reports and results: Claude Opus 5.5 at its
+default effort via Bedrock."""
 
 SYSTEM_PROMPT = routing_prompt(
     "brbestrouter", SIMPLE_MODEL, PRIMARY_MODEL, REVIEW_MODEL, WRITER_MODEL

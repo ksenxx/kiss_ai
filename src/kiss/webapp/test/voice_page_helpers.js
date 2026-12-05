@@ -90,16 +90,21 @@ function makeTrack(win, state, log) {
  * The record a voice page's stubs write to (see stubVoiceSurface) and
  * the knobs they read.
  *
- * @param {{noVosk?: boolean, pendingModel?: boolean, autoGrant?: boolean}}
+ * @param {{noVosk?: boolean, pendingModel?: boolean, autoGrant?: boolean,
+ *   devices?: Array<object>}}
  *   [opts] `noVosk` leaves `win.Vosk` undefined (the page must inject the
  *   vosk bundle itself); `pendingModel` holds `createModel` until the test
  *   calls `page.resolveModel()`; `autoGrant` grants every microphone
- *   request at once instead of waiting for the test's `grant()`.
+ *   request at once instead of waiting for the test's `grant()`;
+ *   `devices` is what the browser lists at first (see below).
  * @returns {{state: {recognizers: Array, processors: Array, tracks: Array},
- *   mic: {calls: Array}, clock: {now: number},
+ *   mic: {calls: Array}, devices: Array<object>, clock: {now: number},
  *   model: object, timers: Array, log: Array<string>, options: object,
  *   resolveModel: ?Function}} `state.tracks` lists every microphone
- *   track granted (see makeTrack); `log` lists the audio-graph and
+ *   track granted (see makeTrack); `devices` is what
+ *   `enumerateDevices()` resolves with, as `{kind, deviceId, label}`
+ *   records (a test changes the list and fires `devicechange` on
+ *   `navigator.mediaDevices`); `log` lists the audio-graph and
  *   microphone events in order (`ctx-open`, `ctx-closed`,
  *   `track-stopped`).
  */
@@ -108,6 +113,7 @@ function voicePageState(opts) {
   return {
     state,
     mic: {calls: []},
+    devices: ((opts && opts.devices) || []).slice(),
     clock: {now: 1000000},
     model: makeFakeModel(state),
     timers: [],
@@ -132,31 +138,32 @@ function stubVoiceSurface(win, page) {
   win.Audio = function (src) {
     return {src, play: () => Promise.resolve()};
   };
+  // An event target, as in a browser: it fires `devicechange`.
+  const mediaDevices = new win.EventTarget();
+  mediaDevices.getUserMedia = constraints =>
+    new Promise((resolve, reject) => {
+      const call = {
+        constraints,
+        grant: () => {
+          const track = makeTrack(win, state, log);
+          resolve({
+            getTracks: () => [track],
+            getAudioTracks: () => [track],
+          });
+        },
+        refuse: (message, name) => {
+          const err = new Error(message || 'Permission denied');
+          err.name = name || 'NotAllowedError';
+          reject(err);
+        },
+      };
+      mic.calls.push(call);
+      if (options.autoGrant) call.grant();
+    });
+  mediaDevices.enumerateDevices = () => Promise.resolve(page.devices.slice());
   Object.defineProperty(win.navigator, 'mediaDevices', {
     configurable: true,
-    value: {
-      getUserMedia: constraints =>
-        new Promise((resolve, reject) => {
-          const call = {
-            constraints,
-            grant: () => {
-              const track = makeTrack(win, state, log);
-              resolve({
-                getTracks: () => [track],
-                getAudioTracks: () => [track],
-              });
-            },
-            refuse: (message, name) => {
-              const err = new Error(message || 'Permission denied');
-              err.name = name || 'NotAllowedError';
-              reject(err);
-            },
-          };
-          mic.calls.push(call);
-          if (options.autoGrant) call.grant();
-        }),
-      enumerateDevices: () => Promise.resolve([]),
-    },
+    value: mediaDevices,
   });
   if (!options.noVosk) {
     win.Vosk = {
@@ -203,18 +210,22 @@ function stubVoiceSurface(win, page) {
  *
  * @param {{enabled?: boolean, debug?: boolean, sourceUrl?: *,
  *   noVosk?: boolean, pendingModel?: boolean, autoGrant?: boolean,
+ *   devices?: Array<object>, extraScripts?: Array<string>,
  *   beforeScripts?: Function}} [opts]
  *   `enabled` remembers the mic ON (`kissVoiceEnabled=1`, the pipeline
  *   starts on load; default off, so a test clicks the mic button);
  *   `debug` sets `kissVoiceDebug=1` (a free-text recognizer runs next to
  *   the wake one); `sourceUrl` is passed to simplify2_harness.makePage;
- *   `noVosk` / `pendingModel` / `autoGrant` as for voicePageState;
+ *   `noVosk` / `pendingModel` / `autoGrant` / `devices` as for
+ *   voicePageState; `extraScripts` names page scripts to run besides
+ *   voice.js (`'audioPrefs.js'`);
  *   `beforeScripts(win)` runs after the voice surface is installed and
  *   before the page scripts, so a suite's own stubs and stored settings
  *   win.
  * @returns {{win: object, posted: Array<object>, getState: Function,
  *   state: {recognizers: Array, processors: Array, tracks: Array},
  *   mic: {calls: Array<{constraints: *, grant: Function, refuse: Function}>},
+ *   devices: Array<object>,
  *   clock: {now: number}, model: object, timers: Array<object>,
  *   log: Array<string>, resolveModel: ?Function}}
  *   `state.recognizers` / `state.processors` list every recognizer and
@@ -224,7 +235,7 @@ function stubVoiceSurface(win, page) {
  *   `clock.now` is what the page's Date.now() returns; `model` is the
  *   fake Vosk model (`model.recognizers` maps the ids of the live
  *   recognizers); `timers` is the ledger of the page's setTimeout calls;
- *   `log` and `resolveModel` as for voicePageState.
+ *   `devices`, `log` and `resolveModel` as for voicePageState.
  */
 function makeVoicePage(opts) {
   const options = opts || {};
@@ -238,7 +249,7 @@ function makeVoicePage(opts) {
   }
   const {win, posted, getState} = makePage({
     beforeScripts,
-    extraScripts: ['voice.js'],
+    extraScripts: ['voice.js'].concat(options.extraScripts || []),
     sourceUrl: options.sourceUrl,
   });
   // The stubs write to `page` itself (resolveModel), so it is returned,

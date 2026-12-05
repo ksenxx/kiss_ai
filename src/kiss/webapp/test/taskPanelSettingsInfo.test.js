@@ -6,10 +6,14 @@
 // End-to-end tests for the task-settings rows of the Task Info panel
 // (#meta-list in media/chat.html, painted by updateMetaTaskDetails in
 // media/main.js) — Machine, Date, Base model, Chat id, Task id and
-// (when the task has one) Parent task; there is no Parallel mode row —
-// and for the task panels of a saved page ("Save chat"), which carry
-// an info block each with EVERY row of the Task Info panel:
+// (when the task has one) User and Parent task; there is no Parallel
+// mode row — and for the task panels of a saved page ("Save chat"),
+// which carry an info block each with every row of the Task Info panel
+// but Tags and User:
 //
+// * the User row names the login e-mail address of who sent the task
+//   (`settings.user`) and hides for a task that names none; a saved
+//   page names nobody,
 // * a live task's `task_settings` event paints the rows,
 // * the Machine row names the tab's bound machine (`tabMachine`),
 //   else this daemon's (`configData.machine`),
@@ -212,6 +216,56 @@ test('a run with an agent script shows the Agent row; a plain run hides it', () 
     doc.getElementById('meta-agent-item').hidden,
     'a new run clears the row',
   );
+});
+
+test('a task that names its user shows the User row between Max budget and Date; one that names none hides it', () => {
+  const wv = makePage();
+  const win = wv.win;
+  const TAB = readyTabId(wv.posted);
+  const doc = win.document;
+  const item = doc.getElementById('meta-user-item');
+  const user = () => doc.getElementById('meta-user').textContent;
+  assert.ok(item.hidden, 'no task: row hidden');
+  assert.strictEqual(item.firstElementChild.textContent, 'User:');
+  assert.strictEqual(
+    item.previousElementSibling.lastElementChild.id,
+    'meta-max-budget',
+  );
+  assert.strictEqual(item.nextElementSibling.lastElementChild.id, 'meta-date');
+  send(win, {type: 'setTaskText', text: 'plain', tabId: TAB});
+  send(win, {
+    type: 'task_settings',
+    settings: SETTINGS,
+    tabId: TAB,
+    taskId: 'task-1',
+  });
+  assert.ok(item.hidden, 'a task of no known user: row hidden');
+  assert.strictEqual(user(), DASH);
+  send(win, {
+    type: 'task_settings',
+    settings: {...SETTINGS, task_id: 'task-4', user: 'bob@example.org'},
+    tabId: TAB,
+    taskId: 'task-4',
+  });
+  assert.ok(!item.hidden, 'a user: row shown');
+  assert.strictEqual(user(), 'bob@example.org');
+  // An older daemon's empty `user` is no user.
+  send(win, {
+    type: 'task_settings',
+    settings: {...SETTINGS, task_id: 'task-5', user: ''},
+    tabId: TAB,
+    taskId: 'task-5',
+  });
+  assert.ok(item.hidden, 'an empty user: row hidden');
+  send(win, {
+    type: 'task_settings',
+    settings: {...SETTINGS, task_id: 'task-4', user: 'bob@example.org'},
+    tabId: TAB,
+    taskId: 'task-4',
+  });
+  send(win, {type: 'clear', chat_id: 'chat-abc', tabId: TAB});
+  assert.ok(item.hidden, 'a new run clears the row');
+  assert.strictEqual(user(), DASH);
 });
 
 test('subagent settings show parentage', () => {
@@ -490,11 +544,14 @@ test('a double-click on an id selects it and leaves the message box as it was: t
 
   // An example command is a line to run, not a text to copy: a
   // double-click leaves it in the box.
-  const example = doc.querySelector('#meta-machines .meta-example-cmd');
+  const example = doc.querySelector('#meta-schedule .meta-example-cmd');
   inp.value = '';
   pointerClick(win, example);
   secondClick(example);
-  assert.strictEqual(inp.value, '/machine add user@host');
+  assert.strictEqual(
+    inp.value,
+    '/cron every weekday at 9am summarize my unread email',
+  );
   selection.removeAllRanges();
 
   // Nor is the text of another chat that came on screen meanwhile,
@@ -951,7 +1008,7 @@ const PANEL_ROWS = [
   'Task id',
 ];
 
-test('a saved page lists every Task Info row but Tags for every task', () => {
+test('a saved page lists every Task Info row but Tags and User for every task', () => {
   const wv = makePage();
   const win = wv.win;
   const TAB = readyTabId(wv.posted);
@@ -1007,10 +1064,12 @@ test('a saved page lists every Task Info row but Tags for every task', () => {
         events: [
           {
             type: 'task_settings',
+            // The task names who sent it: the saved page does not.
             settings: Object.assign({}, SETTINGS, {
               task_id: 'task-done',
               sea: 'write_paper',
               kind: 'command',
+              user: 'bob@example.org',
             }),
           },
         ],
@@ -1087,6 +1146,7 @@ test('a saved page lists every Task Info row but Tags for every task', () => {
   assert.strictEqual(done['Chat id'], 'chat-abc');
   assert.strictEqual(done['Task id'], 'task-done');
   assert.ok(done.Agent.includes('write_paper'), done.Agent);
+  assert.ok(!msg.html.includes('bob@example.org'), 'nobody is named');
 
   const live = savedRows(infos[1]);
   assert.deepStrictEqual(Object.keys(live), PANEL_ROWS);

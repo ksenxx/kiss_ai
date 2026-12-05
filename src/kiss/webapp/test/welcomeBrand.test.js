@@ -168,10 +168,18 @@ function testPicturesAreFetchedForAWelcomeScreenOnScreen() {
   machines(win, {});
   pickMachine(win, 'box');
   harness.startTask(win, posted, 'Fix the login bug');
+  // The daemon binds the chat to the machine its task runs on.
+  send(win, {
+    type: 'tabMachine',
+    tabId: win._testApi.getActiveTabId(),
+    machine: 'box',
+  });
   assert.strictEqual(win.document.getElementById('welcome'), null, 'taken off the page');
   machines(win, {brand: LOOP});
   assert.deepStrictEqual(asked(posted), []);
-  // A new chat there shows the welcome screen: fetched now.
+  // A new chat opens on the machine of the chat it is asked from, the
+  // one the header's drop-down shows, and shows the welcome screen:
+  // fetched now.
   send(win, {type: 'status', running: false});
   click(win, win.document.getElementById('new-chat-btn'));
   assert.deepStrictEqual(greeting(win), {...LOOP_GREETING, logo: null, logoDark: null});

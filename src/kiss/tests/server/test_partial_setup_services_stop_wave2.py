@@ -212,9 +212,10 @@ class TestLateSetupFailureRollsBackTheLoops(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [
                 server._watchdog_task, server._version_check_task,
-                server._machines_watch_task, server._deferred_restart_task,
+                server._machines_watch_task, server._user_settings_watch_task,
+                server._deferred_restart_task,
             ],
-            [None] * 4,
+            [None] * 5,
         )
         live = sorted(
             getattr(t.get_coro(), "__qualname__", "?") for t in asyncio.all_tasks()

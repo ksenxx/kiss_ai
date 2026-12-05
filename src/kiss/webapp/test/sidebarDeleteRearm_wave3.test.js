@@ -5,16 +5,16 @@
 
 'use strict';
 
-// The Schedule and Machines subpanels of media/main.js keep a row's
-// inline Delete confirmation open across the list rebuild every reply
-// causes, and keep its Delete spent (disabled) while the removal is in
-// flight, so a second click cannot post it again.  Any `remove` reply
-// used to re-arm it: with two confirmations answered (rows A and B), the
-// reply to B's removal re-enabled A's Delete while A's removal was still
-// in flight.  Only the reply naming the row (`jobId` for a job, `name`
-// for a machine, as the daemon echoes the removal) re-arms it; a reply
-// for another row, or one that names no row, leaves it spent, and
-// Cancel followed by the trash icon asks afresh.
+// The Schedule subpanel of media/main.js keeps a row's inline Delete
+// confirmation open across the list rebuild every reply causes, and
+// keeps its Delete spent (disabled) while the removal is in flight, so
+// a second click cannot post it again.  Any `remove` reply used to
+// re-arm it: with two confirmations answered (rows A and B), the reply
+// to B's removal re-enabled A's Delete while A's removal was still in
+// flight.  Only the reply naming the row (`jobId`, as the daemon echoes
+// the removal) re-arms it; a reply for another row, one that names no
+// row, or the 30 s poll's reply leaves it spent, and Cancel followed by
+// the trash icon asks afresh.
 //
 // Real chat.html + main.js on jsdom (simplify2_harness).
 
@@ -62,16 +62,6 @@ function job(id) {
   };
 }
 
-function machine(name, local) {
-  return {
-    name,
-    address: local ? 'https://10.0.0.5:8787' : 'ssh me@' + name,
-    local,
-    status: 'reachable',
-    error: '',
-  };
-}
-
 /** The row of `list` keyed `key`. */
 function row(win, listId, key) {
   return Array.from(
@@ -99,7 +89,6 @@ function spent(win, listId, key) {
 }
 
 const SCHEDULE = 'meta-schedule-list';
-const MACHINES = 'meta-machines-list';
 
 async function main() {
   await test(
@@ -163,46 +152,30 @@ async function main() {
     win.close();
   });
 
-  await test(
-    "Machines: the reply to another machine's removal never re-arms a " +
-      'spent Delete; its own refusal does',
-    () => {
-      const {win, posted} = makePage();
-      const all = [
-        machine('laptop', true),
-        machine('m-a', false),
-        machine('m-b', false),
-      ];
-      send(win, {type: 'machines', machines: all, checkedAt: 1});
-      confirmDelete(win, MACHINES, 'm-b', 'Delete the machine');
-      confirmDelete(win, MACHINES, 'm-a', 'Delete the machine');
-      assert.deepStrictEqual(
-        posted
-          .filter(m => m.type === 'machineAction' && m.action === 'remove')
-          .map(m => m.name),
-        ['m-b', 'm-a'],
-      );
-      send(win, {
-        type: 'machines',
-        machines: [all[0], all[1]],
-        checkedAt: 2,
-        action: 'remove',
-        name: 'm-b',
-        error: '',
-      });
-      assert.ok(spent(win, MACHINES, 'm-a'), "m-b's reply leaves m-a spent");
-      send(win, {
-        type: 'machines',
-        machines: [all[0], all[1]],
-        checkedAt: 3,
-        action: 'remove',
-        name: 'm-a',
-        error: 'tunnel busy',
-      });
-      assert.ok(!spent(win, MACHINES, 'm-a'), "m-a's refusal re-arms it");
-      win.close();
-    },
-  );
+  await test('Schedule: a poll reply keeps an answered Delete spent; its own refusal re-arms it', () => {
+    const {win, posted} = makePage();
+    const removals = () =>
+      posted.filter(m => m.type === 'cronAction' && m.action === 'remove');
+    send(win, {type: 'cronJobs', jobs: [job('a')]});
+    confirmDelete(win, SCHEDULE, 'a', 'Delete the job');
+    assert.strictEqual(removals().length, 1);
+    // The 30 s poll answers before the removal does: the question is
+    // asked again in the rebuilt row, its Delete still spent.
+    send(win, {type: 'cronJobs', jobs: [job('a')]});
+    assert.ok(spent(win, SCHEDULE, 'a'), 'the poll leaves it spent');
+    row(win, SCHEDULE, 'a').querySelector('.sidebar-confirm-yes').click();
+    assert.strictEqual(removals().length, 1, 'no second removal');
+    // The daemon refuses the removal (its reply names the job).
+    send(win, {
+      type: 'cronJobs',
+      jobs: [job('a')],
+      action: 'remove',
+      jobId: 'a',
+      error: 'busy',
+    });
+    assert.ok(!spent(win, SCHEDULE, 'a'), 'the refusal re-arms it');
+    win.close();
+  });
 
   await test('a Delete left spent asks afresh after Cancel and the trash icon', () => {
     const {win, posted} = makePage();

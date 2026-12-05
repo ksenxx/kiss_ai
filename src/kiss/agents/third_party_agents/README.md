@@ -48,8 +48,11 @@ plain-language prompts work everywhere**:
    pick with **Attach files** in the "…" menu goes along with the prompt; the model
    picker sits next to the input, and the
    per-task budget is the Settings panel's "Max budget per task").  The same page is
-   served over a cloudflared tunnel — copy the URL and
-   password from the Settings panel and open it on any phone, tablet, or browser.
+   served over a remote tunnel configured in Settings -> **Access my machine from
+   the Internet** (Cloudflare quick or named tunnel, Tailscale Funnel, or KISS
+   tunnel, enabled once you sign in with Google or Okta and have a remote password)
+   — copy the URL and password from that subpanel, or sign in with the same Google
+   or Okta account on any phone, tablet, or browser.
 2. **Voice.** Switch on **Voice trigger** in the "…" menu below the chat box (the
    page then listens locally for the wake word, and the setting survives reloads)
    and speak, prefixed with the wake word: *"Hey Sorcar, tell the eng Slack channel
@@ -245,6 +248,30 @@ pulses and cannot be clicked again until the service is reported connected, or f
 minutes. A finger or a pen cannot hover, so its first tap names the tile and its second
 one connects it.
 
+Clicking (or tapping) a connected tile asks what to do with it in an inline question box
+that opens in the Connectors grid under the tile's row (not in a notification; Escape
+or **Cancel** closes it). A service with a gateway
+mode offers **Use for tasks**, **Disconnect** and **Cancel**; any other connected service
+offers **Disconnect** and **Cancel**. **Use for tasks** opens a new chat that sets up an
+[always-on gateway](#schedules-and-always-on-gateways) on one of the service's chats: the
+agent asks which chat takes the tasks and who may send them (only you unless you say
+otherwise; when the service cannot tell senders apart it says so and waits for your
+agreement), has the cron agent schedule the gateway, checked every minute, and runs it
+once. From then on a message sent in that chat runs as a task on this machine and the
+result is posted back there. The tile then carries a small badge, green, or in the error
+colour when the last check failed (the status line then says that the channel is failing).
+Clicking a badged tile asks whether to **Stop channel**, which removes the gateway's
+scheduled job; of a failing channel the question also quotes what the last check
+reported. **Disconnect** stops the channel too, then runs the service's
+`clear_<service>_auth` tool: the sign-in stored on this machine is forgotten and the
+account at the service is left alone. While a **Stop channel** or a **Disconnect** is
+under way the status line says so ("Disconnecting Slack…") and the refresh button turns,
+whatever the panel's regular checks repaint meanwhile, and a click on a connected tile
+asks nothing until it is done. If it fails, the line says why, in the error colour, until
+a later check brings news (a tile changed, or the check itself failed) or you start
+another action; pointing at a tile, or moving the keyboard focus to one, shows that
+tile's line instead.
+
 Each channel's `check_<service>_auth` returns setup instructions when unconfigured,
 and several channels go further with a guided sign-in. Three styles exist, and in
 every one your secrets stay in your hands — the agent never types or asks for
@@ -301,7 +328,8 @@ place is tried in this order and the first that works is used:
    sign-in from completing there.
 
 "Your" browser is the one of the machine you sit at. When the chat tab is bound to a
-registered machine (the Machines panel), the task runs there, and that machine's
+registered machine (added with `/machine add`, picked in the chat header's machine
+drop-down), the task runs there, and that machine's
 daemon asks the daemon on your machine to open the page and to run the `use_my_chrome`
 calls (`kiss.server.user_browser`); a sign-in that ends with a redirect to
 `http://localhost:PORT` is forwarded back to the machine that waits for it. Without
@@ -528,7 +556,7 @@ helpers noted below, such as `finish_<service>_auth` and the browser-setup tools
 | ntfy pub-sub | `ntfy` | yes | `topic` (+ optional `server`, `token`), `ntfy/config.json` | `publish_notification`, `poll_topic` |
 | Phone control (Android companion app) | `phone` | yes | device IP + optional port/API key of the companion REST app, `phone/config.json` | `send_sms`, `make_call`, `end_call`, `list_sms_conversations`, `get_sms_messages`, `get_call_log`, `get_device_info`, `list_notifications`, `dismiss_notification`, `send_notification_reply` |
 | QQ bot platform | `qq` | yes | app id/secret (Ed25519 webhook), `qq/config.json` | `send_group_message`, `send_c2c_message` |
-| Signal (signal-cli) | `signal` | yes | link like Signal Desktop: `authenticate_signal()` runs `signal-cli link` and shows a QR code to scan from the phone, `finish_signal_auth` records the account; or an already registered signal-cli number, `signal/config.json` | `send_signal_message`, `receive_messages`, `send_attachment`, `list_contacts`, `list_groups` |
+| Signal (signal-cli) | `signal` | yes | link like Signal Desktop: `authenticate_signal()` runs `signal-cli link` and shows a QR code to scan from the phone, `finish_signal_auth` records the account; or an already registered signal-cli number, `signal/config.json` | `send_signal_message`, `receive_messages`, `send_attachment`, `list_contacts` (each contact's `number`, saved `name`, `profile_name` and `username`), `update_contact` (saves or renames a contact, so it can be messaged by that name), `list_groups` |
 | SimpleX Chat | `simplex` | yes | local `simplex-chat -p 5225` WebSocket, `simplex/config.json` | `send_simplex_message`, `list_simplex_contacts`, `get_simplex_address` |
 | Slack | `slack` | yes | click-Allow sign-in through the KISS Slack app with PKCE (`authenticate_slack`, `finish_slack_auth`; rotating user token refreshed by the Muse daemon); one credential set per workspace | `list_channels`, `read_messages`, `read_thread`, `post_message`, `update_message`, `delete_message`, `list_users`, `get_user_info`, `create_channel`, `invite_to_channel`, `add_reaction`, `search_messages`, `set_channel_topic`, `upload_file`, `get_channel_info` |
 | SMS / voice (Twilio) | `sms` | yes | account SID + auth token + from number, `sms/config.json` | `send_sms`, `send_mms`, `list_messages`, `get_message`, `list_phone_numbers`, `get_account_info`, `send_whatsapp_message`, `create_call`, `list_calls`, `get_call`, `cancel_message` |
@@ -911,7 +939,11 @@ empty stdin (nobody answers an unattended command) and a marker variable
 `KISS_CRON_RUN_<hex>=1` in its environment that no other process has: when the run
 is killed, the descendants that left the process group and the parent chain (a
 `setsid` child of a shell that has exited) are found by that mark in `/proc` and
-killed too (`cron_agent._kill_marked`, Linux only). Its environment also carries
+killed too (`cron_agent._kill_marked`, Linux only). Its `PATH` is the scheduler's own
+followed by the scripts folder of the scheduler's interpreter
+(`cron_agent._command_path`), so the `kiss-<channel>` launcher of a gateway tick is
+found also when the daemon was started by its full path, and a program the scheduler's
+`PATH` already finds is still the one that runs. Its environment also carries
 `KISS_CRON_JOB=1`: a task the command starts through `sorcar.run()` (a scheduled
 script) is recorded as a cron run, which the CHATS list hides unless the Cron tasks
 row of its Filter and group menu is set to Shown, while the same script run by hand
@@ -1042,14 +1074,20 @@ the chat identifier through the channel agent and hands the request to the cron
 agent, whose `gateway_command` tool converts channel + chat into the tick command
 (`kiss-telegram --channel=-1001234567890 --pairing --quiet`; with `--quiet` a tick
 prints nothing unless it served a message, so an idle tick is silent and only
-activity and failures are logged), which is then scheduled as a command job. A
+activity and failures are logged; its `allow_users` argument adds
+`--allow-users=<ids>`, the senders to serve), which is then scheduled as a command job. A
 gateway is never scheduled as a prompt job: a command tick that finds no messages
 starts no LLM session and costs no tokens, whereas a prompt job would start a paid
 session on every tick and post status chatter such as "tick-OK" into the chat. The
 cron agent enforces this: it refuses a prompt job whose text describes a gateway
 tick, and a command job it recognizes as a gateway tick (a `kiss-<channel>` launcher
 with `--channel`; the launcher may be bare, prefixed by a path, or looked up as
-`$(command -v kiss-slack)`) is stored with its messaging-channel delivery targets
+`$(command -v kiss-slack)`, and it must be the program of the simple command the job
+starts with: a program whose name only begins like a launcher's (`kiss-slack-export`),
+a launcher mentioned as data (`printf 'kiss-slack --channel=X'`) and the `--channel`
+of a later command make no gateway tick, `cron_agent._gateway_tick`; the Connectors
+panel finds an app's task channel among the stored jobs the same way,
+`cron_agent.gateway_target`) is stored with its messaging-channel delivery targets
 replaced by `none` (a `local` delivery stays), with a note saying why; gateway jobs
 created before this rule existed are normalized the same way when the store is
 loaded. Ticks that served messages or failed are still logged under
@@ -1075,7 +1113,9 @@ Sorcar, and Sorcar answers in the same chat. With pairing enabled, unknown sende
 a one-time approval code in-channel; you approve them from a terminal with
 `kiss-<channel> --channel=<chat> --approve CODE` and can review the queue with
 `--list-pending` (a sender allowlist, `--allow-users user1,user2`, is the stricter
-alternative; each value is resolved through the adapter's `find_user`, so on Slack a
+alternative: without `--pairing` only the listed senders are served, also when others
+were approved while the chat's gateway had pairing on; each value is resolved through
+the adapter's `find_user`, so on Slack a
 username, real name, or an already-resolved `U…`/`W…` user ID all work); on adapters that implement thread polling (Slack), follow-ups in the same thread
 resume the same daemon chat. Gateway state — per-thread chat continuity, an
 at-least-once delivery ledger with `(recovered reply)` redelivery, and a circuit
@@ -1106,7 +1146,11 @@ than dropped. The first, uncursored poll seeds from the newest rows instead
 rows of that limited batch it delivers the selected ids highest-first and leaves the
 cursor on the smallest selected id, so the next poll redelivers the already-seen
 larger ids of that batch and delivers for the first time any larger ids the first
-limit had excluded.
+limit had excluded. ntfy polls with the id of the last message it served as its
+`since` cursor, so a gateway tick runs each message once; a cursor an older version
+left, the unix time of the newest message it had seen, makes ntfy serve that second's
+messages again, which are left out before the tick goes on from the id of the last
+message served.
 
 **20. What you can send *into* a gateway.** Once the gateway runs, the channel is a
 full chat surface: any prompt in this document works there, replies land in the same

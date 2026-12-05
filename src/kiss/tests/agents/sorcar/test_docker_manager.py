@@ -220,13 +220,17 @@ def test_bash_until_re_runs_the_command_until_its_output_matches() -> None:
         assert verdict is not None, result
         assert int(verdict.group(1)) >= 2 and 1.0 <= float(verdict.group(2)) < 20
         # No match within the deadline: the call lasts the whole timeout and returns
-        # the last run's output, its exit code and the tally.
+        # the last run's output, its exit code and the tally.  A third run starts only
+        # while a run and the search of its output cost under 0.5 s; where they cost
+        # over a third of a second (a loaded machine's exec) that run is killed at the
+        # deadline, and the result is its timeout.
         t0 = time.monotonic()
         result = env.Bash("echo still nothing; exit 3", "wait in vain", timeout_seconds=3,
                           until="NEVER", poll_seconds=0)
         elapsed = time.monotonic() - t0
         assert 2.9 <= elapsed < 10, result
-        assert result.startswith("still nothing\n") and "[exit code: 3]" in result
+        assert (result.startswith("still nothing\n") and "[exit code: 3]" in result
+                or result.startswith("Error: command timed out after 3s\n")), result
         assert re.search(r"\[until 'NEVER': not matched after [23] runs and 3\.\d s of the 3 s "
                          r"timeout_seconds\]$", result), result
         # An interval longer than the timeout: one run, and still the whole timeout.

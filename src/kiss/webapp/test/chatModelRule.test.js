@@ -23,7 +23,10 @@
 //
 // "Default model" of the Settings sheet opens the same list as the
 // pill (search box, Recently Used / Frequently Used / vendor groups,
-// prices) under itself; its pick is saved with the sheet.
+// prices) under itself; its pick is saved with the sheet.  "Default
+// working directory" beside it is the same widget: the one list moves
+// under the button pressed and its search box says what it lists (the
+// folders it lists and their pick: settingsWorkDirField.test.js).
 
 'use strict';
 
@@ -67,6 +70,14 @@ const GPU_MODELS = [
   {name: 'gpu-a', inp: 0, out: 0, uses: 0, last: 0, vendor: 'Custom'},
   {name: 'gpu-b', inp: 0, out: 0, uses: 0, last: 0, vendor: 'Custom'},
 ];
+// This daemon's default folder and the folders selected so far.
+const FOLDERS = {
+  work_dir: '/home/u',
+  recent_work_dirs: [
+    {path: '/home/u', ts: NOW},
+    {path: '/work/other', ts: NOW - 60},
+  ],
+};
 
 /** A project as the daemon's `projects` event lists it. */
 function project(id, name, settings) {
@@ -473,7 +484,13 @@ function priced(win) {
   ]);
 }
 
-test('"Default model" of the Settings sheet opens the picker\u2019s own list under itself; its pick is saved with the sheet and moves the chats that follow the default', () => {
+/** What the open list's search box says it searches: hint and name. */
+function searches(win) {
+  const box = byId(win, 'model-search');
+  return [box.placeholder, box.getAttribute('aria-label')];
+}
+
+test('"Default model" of the Settings sheet opens the picker\u2019s own list under itself, as "Default working directory" beside it does with the folders; its pick is saved with the sheet and moves the chats that follow the default', () => {
   const {win, posted} = openPage();
   const follower = win._testApi.getActiveTabId();
   win._testApi.createNewTab();
@@ -539,8 +556,35 @@ test('"Default model" of the Settings sheet opens the picker\u2019s own list und
   // A second press on the button closes the list it opened.
   click(win, field);
   assert.ok(listOpen(win));
+  assert.deepStrictEqual(searches(win), ['Search models...', 'Search models']);
   click(win, field);
   assert.ok(!listOpen(win));
+  // "Default working directory" beside it is the same widget: a press
+  // opens the one list under it, where the box searches the folders it
+  // lists; a press on "Default model" brings the models back.
+  send(win, {type: 'configData', config: FOLDERS, apiKeys: {}});
+  const dirField = byId(win, 'cfg-default-work-dir');
+  click(win, dirField);
+  assert.ok(listOpen(win));
+  assert.strictEqual(list.parentNode, dirField.parentNode);
+  assert.deepStrictEqual(searches(win), [
+    'Search folders...',
+    'Search folders',
+  ]);
+  const FOLDER_ROWS = [
+    '/home/u',
+    '/work/other',
+    'Choose ...',
+    'New folder ...',
+  ];
+  assert.deepStrictEqual(rows(win).map(rowName), FOLDER_ROWS);
+  typeInto(win, byId(win, 'model-search'), 'OTH');
+  assert.deepStrictEqual(rows(win).map(rowName), FOLDER_ROWS.slice(1));
+  click(win, field);
+  assert.strictEqual(list.parentNode, field.parentNode);
+  assert.deepStrictEqual(searches(win), ['Search models...', 'Search models']);
+  assert.deepStrictEqual(priced(win), pillRows, 'the box is empty again');
+  click(win, field);
   closeSettings(win);
   assert.deepStrictEqual(
     ofType(posted, 'saveConfig'),

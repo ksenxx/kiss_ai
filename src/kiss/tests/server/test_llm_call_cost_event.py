@@ -14,7 +14,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import tempfile
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,7 +24,12 @@ import pytest
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.seas.autorouter.autorouter_sea import observed_call_costs
 from kiss.core.kiss_agent import KISSAgent
-from kiss.core.models.model import Model
+from kiss.core.models.model import (
+    WHISPER_USD_PER_SECOND,
+    Model,
+    _record_transcription_fee,
+    collect_transcription_fees,
+)
 from kiss.core.models.model_info import calculate_cost
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
@@ -199,6 +206,106 @@ class TestAgentEmitsLlmCall:
         (call,) = [e for e in printer.stop_recording() if e["type"] == "llm_call"]
         assert call["model"] == "" and call["cost"] == 0.0 and call["step"] == 0
         assert call["input_tokens"] == 0 and call["duration_ms"] == 0
+
+    def test_printer_keeps_the_transcription_fee_of_a_call(self) -> None:
+        """A Whisper fee inside ``cost`` is recorded beside it, and only when there is one.
+
+        ``cost - transcription_cost`` is what the call's tokens cost: the
+        figure a recomputation of the event from its tokens must give.
+        """
+        printer = _recording_printer()
+        tokens = calculate_cost("gpt-4o-mini", 500, 20, 0, 0, 0)
+        printer.print(
+            "",
+            type="llm_call",
+            model="gpt-4o-mini",
+            step=1,
+            input_tokens=500,
+            output_tokens=20,
+            cost=tokens + 0.0042,
+            transcription_cost=0.0042,
+        )
+        printer.print("", type="llm_call", model="gpt-4o-mini", step=2, cost=tokens)
+        for unusable in (0, 0.0, None, "", "n/a", float("nan"), -1.0):
+            printer.print(
+                "",
+                type="llm_call",
+                model="gpt-4o-mini",
+                step=3,
+                cost=tokens,
+                transcription_cost=unusable,
+            )
+        with_fee, *without_fee = [e for e in printer.stop_recording() if e["type"] == "llm_call"]
+        assert with_fee["transcription_cost"] == 0.0042
+        assert with_fee["cost"] - with_fee["transcription_cost"] == pytest.approx(tokens)
+        assert len(without_fee) == 8
+        assert all("transcription_cost" not in event for event in without_fee)
+
+    def test_a_stop_anywhere_in_the_settlement_bills_a_transcription_fee_exactly_once(self) -> None:
+        """A Stop injected at any line of the fee's accounting neither loses nor doubles it.
+
+        A Stop is a ``KeyboardInterrupt`` raised asynchronously in the
+        task thread, so it can land between any two lines.  The fee and
+        the mark that says it is billed are published by ONE store of the
+        usage totals: before it the fee is still owed and the end of the
+        run (``_bill_unclaimed_transcription_fees``, called twice here)
+        bills it; after it nothing is owed.  Every line of the three
+        methods is tried, for a fee settled with a model call and for
+        one settled as the run ends.
+        """
+        fee = 90 * WHISPER_USD_PER_SECOND
+        tokens = calculate_cost("gpt-4o-mini", 500, 20, 0, 0, 0)
+        settlement = {
+            KISSAgent._update_tokens_and_budget_from_response.__code__,
+            KISSAgent._unbilled_transcription_fees.__code__,
+            KISSAgent._bill_unclaimed_transcription_fees.__code__,
+        }
+        stops: dict[str, int] = {"call": 0, "end": 0}
+        for settled_with in stops:
+            for stop_at in range(1, 200):
+                agent = _agent(_ScriptedModel((500, 20, 0, 0)), None)
+                lines = 0
+
+                def stop_at_the_line(frame: Any, event: str, arg: Any) -> Any:
+                    nonlocal lines
+                    if frame.f_code not in settlement:
+                        return None
+                    if event == "line":
+                        lines += 1
+                        if lines == stop_at:  # noqa: B023 - called within this iteration
+                            raise KeyboardInterrupt
+                    return stop_at_the_line
+
+                tracer = sys.gettrace()
+                stopped = False
+                with collect_transcription_fees() as agent._transcription_fees:
+                    _record_transcription_fee(SimpleNamespace(usage=None, duration=90))
+                    sys.settrace(stop_at_the_line)
+                    try:
+                        if settled_with == "call":
+                            agent._update_tokens_and_budget_from_response(object())
+                        else:
+                            agent._bill_unclaimed_transcription_fees()
+                    except KeyboardInterrupt:
+                        stopped = True
+                    finally:
+                        sys.settrace(tracer)
+                agent._bill_unclaimed_transcription_fees()
+                agent._bill_unclaimed_transcription_fees()
+                call_billed = agent.total_tokens_used == 520
+                assert agent.budget_used == pytest.approx(fee + (tokens if call_billed else 0.0)), (
+                    settled_with,
+                    stop_at,
+                )
+                # Zeroing the counters does not make the fee owed again.
+                agent.reset_usage()
+                agent._bill_unclaimed_transcription_fees()
+                assert agent.budget_used == 0.0, (settled_with, stop_at)
+                if not stopped:
+                    assert call_billed == (settled_with == "call")
+                    break
+                stops[settled_with] += 1
+        assert stops["call"] >= 15 and stops["end"] >= 8, stops
 
 
 class TestObservedCallCosts:

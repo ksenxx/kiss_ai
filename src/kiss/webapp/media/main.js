@@ -883,14 +883,16 @@
   /**
    * Ask the user to confirm an action with verb-labelled buttons.
    *
-   * Renders a sticky warning notification whose actions are, in order,
+   * Renders a sticky notification (a warning, unless `severity` names
+   * another kind; headed `title` when given) whose actions are, in order,
    * `confirmLabel` (running `onConfirm`), any `otherActions`, and
    * `cancelLabel` (running `onCancel`, if given).  The cancel button is
    * focused, Escape presses it, and focus returns to the element that
    * had it when the toast opened.  Re-asking with the same `id`
    * replaces the earlier question.
    *
-   * @param {{id: string, message: string, confirmLabel: string,
+   * @param {{id: string, message: string, title?: string,
+   *   severity?: string, confirmLabel: string,
    *   cancelLabel: string, danger?: boolean, onConfirm: function(): void,
    *   onCancel?: function(): void,
    *   otherActions?: Array<{label: string, onClick: function(): void,
@@ -913,8 +915,9 @@
     );
     showNotification({
       id: opts.id,
+      title: opts.title,
       message: opts.message,
-      severity: 'warning',
+      severity: opts.severity || 'warning',
       actions: actions,
     });
     const toast = findNotification(document, opts.id);
@@ -1049,9 +1052,10 @@
   let modelsMachine = '';
   // The picker's drop-down (its search box and its list) is one
   // element.  It opens over the composer's pill for the model of the
-  // chat on screen, and under a "Default model" button of the Settings
-  // sheet or of a project's panel (wireModelField), where a pick is
-  // that button's: the button it is open for, null for the pill.
+  // chat on screen, and under a "Default model" or "Default working
+  // directory" button of the Settings sheet or of a project's panel
+  // (wirePickField), where a pick is that button's: the button it is
+  // open for, null for the pill.
   let modelDDField = null;
   let modelDDIdx = -1;
   let attachments = [];
@@ -1276,10 +1280,12 @@
 
   let tabs = [];
   let activeTabId = '';
-  // The machine a new chat's tasks run on ('' = this machine): the chat
-  // header's drop-down pick, ONE global setting the daemon persists
-  // (config `last_machine`) and broadcasts to every surface
-  // (`machineChanged`).  See tabMachine for what the drop-down shows.
+  // The machine the tasks of a new chat run on when nothing says
+  // otherwise ('' = this machine): the chat header's drop-down pick,
+  // ONE global setting the daemon persists (config `last_machine`) and
+  // broadcasts to every surface (`machineChanged`).  A chat opened
+  // from another one ("+", openNewChat) takes that chat's machine
+  // instead.  See tabMachine for what the drop-down shows.
   let globalMachine = '';
   // Per tab, the machine its NEXT task goes to when that is not the
   // machine the chat shows: a chat opened for one machine while the
@@ -2023,16 +2029,20 @@
 
   /**
    * The folder of this machine a tab browses and its next task runs
-   * in: the one the user picked for the chat in the header's drop-down
-   * (tabWorkDirPicks), else the chat's default (defaultWorkDirForTab),
-   * else, until the daemon has named a default, the folder the tab's
-   * last task ran in.
+   * in.  A chat in a project runs in the project's default folder, its
+   * own or else the default of Settings (defaultWorkDirForTab): a
+   * folder picked in the header's drop-down has no say there.  A chat
+   * in no project runs in the folder the user picked for it in that
+   * drop-down (tabWorkDirPicks), else in the default of Settings.
+   * Until the daemon has named a default, either runs in the folder
+   * the tab's last task ran in.
    *
    * @param {string} tabId The tab.
    * @returns {string} The folder, '' when none is known.
    */
   function workDirForTab(tabId) {
-    const dir = tabWorkDirPicks.get(tabId) || defaultWorkDirForTab(tabId);
+    const pick = tabInProject(tabId) ? '' : tabWorkDirPicks.get(tabId);
+    const dir = pick || defaultWorkDirForTab(tabId);
     if (dir) return dir;
     const tab = getTab(tabId);
     if (tab && tab.workDir && !isRootDir(tab.workDir)) return tab.workDir;
@@ -3307,6 +3317,9 @@
     const folded = split && contentTabs.length > 0 && contentPaneHidden;
     document.body.classList.toggle('content-pane-folded', folded);
     syncContentPaneOpen(split && contentTabs.length > 0 && !folded);
+    // userspanel-coverage:start
+    syncUserChatTabs();
+    // userspanel-coverage:end
     if (!split) return;
     const activeEl = list.querySelector('.chat-tab.active');
     if (activeEl && activeContentTabId !== lastScrolledContentTabId)
@@ -3463,6 +3476,14 @@
         : tab.isTerminalTab
           ? '>_'
           : '\uD83D\uDCC4';
+      // userspanel-coverage:start
+      // A chat with another user wears a speech balloon, the notepad
+      // (the chat with oneself) a memo.
+      if (tab.userChatPeer) {
+        fileIcon.textContent =
+          tab.userChatPeer === tab.userChatMe ? '\uD83D\uDCDD' : '\uD83D\uDCAC';
+      }
+      // userspanel-coverage:end
       if (tab.isTerminalTab) fileIcon.classList.add('terminal-tab-icon');
       // The Projects page wears the icon of the sidebar row that opens it.
       if (tab.isProjectsTab) fileIcon.innerHTML = PROJECTS_ICON_SVG;
@@ -4748,6 +4769,12 @@
       tab.projectsView.destroy();
       tab.projectsView = null;
     }
+    // userspanel-coverage:start
+    if (tab.userChatView) {
+      tab.userChatView.dispose();
+      tab.userChatView = null;
+    }
+    // userspanel-coverage:end
     if (tab.pdfViewer) {
       tab.pdfViewer.dispose();
       tab.pdfViewer = null;
@@ -7693,6 +7720,7 @@
     '.recommendation-step',
     '.chat-tab-close',
     '#input-clear-btn',
+    '#input-save-btn',
     '.search-clear-btn',
     '#input-drawer-btn',
   ].join(', ');
@@ -7843,7 +7871,6 @@
     attachErrors = left.attachErrors || [];
     left.attachments = [];
     left.attachErrors = [];
-    rehomeSavedInput(left, activeTabId);
     updateInputDisabled();
     renderFileChips();
   }
@@ -7873,13 +7900,21 @@
     );
   }
 
-  /** "+" and its kin: a new chat on screen.  The chat the user is on
-   *  is kept when it is still new; otherwise an existing new chat (one
-   *  opened earlier, here or on another surface) is brought forward,
-   *  and only when there is none is a tab opened.  The chat left
-   *  behind is retired when idle; its composer draft moves along
-   *  unless the chat brought forward has a draft of its own. */
-  function openNewChat() {
+  /**
+   * "+" and its kin: a new chat on screen.  The chat the user is on
+   * is kept when it is still new; otherwise an existing new chat (one
+   * opened earlier, here or on another surface) is brought forward,
+   * and only when there is none is a tab opened.  The chat left
+   * behind is retired when idle; its composer draft moves along
+   * unless the chat brought forward has a draft of its own.
+   *
+   * @param {string=} machine The registered machine the new chat's
+   *     tasks run on, '' for this machine; omitted for the machine the
+   *     header's drop-down shows when the chat is asked for (the one
+   *     of the chat the user is on, tabMachine), whatever the global
+   *     pick is.
+   */
+  function openNewChat(machine) {
     // Over a file on a stacked surface the chat the user is on is the
     // one the file belongs to.  It comes back on screen first: the
     // composer the file hides holds whatever chat was left for a file,
@@ -7887,13 +7922,16 @@
     const owner = rootChatTab(getTab(activeTabId));
     if (owner && owner.id !== activeTabId) switchToTab(owner.id);
     const left = getTab(activeTabId);
+    const target =
+      typeof machine === 'string' ? machine : tabMachine(activeTabId);
     if (isFreshChat(left)) {
+      setNewChatMachine(left, target);
       focusInputWithRetry();
       return;
     }
     const fresh = tabs.find(isFreshChat);
     if (!fresh) {
-      createNewTab();
+      createNewTab(target);
       // The draft moved with the user (createNewTab carried the text
       // into the new chat; the attachments follow it here): the chat
       // left behind keeps no copy, whether it is retired now or stays
@@ -7906,6 +7944,9 @@
       retireIdleChat(left, true);
       return;
     }
+    // Before the chat shows: its header and the side panels are
+    // painted for its machine once.
+    setNewChatMachine(fresh, target);
     const draft = inp.value || '';
     const draftMoved =
       (!!draft.trim() || attachments.length > 0) && !hasDraft(fresh);
@@ -7917,6 +7958,23 @@
     if (draftMoved && left) takeAttachmentsFrom(left);
     retireIdleChat(left, draftMoved);
     focusInputWithRetry();
+  }
+
+  /**
+   * Have the new chat `tab` run its first task on `machine`: where its
+   * drop-down would show another machine (tabMachine), `machine`
+   * becomes its pick, kept until the submit like one made in the
+   * drop-down, and the header of the chat on screen is repainted.
+   *
+   * @param {Object} tab A chat tab no task has touched (isFreshChat).
+   * @param {string} machine The registered machine's name, '' for
+   *     this machine.
+   */
+  function setNewChatMachine(tab, machine) {
+    if (tabMachine(tab.id) === machine) return;
+    tabMachinePicks.set(tab.id, machine);
+    persistTabState();
+    syncChatMachine();
   }
 
   /**
@@ -8432,7 +8490,6 @@
       // a deletion only clears the draft of the tab the boot tab showed.
       if (liveDraft !== null && (liveDraft || target === saved)) {
         target.inputValue = liveDraft;
-        rehomeSavedInput(dying, target.id);
       }
       // A content tab taking the screen (stacked surface) restores no
       // chat: blank the chat surface, as a local close does (closeTab),
@@ -8441,9 +8498,6 @@
       if (target.isContentTab) clearChatSurface();
       activateAdjacentTab(target);
     }
-    // The chats are known and have their drafts: the text the Save
-    // button kept goes back into a prompt box (first snapshot only).
-    placeSavedInputAtStart();
     savedActiveTabId = '';
     savedInputDrafts = null;
     // Nor does a saved machine pick outlive its tab: a tab that closed
@@ -8640,6 +8694,7 @@
   const inputContainer = document.getElementById('input-container');
   const inputClearBtn = document.getElementById('input-clear-btn');
   const inputSaveBtn = document.getElementById('input-save-btn');
+  const autocompleteBtn = document.getElementById('input-autocomplete-btn');
   const webToolsToggleBtn = document.getElementById('cfg-use-web-tools');
   // Whether #cfg-use-web-tools reflects a KNOWN state — the persisted
   // config (populateConfigForm ran) or an explicit user toggle.  Until
@@ -8673,6 +8728,10 @@
   // The global Compaction switch (config key ``compaction``): every
   // agent reads the persisted value, so no per-run submit flag.
   const compactionToggleBtn = document.getElementById('cfg-compaction');
+  // The global "Show/hide summaries" switch (config key ``summaries``):
+  // every run reads the persisted value when it starts, so no per-run
+  // submit flag either.
+  const summariesToggleBtn = document.getElementById('cfg-summaries');
   const shareBtn = document.getElementById('share-btn');
   const inputDrawerBtn = document.getElementById('input-drawer-btn');
   const inputAreaEl = document.getElementById('input-area');
@@ -10969,8 +11028,6 @@
   //
   // * Schedule lists the scheduled cron jobs (daemon reply `cronJobs`
   //   to getCronJobs, kiss/server/sidebar_panels.py cron_jobs_report);
-  // * Machines lists the local machine and every registered one with
-  //   its reachability (reply `machines` to getMachines);
   // * Apps, headed "Connectors" on the page (the ids, classes and
   //   commands keep the name it had), is a grid of the third-party
   //   agents' logos (media/connectorLogos.js), coloured or greyed out
@@ -10987,9 +11044,6 @@
   const scheduleList = document.getElementById('meta-schedule-list');
   const scheduleStatus = document.getElementById('meta-schedule-status');
   const scheduleRefreshBtn = document.getElementById('meta-schedule-refresh');
-  const machinesList = document.getElementById('meta-machines-list');
-  const machinesStatusLine = document.getElementById('meta-machines-status');
-  const machinesRefreshBtn = document.getElementById('meta-machines-refresh');
   const appsList = document.getElementById('meta-apps-list');
   const appsStatusLine = document.getElementById('meta-apps-status');
   const appsRefreshBtn = document.getElementById('meta-apps-refresh');
@@ -11010,22 +11064,59 @@
   );
   const SIDEBAR_PANELS_POLL_MS = 30000;
   // Apps with a connect task launched from this page, on the machine
-  // whose Connectors subpanel launched it (appAuthKey -> launch time): while
+  // whose Connectors subpanel launched it (appAuthKey -> the launch
+  // time `at` and the chat `tab` of the task): while
   // any of the shown machine's is waiting, the poll re-probes
   // (refresh) so the new state shows without waiting for that daemon's
   // cache to expire.  An app leaves the set once its machine reports
-  // it connected, or after APP_AUTH_WAIT_MS.
+  // it connected, when its task ends (endAppTaskWait), or after
+  // APP_AUTH_WAIT_MS.
   const appsAwaitingAuth = new Map();
   const APP_AUTH_WAIT_MS = 30 * 60000;
+  // Connected apps with a task launched from this page that sets them
+  // up as a task channel (the same keys and values): an app leaves the
+  // set once its machine reports the channel, when its task ends, or
+  // after APP_AUTH_WAIT_MS.  The channel is read from the machine's
+  // schedule on every reply, so the poll needs no re-probe for it.
+  const appsAwaitingChannel = new Map();
+  // The question the Connectors grid asks about a connected app
+  // (askAboutApp): its box, an item of the grid right after the app's
+  // tile, or null while nothing is asked.  The box notes the app as
+  // it was asked about (`kissApp`); asking about another app moves
+  // the question there.
+  let appQuestion = null;
+  // The badge on the logo of an app that takes tasks: a speech bubble.
+  const APP_CHANNEL_SVG =
+    '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2h7A1.5 1.5 0 0 1 11 3.5v4A1.5 1.5 0 0 1 9.5 9H6.2L3.5 11.2V9h-1A1.5 1.5 0 0 1 1 7.5v-4A1.5 1.5 0 0 1 2.5 2z"/></svg>';
   // The apps of the Connectors grid by name, and the reply the grid
   // was built from with the apps then awaited, as text: a reply that
   // changes neither leaves the tiles alone (renderAppsStatus).
   const appsShown = new Map();
   let appsPainted = '';
-  // What the Connectors status line says while it names no tile: the
-  // last reply's count of connected apps, or what went wrong with it.
+  // What the Connectors status line says at rest, while it names no
+  // tile and no app action is under way: the count of the
+  // connected apps shown, or what went wrong, with the reply painted
+  // last or with an app action since (or what that action was
+  // doing when the daemon went away, abandonAppAction).
   let appsSummary = '';
   let appsFailed = false;
+  // What the line says while an app action is under way
+  // (sendAppAction), '' for none: from its send to its reply
+  // (handleAppsStatus), to the daemon going away (abandonAppAction) or
+  // to another machine being shown (holdSidebarPanels).  The refresh
+  // button spins meanwhile, and no connected app is asked about.
+  let appsAction = '';
+  // Whether the line tells of an app action: that it is under way,
+  // then what went wrong with it.  It then names no tile, not even
+  // the one with the keyboard's focus (the question hands the focus
+  // back to the tile it was asked from), until the pointer or the focus
+  // goes to a tile, or a reply rewrites the failure (renderAppsStatus).
+  let appsActionTold = false;
+  // The newest `appsStatus` reply painted, as the machine's daemon
+  // numbers them (sidebar_panels.apps_reply): its run, and its count
+  // of replies in the order it read the apps in (appsReplyIsOld).
+  let appsRun = '';
+  let appsSerial = 0;
   // The tile of the grid the pointer is at (null for none): the one
   // under the mouse, or the one a finger tapped last; and whether a
   // tap pointed at it, which the next tap on it then connects
@@ -11036,17 +11127,17 @@
   // (a finger, a pen): the click it makes is a tap.
   let appsPointerTaps = false;
   let sidebarPanelsTimer = 0;
-  // The registered machine the Schedule, Machines, Connectors, Skills
+  // The registered machine the Schedule, Connectors, Skills
   // Extensions Plugins, Spend and Recommendations subpanels show ('' for
   // this daemon): the one the chat header's drop-down has picked for
   // the active chat (a content tab keeps its owner chat's, like the
   // Explorer: sidebarMachine).
   // Set by each request, compared by syncSidebarPanelsMachine at every
   // point the pick can change; a reply for another machine (a poll
-  // answered after the pick moved, this daemon's own cronJobs or
-  // machines push while a machine is shown) is dropped
-  // (panelReplyShown).  The drop-down itself always lists this
-  // daemon's registry (noteMachines).
+  // answered after the pick moved, this daemon's own cronJobs push
+  // while a machine is shown) is dropped (panelReplyShown).  The
+  // drop-down itself always lists this daemon's registry
+  // (noteMachines).
   let panelsMachine = '';
 
   /**
@@ -11105,15 +11196,16 @@
   }
 
   /**
-   * Ask the daemon for the Schedule, Machines, Connectors, Skills
-   * Extensions Plugins, Spend and Recommendations data of the machine
-   * the chat header shows, and for this daemon's registry (the
-   * drop-down's list) when that is another machine.  When it is not
-   * the machine the subpanels show (however the change came: a pick, a
-   * tab switch, the daemon's binding, the owner chat of a content tab
-   * closed elsewhere), they are held first (holdSidebarPanels), so the
-   * previous machine's jobs, machines, apps, skills, extensions,
-   * plugins, spend and tips are never acted on for the new one's.
+   * Ask the daemon for the Schedule, Connectors, Skills Extensions
+   * Plugins, Spend and Recommendations data of the machine the chat
+   * header shows, and for this daemon's machine registry (the list of
+   * the chat header's drop-down: noteMachines).  When the header's
+   * machine is not the one the subpanels show (however the change
+   * came: a pick, a tab switch, the daemon's binding, the owner chat
+   * of a content tab closed elsewhere), they are held first
+   * (holdSidebarPanels), so the previous machine's jobs, apps, skills,
+   * extensions, plugins, spend and tips are never acted on for the
+   * new one's.
    *
    * @param {boolean} refreshApps Re-probe the apps' authentication
    *     state instead of accepting the daemon's cached answer.
@@ -11121,22 +11213,12 @@
   function requestSidebarPanels(refreshApps) {
     retargetSidebarPanels();
     api.getCronJobs(panelCommand());
-    requestMachines();
+    api.getMachines();
     api.getAppsStatus(panelCommand(refreshApps ? {refresh: true} : undefined));
     requestSkillsPanes();
     api.getSpendReport(panelCommand());
     api.getRecommendations(panelCommand());
     if (refreshApps) setRefreshSpin(appsRefreshBtn, true);
-  }
-
-  /**
-   * Ask for this daemon's machine registry (the chat header's machine
-   * drop-down) and, when the Machines subpanel shows a registered
-   * machine, that machine's own registry, which is what it paints.
-   */
-  function requestMachines() {
-    api.getMachines();
-    if (panelsMachine) api.getMachines(panelCommand());
   }
 
   /**
@@ -11158,6 +11240,11 @@
     if (sidebarMachine() === panelsMachine) return;
     panelsMachine = sidebarMachine();
     holdSidebarPanels();
+    // userspanel-coverage:start
+    // The Users subpanel lists every machine's users, but its + is
+    // for the machine shown.
+    retargetUsersAdd();
+    // userspanel-coverage:end
   }
 
   /**
@@ -11208,11 +11295,11 @@
   }
 
   /**
-   * Hold the six subpanels while the machine they now show answers:
+   * Hold the five subpanels while the machine they now show answers:
    * each keeps its rows until its reply repaints it (renderCronJobs,
-   * renderMachines, renderAppsStatus, renderPaneList, renderSpendReport
+   * renderAppsStatus, renderPaneList, renderSpendReport
    * and renderRecommendations release it), so the previous machine's
-   * jobs, machines, apps, skills, extensions, plugins, spend and tips
+   * jobs, apps, skills, extensions, plugins, spend and tips
    * are never acted on for the new one's.  A row's editor is closed: it
    * edits a job of the machine left behind.  The spend data stays
    * with the graph it drew (a wider panel redraws it,
@@ -11221,13 +11308,13 @@
   function holdSidebarPanels() {
     closeScheduleForms();
     holdPanel(scheduleList, scheduleStatus, 'Loading\u2026');
-    holdPanel(machinesList, machinesStatusLine, 'Checking\u2026');
-    // The next machine's list is its first: no machine of it is new.
-    knownMachineNames = null;
-    lastMachinesEvent = null;
     // No tile of a held grid is pointed at: the status line is back
-    // at the count.
+    // at the count.  The question about an app of the machine left
+    // behind is void, and an app action under way there is over
+    // for the page: its reply is that machine's (panelReplyShown).
+    appsAction = '';
     pointAtAppTile(null);
+    closeAppQuestion(false);
     holdPanel(appsList, appsStatusLine, 'Checking\u2026');
     holdSkillsPanel();
     holdPanel(spendGraph, spendStatus, 'Loading\u2026');
@@ -11246,18 +11333,11 @@
     api.cronAction(panelCommand(fields));
   }
 
-  // The spinning refresh buttons (Machines, Apps) send
+  // The spinning refresh button (Apps) sends
   // nothing while the daemon is away: the request would never be
   // answered and the button would spin until
   // the reconnect's own refresh (stopSidebarRefreshSpins only stops a
   // spin that was already running when the connection dropped).
-
-  /** Ask the shown machine to ping its machines again (the Machines refresh button). */
-  function requestMachinesRefresh() {
-    if (!daemonConnected) return;
-    api.getMachines(panelCommand({refresh: true}));
-    setRefreshSpin(machinesRefreshBtn, true);
-  }
 
   /** Ask the daemon to re-probe the apps' sign-in state (the Connectors refresh button). */
   function requestAppsRefresh() {
@@ -11269,11 +11349,10 @@
     scheduleRefreshBtn.addEventListener('click', () =>
       api.getCronJobs(panelCommand()),
     );
-    machinesRefreshBtn.addEventListener('click', requestMachinesRefresh);
     appsRefreshBtn.addEventListener('click', requestAppsRefresh);
     appsList.addEventListener('pointerover', onAppsHover);
     appsList.addEventListener('pointerleave', onAppsHover);
-    appsList.addEventListener('focusin', showAppsStatus);
+    appsList.addEventListener('focusin', onAppsFocus);
     appsList.addEventListener('focusout', showAppsStatus);
     appsList.addEventListener('click', onAppsClick);
     document.addEventListener('pointerdown', onPagePointerDown, true);
@@ -11302,7 +11381,7 @@
       .querySelector('.meta-section-toggle')
       .addEventListener('click', restartRecommendationsCycle);
     // The command of an example line (the first line of the Schedule
-    // and Machines bodies) inserts itself into the message box, as an
+    // body) inserts itself into the message box, as an
     // id of the Task Info list does.
     for (const cmd of document.querySelectorAll('.meta-example-cmd')) {
       cmd.addEventListener('click', onMetaIdClick);
@@ -11328,8 +11407,10 @@
     sidebarPanelsTimer = setInterval(() => {
       if (document.hidden || !daemonConnected) return;
       const now = Date.now();
-      for (const [key, at] of appsAwaitingAuth) {
-        if (now - at > APP_AUTH_WAIT_MS) appsAwaitingAuth.delete(key);
+      for (const awaiting of [appsAwaitingAuth, appsAwaitingChannel]) {
+        for (const [key, wait] of awaiting) {
+          if (now - wait.at > APP_AUTH_WAIT_MS) awaiting.delete(key);
+        }
       }
       // A re-probe is for the machine the subpanels show; when the
       // chat header moved to another, the request re-targets them
@@ -11342,7 +11423,8 @@
 
   /**
    * Start or stop a refresh button's spin: it turns, disabled, while a
-   * re-probe is in flight, and stops when the reply arrives or the
+   * re-probe is in flight (the Connectors one also while an app
+   * action is under way), and stops when the reply arrives or the
    * daemon connection drops (the reply will never come).
    *
    * @param {HTMLButtonElement} btn The refresh button.
@@ -11353,10 +11435,10 @@
     btn.classList.toggle('spinning', on);
   }
 
-  /** The daemon connection dropped: no pending re-probe will be answered. */
+  /** The daemon connection dropped: no pending re-probe or app action will be answered. */
   function stopSidebarRefreshSpins() {
     setRefreshSpin(appsRefreshBtn, false);
-    setRefreshSpin(machinesRefreshBtn, false);
+    abandonAppAction();
     releaseSkillsWaits();
   }
 
@@ -11425,7 +11507,7 @@
     '<svg width="11" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M5 3h5v18H5zM14 3h5v18h-5z"/></svg>';
 
   /**
-   * An icon button of a Schedule or Machines row.
+   * An icon button of a Schedule row.
    *
    * @param {string} cls The button class (its styling).
    * @param {string} svg The icon markup.
@@ -11718,7 +11800,7 @@
    * list (every poll reply) can show the confirmation again instead
    * of silently withdrawing a question the user is about to answer.
    *
-   * @param {HTMLElement} list The Schedule or Machines list.
+   * @param {HTMLElement} list The list (the Schedule's, a Skills pane's).
    * @returns {{key: string, focused: string, spent: boolean}|null} The
    *     row's data-row-key, the class of the focused button ('' when
    *     the keyboard is elsewhere) and whether its Delete was answered
@@ -11743,7 +11825,7 @@
    * A row that is gone (the entry was removed meanwhile) has nothing
    * to restore.
    *
-   * @param {HTMLElement} list The Schedule or Machines list.
+   * @param {HTMLElement} list The list (the Schedule's, a Skills pane's).
    * @param {{key: string, focused: string, spent: boolean}|null} confirm
    *     The record, or null for nothing to restore.
    * @param {string|undefined} removed The row key whose `remove` the
@@ -11999,136 +12081,6 @@
     applyMetaSectionLayout();
   }
 
-  /**
-   * Render the `machines` reply of the machine the subpanels show (this
-   * daemon's, or a registered machine's own registry) into the Machines
-   * subpanel: that machine first (`local`), then every machine it
-   * registered.  A row shows
-   * a reachability dot, the machine's label (its own host name when
-   * it was registered by its address, else the name it was registered
-   * by; see machineLabel -- a registered machine's rows carry their
-   * own), a `local` badge, and
-   * buttons to copy the machine's address to the clipboard and delete
-   * it (after an inline confirmation; the local machine cannot be
-   * deleted).  A row's second
-   * line is the address and the status; the tooltip gives the IP
-   * address and the mapped port (an SSH machine's local tunnel port)
-   * and, when unreachable, the reason.  A machine added since the
-   * last reply -- by another surface or a
-   * `/machine add` task -- brings the subpanel on screen
-   * (revealMachinesSection).  The reply to a `remove` names its
-   * machine (`name`).
-   *
-   * @param {{machines: Array<Object>, action?: string, error?: string,
-   *     name?: string, forwarded?: boolean}} ev The reply.
-   */
-  function renderMachines(ev) {
-    ensureSidebarPanelsPoll();
-    // As in renderCronJobs: held rows are the previous machine's.
-    if (releaseView(machinesList)) machinesList.textContent = '';
-    const rows = Array.isArray(ev.machines) ? ev.machines : [];
-    const error = String(ev.error || '');
-    // A refused reply (a forwarded machine that is down, say) carries no
-    // list to compare with: as a baseline it would make the machine's
-    // next answer report every machine as added.
-    if (!error) {
-      const names = rows.filter(m => m && !m.local).map(m => String(m.name));
-      const added =
-        knownMachineNames !== null &&
-        names.some(name => !knownMachineNames.includes(name));
-      knownMachineNames = names;
-      if (added) revealMachinesSection();
-    }
-    const confirm = openDeleteConfirm(machinesList);
-    machinesList.textContent = '';
-    machinesStatusLine.textContent =
-      error || (rows.length ? '' : 'No machines.');
-    machinesStatusLine.classList.toggle('is-error', Boolean(error));
-    for (const m of rows) {
-      const reachable = m.status === 'reachable';
-      const li = document.createElement('li');
-      li.className = 'sidebar-panel-row machine-row';
-      li.classList.toggle('unreachable', !reachable);
-      li.tabIndex = 0;
-      li.dataset.machine = String(m.name);
-      li.dataset.rowKey = String(m.name);
-      const top = document.createElement('div');
-      top.className = 'sidebar-panel-row-top';
-      const dot = sidebarPanelSpan(
-        'machine-status ' + (reachable ? 'reachable' : 'unreachable'),
-        '',
-      );
-      dot.setAttribute('role', 'img');
-      dot.setAttribute('aria-label', m.status);
-      top.appendChild(dot);
-      top.appendChild(
-        sidebarPanelSpan(
-          'sidebar-panel-name',
-          ev.forwarded ? String(m.label || m.name) : machineLabel(m.name),
-        ),
-      );
-      if (m.local)
-        top.appendChild(sidebarPanelSpan('sidebar-panel-badge', 'local'));
-      top.appendChild(
-        makeCopyButton(
-          String(m.address),
-          'sidebar-item-copy',
-          'the machine address',
-          true,
-        ),
-      );
-      const del = makeSidebarDeleteConfirm({
-        ariaLabel: 'Delete the machine',
-        onConfirm: () =>
-          api.machineAction(panelCommand({action: 'remove', name: m.name})),
-      });
-      if (m.local) {
-        del.delBtn.disabled = true;
-        del.delBtn.dataset.tooltip = 'The local machine cannot be deleted';
-      }
-      top.appendChild(del.delBtn);
-      top.appendChild(del.confirmWrap);
-      li.appendChild(top);
-      li.appendChild(
-        sidebarPanelSpan(
-          'sidebar-panel-sub',
-          m.address + ' \u00b7 ' + m.status,
-        ),
-      );
-      const tip = [
-        'IP ' + m.ip + ' \u00b7 port ' + (m.port || 'none (tunnel closed)'),
-      ];
-      if (m.error) tip.push(m.error);
-      li.dataset.tooltip = tip.join('\n\n');
-      machinesList.appendChild(li);
-    }
-    restoreDeleteConfirm(
-      machinesList,
-      confirm,
-      ev.action === 'remove' ? ev.name : undefined,
-    );
-    applyMetaSectionLayout();
-  }
-
-  // The registered machines of the last `machines` reply without an
-  // error (names, the local one left out), null before the first: a
-  // later reply naming a machine not among them reports an addition.
-  let knownMachineNames = null;
-
-  /**
-   * Bring the Machines subpanel on screen: expand the section and
-   * show the task-info panel it sits in (slid back on the desktop,
-   * the drawer opened on the phone).
-   */
-  function revealMachinesSection() {
-    const section = document.getElementById('meta-machines');
-    setMetaSectionCollapsed(section, false);
-    setMetaPanelHidden(false);
-    if (!document.body.classList.contains('remote-desktop')) {
-      setMetaDrawerOpen(true);
-    }
-  }
-
   // -------------------------------------------------------------------
   // The machine drop-down at the top of the chat pane shows the
   // registered machine the active tab's next task runs on (tabMachine;
@@ -12156,12 +12108,718 @@
   let daemonOpensBrowser = false;
   let reachableMachines = null;
   const machineLabels = new Map();
-  // The last `machines` reply the Machines subpanel shows (of the
-  // machine it shows; null after a move to another), repainted when a
-  // `history` reply relabels a machine. Cached without
-  // its `action`: a repaint is not a reply to one.
-  let lastMachinesEvent = null;
   // sidebarpanels-coverage:end
+
+  // userspanel-coverage:start
+  // ---- Right sidebar: the Users subpanel, and the chats with them ----
+  //
+  // A daemon tells every page who can sign in to its machine: the
+  // `users` event, its answer to getUsers, which it sends again
+  // whenever the list or somebody's presence changes.  The Users
+  // subpanel (#meta-users) is always there.  It has a row for every
+  // user of this machine and of every registered machine that
+  // answers (those are asked through this daemon at every `machines`
+  // reply: syncUsersMachines), one row per address, and after them
+  // one for whoever else this page's user has a chat with
+  // (unlistedChatPartners).  With this
+  // machine signed in to the KISS Tunnel Server (its event's `chat`)
+  // a click on a row opens the chat with that user in an editor tab;
+  // the row of this page's own user opens a notepad, a chat nobody
+  // else is in.  The chat itself is media/userChat.js
+  // (window.UserChatView); this block owns its tab, hands it the
+  // daemon's events and keeps the rows' unread counts.  The header's
+  // + (#meta-users-add) is for the owner of the machine the chat
+  // header shows (panelsMachine): it opens a form in place that lets
+  // one more person sign in to that machine (addAllowedUser).  The
+  // header's refresh button (#meta-users-refresh) asks this daemon
+  // and the machines that answer for their users again (refreshUsers).
+  const usersBody = document.getElementById('meta-users-body');
+  const usersList = document.getElementById('meta-users-list');
+  const usersStatusLine = document.getElementById('meta-users-status');
+  const usersUnreadTotal = document.getElementById('meta-users-unread');
+  const usersAddBtn = document.getElementById('meta-users-add');
+  const usersRefreshBtn = document.getElementById('meta-users-refresh');
+  // This daemon's last `users` event: this page's user (`me`, '' while
+  // the daemon knows none) and whether that user can chat.
+  let usersEvent = {me: '', chat: false};
+  // The last `users` event of every machine: whether this page's user
+  // is the machine's owner there, and its users.  '' is this daemon's
+  // machine, the others are registered machines that answer.
+  const machineUsers = new Map();
+  // The users the subpanel lists (mergedUsers of machineUsers).
+  let allUsers = [];
+  // The unread messages of each user (e-mail address -> count): what
+  // the last `userChatConversations` reply said, plus the messages
+  // that came since.
+  const usersUnread = new Map();
+  // Whether the counts are kept up: the users can chat and the counts
+  // were asked for (userChatList) on this connection.
+  let usersUnreadKept = false;
+  // The open form that adds a user (null while there is none), and
+  // the add it sent and waits for the answer to: the address and the
+  // machine it is for.
+  let usersAddForm = null;
+  let usersAddPending = null;
+  // The machines whose users the refresh button asked for and that
+  // have yet to answer ('' is this daemon's): it turns meanwhile.
+  const usersRefreshAwaited = new Set();
+
+  /**
+   * Ask the daemon who can sign in to this machine (`users`): once
+   * per connection, and for the header's refresh button
+   * (refreshUsers).  The registered machines are asked when the
+   * daemon says which of them answer (syncUsersMachines).  The unread
+   * counts may be out of date (they are the previous connection's, or
+   * something this page did not see changed them): the answer has
+   * them asked for again (renderUsers).
+   */
+  function requestUsers() {
+    usersUnreadKept = false;
+    api.getUsers();
+  }
+
+  /**
+   * The daemon's `machines` reply said which registered machines
+   * answer (noteMachines): each is asked for its users, through this
+   * daemon, at every such reply, which keeps their presence fresh.
+   * The users of a machine that is no longer among them are dropped.
+   */
+  function syncUsersMachines() {
+    const known = machineUsers.size;
+    for (const machine of machineUsers.keys()) {
+      if (machine && !reachableMachines.includes(machine))
+        machineUsers.delete(machine);
+    }
+    for (const machine of reachableMachines) api.getUsers({machine: machine});
+    if (machineUsers.size !== known) usersChanged();
+  }
+
+  /**
+   * The header's refresh button: ask this daemon and every registered
+   * machine that answers for their users again.  The button turns,
+   * disabled, until each of them has answered (onUsers).  This
+   * daemon's answer has the unread counts asked for again too
+   * (requestUsers).  Nothing is asked while the daemon is away: no
+   * answer would come, and the reconnect asks for all of it.
+   */
+  function refreshUsers() {
+    if (!daemonConnected) return;
+    requestUsers();
+    usersRefreshAwaited.add('');
+    for (const machine of reachableMachines || []) {
+      api.getUsers({machine: machine});
+      usersRefreshAwaited.add(machine);
+    }
+    paintUsersRefresh();
+  }
+
+  /** The refresh button turns, disabled, while a machine it asked has yet to answer. */
+  function paintUsersRefresh() {
+    setRefreshSpin(usersRefreshBtn, usersRefreshAwaited.size > 0);
+  }
+
+  /**
+   * A `users` event: this daemon's own, or a registered machine's
+   * answer to the getUsers or addAllowedUser sent through this daemon
+   * (`forwarded`, from `machine`).  Whatever it says, it is the answer
+   * the refresh button waited for from its machine (refreshUsers).
+   * The answer of a machine that is no longer listed is dropped, and
+   * one that carries an error is a refusal (refuseUsers).  Else the
+   * machine's users are noted and the subpanel repainted; the form
+   * that waited for the address to be added there closes once the
+   * machine lists it.
+   *
+   * This daemon's event also says who this page's user is.  A chat
+   * opened as another user (this browser signed in again as somebody
+   * else) is closed: it is not this user's to read.  Nor are that
+   * user's unread counts this user's: they are dropped and asked for
+   * again (renderUsers).
+   *
+   * @param {{me?: string, isOwner?: boolean, chat?: boolean,
+   *     users?: Array<Object>, error?: string, forwarded?: boolean,
+   *     machine?: string}} ev The event.
+   */
+  function onUsers(ev) {
+    const machine = replyMachine(ev);
+    usersRefreshAwaited.delete(machine);
+    paintUsersRefresh();
+    if (machine && !(reachableMachines || []).includes(machine)) return;
+    if (ev.error) {
+      refuseUsers(machine, ev);
+      return;
+    }
+    const users = Array.isArray(ev.users) ? ev.users : [];
+    const listed = {isOwner: ev.isOwner === true, users: users};
+    const same =
+      JSON.stringify(listed) === JSON.stringify(machineUsers.get(machine));
+    machineUsers.set(machine, listed);
+    if (!machine) {
+      const me = String(ev.me || '');
+      if (me !== usersEvent.me) {
+        usersUnread.clear();
+        usersUnreadKept = false;
+      }
+      usersEvent = {me: me, chat: ev.chat === true};
+      for (const tab of tabs.filter(t => t.userChatView)) {
+        if (tab.userChatMe !== me) closeTab(tab.id);
+      }
+    }
+    if (
+      usersAddPending &&
+      usersAddPending.machine === machine &&
+      users.some(user => String(user.email) === usersAddPending.email)
+    )
+      closeUsersAdd();
+    // A registered machine is asked at every poll: an answer that
+    // changes nothing repaints nothing, so no row is replaced under
+    // the pointer.
+    if (machine && same) return;
+    usersChanged();
+  }
+
+  /**
+   * A `users` answer that carries an error.  One that names an
+   * address (`email`) answers an add (addAllowedUser) and says why
+   * the address was not added: the form that waits for that very
+   * answer says so and can be sent again, and the answer to an add
+   * whose form closed since says nothing.  One that names no address
+   * is from a registered machine that did not tell its users when it
+   * was asked for them: the users it told before stay listed until
+   * it answers again or the daemon says that it is down
+   * (syncUsersMachines).
+   *
+   * @param {string} machine The machine the answer is from, '' for
+   *     this daemon's.
+   * @param {{error: string, email?: string}} ev The answer.
+   */
+  function refuseUsers(machine, ev) {
+    if (
+      usersAddPending &&
+      usersAddPending.machine === machine &&
+      usersAddPending.email === ev.email
+    ) {
+      failUsersAdd(String(ev.error));
+      focusFirstFormField(usersAddForm);
+    }
+  }
+
+  /**
+   * The users of all the machines, one per address: this machine's
+   * first, then those of each registered machine in the order of the
+   * chat header's drop-down.  A user is online, or an owner, who is
+   * that on one of the machines.
+   *
+   * @returns {Array<{email: string, owner: boolean, online: boolean,
+   *     machines: Array<string>}>} The users, each with the machines
+   *     that list it ('' for this daemon's).
+   */
+  function mergedUsers() {
+    const byEmail = new Map();
+    for (const machine of [''].concat(reachableMachines || [])) {
+      const listed = machineUsers.get(machine);
+      for (const user of listed ? listed.users : []) {
+        const email = String(user.email);
+        if (!byEmail.has(email)) {
+          byEmail.set(email, {
+            email: email,
+            owner: false,
+            online: false,
+            machines: [],
+          });
+        }
+        const merged = byEmail.get(email);
+        merged.owner = merged.owner || user.owner === true;
+        merged.online = merged.online || user.online === true;
+        merged.machines.push(machine);
+      }
+    }
+    return Array.from(byEmail.values());
+  }
+
+  /**
+   * The users this page's user has a chat with and no machine lists:
+   * users of a machine of the account that is not registered here.
+   * They are listed after the machines' users, of no machine and
+   * offline for all this page knows, so what they write is counted
+   * and their chat can be opened.
+   *
+   * @returns {Array<{email: string, owner: boolean, online: boolean,
+   *     machines: Array<string>}>} The users, in the order of the
+   *     unread counts (usersUnread).
+   */
+  function unlistedChatPartners() {
+    const listed = new Set(allUsers.map(user => user.email));
+    return Array.from(usersUnread.keys())
+      .filter(peer => !listed.has(peer))
+      .map(peer => ({email: peer, owner: false, online: false, machines: []}));
+  }
+
+  /**
+   * The users of some machine changed: tell the open chats who is
+   * online and repaint the subpanel.
+   */
+  function usersChanged() {
+    allUsers = mergedUsers();
+    for (const tab of tabs) {
+      if (tab.userChatView) tab.userChatView.users({users: allUsers});
+    }
+    renderUsers();
+  }
+
+  /**
+   * What the Users subpanel calls a machine: a registered machine's
+   * label, this daemon's own name.
+   *
+   * @param {string} machine The registered name, '' for this daemon's.
+   * @returns {string} The name.
+   */
+  function usersMachineName(machine) {
+    return machine ? machineLabel(machine) : localMachineName || 'this machine';
+  }
+
+  /**
+   * Paint the Users subpanel from the users of all the machines and
+   * the unread counts: a row per user and per chat partner no
+   * machine lists (userRow), under a line that says what chatting
+   * needs while this page's user cannot chat.  The
+   * row that had the keyboard has it again.  The header's + is shown
+   * to the owner of the machine the chat header shows, once that
+   * machine is signed in to the KISS Tunnel Server (it lists its
+   * owner); the form the + opened closes when the + goes.  The
+   * section's header counts the unread messages of all the rows,
+   * which main.css shows while the section is folded and the rows
+   * cannot say it.  The unread counts are asked for when this page's
+   * user comes to be able to chat.
+   */
+  function renderUsers() {
+    const chatting = usersEvent.chat;
+    const focused = usersList.contains(document.activeElement)
+      ? document.activeElement.parentElement.dataset.email
+      : null;
+    // Who sent a prompt is named while there are several users (main.css).
+    document.body.classList.toggle('several-users', allUsers.length > 1);
+    usersStatusLine.textContent = chatting
+      ? ''
+      : allUsers.length
+        ? 'Chat needs a sign-in to the KISS Tunnel Server in Settings.'
+        : 'Chat and adding users need a sign-in to the KISS Tunnel Server in Settings.';
+    const shown = machineUsers.get(panelsMachine);
+    const canAdd =
+      !!shown && shown.isOwner && shown.users.some(user => user.owner === true);
+    usersAddBtn.hidden = !canAdd;
+    if (!canAdd) closeUsersAdd();
+    // Without chat nothing is unread.
+    if (!chatting) usersUnread.clear();
+    else if (!usersUnreadKept) api.userChatList();
+    usersUnreadKept = chatting;
+    usersList.textContent = '';
+    let unread = 0;
+    for (const user of allUsers.concat(unlistedChatPartners())) {
+      const row = userRow(user);
+      usersList.appendChild(row);
+      unread += usersUnread.get(user.email) || 0;
+      if (user.email === focused)
+        row.firstElementChild.focus({preventScroll: true});
+    }
+    usersUnreadTotal.textContent = String(unread);
+    usersUnreadTotal.setAttribute('aria-label', unread + ' unread');
+    usersUnreadTotal.hidden = unread === 0;
+    applyMetaSectionLayout();
+  }
+
+  /**
+   * A row of the Users subpanel: the presence dot, the e-mail address,
+   * "(you)" on this page's own user, the owner's badge and the count
+   * of the user's unread messages; under them, once the users of more
+   * than one machine are known, the machines the user is of (none
+   * for a chat partner no machine lists).  While
+   * this page's user can chat the first line is a button, and a click
+   * anywhere in the row opens the chat with that user, the notepad on
+   * the page's own row (openUserChatTab).  The row's tooltip has the
+   * address in full: the row cuts a long one short.
+   *
+   * @param {{email: string, owner: boolean, online: boolean,
+   *     machines: Array<string>}} user The user (mergedUsers,
+   *     unlistedChatPartners).
+   * @returns {HTMLLIElement} The row.
+   */
+  function userRow(user) {
+    const email = user.email;
+    const mine = email === usersEvent.me;
+    const canChat = usersEvent.chat;
+    const li = document.createElement('li');
+    li.className = 'sidebar-panel-row user-row';
+    li.dataset.email = email;
+    const line = document.createElement(canChat ? 'button' : 'div');
+    line.className = 'sidebar-panel-row-top';
+    const dot = sidebarPanelSpan('user-presence', '');
+    dot.classList.toggle('online', user.online);
+    dot.setAttribute('role', 'img');
+    dot.setAttribute('aria-label', user.online ? 'online' : 'offline');
+    line.appendChild(dot);
+    line.appendChild(sidebarPanelSpan('sidebar-panel-name', email));
+    if (mine) line.appendChild(sidebarPanelSpan('user-you', '(you)'));
+    if (user.owner)
+      line.appendChild(sidebarPanelSpan('sidebar-panel-badge', 'owner'));
+    const unread = usersUnread.get(email);
+    if (unread) {
+      const count = sidebarPanelSpan('user-unread', String(unread));
+      count.setAttribute('aria-label', unread + ' unread');
+      line.appendChild(count);
+    }
+    li.appendChild(line);
+    if (machineUsers.size > 1 && user.machines.length) {
+      const machines = mkEl('div', 'user-machines');
+      for (const machine of user.machines) {
+        machines.appendChild(
+          sidebarPanelSpan('user-machine', usersMachineName(machine)),
+        );
+      }
+      li.appendChild(machines);
+    }
+    li.dataset.tooltip = !canChat
+      ? email
+      : mine
+        ? 'Notes to yourself'
+        : 'Chat with ' + email;
+    if (canChat) {
+      line.type = 'button';
+      li.classList.add('can-chat');
+      li.addEventListener('click', () => openUserChatTab(user));
+    }
+    return li;
+  }
+
+  /**
+   * The header's +: open the form that adds a user, or close the open
+   * one.  On a folded section it unfolds the section, as a click on
+   * its header does, and the form is open then: a new one, or the one
+   * that was left open under the fold, which gets the keyboard.
+   */
+  function toggleUsersAdd() {
+    const section = usersBody.parentElement;
+    const folded = section.classList.contains('collapsed');
+    if (folded) onMetaSectionToggle(section);
+    if (!usersAddForm) openUsersAdd();
+    else if (folded) focusFirstFormField(usersAddForm);
+    else closeUsersAdd();
+  }
+
+  /**
+   * Open, at the top of the subpanel, the form that lets one more
+   * person sign in to the machine the chat header shows: the e-mail
+   * address, Add (or Enter) and Cancel (or Escape), the line that
+   * says why an address was not added, and what the new user will be
+   * able to do.
+   */
+  function openUsersAdd() {
+    const name = usersMachineName(panelsMachine);
+    usersAddForm = sidebarInlineForm(
+      [
+        {
+          key: 'email',
+          label: 'E-mail address of the new user of ' + name,
+          value: '',
+        },
+      ],
+      submitUsersAdd,
+      closeUsersAdd,
+    );
+    usersAddForm.id = 'meta-users-add-form';
+    // The form says what is wrong with an address itself.
+    usersAddForm.noValidate = true;
+    const box = usersAddForm.elements.email;
+    box.type = 'email';
+    box.maxLength = 254;
+    box.placeholder = 'name@example.com';
+    box.spellcheck = false;
+    box.setAttribute('autocomplete', 'off');
+    box.setAttribute('autocapitalize', 'off');
+    const buttons = usersAddForm.querySelector('.sidebar-inline-form-buttons');
+    buttons.firstElementChild.textContent = 'Add';
+    const error = mkEl('div', 'user-add-error');
+    error.setAttribute('role', 'alert');
+    error.hidden = true;
+    usersAddForm.insertBefore(error, buttons);
+    const note = mkEl('div', 'sidebar-panel-sub');
+    note.textContent =
+      'They sign in with their own Google or Okta account and can do everything on ' +
+      name +
+      ' that you can.';
+    usersAddForm.appendChild(note);
+    usersBody.insertBefore(usersAddForm, usersList);
+    usersAddBtn.setAttribute('aria-expanded', 'true');
+    focusFirstFormField(usersAddForm);
+    applyMetaSectionLayout();
+  }
+
+  /**
+   * Close the form that adds a user, if it is open, forgetting the
+   * address in it and the answer it waits for.  The keyboard goes
+   * back to the + when the form had it, or when nothing has it (a
+   * browser takes it from the box that is disabled while its address
+   * is sent).
+   */
+  function closeUsersAdd() {
+    if (!usersAddForm) return;
+    const focused =
+      usersAddForm.contains(document.activeElement) ||
+      document.activeElement === document.body;
+    usersAddForm.remove();
+    usersAddForm = null;
+    usersAddPending = null;
+    usersAddBtn.setAttribute('aria-expanded', 'false');
+    if (focused) usersAddBtn.focus({preventScroll: true});
+    applyMetaSectionLayout();
+  }
+
+  /**
+   * Say in the open form why its address was not added, or take that
+   * line away.
+   *
+   * @param {string} text The reason, '' for none.
+   */
+  function setUsersAddError(text) {
+    const error = usersAddForm.querySelector('.user-add-error');
+    error.textContent = text;
+    error.hidden = !text;
+  }
+
+  /**
+   * Add, or Enter, in the form: have the machine the chat header
+   * shows let the address sign in (addAllowedUser).  The form then
+   * waits for that machine's `users` answer (onUsers).  What is no
+   * address stays in the box, with the reason under it; so does an
+   * address while the daemon is away, which would be sent, and
+   * answered, only once the connection is back.
+   *
+   * @param {{email: string}} values What the form holds.
+   * @returns {boolean} Whether the address was sent.
+   */
+  function submitUsersAdd(values) {
+    const email = values.email.trim().toLowerCase();
+    if (!ALLOWED_USER_EMAIL.test(email)) {
+      setUsersAddError('That is not an e-mail address.');
+      return false;
+    }
+    if (!daemonConnected) {
+      setUsersAddError('Not connected. Try again when the connection is back.');
+      return false;
+    }
+    setUsersAddError('');
+    usersAddPending = {email: email, machine: panelsMachine};
+    api.addAllowedUser(panelCommand({email: email}));
+    return true;
+  }
+
+  /**
+   * The add the form waited for failed: the form says why and can be
+   * sent again.
+   *
+   * @param {string} error Why, in words.
+   */
+  function failUsersAdd(error) {
+    usersAddPending = null;
+    setSidebarFormSaving(usersAddForm, false);
+    setUsersAddError(error);
+  }
+
+  /**
+   * The connection to the daemon dropped: the answers the refresh
+   * button waits for will not come, and the answer to an add the form
+   * waits for may never come.
+   */
+  function releaseUsersWaits() {
+    usersRefreshAwaited.clear();
+    paintUsersRefresh();
+    if (usersAddPending)
+      failUsersAdd('The connection dropped. Try again when it is back.');
+  }
+
+  /**
+   * The chat header shows another machine (retargetSidebarPanels):
+   * the + is for that machine's owner, and a form opened for the
+   * machine left behind closes.
+   */
+  function retargetUsersAdd() {
+    closeUsersAdd();
+    renderUsers();
+  }
+
+  usersAddBtn.addEventListener('click', toggleUsersAdd);
+  usersRefreshBtn.addEventListener('click', refreshUsers);
+
+  /**
+   * The daemon's `userChatConversations` reply (to userChatList): the
+   * unread messages of every conversation of this page's user.
+   *
+   * @param {{conversations?: Array<{peer: string, unread: number}>}} ev
+   *     The reply.
+   */
+  function adoptUsersUnread(ev) {
+    usersUnread.clear();
+    for (const c of Array.isArray(ev.conversations) ? ev.conversations : [])
+      usersUnread.set(String(c.peer), c.unread);
+    renderUsers();
+  }
+
+  /**
+   * Ask the daemon for the unread counts again (userChatList) while
+   * they are kept up: something this page did not see changed them.
+   */
+  function requestUsersUnread() {
+    if (usersUnreadKept) api.userChatList();
+  }
+
+  /**
+   * A `userChatEvent` of the daemon, for the unread counts.  A message
+   * of another user adds one to that user's count, unless the chat
+   * with that user is the tab on show (its view marks the message
+   * read).  A read mark of this page's own user (set here or on
+   * another device) has the counts asked for again.
+   *
+   * @param {{kind: string, message?: {sender: string},
+   *     read?: {user: string}}} ev The event.
+   */
+  function countUserChatEvent(ev) {
+    if (ev.kind === 'read') {
+      if (ev.read.user === usersEvent.me) requestUsersUnread();
+      return;
+    }
+    if (ev.kind !== 'message') return;
+    const sender = String(ev.message.sender);
+    if (sender === usersEvent.me) return;
+    const tab = tabs.find(t => t.userChatPeer === sender);
+    if (tab && tab.userChatShown) return;
+    usersUnread.set(sender, (usersUnread.get(sender) || 0) + 1);
+    renderUsers();
+  }
+
+  /**
+   * An event of the chats between users (its type starts with
+   * `userChat`): every open chat gets it (a view ignores what is not
+   * its own), and the Users subpanel keeps its unread counts by it.
+   *
+   * @param {Object} ev The daemon's event.
+   */
+  function onUserChatEvent(ev) {
+    for (const tab of tabs) {
+      if (tab.userChatView) tab.userChatView.event(ev);
+    }
+    if (ev.type === 'userChatConversations') adoptUsersUnread(ev);
+    else if (ev.type === 'userChatResync') requestUsersUnread();
+    else if (ev.type === 'userChatEvent') countUserChatEvent(ev);
+  }
+
+  /**
+   * Show the chat with *user* in its editor tab: one tab per user,
+   * titled with the user's address, opened when there is none.  The
+   * chat with this page's own user is the notepad, titled "Notes".
+   * The view in it is media/userChat.js's; on a page without that
+   * script nothing happens.  The phone's drawer, which holds the row
+   * that was tapped, closes so the chat is visible.
+   *
+   * @param {{email: string, online: boolean}} user The user, as the
+   *     subpanel lists it (mergedUsers).
+   */
+  function openUserChatTab(user) {
+    if (!window.UserChatView) return;
+    const peer = user.email;
+    let tab = tabs.find(t => t.userChatPeer === peer);
+    if (!tab) {
+      const workspace = ownerWorkspace();
+      tab = makeTab(peer === usersEvent.me ? 'Notes' : peer);
+      tab.isContentTab = true;
+      tab.contentNotAFile = true;
+      tab.contentPath = '';
+      // The side views keep showing the chat the tab was opened from.
+      tab.ownerTabId = ownerChatTabId();
+      tab.ownerBrowseMachine = workspace.machine;
+      tab.ownerBrowseWorkDir = workspace.workDir;
+      tab.userChatPeer = peer;
+      tab.userChatMe = usersEvent.me;
+      tab.userChatShown = false;
+      tabs.push(tab);
+      tab.userChatView = window.UserChatView.create({
+        me: usersEvent.me,
+        peer: peer,
+        send: msg => api.send(msg),
+        online: user.online,
+      });
+      newContentViewEl(tab, 'user-chat-tab-view').appendChild(
+        tab.userChatView.el,
+      );
+    }
+    switchToTab(tab.id);
+    closeMetaDrawerForContent();
+  }
+
+  /**
+   * Tell every chat view whether it is on show: its tab is the content
+   * tab on screen and the content pane is not folded away.  A view
+   * hears of a change only (`shown` / `hidden`).  Called at every
+   * render of the tab rows, which follows every change of the tab on
+   * screen and of the fold.
+   */
+  function syncUserChatTabs() {
+    const onShow = document.body.classList.contains('content-pane-folded')
+      ? null
+      : shownContentTabId();
+    for (const tab of tabs) {
+      if (!tab.userChatView) continue;
+      if ((tab.id === onShow) === tab.userChatShown) continue;
+      tab.userChatShown = !tab.userChatShown;
+      if (tab.userChatShown) tab.userChatView.shown();
+      else tab.userChatView.hidden();
+    }
+  }
+
+  /** The websocket is back: every chat opens its conversation again and reloads. */
+  function reconnectUserChatTabs() {
+    for (const tab of tabs) {
+      if (tab.userChatView) tab.userChatView.reconnect();
+    }
+  }
+
+  /**
+   * Name the user who sent the prompt of *ev*, or the answer to the
+   * agent's question, in the header of its panel, after the title.
+   * main.css shows the name while several users have signed in
+   * (`several-users` on the body: renderUsers).  An event that names
+   * no user gets none, nor does a panel built for a shared page: an
+   * exported chat names nobody.
+   *
+   * @param {Element} header The panel's header, with its folded
+   *     preview (addCollapse).
+   * @param {{user?: string}} ev The `prompt` event, or the
+   *     `tool_result` of an answered ask_user_question.
+   */
+  function labelPromptUser(header, ev) {
+    if (!ev.user || _shareExportReplay) return;
+    const label = mkEl('span', 'prompt-user');
+    label.textContent = String(ev.user);
+    header.insertBefore(label, header.querySelector('.collapse-preview'));
+  }
+
+  /**
+   * Whether the task of *tab*, a chat that is not on show, was started
+   * by another user of this machine than this page's: its settings
+   * (`task_settings`) name a user who is not `me` of the `users`
+   * event.  Each user has chat tabs of their own, but two users can
+   * have one chat open, each in a tab, and both see its runs.  Such a
+   * task is its own user's to follow: neither its question nor its
+   * end brings its chat in front of this page's user.  A task that
+   * names no user (a scheduled job, a machine nobody is signed in on)
+   * is nobody else's.
+   *
+   * @param {{taskSettings: ?{user?: string}}} tab The chat tab.
+   * @returns {boolean} True for a task of another user.
+   */
+  function startedByAnotherUser(tab) {
+    const user = tab.taskSettings ? tab.taskSettings.user : '';
+    return !!user && !!usersEvent.me && user !== usersEvent.me;
+  }
+  // userspanel-coverage:end
 
   // welcomebrand-coverage:start
   // The welcome screen greets with the brand installed on the machine
@@ -12262,7 +12920,7 @@
 
   /**
    * What the registered machine `name` is called wherever it is shown
-   * (the drop-down, the Machines subpanel, the CHATS panel): the label
+   * (the drop-down, the CHATS panel): the label
    * of the daemon's last `machines` reply -- the machine's own host
    * name when it was registered by its address, else its name -- or
    * the name until that reply.
@@ -12429,7 +13087,7 @@
 
   /**
    * Note the daemon's `machines` reply: the reachable machines and the
-   * labels for the drop-down, the Machines subpanel and the CHATS
+   * labels for the drop-down and the CHATS
    * panel.  A label that changed (the first reply after a load names
    * an address-registered machine by its host name) repaints the
    * CHATS panel's machine chips and filter.
@@ -12489,15 +13147,15 @@
   chatMachineSelect.addEventListener('change', () => {
     const picked = chatMachineSelect.value;
     const shown = activeMachine();
-    // The pick is the global setting (where every surface's new
-    // chats run; the daemon persists and broadcasts it), and a pick
-    // of another machine than the chat's opens a new chat there, as
-    // "+" does: the chat left keeps the machine its tasks ran on and
-    // stays one click away in the Chats panel.  A chat that is still
-    // new is that new chat.
+    // The pick is the global setting (what a new chat shows on every
+    // surface until it is given a machine; the daemon persists and
+    // broadcasts it), and a pick of another machine than the chat's
+    // opens a new chat there, as "+" does: the chat left keeps the
+    // machine its tasks ran on and stays one click away in the Chats
+    // panel.  A chat that is still new is that new chat.
     globalMachine = picked;
     api.setMachine({machine: picked});
-    if (picked !== shown) openNewChat();
+    if (picked !== shown) openNewChat(picked);
     // The chat on screen follows the global pick unless it already
     // belongs to a machine (a binding the daemon made for a chat that
     // shows no task yet): the pick is then where its next task goes,
@@ -12511,8 +13169,7 @@
     showMachineWorkDirs(picked);
   });
   // The list is as fresh as the daemon's last ping: ask again when
-  // the user reaches for the drop-down (a surface without the
-  // Machines subpanel has no poll of its own).
+  // the user reaches for the drop-down.
   chatMachineSelect.addEventListener('focus', () => {
     if (daemonConnected) api.getMachines();
   });
@@ -12602,17 +13259,42 @@
   }
 
   /**
+   * What the tile of connected *app* says: its state (connected, the
+   * chats it takes tasks from, or that this channel is failing) and
+   * what a click on it offers (askAboutApp).
+   *
+   * @param {{label: string, gateway?: boolean,
+   *   channel?: ?{chats: Array<string>, error: string}}} app The app.
+   * @param {boolean} tapped Whether a tap pointed at the tile: the
+   *   tap has asked already, so the text only tells the state.
+   * @returns {string} The text.
+   */
+  function connectedAppText(app, tapped) {
+    let state = 'connected';
+    let offer = app.gateway ? 'use it for tasks or disconnect' : 'disconnect';
+    if (app.channel) {
+      state = app.channel.error
+        ? 'its task channel is failing'
+        : 'takes tasks from ' + app.channel.chats.join(', ');
+      offer = 'stop the channel';
+    }
+    return app.label + ': ' + state + (tapped ? '' : '. Click to ' + offer);
+  }
+
+  /**
    * What the tile of *app* says: its title and accessible name, and
    * the status line while it names the tile.
    *
    * @param {{name: string, label: string, authenticated: ?boolean,
-   *   error: string}} app The app.
+   *   error: string, gateway?: boolean, channel?: ?Object}} app The app.
    * @param {boolean} tapped Whether a tap pointed at the tile: the
-   *   next tap on it connects the app.
+   *   next tap on it connects an app that is not connected.
    * @returns {string} The text.
    */
   function appTileText(app, tapped) {
-    if (app.authenticated === true) return app.label + ': connected';
+    if (appsAwaitingChannel.has(appAuthKey(app.name)))
+      return 'A task is setting up ' + app.label + ' as a task channel';
+    if (app.authenticated === true) return connectedAppText(app, tapped);
     if (appsAwaitingAuth.has(appAuthKey(app.name)))
       return 'A task is connecting ' + app.label;
     const how = tapped
@@ -12625,9 +13307,10 @@
 
   /**
    * Paint on its tile what the tile of *app* says, and whether a task
-   * launched from this page is connecting the app: main.css then draws
-   * the tile in the working colour, and it cannot be clicked until a
-   * probe finds the app connected or the wait lapses.
+   * launched from this page is connecting the app or setting it up as
+   * a task channel: main.css then draws the tile in the working
+   * colour, and it cannot be clicked until a reply finds the app
+   * connected (the channel on) or the wait lapses.
    *
    * @param {HTMLLIElement} tile The app's tile.
    * @param {{name: string, label: string, authenticated: ?boolean,
@@ -12635,7 +13318,8 @@
    */
   function paintAppTile(tile, app) {
     const main = tile.firstChild;
-    if (appsAwaitingAuth.has(appAuthKey(app.name))) {
+    const key = appAuthKey(app.name);
+    if (appsAwaitingAuth.has(key) || appsAwaitingChannel.has(key)) {
       tile.classList.add('connecting');
       main.disabled = true;
     }
@@ -12644,14 +13328,16 @@
   }
 
   /**
-   * The Connectors grid's tile of *app*: its logo, in a button when
-   * the app is not connected (onAppsClick launches the task connecting
-   * it) and in an image when it is.  The Tab key stops at the image
-   * too: the logo is all the tile shows of the app, and the status
-   * line names the tile with the focus (showAppsStatus).
+   * The Connectors grid's tile of *app*: its logo in a button.  A
+   * click launches the task connecting an app that is not connected,
+   * and asks what to do with a connected one (onAppsClick).  The logo
+   * of a connected app that takes tasks from a chat carries a badge,
+   * which main.css draws in the error colour (`.is-failing`) when the
+   * channel's last check failed.
    *
    * @param {{name: string, label: string, authenticated: ?boolean,
-   *   error: string}} app The app.
+   *   error: string, channel?: ?{chats: Array<string>, error: string}}} app
+   *   The app.
    * @returns {HTMLLIElement} The tile.
    */
   function appTile(app) {
@@ -12665,15 +13351,21 @@
           ? 'disconnected'
           : 'unknown');
     tile.dataset.app = app.name;
-    const main = document.createElement(connected ? 'div' : 'button');
+    const main = document.createElement('button');
     main.className = 'app-tile-main';
-    if (connected) {
-      main.setAttribute('role', 'img');
-      main.tabIndex = 0;
-    } else {
-      main.type = 'button';
+    main.type = 'button';
+    const logo = appLogo(app);
+    if (connected && app.channel) {
+      const badge = sidebarPanelSpan(
+        app.channel.error
+          ? 'app-channel-badge is-failing'
+          : 'app-channel-badge',
+        '',
+      );
+      badge.innerHTML = APP_CHANNEL_SVG;
+      logo.appendChild(badge);
     }
-    main.appendChild(appLogo(app));
+    main.appendChild(logo);
     tile.appendChild(main);
     paintAppTile(tile, app);
     return tile;
@@ -12681,8 +13373,11 @@
 
   /**
    * Write the Connectors status line: what the tile the pointer is at
-   * says, else the tile with the keyboard focus, else the last reply's
-   * summary (in the error colour when the reply went wrong).  A tile's
+   * says, else the tile with the keyboard focus, else what an app
+   * action under way is doing (appsAction), else the text at rest
+   * (appsSummary, in the error colour when it tells what went wrong).
+   * While the line tells of an app action (appsActionTold) it names
+   * no tile.  A tile's
    * text keeps to one line (main.css `.names-tile`): a second line
    * would push the grid down, from under the pointer.  The line is a
    * live region for the summaries only: of a tile a screen reader reads
@@ -12691,13 +13386,18 @@
    */
   function showAppsStatus() {
     const focused = appsList.querySelector('.app-tile-main:focus-visible');
-    const tile = appTilePointed || (focused && focused.parentElement);
+    const tile = appsActionTold
+      ? null
+      : appTilePointed || (focused && focused.parentElement);
     appsStatusLine.setAttribute('aria-live', tile ? 'off' : 'polite');
     appsStatusLine.textContent = tile
       ? appTileText(appsShown.get(tile.dataset.app), appTileTapped)
-      : appsSummary;
+      : appsAction || appsSummary;
     appsStatusLine.classList.toggle('names-tile', Boolean(tile));
-    appsStatusLine.classList.toggle('is-error', appsFailed && !tile);
+    appsStatusLine.classList.toggle(
+      'is-error',
+      appsFailed && !tile && !appsAction,
+    );
   }
 
   /**
@@ -12711,6 +13411,7 @@
    */
   function pointAtAppTile(tile, tapped) {
     if (tile === appTilePointed && tapped === appTileTapped) return;
+    if (tile) appsActionTold = false;
     if (appTilePointed) appTilePointed.classList.remove('is-tapped');
     if (tapped) tile.classList.add('is-tapped');
     appTilePointed = tile;
@@ -12732,28 +13433,213 @@
   }
 
   /**
+   * The focus came to a tile of the Connectors grid: the status line
+   * names the tile, also when it told of an app action.  The focus
+   * on a choice of the question about an app is on no tile.
+   *
+   * @param {FocusEvent} e The grid's focusin.
+   */
+  function onAppsFocus(e) {
+    if (!e.target.closest('.app-tile')) return;
+    appsActionTold = false;
+    showAppsStatus();
+  }
+
+  /**
    * A click on the Connectors grid: on the tile of an app that is not
-   * connected it launches the task connecting the app.  A finger
-   * cannot hover, so the logo is all its user has seen of the app, and
-   * a task costs money: the first tap only points at the tile, which
-   * names the app in the status line, and a second tap on the same
-   * tile connects it; a tap beside the tiles points at none.  The
-   * click of a key (`detail` 0) is no tap: the tile with the keyboard
-   * focus is named already.
+   * connected it launches the task connecting the app, and on the
+   * tile of a connected one it asks what to do with it (askAboutApp;
+   * not while the daemon is away, when no answer could be acted on,
+   * nor while an app action is under way: the app may be the one
+   * it changes, and the page awaits one action's reply at a time).
+   * A finger cannot hover, so the logo is all its user has seen of the
+   * app, and a task costs money: the first tap on an app that is not
+   * connected only points at the tile, which names the app in the
+   * status line, and a second tap on the same tile connects it; a tap
+   * beside the tiles points at none.  A tap on a connected app asks at
+   * once: the question names the app and costs nothing.  The click of
+   * a key (`detail` 0) is no tap: the tile with the keyboard focus is
+   * named already.
    *
    * @param {MouseEvent} e The click.
    */
   function onAppsClick(e) {
     const tile = e.target.closest('.app-tile');
     const tap = appsPointerTaps && e.detail > 0;
-    if (tap && !(tile === appTilePointed && appTileTapped)) {
-      pointAtAppTile(tile, Boolean(tile));
-      return;
-    }
+    const again = tile === appTilePointed && appTileTapped;
+    if (tap && !again) pointAtAppTile(tile, Boolean(tile));
     if (!tile || !tile.querySelector('button:enabled')) return;
     const app = appsShown.get(tile.dataset.app);
-    if (!launchAppAuthTask(app)) return;
-    paintAppTile(tile, app);
+    if (app.authenticated === true) {
+      if (daemonConnected && !appsAction) askAboutApp(tile, app);
+    } else if (!tap || again) {
+      launchAppTask(app, appsAwaitingAuth, appAuthPrompt(app));
+    }
+  }
+
+  /**
+   * Ask what to do with connected *app*, in the Connectors grid
+   * itself: a box right after the app's *tile*, which main.css lays
+   * under the tile's row (`.app-ask`).  Of an app that takes tasks
+   * from a chat: whether to stop that channel.  Of any other: whether
+   * to use it to send tasks and receive their results (an app with a
+   * gateway mode; a task then sets the channel up, appChannelPrompt)
+   * or to disconnect it.  Cancel is the focused choice, and the one
+   * Escape takes; a press on a choice closes the question
+   * (onAppQuestionClick).  Asking about another app moves the
+   * question there.  The box notes the app it asks about: it goes
+   * when a reply finds the app changed (renderAppsStatus).
+   *
+   * @param {HTMLLIElement} tile The app's tile.
+   * @param {{name: string, label: string, gateway?: boolean,
+   *   channel?: ?{chats: Array<string>, error: string}}} app The app.
+   */
+  function askAboutApp(tile, app) {
+    closeAppQuestion(false);
+    // What each choice does, its label and its look: the one a press
+    // of Enter would be expected to take is filled, the one that
+    // undoes the sign-in is drawn as a deletion.
+    const filled = 'sidebar-confirm-yes sidebar-inline-form-save';
+    const disconnect = ['disconnect', 'Disconnect', 'sidebar-confirm-yes'];
+    let message;
+    let choices;
+    if (app.channel) {
+      message =
+        PRODUCT_NAME +
+        ' takes tasks from ' +
+        app.channel.chats.join(', ') +
+        ' on ' +
+        app.label +
+        ' and replies there with the results. Stop this channel?' +
+        (app.channel.error
+          ? '\n\nIts last check failed: ' + app.channel.error
+          : '');
+      choices = [['stopChannel', 'Stop channel', filled]];
+    } else if (app.gateway) {
+      message =
+        app.label +
+        ' is connected. Use it to send tasks to ' +
+        PRODUCT_NAME +
+        ' and receive the results there, or disconnect it?';
+      choices = [['useForTasks', 'Use for tasks', filled], disconnect];
+    } else {
+      message = app.label + ' is connected. Disconnect it?';
+      choices = [disconnect];
+    }
+    choices.push(['cancel', 'Cancel', 'sidebar-confirm-no']);
+    const box = document.createElement('li');
+    box.className = 'app-ask';
+    box.kissApp = app;
+    box.appendChild(sidebarPanelSpan('app-ask-title', app.label));
+    const text = sidebarPanelSpan('app-ask-message', message);
+    text.id = 'app-ask-message';
+    box.appendChild(text);
+    const buttons = document.createElement('div');
+    buttons.className = 'sidebar-inline-form-buttons';
+    for (const [choice, label, look] of choices) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = look;
+      button.dataset.choice = choice;
+      button.textContent = label;
+      // A screen reader reads the question with the choice in focus.
+      button.setAttribute('aria-describedby', text.id);
+      buttons.appendChild(button);
+    }
+    const cancel = buttons.lastChild;
+    cancel.setAttribute('data-inline-cancel', 'true');
+    box.appendChild(buttons);
+    box.addEventListener('click', onAppQuestionClick);
+    box.addEventListener('keydown', onInlineConfirmKey);
+    tile.after(box);
+    appQuestion = box;
+    // While it asks, the grid's body is tall enough for the question
+    // under its tile's row, all of it in view: the share a body gets
+    // of a phone's drawer is shorter than that.  Measured in
+    // fractions of a pixel and rounded up: the whole pixels of
+    // offsetTop and offsetHeight can add up to one too few, and the
+    // scroll below would then cut the top off the tile.
+    appsList.style.minHeight =
+      Math.ceil(
+        box.getBoundingClientRect().bottom - tile.getBoundingClientRect().top,
+      ) + 'px';
+    box.scrollIntoView({block: 'nearest'});
+    cancel.focus({preventScroll: true});
+  }
+
+  /**
+   * A click in the question about an app (askAboutApp): a press on a
+   * choice closes the question, the focus back on the app's tile, and
+   * does what the choice says.  "Use for tasks" launches the task
+   * that sets the app up as a task channel, Cancel does nothing, and
+   * any other choice is the action of that name, sent to the machine
+   * the subpanels show (sendAppAction).
+   *
+   * @param {MouseEvent} e The click.
+   */
+  function onAppQuestionClick(e) {
+    const button = e.target.closest('button');
+    if (!button) return;
+    const app = e.currentTarget.kissApp;
+    const choice = button.dataset.choice;
+    closeAppQuestion(true);
+    if (choice === 'useForTasks')
+      launchAppTask(app, appsAwaitingChannel, appChannelPrompt(app));
+    else if (choice !== 'cancel') sendAppAction(app, choice);
+  }
+
+  /**
+   * Close the question about an app, if one is asked: its box leaves
+   * the grid, whose body is back at the height of its share.
+   *
+   * @param {boolean} refocus Whether the focus goes back to the tile
+   *   the question was asked from, as a closing toast's goes to its
+   *   opener, unless the user has moved it to another part of the
+   *   page.  Not for a grid that is about to be held, nor for a
+   *   question that is asked anew.
+   */
+  function closeAppQuestion(refocus) {
+    const box = appQuestion;
+    if (!box) return;
+    appQuestion = null;
+    const active = document.activeElement;
+    const elsewhere =
+      active && active !== document.body && !box.contains(active);
+    // The focus moves before the box goes: taken from a choice, it
+    // stays a keyboard's focus on the tile (:focus-visible).
+    if (refocus && !elsewhere) box.previousElementSibling.firstChild.focus();
+    box.remove();
+    appsList.style.minHeight = '';
+  }
+
+  /**
+   * Send the app action *action* on *app* (`stopChannel`,
+   * `disconnect`: a choice of the question about the app) to the
+   * machine the subpanels show: its reply is that machine's fresh
+   * `appsStatus` (handleAppsStatus), with what went wrong when
+   * something did.  Until then the action is under way: the status
+   * line says so (appsAction, appsActionTold) and the refresh button
+   * spins, whatever a poll's reply paints meanwhile.  What went wrong
+   * with an action before it is told no more: at rest the line is
+   * back at the count of the apps shown.  Nothing is sent while the
+   * daemon is away, like a refresh.
+   *
+   * @param {{name: string, label: string}} app The app.
+   * @param {string} action The action.
+   */
+  function sendAppAction(app, action) {
+    if (!daemonConnected) return;
+    api.appAction(panelCommand({action: action, app: app.name}));
+    appsAction =
+      (action === 'disconnect'
+        ? 'Disconnecting '
+        : 'Stopping the task channel of ') +
+      app.label +
+      '\u2026';
+    appsSummary = appsCountText(Array.from(appsShown.values()));
+    appsFailed = false;
+    appsActionTold = true;
+    setRefreshSpin(appsRefreshBtn, true);
     showAppsStatus();
   }
 
@@ -12773,58 +13659,225 @@
   }
 
   /**
-   * Render the daemon's `appsStatus` reply into the Connectors
-   * subpanel: a grid of logo tiles, connected apps first, then the
-   * rest alphabetically.  A connected app's tile is its logo in the
-   * brand's colours; any other app's is greyed out, and a button that
-   * launches the task connecting it.  A reply that changes no tile
-   * builds none, so the tile under the pointer, the one with the focus
-   * and the grid's scroll position outlive the poll.
+   * What the Connectors status line says of *apps* at rest: how many
+   * of them are connected, or that none could be checked.
    *
-   * @param {{apps: Array<Object>, error?: string}} ev The reply.
+   * @param {Array<{authenticated?: boolean}>} apps The apps.
+   * @returns {string} The text.
+   */
+  function appsCountText(apps) {
+    const connected = apps.filter(app => app.authenticated === true).length;
+    return apps.length
+      ? connected + ' of ' + apps.length + ' connected'
+      : 'Could not check the connectors. Press refresh to try again.';
+  }
+
+  /**
+   * Paint the daemon's `appsStatus` reply into the Connectors
+   * subpanel (handleAppsStatus passes the replies whose apps are to
+   * be painted): a grid of logo tiles, connected apps first, then the
+   * rest alphabetically.  A connected app's tile is its logo in the
+   * brand's colours, with a badge when the app takes tasks from a
+   * chat, and a click on it asks what to do with the app; any other
+   * app's is greyed out, and a click launches the task connecting it.
+   * A reply that changes no tile builds none, so the tile under the
+   * pointer, the one with the focus and the grid's scroll position
+   * outlive the poll, and so does the question about an app, with the
+   * focus it holds.  A question about an app the reply finds changed
+   * is closed: it is void (its Use for tasks would set up a second
+   * channel when the first has come up since).
+   *
+   * The status line's text at rest is rewritten by the reply to an
+   * app action, whose `error` is then on the line, which names no
+   * tile (appsActionTold), and by a poll's reply that brings news:
+   * other tiles, or an `error`.  A poll's reply without news leaves
+   * the line as it is: one in flight during an action is read right
+   * after it and follows its reply, whose failure stays on the line.
+   * While an app action is under way the line and the refresh
+   * button's spin are the action's (sendAppAction), whatever is
+   * painted.
+   *
+   * @param {{apps: Array<Object>, error?: string, action?: string,
+   *   run?: string, serial?: number}} ev The reply.
    */
   function renderAppsStatus(ev) {
     ensureSidebarPanelsPoll();
     releaseView(appsList);
-    setRefreshSpin(appsRefreshBtn, false);
+    setRefreshSpin(appsRefreshBtn, Boolean(appsAction));
+    appsRun = String(ev.run || '');
+    appsSerial = Number(ev.serial) || 0;
     const apps = (Array.isArray(ev.apps) ? ev.apps : []).slice();
     for (const app of apps) {
       if (app.authenticated === true)
         appsAwaitingAuth.delete(appAuthKey(app.name));
+      if (app.channel) appsAwaitingChannel.delete(appAuthKey(app.name));
     }
     apps.sort(
       (a, b) =>
         (b.authenticated === true) - (a.authenticated === true) ||
         String(a.label).localeCompare(String(b.label)),
     );
-    const connected = apps.filter(app => app.authenticated === true).length;
-    const error = String(ev.error || '');
-    appsSummary =
-      error ||
-      (apps.length
-        ? connected + ' of ' + apps.length + ' connected'
-        : 'Could not check the connectors. Press refresh to try again.');
-    appsFailed = Boolean(error);
+    // The closing question hands the focus back to the tile it was
+    // asked from, and the tile built below takes it over.
+    if (appQuestion) {
+      const asked = appQuestion.kissApp;
+      const now = apps.find(app => app.name === asked.name);
+      if (JSON.stringify(now) !== JSON.stringify(asked)) closeAppQuestion(true);
+    }
     // The apps awaited are keyed by machine: the same reply from
     // another machine has other tiles being connected.
     const painted = JSON.stringify([
       apps,
       panelsMachine,
       Array.from(appsAwaitingAuth.keys()),
+      Array.from(appsAwaitingChannel.keys()),
     ]);
+    const news = painted !== appsPainted || ev.error || ev.action;
+    if (news) {
+      appsSummary = String(ev.error || '') || appsCountText(apps);
+      appsFailed = Boolean(ev.error);
+    }
+    // Whether the line goes on telling of an app action: as it did,
+    // while one is under way or the reply has no news; else only of
+    // the failure of the action this reply answers.
+    const told =
+      appsAction || !news ? appsActionTold : Boolean(ev.action) && appsFailed;
     if (painted !== appsPainted) {
       appsPainted = painted;
       appTilePointed = null;
       appTileTapped = false;
+      // The app whose tile has the focus: its new tile takes it over
+      // (the reply to an app action rebuilds the tile its question
+      // was asked from), unless that one cannot be clicked.
+      const focused = appsList.contains(document.activeElement)
+        ? document.activeElement.parentElement.dataset.app
+        : '';
       appsShown.clear();
-      appsList.textContent = '';
+      for (const old of appsList.querySelectorAll('.app-tile')) old.remove();
+      // The new tiles go in around the question, which stays in the
+      // grid, right after its app's tile, with the focus it holds.
+      let before = appQuestion;
       for (const app of apps) {
         appsShown.set(app.name, app);
-        appsList.appendChild(appTile(app));
+        const tile = appTile(app);
+        appsList.insertBefore(tile, before);
+        if (before && app.name === before.kissApp.name) before = null;
+        if (app.name === focused && !tile.firstChild.disabled)
+          tile.firstChild.focus({preventScroll: true});
       }
     }
+    // Set last: the focus a tile built above took over is no move of
+    // the user's to a tile (onAppsFocus).
+    appsActionTold = told;
     showAppsStatus();
     applyMetaSectionLayout();
+  }
+
+  /**
+   * Whether `appsStatus` reply *ev* tells of an earlier time than the
+   * reply shown.  The machine's daemon numbers its replies in the
+   * order it read the apps in (`run`, `serial`:
+   * sidebar_panels.apps_reply), and replies may arrive in another
+   * order (a poll and an app action travel on two lanes to a
+   * remote machine): painted, a poll's reply read before the action
+   * would put back the badge of the channel just stopped.  A reply of
+   * another run (the daemon started anew, another machine) is no
+   * older, and neither is one without a number (an older daemon's, or
+   * the answer for a machine that is unreachable).
+   *
+   * @param {{run?: string, serial?: number}} ev The reply.
+   * @returns {boolean} Whether its apps are older than the ones shown.
+   */
+  function appsReplyIsOld(ev) {
+    return (
+      String(ev.run || '') === appsRun && (Number(ev.serial) || 0) < appsSerial
+    );
+  }
+
+  /**
+   * Take `appsStatus` reply *ev* of the machine the subpanels show.
+   * Its apps are painted (renderAppsStatus) unless they were read
+   * before the ones shown (appsReplyIsOld), or it answers an app
+   * action and has none (a daemon whose action raised read none).
+   * The reply to an app action (it names the `action`; the page
+   * has one under way at a time) is the action's outcome whatever its
+   * age: the action is over, a reply that is not painted still tells
+   * what went wrong (endAppAction), and the Schedule subpanel is asked
+   * again, as it lists the channel jobs the action removed, also when
+   * the disconnect after them failed.  A poll's reply that is not
+   * painted is dropped whole.
+   *
+   * @param {{apps?: Array<Object>, error?: string, action?: string,
+   *   run?: string, serial?: number}} ev The reply.
+   */
+  function handleAppsStatus(ev) {
+    const paint = !appsReplyIsOld(ev) && (!ev.action || Array.isArray(ev.apps));
+    if (!ev.action) {
+      if (paint) renderAppsStatus(ev);
+      return;
+    }
+    if (paint) {
+      appsAction = '';
+      renderAppsStatus(ev);
+    } else {
+      endAppAction(String(ev.error || ''));
+    }
+    api.getCronJobs(panelCommand());
+  }
+
+  /**
+   * An app action is over and its answer paints no apps: the
+   * refresh button rests, and the status line tells what went wrong
+   * (*error*), as after a painted reply, or is back at its text at
+   * rest.
+   *
+   * @param {string} error What went wrong, '' when the action went
+   *   through.
+   */
+  function endAppAction(error) {
+    appsAction = '';
+    setRefreshSpin(appsRefreshBtn, false);
+    if (error) {
+      appsSummary = error;
+      appsFailed = true;
+    }
+    appsActionTold = Boolean(error);
+    showAppsStatus();
+  }
+
+  /**
+   * The daemon connection dropped: the reply to an app action under
+   * way will not come, so the action is over for the page.  The line
+   * keeps saying what was under way, now as its text at rest, and the
+   * grid matches no reply any more: the first one after the reconnect
+   * rewrites the line, also when it finds no tile changed
+   * (renderAppsStatus).
+   */
+  function abandonAppAction() {
+    if (!appsAction) return;
+    appsSummary = appsAction;
+    appsFailed = false;
+    appsAction = '';
+    appsPainted = '';
+  }
+
+  /**
+   * Take *text*, an `error` event's, for the answer to the app
+   * action under way when it is a daemon saying it does not know the
+   * command.  Such a daemon is older than this page (one updated on
+   * disk and not yet restarted keeps serving the new page) and sends
+   * no `appsStatus` for the action: the action is over, and the status
+   * line says what to do about it.  With no action under way (it is
+   * over for the page: another machine is shown by now) the refusal
+   * tells nothing.
+   *
+   * @param {string} text The event's text.
+   */
+  function noteAppActionRefusal(text) {
+    if (appsAction && text === 'Unknown command: appAction')
+      endAppAction(
+        'This server runs an older version, without connector actions. Restart it to finish the update.',
+      );
   }
 
   /**
@@ -12891,22 +13944,111 @@
   }
 
   /**
-   * Launch the task that connects *app* in a new chat, unless one is
-   * already being awaited on the machine the subpanels show.  While
-   * the daemon is away nothing is launched (sendMessage holds prompts
-   * back then), like the refresh buttons: marking the app as
-   * connecting without a task would leave its tile dead until the wait
-   * lapsed.
+   * The prompt of the task that makes connected *app* a task channel:
+   * Sorcar asks which chat takes the tasks and who may send them,
+   * looks the ids up through the app's own agent and has the cron
+   * agent schedule the always-on gateway, whose job the daemon then
+   * reports as the app's `channel` (the badge on its tile).
    *
-   * @param {{name: string, label: string}} app The app to connect.
-   * @returns {boolean} Whether a task was launched.
+   * @param {{name: string, label: string}} app The app.
+   * @returns {string} The task prompt.
    */
-  function launchAppAuthTask(app) {
+  function appChannelPrompt(app) {
+    const agent = '"' + app.name + '" agent';
+    return [
+      'Set up my ' +
+        app.label +
+        ' app as a task channel for ' +
+        PRODUCT_NAME +
+        ': I send a task as a message in a ' +
+        app.label +
+        ' chat, ' +
+        PRODUCT_NAME +
+        ' runs it on this machine and replies in that chat with the result.',
+      '',
+      'This is an always-on gateway of the "' +
+        app.name +
+        '" third-party agent, scheduled by the cron agent. Do it yourself and ask me only what you cannot find out, one short question at a time:',
+      '- Which ' +
+        app.label +
+        ' chat takes the tasks (a channel, a group, a direct chat)? Use the ' +
+        agent +
+        ' (run_agent with agent "' +
+        app.name +
+        '") to list my chats when that helps me choose, and to turn a name into the id of the chat.',
+      '- Who may send tasks there? By default only me: find my own user id on ' +
+        app.label +
+        ' through the ' +
+        agent +
+        ' (ask me for my name there if you cannot tell) and make it the allow list, with pairing off. If I want other people too, add their ids, or turn pairing on so that an unknown sender gets a one-time code that I approve.',
+      '- If the allow list cannot keep other people out (' +
+        app.label +
+        ' gives every sender the same id or none, or I ask for a chat open to everyone), stop before you schedule anything: tell me that anyone who can write in that chat could then run tasks on this machine, and go on only when I agree.',
+      '- Before you schedule anything, read the latest messages of the chat through the ' +
+        agent +
+        ': the first check answers every message of an allowed sender that has no reply yet (up to the latest 50), and with pairing on it sends a code to every other sender. If there are such messages, tell me how many and ask whether to go on or to use an empty chat instead.',
+      '- Then hand it to the cron agent (run_agent with agent "cron"): an always-on ' +
+        app.name +
+        ' gateway on that chat id, checked every minute, with that allow list and pairing setting. Do not write the command yourself, and never schedule it as a prompt job.',
+      '- Verify it: have the cron agent run the job once now and report the outcome. If the check fails (the bot is not in the chat, a permission is missing, the chat id is wrong), fix the cause and run it again; if you cannot, have the job removed and tell me what blocks it.',
+      '',
+      'Finish by telling me in two or three lines where to write a task and who may, and that the ' +
+        app.label +
+        ' icon in the Connectors panel now carries a badge: a click on it stops the channel.',
+    ].join('\n');
+  }
+
+  /**
+   * Launch *prompt* as a task about *app* in a new chat and note in
+   * *awaiting* that the app waits for its outcome (appsAwaitingAuth: to
+   * be connected; appsAwaitingChannel: to be a task channel) and in
+   * which tab, unless it waits already on the machine the subpanels
+   * show.  Its tile is then drawn working, until a reply reports the
+   * outcome or the task ends (endAppTaskWait).  While the daemon is
+   * away nothing is launched
+   * (sendMessage holds prompts back then), like the refresh buttons:
+   * marking the app as waiting without a task would leave its tile
+   * dead until the wait lapsed.
+   *
+   * @param {{name: string, label: string}} app The app.
+   * @param {Map<string, number>} awaiting The wait to note the app in.
+   * @param {string} prompt The task prompt.
+   */
+  function launchAppTask(app, awaiting, prompt) {
     const key = appAuthKey(app.name);
-    if (!daemonConnected || appsAwaitingAuth.has(key)) return false;
-    appsAwaitingAuth.set(key, Date.now());
-    openNewChatWithPrompt(appAuthPrompt(app), true);
-    return true;
+    if (!daemonConnected || awaiting.has(key)) return;
+    openNewChatWithPrompt(prompt, true);
+    awaiting.set(key, {at: Date.now(), tab: activeTabId});
+    // The tile is painted waiting here, not from a reply: the grid
+    // matches none any more, so the next one builds it, also when the
+    // wait is over by then (renderAppsStatus).
+    appsPainted = '';
+    const tile = appsList.querySelector(
+      '.app-tile[data-app="' + app.name + '"]',
+    );
+    if (tile) paintAppTile(tile, app);
+    showAppsStatus();
+  }
+
+  /**
+   * The task of chat tab *tabId* ended: an app that waited for it
+   * (launchAppTask) waits no more, and the machine the subpanels show
+   * is asked what came of it, with a new probe after a connect task.
+   * The reply repaints the tile: with the app connected or its badge
+   * when the task did its job, and usable again when it was abandoned
+   * or failed.
+   *
+   * @param {string|undefined} tabId The tab whose task ended.
+   */
+  function endAppTaskWait(tabId) {
+    for (const awaiting of [appsAwaitingAuth, appsAwaitingChannel]) {
+      for (const [key, wait] of awaiting) {
+        if (wait.tab !== tabId) continue;
+        awaiting.delete(key);
+        if (daemonConnected)
+          requestSidebarPanels(awaiting === appsAwaitingAuth);
+      }
+    }
   }
 
   // ---- Recommendations subpanel ----
@@ -13716,7 +14858,7 @@
    * Only a view on screen reloads right away.  Task news marks BOTH
    * views dirty first, so a view out of sight (its section collapsed,
    * the panel hidden) reloads the moment it shows instead of staying
-   * stale.  The Schedule, Machines, Connectors, Skills Extensions
+   * stale.  The Schedule, Connectors, Skills Extensions
    * Plugins, Spend and Recommendations subpanels follow the same
    * machine as the views, from here too (syncSidebarPanelsMachine), as
    * do the model picker and an open settings sheet
@@ -13807,8 +14949,8 @@
   }
 
   /** The phone layout's task-info drawer closes so a content tab
-   *  opened from it (Explorer, Source Control) is visible; the docked
-   *  desktop panel stays. */
+   *  opened from it (Explorer, Source Control, Users) is visible; the
+   *  docked desktop panel stays. */
   function closeMetaDrawerForContent() {
     if (!document.body.classList.contains('remote-desktop'))
       setMetaDrawerOpen(false);
@@ -17617,10 +18759,32 @@
   let folderPickerSeq = 0;
   // What "Select Folder" does with the pick: make it the working
   // directory ('workdir', the default), add it to the Explorer as
-  // another top-level folder ('add'), or select it in a "default
-  // working directory" drop-down ('select': folderPickerTarget).
+  // another top-level folder ('add'), select it in a "default
+  // working directory" drop-down ('select': folderPickerTarget), or
+  // save the composer's prompt in it ('save': the "Save Prompt"
+  // dialog, which asks for the file's name too).  Each mode has its
+  // title and its name for the button.
+  const FOLDER_PICKER_LABELS = new Map([
+    ['workdir', ['Open Folder as Working Directory', 'Select Folder']],
+    ['add', ['Add Folder to Explorer', 'Add Folder']],
+    ['select', ['Choose the Default Working Directory', 'Select Folder']],
+    ['save', ['Save Prompt', 'Save']],
+  ]);
   let folderPickerMode = 'workdir';
   let folderPickerTarget = null;
+  // 'save' mode.  The prompt to write: the composer's text when its
+  // Save button opened the dialog.  The token of the request the
+  // dialog waits for ('prompt:<seq>', '' = none): the file's creation
+  // (fsAction newFile, which refuses a name that is taken), then its
+  // text (saveFile), under one token.  The file asked to be created.
+  let promptToSave = '';
+  let promptSaveSeq = 0;
+  let promptSaveToken = '';
+  let promptSaveFile = '';
+  // The name the dialog proposes for the file.
+  const PROMPT_FILE_NAME = 'prompt.md';
+  const PROMPT_ROOT_REFUSED =
+    'A prompt cannot be saved in a file-system root; pick a folder.';
   // The "New Folder" request the dialog waits for (token
   // 'picker-new:<seq>'): a later one, leaving the folder on screen or
   // closing the dialog raises the number, and the earlier request's
@@ -17628,7 +18792,8 @@
   let folderPickerNewSeq = 0;
   // The registered machine whose folders the dialog lists ('workdir'
   // mode, for a tab whose tasks run there: the pick becomes THAT
-  // machine's working directory); '' for this machine's.
+  // machine's working directory; 'save' mode likewise: the prompt is
+  // saved on that machine); '' for this machine's.
   let folderPickerMachine = '';
   // The folder on screen once the daemon has listed it ('' while its
   // listing is awaited, or failed), and the folder a "Select Folder"
@@ -17654,7 +18819,11 @@
       '<div class="folder-picker-list" role="listbox" aria-label="Folders"></div>' +
       '<div class="folder-picker-new" hidden><input type="text" class="folder-picker-new-name" aria-label="Name of the new folder" placeholder="Name of the new folder" spellcheck="false">' +
       '<button type="button" class="folder-picker-new-create">Create</button></div>' +
+      '<label class="folder-picker-file" hidden>File name' +
+      '<input type="text" class="folder-picker-file-name" autocomplete="off" autocapitalize="off" spellcheck="false"></label>' +
       '<div class="folder-picker-note"></div>' +
+      '<div class="folder-picker-replace" hidden><span class="folder-picker-replace-text"></span>' +
+      '<button type="button" class="folder-picker-replace-btn">Replace</button></div>' +
       '<div class="folder-picker-actions"><button type="button" class="folder-picker-new-btn">New Folder</button>' +
       '<button type="button" class="folder-picker-cancel">Cancel</button>' +
       '<button type="button" class="folder-picker-select">Select Folder</button></div></div>';
@@ -17667,11 +18836,21 @@
     overlay
       .querySelector('.folder-picker-cancel')
       .addEventListener('click', closeFolderPicker);
+    // promptsave-coverage:start
     overlay
       .querySelector('.folder-picker-select')
-      .addEventListener('click', () => {
-        selectPickedFolder(pickerPathValue(input) || folderPickerDir);
+      .addEventListener('click', selectTypedFolder);
+    overlay
+      .querySelector('.folder-picker-file-name')
+      .addEventListener('keydown', e => {
+        if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
+        selectTypedFolder();
       });
+    overlay
+      .querySelector('.folder-picker-replace-btn')
+      .addEventListener('click', replacePromptFile);
+    // promptsave-coverage:end
     overlay.querySelector('.folder-picker-up').addEventListener('click', () => {
       folderPickerNavigate(parentFolderPath(folderPickerDir));
     });
@@ -17775,6 +18954,17 @@
     return /^[A-Za-z]:$/.test(parent) ? parent + '\\' : parent;
   }
 
+  // promptsave-coverage:start
+  /**
+   * The dialog's button ("Select Folder", "Add Folder", "Save"), and
+   * Enter in the file-name box: pick the folder the path box names.
+   */
+  function selectTypedFolder() {
+    const input = folderPickerEl.querySelector('.folder-picker-input');
+    selectPickedFolder(pickerPathValue(input) || folderPickerDir);
+  }
+  // promptsave-coverage:end
+
   /**
    * "Select Folder": pick *dir* once the daemon has listed it.  The
    * folder on screen (or one of its listed subfolders, highlighted by
@@ -17801,28 +18991,199 @@
    * file-system root is refused however it was typed (the daemon lists
    * "/tmp/.." as "/"): the daemon never pins one as a workspace
    * (ServerApi.dispatch blanks it), so say so instead of half-applying.
+   * Nor does the daemon create a file there: it confines a file action
+   * to a workspace, which a root never is.  The "Save Prompt" dialog
+   * saves the prompt in any other folder and stays open until the
+   * daemon has written the file.
    * @param {string} dir The folder.
-   * @returns {boolean} Whether the pick was taken.
+   * @returns {boolean} Whether the pick closed the dialog.
    */
   function applyPickedFolder(dir) {
+    // promptsave-coverage:start
     if (isRootDir(dir)) {
-      folderPickerEl.querySelector('.folder-picker-note').textContent =
-        WORK_DIR_ROOT_REFUSED;
+      setFolderPickerNote(
+        folderPickerMode === 'save'
+          ? PROMPT_ROOT_REFUSED
+          : WORK_DIR_ROOT_REFUSED,
+      );
       return false;
     }
+    if (folderPickerMode === 'save') {
+      createPromptFile(dir);
+      return false;
+    }
+    // promptsave-coverage:end
     if (folderPickerMode === 'add') {
       closeFolderPicker();
       addExplorerRoot(dir);
     } else if (folderPickerMode === 'select') {
       const target = folderPickerTarget;
       closeFolderPicker();
-      pickDefaultWorkDir(target, dir);
+      pickFieldValue(target, dir);
     } else {
       // "Open Folder": the folder of the chat on screen.
       applyPickedWorkDir(dir, folderPickerMachine, activeTabId);
     }
     return true;
   }
+
+  // promptsave-coverage:start
+  /**
+   * The composer's Save button: ask where to save the prompt, with a
+   * dialog that names the file and browses for its folder, from the
+   * folder and on the machine the Explorer shows.
+   */
+  function savePromptAs() {
+    if (!inp.value) return;
+    promptToSave = inp.value;
+    openFolderPicker('save', sidebarMachine());
+  }
+
+  /**
+   * Show *message* as the folder dialog's note ('' clears it).
+   * @param {string} message
+   */
+  function setFolderPickerNote(message) {
+    folderPickerEl.querySelector('.folder-picker-note').textContent = message;
+  }
+
+  /**
+   * Show the "Save Prompt" dialog's question about the file at *path*,
+   * which exists, with its Replace button; '' takes the question away.
+   * @param {string} path The file, '' for none.
+   */
+  function askPromptReplace(path) {
+    const row = folderPickerEl.querySelector('.folder-picker-replace');
+    row.hidden = !path;
+    row.querySelector('.folder-picker-replace-text').textContent = path
+      ? path + ' already exists.'
+      : '';
+  }
+
+  /**
+   * Start a step of the dialog's save: the request's token is the
+   * new promptSaveToken.  None is started while the daemon is
+   * unreachable, which the note says (the request would be held for
+   * the next connection, where its answer finds no taker), nor while
+   * an answer is awaited.
+   * @returns {boolean} Whether the request may be sent.
+   */
+  function beginPromptSave() {
+    if (!daemonConnected) {
+      setFolderPickerNote('Not connected: try again when reconnected.');
+      return false;
+    }
+    if (promptSaveToken) return false;
+    setFolderPickerNote('');
+    askPromptReplace('');
+    promptSaveToken = 'prompt:' + ++promptSaveSeq;
+    return true;
+  }
+
+  /**
+   * "Save" for folder *dir*, which the daemon has listed: have the
+   * daemon create there the file the name box names.  The name may
+   * hold folders ("notes/plan.md"), which are created too.  A name
+   * that is taken is refused: the dialog then asks before it
+   * replaces that file (handlePromptFileCreated).
+   * @param {string} dir The folder.
+   */
+  function createPromptFile(dir) {
+    // The daemon reads a "\" in a name as "/" (fs_actions._safe_name);
+    // so must the path kept for Replace (promptSaveFile).
+    const name = pickerPathValue(
+      folderPickerEl.querySelector('.folder-picker-file-name'),
+    ).replace(/\\/g, '/');
+    if (!name) {
+      setFolderPickerNote('Enter the name of the file.');
+      return;
+    }
+    if (!beginPromptSave()) return;
+    promptSaveFile = joinPath(dir, name);
+    api.fsAction(
+      onMachine(
+        {
+          action: 'newFile',
+          path: dir,
+          name: name,
+          workDir: dir,
+          tabId: activeTabId,
+          token: promptSaveToken,
+        },
+        folderPickerMachine,
+      ),
+    );
+  }
+
+  /**
+   * The daemon's answer to createPromptFile: the prompt is written
+   * into the new file; of a file that was there already the dialog
+   * asks whether to replace it; any other refusal (a folder that is
+   * read-only, a name that is none) is shown.
+   * @param {{token: string, path: string, error?: string,
+   *     exists?: boolean}} ev The fsResult; `path` is the new file.
+   */
+  function handlePromptFileCreated(ev) {
+    if (String(ev.token) !== promptSaveToken) return;
+    if (!ev.error) {
+      writePromptFile(ev.path);
+      return;
+    }
+    promptSaveToken = '';
+    if (ev.exists) askPromptReplace(promptSaveFile);
+    else setFolderPickerNote(String(ev.error));
+  }
+
+  /** "Replace": write the prompt over the file the dialog asked about. */
+  function replacePromptFile() {
+    if (beginPromptSave()) writePromptFile(promptSaveFile);
+  }
+
+  /**
+   * Have the daemon write the prompt into the file at *path*, which
+   * exists: the save in flight created it, or the user had it
+   * replaced.
+   * @param {string} path The file.
+   */
+  function writePromptFile(path) {
+    api.saveFile(
+      onMachine(
+        {
+          path: path,
+          content: promptToSave,
+          force: true,
+          tabId: activeTabId,
+          token: promptSaveToken,
+        },
+        folderPickerMachine,
+      ),
+    );
+  }
+
+  /**
+   * The daemon's answer to writePromptFile: the dialog closes on a
+   * prompt that is saved, with a toast that names the file, and shows
+   * a refusal.
+   * @param {{token: string, ok?: boolean, path: string, error?: string}} ev
+   *     The fileSaved.
+   */
+  function handlePromptFileSaved(ev) {
+    if (String(ev.token) !== promptSaveToken) return;
+    promptSaveToken = '';
+    if (!ev.ok) {
+      setFolderPickerNote(String(ev.error));
+      return;
+    }
+    closeFolderPicker();
+    updateNotification({
+      id: 'prompt-saved',
+      message: 'Prompt saved to ' + ev.path,
+      severity: 'info',
+    });
+    // The Explorer may show the folder the file is in.
+    refreshSidebarDataViews(true);
+  }
+  // promptsave-coverage:end
 
   /**
    * "New Folder": show the row that names a folder to create in the
@@ -17898,33 +19259,39 @@
    * Explorer..." (the pick becomes an extra top-level folder), 'select'
    * for a "default working directory" drop-down (the pick is selected
    * in *target*, and the dialog starts in the folder selected there),
+   * 'save' for "Save Prompt" (the composer's prompt is saved in the
+   * pick, in the file the dialog names),
    * anything else for "Open Folder" (the pick becomes the working
-   * directory -- of the registered *machine* when one is named: the
-   * dialog then lists that machine's folders, from its working
-   * directory).
+   * directory).  With a registered *machine* the dialog lists that
+   * machine's folders, from its working directory, and the working
+   * directory picked, or the prompt saved, is that machine's.
    *
-   * @param {string} mode 'add', 'select' or 'workdir'.
+   * @param {string} mode 'add', 'select', 'save' or 'workdir'.
    * @param {string} [machine] The registered machine whose folders are
-   *     listed ('workdir' mode); '' or absent for this one.
-   * @param {HTMLSelectElement} [target] The drop-down the pick goes
-   *     into ('select' mode).
+   *     listed ('workdir' and 'save' modes); '' or absent for this one.
+   * @param {HTMLButtonElement} [target] The drop-down's button the pick
+   *     goes into ('select' mode).
    */
   function openFolderPicker(mode, machine, target) {
     const el = ensureFolderPicker();
-    folderPickerMode = mode === 'add' || mode === 'select' ? mode : 'workdir';
-    folderPickerMachine = folderPickerMode === 'workdir' ? machine || '' : '';
+    folderPickerMode = FOLDER_PICKER_LABELS.has(mode) ? mode : 'workdir';
+    folderPickerMachine = machine || '';
     folderPickerTarget = folderPickerMode === 'select' ? target : null;
+    // promptsave-coverage:start
+    const [title, button] = FOLDER_PICKER_LABELS.get(folderPickerMode);
     el.querySelector('#folder-picker-title').textContent =
-      folderPickerMode === 'add'
-        ? 'Add Folder to Explorer'
-        : folderPickerMode === 'select'
-          ? 'Choose the Default Working Directory'
-          : 'Open Folder as Working Directory' +
-            (folderPickerMachine
-              ? ' on ' + machineLabel(folderPickerMachine)
-              : '');
-    el.querySelector('.folder-picker-select').textContent =
-      folderPickerMode === 'add' ? 'Add Folder' : 'Select Folder';
+      title +
+      (folderPickerMachine ? ' on ' + machineLabel(folderPickerMachine) : '');
+    el.querySelector('.folder-picker-select').textContent = button;
+    // The "Save Prompt" dialog names the file too: the keyboard goes
+    // to that box, on the name without its extension.
+    const saving = folderPickerMode === 'save';
+    el.querySelector('.folder-picker-file').hidden = !saving;
+    const fileName = el.querySelector('.folder-picker-file-name');
+    fileName.value = PROMPT_FILE_NAME;
+    fileName.setSelectionRange(0, PROMPT_FILE_NAME.lastIndexOf('.'));
+    askPromptReplace('');
+    // promptsave-coverage:end
     el.hidden = false;
     hidePickerNewFolder();
     folderPickerNavigate(
@@ -17939,20 +19306,26 @@
     // Another window may have opened a folder since the last reply;
     // the refreshed configData repaints the list (setRecentWorkDirs).
     if (folderPickerMode === 'add') api.getConfig();
-    const input = el.querySelector('.folder-picker-input');
+    // promptsave-coverage:start
+    const input = saving ? fileName : el.querySelector('.folder-picker-input');
+    // promptsave-coverage:end
     window.setTimeout(() => {
       // The dialog may already be gone (a pick made at once), or its
       // "New Folder" row may have taken the keyboard
-      // (newDefaultWorkDirFolder).
+      // (renderFolderPickerItem).
       if (!el.hidden && el.querySelector('.folder-picker-new').hidden)
         input.focus();
     }, 0);
   }
 
+  // promptsave-coverage:start
   function closeFolderPicker() {
     folderPickerSelectPending = 0;
     folderPickerTarget = null;
     folderPickerNewSeq++;
+    // The answer to a save in flight finds no dialog.
+    promptSaveToken = '';
+    promptToSave = '';
     if (folderPickerEl) folderPickerEl.hidden = true;
   }
 
@@ -17960,11 +19333,15 @@
    * The daemon is back: an open picker lists its folder again, since
    * the listing it was waiting for when the connection dropped never
    * comes (a late copy is ignored: the new request has a new token).
+   * Nor does the answer to a save of the "Save Prompt" dialog, which
+   * the transport gave up with the connection: "Save" starts another.
    */
   function relistFolderPicker() {
-    if (folderPickerEl && !folderPickerEl.hidden)
-      folderPickerNavigate(folderPickerDir);
+    if (!folderPickerEl || folderPickerEl.hidden) return;
+    promptSaveToken = '';
+    folderPickerNavigate(folderPickerDir);
   }
+  // promptsave-coverage:end
 
   function folderPickerNavigate(path) {
     if (!folderPickerEl || !path) return;
@@ -18045,8 +19422,11 @@
    * header's drop-down, the folder picker), and the daemon listed it.
    * For a chat of this machine it is that chat's folder from now on
    * (tabWorkDirPicks) -- unless it is the folder the chat's defaults
-   * give, which the chat then follows again.  The daemon is told the
-   * tab's folder (pickWorkDir): it keeps the pick with the tab for
+   * give, which the chat then follows again, and unless the chat is in
+   * a project, whose default folder it runs in whatever is picked (the
+   * drop-down is locked for such a chat; this is the pick whose check
+   * was still out when the chat joined the project).  The daemon is
+   * told the tab's folder (pickWorkDir): it keeps the pick with the tab for
    * every surface, records the folder among those the drop-downs offer
    * and answers with a `tabs_state` (armPick); the other chats and the
    * default of Settings stay as they are.  A
@@ -18069,6 +19449,7 @@
       api.setWorkDir({workDir: dir, machine: machine});
       return;
     }
+    if (tabInProject(tabId)) return;
     const isDefault = samePath(dir, defaultWorkDirForTab(tabId));
     tabWorkDirPicks.delete(tabId);
     if (!isDefault) tabWorkDirPicks.set(tabId, dir);
@@ -18085,7 +19466,8 @@
    * The daemon's default folder is now *dir* (its workDirChanged
    * broadcast of a Settings save, on this or another surface): the
    * chats of this machine that follow the default run their next task
-   * in it, and the Settings sheet shows it.  A folder picker this
+   * in it, and the Settings sheet shows it, as does the panel of every
+   * project that has no folder of its own.  A folder picker this
    * surface has open is left alone (it only repaints its recent list).
    *
    * @param {string} dir The folder.
@@ -18094,6 +19476,7 @@
     configWorkDir = dir;
     showSelectedWorkDir(dir);
     renderDefaultWorkDirSetting();
+    paintProjectsPage();
   }
   // chatdefaults-coverage:end
 
@@ -18380,9 +19763,12 @@
    * The daemon's `machineWorkDirs` reply: remember the machine's
    * directories and default budget, and repaint the drop-down (and
    * the Task Info rows of a chat without task settings) when the
-   * active tab runs its tasks there.  The reply to a pick (`set`) that
-   * failed is reported like a refused local pick; a failed read is not
-   * (the drop-down shows no directory, "Choose ..." stays a pick away).
+   * active tab runs its tasks there, and the "Default working
+   * directory" of a Settings sheet open for the machine.  The
+   * machine's configData tells the same (noteMachineConfig).  The
+   * reply to a pick (`set`) that failed is reported like a refused
+   * local pick; a failed read is not (the drop-down shows no
+   * directory, "Choose ..." stays a pick away).
    *
    * @param {Object} ev The reply (machine, workDir, recentWorkDirs,
    *     maxBudget, set, error).
@@ -18406,6 +19792,8 @@
       recent: workDirRows(ev.recentWorkDirs),
       maxBudget: finiteBudget(ev.maxBudget),
     });
+    // The Settings sheet of the machine shows its default folder.
+    if (machine === settingsMachine) renderDefaultWorkDirSetting();
     if (activeMachine() === machine) renderChatWorkDir();
     // The Task Info rows of the chat the panel describes (the visible
     // chat, or the one a content tab left it on) show the directory
@@ -18495,6 +19883,9 @@
    * machine (asked from the daemon the first time the machine is
    * shown; machineWorkDirs): a machine directory nobody selected
    * leaves the placeholder selected, with the title still naming it.
+   * For a chat of this machine that is in a project the drop-down is
+   * locked (disabled) on the project's default folder, the one its
+   * tasks run in: that folder is changed in the project's settings.
    */
   function renderChatWorkDir() {
     if (!chatWorkDirSelect) return;
@@ -18509,6 +19900,8 @@
       requestMachineWorkDirs(machine);
     }
     const current = chatWorkDir(machine);
+    const locked = !machine && tabInProject(activeTabId);
+    chatWorkDirSelect.disabled = locked;
     chatWorkDirSelect.textContent = '';
     const dirs = chatWorkDirList(machine);
     const listed = current ? dirs.find(p => samePath(p, current)) : undefined;
@@ -18538,9 +19931,15 @@
       chatWorkDirSelect.selectedIndex = 0;
     }
     const where = machine ? ' on ' + machineLabel(machine) : '';
-    chatWorkDirSelect.title = current
-      ? 'The next task runs in ' + current + where
-      : 'Choose the working directory the next task runs in' + where;
+    if (locked) {
+      chatWorkDirSelect.title =
+        'This chat runs in the default working directory of its project' +
+        (current ? ': ' + current : '');
+    } else {
+      chatWorkDirSelect.title = current
+        ? 'The next task runs in ' + current + where
+        : 'Choose the working directory the next task runs in' + where;
+    }
     renderChatHeaderLabel(chatWorkDirSelect);
     renderChatHeaderSeparator();
   }
@@ -18609,7 +20008,6 @@
     renderChatWorkDir();
     refreshHistoryWorkDirOptions(chatWorkDirList(''));
     renderPickerRecentFolders();
-    renderDefaultWorkDirSetting();
   }
 
   /**
@@ -18778,100 +20176,96 @@
   }
 
   // projects-coverage:start
-  // ---- "Default working directory" drop-downs --------------------------
+  // ---- "Default working directory" buttons ------------------------------
   // The Settings sheet's and every project panel's (media/projects.js):
-  // the folder list of the chat header's drop-down, for a folder that
-  // is stored as a setting instead of being adopted at once.
+  // the widget of their "Default model" (wirePickField), a button that
+  // opens the picker's drop-down under itself, here with the folders
+  // of the chat header's drop-down, for a folder that is stored as a
+  // setting instead of being adopted at once.
 
   /**
-   * Fill a "default working directory" drop-down: an entry for no
-   * folder of its own when *noneLabel* names one (a project's "Same
-   * as KISS Sorcar"; the Settings sheet always has a folder), *value*
-   * itself when nobody selected it, the folders selected so far on
-   * this machine, then "Choose ..." (the folder picker, whose pick is
-   * selected here).  `select.dataset.value` keeps the folder selected:
-   * where the drop-down springs back to when "Choose ..." is picked.
+   * Fill the open drop-down for the "Default working directory" button
+   * *field*: the folders whose path contains *ql* among the button's
+   * own folder, the default folder of the button's machine and the
+   * folders selected so far there (pickFieldDirs); then "Choose ..."
+   * and "New folder ...", that machine's folder picker and the picker
+   * with its "New Folder" row open, whose pick becomes the button's
+   * (pickFieldValue).
    *
-   * @param {HTMLSelectElement} select The drop-down.
-   * @param {string} value The folder to select, '' for none.
-   * @param {string} noneLabel The text of the entry for no folder; ''
-   *     for a drop-down without one.
+   * @param {HTMLButtonElement} field The button the list is open for.
+   * @param {string} ql The search box's text, in lower case.
    */
-  function wireWorkDirSelect(select, value, noneLabel) {
-    const dirs = recentWorkDirs.map(r => r.path);
-    if (value && !dirs.some(p => samePath(p, value))) dirs.unshift(value);
-    select.textContent = '';
-    if (noneLabel) appendOption(select, '', noneLabel);
-    dirs.forEach(dir => appendOption(select, dir, dir));
-    appendOption(select, '', 'Choose ...').dataset.choose = '1';
-    select.value = dirs.find(p => samePath(p, value)) || '';
-    select.dataset.value = select.value;
-    select.dataset.none = noneLabel;
-    if (!select.dataset.wired) {
-      select.dataset.wired = '1';
-      select.addEventListener('input', onDefaultWorkDirPick);
-      select.addEventListener('change', onDefaultWorkDirPick);
+  function renderFolderRows(field, ql) {
+    const known = pickFieldDirs(field);
+    const dirs = known.recent.map(r => r.path);
+    for (const dir of [known.workDir, field.dataset.value]) {
+      if (dir && !dirs.some(p => samePath(p, dir))) dirs.unshift(dir);
     }
-  }
-
-  /**
-   * A pick in a "default working directory" drop-down, which a browser
-   * announces twice: `input`, then `change`.  "Choose ..." is not a
-   * value: the form around the drop-down hears of neither event, the
-   * drop-down springs back, and the folder picker opens (its pick comes
-   * back through pickDefaultWorkDir).  Any other entry is the value.
-   *
-   * @param {Event} e The drop-down's input or change event.
-   */
-  function onDefaultWorkDirPick(e) {
-    const select = e.currentTarget;
-    if (!select.options[select.selectedIndex].dataset.choose) {
-      select.dataset.value = select.value;
-      return;
+    for (const dir of dirs) {
+      if (dir.toLowerCase().indexOf(ql) >= 0)
+        modelList.appendChild(renderFolderItem(field, dir));
     }
-    e.stopPropagation();
-    if (e.type === 'input') return;
-    select.value = select.dataset.value;
-    openFolderPicker('select', '', select);
-  }
-
-  /**
-   * Select folder *dir* in a "default working directory" drop-down (the
-   * folder picker's pick) and tell the form around it, as a pick from
-   * the list does.
-   *
-   * @param {HTMLSelectElement} select The drop-down.
-   * @param {string} dir The folder, in the daemon's spelling.
-   */
-  function pickDefaultWorkDir(select, dir) {
-    wireWorkDirSelect(select, dir, select.dataset.none);
-    select.dispatchEvent(new Event('change', {bubbles: true}));
-  }
-
-  /**
-   * Repaint the Settings sheet's "Default working directory" from this
-   * daemon's folder (configWorkDir) and folder list -- unless the user
-   * has picked another folder there that the sheet has yet to save.
-   */
-  function renderDefaultWorkDirSetting() {
-    if (settingsEditedFields.has('cfg-default-work-dir')) return;
-    wireWorkDirSelect(
-      document.getElementById('cfg-default-work-dir'),
-      configWorkDir,
-      '',
+    modelList.appendChild(renderFolderPickerItem(field, 'Choose ...', false));
+    modelList.appendChild(
+      renderFolderPickerItem(field, 'New folder ...', true),
     );
   }
 
   /**
-   * The `New folder` button of a project panel: the folder picker with
-   * its "New Folder" row open.  The folder made there (or any folder
-   * picked instead) is selected in *select*.
+   * A folder's row of the list of a "Default working directory" button.
    *
-   * @param {HTMLSelectElement} select The panel's drop-down.
+   * @param {HTMLButtonElement} field The button the list is open for.
+   * @param {string} dir The folder.
+   * @returns {HTMLElement} The row; a press on it picks the folder.
    */
-  function newDefaultWorkDirFolder(select) {
-    openFolderPicker('select', '', select);
-    showPickerNewFolder();
+  function renderFolderItem(field, dir) {
+    const active = samePath(dir, field.dataset.value);
+    const row = mkEl('div', 'model-item' + (active ? ' active' : ''));
+    // As a model's name, a path too long for the row loses its
+    // beginning, not its last folder (renderModelItem).
+    const name = mkEl('span', 'model-item-name');
+    name.textContent = '\u200e' + dir + '\u200e';
+    row.appendChild(name);
+    row.title = dir;
+    row.addEventListener('click', () => {
+      pickFieldValue(field, dir);
+    });
+    return row;
+  }
+
+  /**
+   * A row of the list of a "Default working directory" button that
+   * opens the folder picker for the button, on the folders of the
+   * button's machine: the folder picked there, or made there, becomes
+   * the button's.
+   *
+   * @param {HTMLButtonElement} field The button the list is open for.
+   * @param {string} label The row's text.
+   * @param {boolean} create Whether the picker opens with its "New
+   *     Folder" row on show, the keyboard in its box.
+   * @returns {HTMLElement} The row.
+   */
+  function renderFolderPickerItem(field, label, create) {
+    const row = mkEl('div', 'model-item');
+    row.textContent = label;
+    row.addEventListener('click', () => {
+      closeModelDD();
+      openFolderPicker('select', pickFieldMachine(field), field);
+      if (create) showPickerNewFolder();
+    });
+    return row;
+  }
+
+  /**
+   * Repaint the Settings sheet's "Default working directory" from the
+   * default folder of the machine the sheet is for (pickFieldDirs) --
+   * unless the user has picked another folder there that the sheet has
+   * yet to save.
+   */
+  function renderDefaultWorkDirSetting() {
+    if (settingsEditedFields.has('cfg-default-work-dir')) return;
+    const field = document.getElementById('cfg-default-work-dir');
+    wirePickField(field, 'folder', pickFieldDirs(field).workDir);
   }
 
   // ---- Projects ---------------------------------------------------------
@@ -18917,6 +20311,19 @@
         ? chatProjects.get(tab.backendChatId)
         : tabProjectPicks.get(tab.id)) || ''
     );
+  }
+
+  /**
+   * Whether the chat of tab *tabId* is in a project: its tasks then
+   * run in the project's default folder (workDirForTab), and the
+   * header's folder drop-down is locked on it (renderChatWorkDir).
+   *
+   * @param {string} tabId A tab's id.
+   * @returns {boolean} False for no such tab and for a chat in no project.
+   */
+  function tabInProject(tabId) {
+    const tab = getTab(tabId);
+    return !!tab && !!tabProjectId(tab);
   }
 
   /**
@@ -19135,9 +20542,7 @@
         newContentViewEl(tab, 'projects-tab-view'),
         {
           api: api,
-          wireWorkDirSelect: wireWorkDirSelect,
-          wireModelField: wireModelField,
-          newFolder: newDefaultWorkDirFolder,
+          wirePickField: wirePickField,
           dressSecretInput: dressSecretInput,
           close: closeProjectsTab,
         },
@@ -19173,6 +20578,11 @@
       projects: projects,
       config: Object.assign({}, productConfig, {
         victory_sound: chatSoundsEnabled(),
+        // The folder and the model of the Settings sheet, by the
+        // names a project stores its own under: a panel shows them
+        // for a project that has none of its own.
+        default_work_dir: configWorkDir,
+        default_model: machineModels.get('').selected,
       }),
       apiKeys: productApiKeys,
     });
@@ -19192,13 +20602,15 @@
 
   /**
    * A new chat in project *id* on screen: the chat the user is on when
-   * it is still new, else the one "+" opens (openNewChat).  It starts
-   * in the project's default working directory.
+   * it is still new, else the one "+" opens (openNewChat).  It is a
+   * chat of this machine, whose projects these are, whatever machine
+   * the header's drop-down showed, and starts in the project's default
+   * working directory.
    *
    * @param {string} id The project's id.
    */
   function openNewChatInProject(id) {
-    openNewChat();
+    openNewChat('');
     setTabProject(getTab(activeTabId), id);
   }
 
@@ -19465,7 +20877,8 @@
 
   // steer-coverage:start
   /**
-   * The Message panel of a `prompt` event flagged `steer`.  The panel
+   * The Message panel of a `prompt` event flagged `steer`.  Its header
+   * names the user who sent the message (labelPromptUser).  The panel
    * remembers the ids the message was sent under (`data-steer-ids`),
    * by which a `steer_settled` event names it.  A message the agent
    * has not read yet (the daemon flagged its echo `queued`) also gets
@@ -19481,6 +20894,7 @@
    */
   function steerMessagePanel(ev, target, ownerTabId) {
     const panel = createUserMessagePanel(ev.text || '', ev.ts);
+    labelPromptUser(panel.querySelector('.task-panel-h'), ev);
     const ids = Array.isArray(ev.promptIds) ? ev.promptIds : [];
     if (!ids.length) return panel;
     panel.dataset.steerIds = JSON.stringify(ids);
@@ -19625,8 +21039,9 @@
    * A task's info rows as HTML for the task panels of a saved page
    * (the live panels show none: the Task Info panel carries them):
    * the rows of the Task Info panel but its Tags row (the tags are a
-   * label the user edits, not a fact of the run), in the panel's order
-   * and with its labels — Tokens, Cost, Steps, Time, Machine, Workdir,
+   * label the user edits, not a fact of the run) and its User row (a
+   * saved page, which may be published, names nobody), in the panel's
+   * order and with its labels — Tokens, Cost, Steps, Time, Machine, Workdir,
    * Max budget, Date, Base model, Chat id, Task id, then Parent task
    * and Agent when the task has them — an unknown value shown as '—'
    * like the panel shows it.
@@ -19813,8 +21228,8 @@
   }
 
   /**
-   * Paint an optional task-info row (Parent task, Agent): hidden when
-   * its text is the '—' placeholder, shown with the text otherwise.
+   * Paint an optional task-info row (User, Parent task, Agent): hidden
+   * when its text is the '—' placeholder, shown with the text otherwise.
    *
    * @param {string} itemId The row element's id.
    * @param {string} valueId The row's value element's id.
@@ -20243,9 +21658,10 @@
   /**
    * Paint the task-settings items of the task-info panel (#meta-panel:
    * the desktop dock or the phone drawer): Workdir, Max budget, Date,
-   * Base model, Chat id, Task id
-   * and — when the task has one — Parent task.  This is the choke point every task-settings repaint (tab
-   * switch, task_settings event, scroll into a neighbouring task) goes
+   * Base model, Chat id, Task id and — when the task has one — User
+   * (the login e-mail address of who sent it) and Parent task.  This
+   * is the choke point every task-settings repaint (tab switch,
+   * task_settings event, scroll into a neighbouring task) goes
    * through, so the items always describe the task the tab label
    * names.  The settings of a task that ran on a registered machine
    * are that machine's daemon's (relayed with its transcript), so the
@@ -20285,6 +21701,11 @@
     setMetaValue(
       'meta-machine',
       metaText(s ? taskMachineText(chatTabId) : machineText(next.machine)),
+    );
+    setMetaOptionalRow(
+      'meta-user-item',
+      'meta-user',
+      metaText(s ? s.user : ''),
     );
     setMetaValue('meta-date', metaText(s ? taskStartText(s.start_ts) : ''));
     setMetaValue('meta-model', metaText(s ? s.model : ''));
@@ -20561,11 +21982,12 @@
   }
   // launchswitch-coverage:end
 
-  /** Show the composer's clear and save buttons while it has text. */
+  /** Show the composer's clear, save and autocomplete buttons while it has text. */
   function syncClearBtn() {
     const display = inp.value ? '' : 'none';
     if (inputClearBtn) inputClearBtn.style.display = display;
     inputSaveBtn.style.display = display;
+    autocompleteBtn.style.display = display;
   }
 
   /** Grow or shrink the composer to fit its text. */
@@ -20573,233 +21995,6 @@
     inp.style.height = 'auto';
     inp.style.height = inp.scrollHeight + 'px';
   }
-
-  // savedinput-coverage:start
-  // The text the composer's Save button kept: a crash of the page or of
-  // the daemon, or a lost connection, does not cost it.  It is one text,
-  // in the daemon's file (`saveInputDraft`, answered by `inputDraft`;
-  // `getInputDraft` reads it) and, since the daemon may be away, in this
-  // browser.  The browser's copy is one for all its windows, so every
-  // function reads it from localStorage:
-  //   text   the saved text; '' while its removal is owed;
-  //   tabId  the chat whose prompt box holds it, the only one whose
-  //          Send or Clear removes it; '' when no box does;
-  //   owed   the daemon has not answered the newest save or removal;
-  //   was    the texts the daemon's file may hold: what its last answer
-  //          said and every text saved here since.  A removal names
-  //          them, and the daemon deletes no other text.
-  //   rev    the save or removal the copy is of, a new name for each:
-  //          the answer to another one, posted by a window that has
-  //          not seen this one, counts for nothing.  It outlives the
-  //          text a removal took: the copy the daemon's answer leaves
-  //          has no text and still names the removal, so that a read
-  //          sent before it is not taken for one sent after.
-  // Typed text is safe from all of it: the saved text is only ever put
-  // into an EMPTY prompt box, once per page load (placeSavedInput).
-  const SAVED_INPUT_KEY = 'kiss-saved-input';
-  // The daemon's limit (MAX_INPUT_DRAFT_BYTES in server/input_draft.py).
-  const SAVED_INPUT_MAX_BYTES = 1000000;
-  // This page's number of its newest save or removal: the daemon's
-  // answer echoes it, and an answer to an older one counts for nothing.
-  // With it, the `rev` of the copy that was posted, and of the copy as
-  // it was when the file was asked for last.
-  let savedInputSeq = 0;
-  let savedInputPostedRev;
-  let savedInputReadRev;
-  // In this page load: the daemon has said what its file holds, and a
-  // tabs snapshot which chats exist.  The saved text is placed when the
-  // second of the two is known, and never again.
-  let savedInputFileKnown = false;
-  let savedInputChatsKnown = false;
-
-  /** The browser's copy; an empty one when nothing is stored. */
-  function loadSavedInput() {
-    try {
-      const copy = JSON.parse(window.localStorage.getItem(SAVED_INPUT_KEY));
-      if (typeof copy.text === 'string' && Array.isArray(copy.was)) return copy;
-    } catch {
-      // No storage, nothing stored, or not what storeSavedInput wrote.
-    }
-    return {text: '', tabId: '', owed: false, was: []};
-  }
-
-  /** Replace the browser's copy by `saved` (none is kept of no text with
-   *  nothing owed that names no save or removal).  Returns whether the
-   *  browser has room for it. */
-  function storeSavedInput(saved) {
-    try {
-      if (saved.text || saved.owed || saved.rev) {
-        window.localStorage.setItem(SAVED_INPUT_KEY, JSON.stringify(saved));
-      } else {
-        window.localStorage.removeItem(SAVED_INPUT_KEY);
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** Show `message` as the Save button's toast: news, or an 'error'. */
-  function toastSavedInput(message, severity = 'info') {
-    updateNotification({id: 'saved-input', message, severity});
-  }
-
-  /** The browser's copy is new, or the daemon is back and has not
-   *  answered it: it takes a new number and, while the daemon is
-   *  reachable, is posted: the text to keep, or ('') the removal of the
-   *  texts in `was`.  Either may reach the daemon twice without harm. */
-  function postSavedInput() {
-    savedInputSeq += 1;
-    if (!daemonConnected) return;
-    const {text, was, rev} = loadSavedInput();
-    savedInputPostedRev = rev;
-    api.saveInputDraft({text, was, seq: savedInputSeq});
-  }
-
-  /** The Save button: keep the composer's text. */
-  function saveComposerText() {
-    const text = inp.value;
-    if (!text) return;
-    if (utf8ByteLength(text) > SAVED_INPUT_MAX_BYTES) {
-      toastSavedInput('Not saved: the text is longer than 1 MB.', 'error');
-      return;
-    }
-    const {was} = loadSavedInput();
-    const tabId = chatTargetTabId();
-    const saved = {text, tabId, owed: true, was, rev: genTabId()};
-    if (!was.includes(text)) saved.was = was.concat(text);
-    if (!storeSavedInput(saved)) {
-      toastSavedInput('Not saved: this browser cannot keep the text.', 'error');
-      return;
-    }
-    // The chat's session draft is the saved text now: a page started
-    // after a crash shows it in its own box, not an older draft.
-    persistTabState();
-    postSavedInput();
-    if (daemonConnected) return;
-    toastSavedInput(
-      'Saved in this browser. The file is written when the server ' +
-        'connection is back.',
-    );
-  }
-
-  /** Whether chat tab `tab` has the prompt box of the saved text `saved`:
-   *  not another chat's box, nor the answer box of a question (the prompt
-   *  is parked under it).  Until the first tabs snapshot the boot tab,
-   *  unknown to the daemon, is the box of the chat whose draft it holds. */
-  function holdsSavedInput(tab, saved) {
-    const boot = !tab.inRegistry && !tab.isSubagentTab;
-    const shown = [tab.id, (boot && savedActiveTabId) || tab.id];
-    return shown.includes(saved.tabId) && tab.askPendingQuestion === null;
-  }
-
-  /** The composer's text was sent, or emptied with the clear button.  If
-   *  it was the prompt box of the saved text, that text has served: it
-   *  leaves the browser now, with the session draft the Save wrote, and
-   *  the daemon's file when the daemon is reached. */
-  function dropSavedInput() {
-    const saved = loadSavedInput();
-    const tab = getTab(chatTargetTabId());
-    if (!saved.text || !holdsSavedInput(tab, saved)) return;
-    const removal = {text: '', tabId: '', owed: true, was: saved.was};
-    storeSavedInput({...removal, rev: genTabId()});
-    persistTabState();
-    postSavedInput();
-  }
-
-  /** The composer's text of chat tab `from` moved to chat `to` ("+", or
-   *  the boot tab's edit at the first snapshot): its saved text follows. */
-  function rehomeSavedInput(from, to) {
-    const saved = loadSavedInput();
-    if (holdsSavedInput(from, saved)) storeSavedInput({...saved, tabId: to});
-  }
-
-  /** Find the saved text its prompt box and, with `fill`, put it there as
-   *  if typed: the box of the chat it was saved in or, when that chat is
-   *  gone or another browser saved the text, of the chat on screen.  Only
-   *  an EMPTY prompt box is filled.  The chat it was saved in stays its
-   *  chat whatever its box holds; the chat on screen becomes its chat
-   *  when its box is filled or holds exactly the text already.  Otherwise
-   *  the text is in no box, and stays in the file for the next page load. */
-  function placeSavedInput(fill) {
-    const saved = loadSavedInput();
-    if (!saved.text) return;
-    const own = getTab(saved.tabId);
-    const tab = own || getTab(chatTargetTabId());
-    // The text of the tab's prompt box; a file tab has no composer, and
-    // the answer box of a question is no prompt box.
-    const prompt = !tab.isContentTab && tab.askPendingQuestion === null;
-    const box = prompt ? composerTextOf(tab) : null;
-    if (!own) {
-      const taken = (fill && box === '') || box === saved.text;
-      // No room to note the box: the text stays in the file, unplaced.
-      if (!storeSavedInput({...saved, tabId: taken ? tab.id : ''})) return;
-    }
-    if (fill && box === '') setComposerTextOf(tab, saved.text);
-  }
-
-  /** A tabs snapshot has been applied.  The first of the page load says
-   *  which chats exist and has given them the last session's drafts: the
-   *  saved text finds its box, and is put there once the daemon has spoken. */
-  function placeSavedInputAtStart() {
-    if (savedInputChatsKnown) return;
-    savedInputChatsKnown = true;
-    placeSavedInput(savedInputFileKnown);
-  }
-
-  /** The daemon is reachable (again).  A save or removal it has not
-   *  answered is posted again, whatever the transport still sends of the
-   *  earlier post, whose answer counts no more.  With nothing owed it is
-   *  asked what its file holds, until it has said so in this page load. */
-  function syncSavedInput() {
-    const {owed, rev} = loadSavedInput();
-    if (owed) {
-      postSavedInput();
-    } else if (!savedInputFileKnown) {
-      savedInputReadRev = rev;
-      api.getInputDraft({});
-    }
-  }
-
-  /** The daemon's word on the saved text: the `inputDraft` event `ev`
-   *  {text, path} says what the file holds now.  With `seq` it answers
-   *  the saveInputDraft of that number, with `error` when the file is as
-   *  it was; without `seq` it answers getInputDraft. */
-  function handleInputDraft(ev) {
-    const saved = loadSavedInput();
-    const answer = ev.seq !== undefined;
-    // An answer counts for the newest save or removal only: this page's
-    // newest post, of the copy as it still is (another window may have
-    // saved or removed since, and owes that); a read, of the copy as it
-    // was when the file was asked for, with nothing owed (the file as
-    // read is older than a save or removal made since).
-    const posted =
-      ev.seq === savedInputSeq && saved.rev === savedInputPostedRev;
-    const read = saved.rev === savedInputReadRev;
-    if (answer ? !saved.owed || !posted : saved.owed || !read) return;
-    const text = String(ev.text || '');
-    if (ev.error) {
-      // The copy stays owed: the next connection posts it again.
-      storeSavedInput({...saved, was: [text, saved.text].filter(Boolean)});
-      toastSavedInput(String(ev.error), 'error');
-    } else {
-      // Another text than this browser's: another browser saved it, or
-      // it survived this browser's removal.  It is no chat's yet.
-      const own = text === saved.text;
-      const tabId = own ? saved.tabId : '';
-      const was = text ? [text] : [];
-      const copy = {text, tabId, owed: false, was, rev: saved.rev};
-      // With no room for another browser's text this browser keeps no
-      // text, rather than its older one.
-      if (!storeSavedInput(copy) && !own)
-        storeSavedInput({...copy, text: '', was: []});
-      if (answer && own && text) toastSavedInput(`Saved to ${ev.path}.`);
-    }
-    if (savedInputFileKnown) return;
-    savedInputFileKnown = true;
-    if (savedInputChatsKnown) placeSavedInput(true);
-  }
-  // savedinput-coverage:end
 
   let state = mkS();
   let lastToolName = '';
@@ -21238,8 +22433,10 @@
   // running: the composer then drafts the message queued for the running
   // agent, and that draft deserves the same history / suggestion help as a
   // fresh task (the daemon's ``complete`` never depended on the run state).
+  // Neither is asked for while the autocomplete is turned off.
   function requestGhost() {
     clearGhost();
+    if (!autocompleteEnabled()) return;
     if (!inp.value) return;
     if (getAtCtx() || getSlashCtx()) return;
     if (inp.selectionStart < inp.value.length) return;
@@ -21256,6 +22453,76 @@
       );
     }, 300);
   }
+
+  // autocomplete-coverage:start
+  // The composer's autocomplete: the ghost text that completes what is
+  // typed, and the list of suggestions under it.  The button left of
+  // Save turns both off, and on again, for this browser and all its
+  // windows.  The lists that "@" (files) and "/" (commands) open are
+  // asked for by name and stay.
+  const AUTOCOMPLETE_KEY = 'kissAutocomplete';
+
+  /**
+   * Whether the autocomplete is on: it is until the button turns it
+   * off, and in a browser that keeps no setting.
+   * @returns {boolean}
+   */
+  function autocompleteEnabled() {
+    try {
+      return window.localStorage.getItem(AUTOCOMPLETE_KEY) !== 'off';
+    } catch (_e) {
+      return true;
+    }
+  }
+
+  /**
+   * Say on the button what a press of it does; while the autocomplete
+   * is off its icon is struck through.
+   */
+  function renderAutocompleteBtn() {
+    const on = autocompleteEnabled();
+    const label = on ? 'Turn off autocomplete' : 'Turn on autocomplete';
+    autocompleteBtn.classList.toggle('is-off', !on);
+    autocompleteBtn.dataset.tooltip = label;
+    autocompleteBtn.setAttribute('aria-label', label);
+  }
+
+  /**
+   * The setting changed, by the button or in another window: the
+   * button follows and, with the autocomplete off, the suggestion and
+   * the list of suggestions on screen go.  A list of files or commands
+   * stays.
+   */
+  function applyAutocompleteSetting() {
+    renderAutocompleteBtn();
+    if (autocompleteEnabled()) return;
+    clearGhost();
+    if (!getAtCtx() && !getSlashCtx()) hideAC();
+  }
+
+  /**
+   * The button: turn the autocomplete off, or on again; the keyboard
+   * goes back to the composer.  Turned on, the next keystroke asks for
+   * suggestions.
+   */
+  function toggleAutocomplete() {
+    try {
+      window.localStorage.setItem(
+        AUTOCOMPLETE_KEY,
+        autocompleteEnabled() ? 'off' : 'on',
+      );
+    } catch (_e) {
+      // This browser keeps no setting: the autocomplete stays on.
+    }
+    applyAutocompleteSetting();
+    inp.focus();
+  }
+
+  renderAutocompleteBtn();
+  window.addEventListener('storage', ev => {
+    if (ev.key === AUTOCOMPLETE_KEY) applyAutocompleteSetting();
+  });
+  // autocomplete-coverage:end
 
   function esc(t) {
     const d = document.createElement('div');
@@ -24676,15 +25943,16 @@
           tState.lastToolCallEl.classList.contains('tc-question')
         ) {
           // The tool returns the user's words: render a separate user
-          // bubble, not agent output nested inside the question.
-          target.appendChild(
-            createUserTextPanel(
-              'user-msg tc-question-answer',
-              'Response',
-              ev.content || '',
-              ev.ts,
-            ),
+          // bubble, not agent output nested inside the question.  Its
+          // header names the user who answered (labelPromptUser).
+          const answer = createUserTextPanel(
+            'user-msg tc-question-answer',
+            'Response',
+            ev.content || '',
+            ev.ts,
           );
+          labelPromptUser(answer.querySelector('.task-panel-h'), ev);
+          target.appendChild(answer);
           // The tool returned: the question is answered.  A tab still
           // answering it (the answer was given on another surface while
           // this one was away, so its askUserDone was missed and the
@@ -24803,7 +26071,11 @@
           delete el.dataset.early;
         }
         el.dataset.rawText = ev.text || '';
-        addCollapse(el, el.querySelector('.' + cls + '-h'), ev.ts);
+        const header = el.querySelector('.' + cls + '-h');
+        addCollapse(el, header, ev.ts);
+        // userspanel-coverage:start
+        labelPromptUser(header, ev);
+        // userspanel-coverage:end
         collapsePreview(el);
         hlBlock(el);
         if (fresh) target.appendChild(el);
@@ -25358,17 +26630,10 @@
   // tableak-coverage:end
 
   // The reads the page issues on its own, with nothing the user did:
-  // the projects at every (re)connect (sendReady), the composer's saved
-  // draft (syncSavedInput), the tags of the task on show
-  // (requestMetaTags) and the lists of the Skills · Extensions · Plugins
-  // subpanel, at every connect and poll (requestSkillsPanes).
-  const OWN_READS = [
-    'getProjects',
-    'getInputDraft',
-    'getTaskTags',
-    'getSkills',
-    'getPackages',
-  ];
+  // the projects at every (re)connect (sendReady), the tags of the task
+  // on show (requestMetaTags) and the lists of the Skills · Extensions ·
+  // Plugins subpanel, at every connect and poll (requestSkillsPanes).
+  const OWN_READS = ['getProjects', 'getTaskTags', 'getSkills', 'getPackages'];
 
   /**
    * Whether *text*, an `error` event's, is a daemon saying it does not
@@ -26391,14 +27656,13 @@
   /**
    * Note machine labels from a `history` reply (or the cached page):
    * the rows' machine chips are built with them, and the chat header's
-   * drop-down, the Machines subpanel and the Task Info panel's Machine
+   * drop-down and the Task Info panel's Machine
    * row follow a change.
    * @param {Object} labels Machine name to label.
    */
   function adoptMachineLabels(labels) {
     if (!noteMachineLabels(labels)) return;
     renderChatMachine();
-    if (lastMachinesEvent) renderMachines(lastMachinesEvent);
     updateMetaTaskDetails(metaShownSettings);
   }
 
@@ -26554,6 +27818,26 @@
     job(done);
   }
 
+  // The user's audio choices (media/audioPrefs.js, the Settings
+  // sheet's "Voice and Speech"): a mute of everything this page
+  // sounds, and the speaker it sounds on.  A page without that script
+  // is never muted and plays on the browser's default speaker.
+
+  /** Whether the user muted the page's sounds and speech. */
+  function audioMuted() {
+    return !!window.KissAudio && window.KissAudio.muted();
+  }
+
+  /**
+   * Start *player* on the speaker the user chose.
+   *
+   * @param {HTMLAudioElement} player The clip to start.
+   * @returns {Promise|undefined} What `player.play()` returns.
+   */
+  function playOnSpeaker(player) {
+    return window.KissAudio ? window.KissAudio.play(player) : player.play();
+  }
+
   function playTalkAudio(ev, onDone) {
     const done = typeof onDone === 'function' ? onDone : function () {};
     let player = null;
@@ -26571,7 +27855,8 @@
       player.onabort = finish;
       // There is no pause control, so a `pause` is terminal: the user
       // agent paused the clip (tab backgrounded, incoming call, audio
-      // focus lost) and `ended` will never follow -- without this the
+      // focus lost) or the user muted the page (audioPrefs.js pauses
+      // what sounds), and `ended` will never follow -- without this the
       // queue stays busy and every later `talk` is swallowed for the
       // life of the page.  The paused player is retired before the
       // queue moves on: its source is dropped, so a user-agent resume
@@ -26582,7 +27867,7 @@
         retireTalkPlayer(player);
         finish();
       };
-      const played = player.play();
+      const played = playOnSpeaker(player);
       if (played && typeof played.catch === 'function') {
         played.catch(() => {
           clearTalkPlayer(player);
@@ -26681,14 +27966,16 @@
   });
 
   /**
-   * Whether a chat sound may play: the project of the chat decides
-   * when it has a say, else the user's choice for this browser.
+   * Whether a chat sound may play: never while the user has muted the
+   * page (audioMuted); else the project of the chat decides when it
+   * has a say, else the user's choice for this browser.
    *
    * @param {boolean|undefined} ofProject What the project's own setting
    *     says; undefined when no project has a say.
    * @returns {boolean} True when the sound is wanted.
    */
   function chatSoundsWanted(ofProject) {
+    if (audioMuted()) return false;
     return ofProject === undefined ? chatSoundsEnabled() : ofProject;
   }
 
@@ -26706,7 +27993,7 @@
     if (!url || typeof window.Audio !== 'function') return;
     if (!chatSoundsWanted(ofProject)) return;
     try {
-      const played = new window.Audio(url).play();
+      const played = playOnSpeaker(new window.Audio(url));
       if (played && typeof played.catch === 'function') played.catch(() => {});
     } catch (_e) {}
   }
@@ -26769,8 +28056,12 @@
     // another page of the profile): its turn sounds nothing, and
     // nothing more is heard from it.  The turn goes to the ones after
     // it, each on its own terms: a project's own setting is not that
-    // box, and the player it asked for sounds.
-    if (!chatSoundsEnabled() && !receiveOfProject.has(player)) {
+    // box, and the player it asked for sounds.  The mute of the whole
+    // page (audioMuted) silences that one too.
+    if (
+      audioMuted() ||
+      (!chatSoundsEnabled() && !receiveOfProject.has(player))
+    ) {
       clearTalkPlayer(player);
       soundReceiveInTurn(next);
       return;
@@ -26801,6 +28092,13 @@
     };
     const failed = err => {
       if (settled) return;
+      // Aborted: the user muted the page while the clip waited for its
+      // speaker (playOnSpeaker).  Its turn is over, as for one muted
+      // before its start; there is nothing to fetch again.
+      if (err && err.name === 'AbortError') {
+        over();
+        return;
+      }
       if (err && err.name === 'NotAllowedError') {
         deferReceive(player, next);
         return;
@@ -26813,7 +28111,7 @@
     player.onabort = over;
     player.onerror = () => failed(null);
     try {
-      const played = player.play();
+      const played = playOnSpeaker(player);
       if (played && typeof played.catch === 'function') played.catch(failed);
     } catch (_e) {}
   }
@@ -26827,7 +28125,9 @@
   /**
    * *player*'s clip did not load or play (Chromium drops every request
    * in flight when an interface of the host appears or goes away, as
-   * when a container starts beside the daemon): the clip is fetched
+   * when a container starts beside the daemon), or the browser keeps
+   * *player* on the speaker of an earlier start, where it must not
+   * sound (audioPrefs.js refusedDefaultSpeaker): the clip is fetched
    * once more on a fresh player, which takes *player*'s place -- in
    * the list *player* waits in (the deferred queue, or the `next` of
    * the player sounding ahead of it) when its turn is still to come,
@@ -27426,6 +28726,9 @@
           forgetClaudeUsageAsks();
           stopSidebarRefreshSpins();
           releaseSidebarFormSaves();
+          // userspanel-coverage:start
+          releaseUsersWaits();
+          // userspanel-coverage:end
           releaseMetaTagsSave();
           abandonExplorerListings();
           setAutocommitInFlight(false);
@@ -27484,6 +28787,12 @@
           // code had started ends with the daemon's `codex login`.
           renderCodexLogin(null);
           stopCodexLoginPoll();
+          // Nor does a tunnel sign-in awaiting its page and code, nor
+          // a change of the people who can sign in awaiting its
+          // answer: their buttons work again.
+          tunnelLoginWaiting = false;
+          allowedUsersWaiting = false;
+          renderTunnelSettings();
           if (pendingSidebarRequests.size > 0) {
             // The user asked for something and would otherwise wait
             // forever for a reply that is never coming.
@@ -27619,9 +28928,11 @@
           relistFolderPicker();
           refreshHistory();
           if (cameUp) requestSidebarPanels(false);
+          // userspanel-coverage:start
+          if (cameUp) requestUsers();
+          // userspanel-coverage:end
           resumeSkillsPanes(ev.unconfirmed);
           resumeSidebarFormSaves(ev.unconfirmed);
-          if (cameUp) syncSavedInput();
           // machinescope-coverage:start
           // The `ready` fan-out brings this daemon's model list only.
           if (cameUp && modelsMachine) requestPickerModels();
@@ -27681,6 +28992,12 @@
       // applies: the reply for a tab the user has since switched away
       // from still settles that tab.
       case 'fileSaved':
+        // promptsave-coverage:start
+        if (String(ev.token || '').indexOf('prompt:') === 0) {
+          handlePromptFileSaved(ev);
+          return;
+        }
+        // promptsave-coverage:end
         handleFileSaved(ev);
         return;
       case 'pathsExist':
@@ -27718,6 +29035,12 @@
           handlePickerNewFolder(ev);
           return;
         }
+        // promptsave-coverage:start
+        if (String(ev.token || '').indexOf('prompt:') === 0) {
+          handlePromptFileCreated(ev);
+          return;
+        }
+        // promptsave-coverage:end
         handleFsResult(ev);
         return;
       case 'gitStatus':
@@ -28029,16 +29352,15 @@
         break;
       case 'configData':
         // A registered machine's config, forwarded for the settings
-        // sheet open for that machine: it fills the form and nothing
-        // else (this daemon's working directory, status bar and
-        // recent directories are its own).
+        // sheet open for that machine: it fills the form and tells
+        // that machine's folders and budget (noteMachineConfig), and
+        // nothing else (this daemon's working directory, status bar
+        // and recent directories are its own).
         if (ev.forwarded) {
           // A refusal is shown even once the sheet has closed: the
           // save a close sent may be what the machine refused.
           if (ev.error) notifySettingsMachineError(ev);
-          else if (replyIsForSettings(ev)) {
-            populateConfigForm(ev.config || {}, ev.apiKeys || {});
-          }
+          else noteMachineConfig(ev);
           break;
         }
         // The daemon stamps the server's machine name into every
@@ -28150,6 +29472,17 @@
         if (loginReplyShown(ev, !ev.url)) renderCodexLogin(ev);
         else if (replyIsForSettings(ev)) renderCodexLogin(null);
         break;
+      case 'tunnelStatus':
+        // The tunnel of the machine the settings sheet is for.  Its
+        // machine not answering, or not knowing the command, is no
+        // notification: the sheet just offers no tunnel controls.
+        if (replyIsForSettings(ev)) showTunnelStatus(ev);
+        break;
+      case 'tunnelLogin':
+        // The page and code of a tunnel sign-in button, or why the
+        // sign-in could not start: both go under the buttons.
+        if (replyIsForSettings(ev)) showTunnelLogin(ev);
+        break;
       case 'tipsData':
         // The daemon's tips bootstrap, sent on every `ready`: tips.js
         // stores it and auto-opens the window when due (centered over
@@ -28232,30 +29565,36 @@
           replyMachine(ev),
           ev.generation,
         );
-        if (panelReplyShown(ev)) renderCronJobs(ev, saved);
-        break;
-      }
-      case 'machines': {
-        // This daemon's registry is the drop-down's list whichever
-        // machine the Machines subpanel shows; the subpanel paints the
-        // registry of the machine it shows.
-        if (!ev.forwarded) {
-          noteMachines(Array.isArray(ev.machines) ? ev.machines : []);
-          // The reply may relabel the machine the Machine row names.
-          updateMetaTaskDetails(metaShownSettings);
+        if (panelReplyShown(ev)) {
+          renderCronJobs(ev, saved);
+          // An app's task channel is a job of this list: an action
+          // that went through may have paused, resumed or removed it,
+          // and the Connectors subpanel shows which apps have one.
+          if (ev.action && !ev.error) api.getAppsStatus(panelCommand());
         }
-        if (!panelReplyShown(ev)) break;
-        lastMachinesEvent = {
-          machines: ev.machines,
-          error: ev.error,
-          forwarded: ev.forwarded,
-        };
-        // Only a reply ends the refresh button's spin: the relabel
-        // repaint from a `history` reply (below) is not one.
-        setRefreshSpin(machinesRefreshBtn, false);
-        renderMachines(ev);
         break;
       }
+      // userspanel-coverage:start
+      case 'users':
+        onUsers(ev);
+        break;
+      // userspanel-coverage:end
+      case 'machines':
+        // This daemon's registry is the list of the chat header's
+        // drop-down; a forwarded reply is a registered machine's own
+        // registry, which the drop-down does not list.
+        if (ev.forwarded) break;
+        noteMachines(Array.isArray(ev.machines) ? ev.machines : []);
+        // userspanel-coverage:start
+        // The Users subpanel lists the users of the machines that answer.
+        syncUsersMachines();
+        // userspanel-coverage:end
+        // The reply may relabel the machine the Machine row names.
+        updateMetaTaskDetails(metaShownSettings);
+        // The registry is asked for with the subpanels' data, and
+        // again at their every poll.
+        ensureSidebarPanelsPoll();
+        break;
       case 'brandLogos':
         noteBrandLogos(ev);
         break;
@@ -28271,7 +29610,7 @@
         setTabBoundMachines(ev.machines);
         break;
       case 'appsStatus':
-        if (panelReplyShown(ev)) renderAppsStatus(ev);
+        if (panelReplyShown(ev)) handleAppsStatus(ev);
         break;
       case 'skills':
       case 'packages':
@@ -28476,7 +29815,14 @@
         if (!knownQuestion && !askOpenInAnotherTab(askTab))
           playReceiveSound(tabChatSounds(askTab));
         // chatsound-coverage:end
-        if (!knownQuestion && askTab.id !== activeTabId) switchToTab(askTab.id);
+        // The question of a task another user started is that user's:
+        // it waits in its chat, where anybody may still answer it.
+        if (
+          !knownQuestion &&
+          askTab.id !== activeTabId &&
+          !startedByAnotherUser(askTab)
+        )
+          switchToTab(askTab.id);
         break;
       }
       case 'askUserDone': {
@@ -28502,8 +29848,10 @@
             }
           }
         }
+        // Muted (audioMuted) when its turn comes, a clip is skipped.
         talkQueue.push(finish => {
-          if (!ev.audioB64 || !playTalkAudio(ev, finish)) finish();
+          if (!ev.audioB64 || audioMuted() || !playTalkAudio(ev, finish))
+            finish();
         });
         pumpTalkQueue();
         break;
@@ -28525,6 +29873,8 @@
         // An older daemon's "no such command" to a command of the
         // Skills · Extensions · Plugins subpanel is its pane's answer.
         noteSkillsRefusal(ev.text);
+        // Likewise its refusal of a Connectors app action.
+        noteAppActionRefusal(ev.text);
         // An older daemon's "no such read" to one of the page's own
         // reads is neither shown nor taken for the answer to an
         // operation that awaits one (below).
@@ -28546,7 +29896,10 @@
         // offered to every operation awaiting an answer, as before.
         if (!isAddressed(ev)) {
           const command = ev.command || '';
-          if (!command) relayUpdateStatus(ev.text, true);
+          if (!command) {
+            relayUpdateStatus(ev.text, true);
+            relayAllowedUsersError(ev.text);
+          }
           if (!command || command === 'addTrick') relayTrickAddError(ev.text);
           if (!command || command === 'editTrick') {
             relayTrickEditError(ev.text);
@@ -29088,9 +30441,6 @@
       case 'inputHistory':
         handleInputHistory(ev);
         break;
-      case 'inputDraft':
-        handleInputDraft(ev);
-        break;
       case 'ghost':
         // tableak-coverage:start
         if (!isForActiveTab(ev)) break;
@@ -29105,6 +30455,8 @@
         // picker below (it would otherwise be painted after all, and
         // the next Tab would insert it).
         if (acDismissed) break;
+        // Asked before the autocomplete was turned off.
+        if (!autocompleteEnabled()) break;
         if (ev.suggestion && ev.query === inp.value) {
           updateGhost(ev.suggestion);
         }
@@ -29120,6 +30472,8 @@
         // the picker they closed stays closed until the next keystroke,
         // as for a file list (the `files` reply).
         if (acDismissed) break;
+        // Asked before the autocomplete was turned off.
+        if (!autocompleteEnabled()) break;
         renderCompletions(ev.completions || []);
         break;
       }
@@ -29213,11 +30567,10 @@
         if (!ev.subagent && !ev.viewer && !ev.cron && isUsersTaskTab(ev.tabId))
           playReceiveSound(projectChatSounds(ev.chatId));
         // chatsound-coverage:end
-        // The task may have registered a machine (`/machine add`, on
-        // this daemon or on the machine the chat runs on): the report
-        // is cached unless the registry changed, and a new machine
-        // brings the Machines subpanel on screen (renderMachines).
-        if (daemonConnected) requestMachines();
+        // The task may have registered a machine (`/machine add`):
+        // the chat header's drop-down lists it (the report is cached
+        // unless the registry changed).
+        if (daemonConnected) api.getMachines();
         break;
       }
       case 'task_error':
@@ -29379,6 +30732,13 @@
         break;
       }
       default:
+        // userspanel-coverage:start
+        // An event of the chats between users.
+        if (String(t).startsWith('userChat')) {
+          onUserChatEvent(ev);
+          break;
+        }
+        // userspanel-coverage:end
         // Only types the transcript renderer actually handles may fall
         // through to processOutputEvent. Server messages owned by other
         // listeners (voice.js's voiceSpeech) and genuinely unknown types
@@ -29593,6 +30953,7 @@
     // foreground (the page would bounce onto the tab and straight back
     // off it).  A parentless background task keeps its switch.
     const doneTab = ev.tabId !== undefined ? getTab(ev.tabId) : null;
+    endAppTaskWait(ev.tabId);
     // donelabel-coverage:start
     // The end is recorded on the tab; a file view in front of it shows it too.
     if (doneTab) showLentTabTime(doneTab);
@@ -29648,6 +31009,8 @@
     // tab, a report tab) is undone.
     if (userInteractedSinceSubmit) return;
     if (tabId === activeTabId) return;
+    // Another user's task is that user's to follow.
+    if (startedByAnotherUser(getTab(tabId))) return;
     switchToTab(tabId);
   }
 
@@ -29813,8 +31176,11 @@
    */
   function shareLiveTranscript() {
     const live = O.cloneNode(true);
+    // An exported chat names nobody: the users who sent the prompts
+    // go too (.prompt-user, labelPromptUser).
     const drop = live.querySelectorAll(
-      '#welcome, #adjacent-loader, .adjacent-task, :scope > .task-panel',
+      '#welcome, #adjacent-loader, .adjacent-task, :scope > .task-panel, ' +
+        '.prompt-user',
     );
     for (let i = 0; i < drop.length; i++) drop[i].remove();
     // An exported page asks the daemon nothing: no Force or Delete.
@@ -31293,6 +32659,11 @@
     // Terminal tabs are this surface's alone: nothing in the daemon's
     // replay re-creates them, so they re-claim their shells here.
     reattachTerminalTabs();
+    // userspanel-coverage:start
+    // So are the chats with other users: each opens its conversation
+    // again.
+    reconnectUserChatTabs();
+    // userspanel-coverage:end
     // The projects and the chats in them, asked at every (re)connect:
     // a change made while this page was away sent it no event.
     api.getProjects();
@@ -31608,6 +32979,7 @@
         startCodexLogin();
       });
     }
+    wireTunnelSettings();
 
     if (serverResetConfirmOkBtn) {
       serverResetConfirmOkBtn.addEventListener('click', e => {
@@ -31637,10 +33009,11 @@
         inp.focus();
       });
     }
-    inputSaveBtn.addEventListener('click', () => {
-      saveComposerText();
-      inp.focus();
-    });
+    inputSaveBtn.addEventListener('click', savePromptAs);
+    // A press of the button leaves the keyboard in the composer: its
+    // blur would close an open list of files or commands.
+    autocompleteBtn.addEventListener('mousedown', e => e.preventDefault());
+    autocompleteBtn.addEventListener('click', toggleAutocomplete);
     modelBtn.addEventListener('click', e => {
       e.stopPropagation();
       // Only one composer popup at a time (see the #more-btn handler).
@@ -31720,7 +33093,13 @@
       // chatdefaults-coverage:start
       if (!modelDropdown.parentNode.contains(e.target)) closeModelDD();
       // chatdefaults-coverage:end
-      if (!autocomplete.contains(e.target) && e.target !== inp) {
+      // The autocomplete button closes the list itself when it is the
+      // one it turns off (applyAutocompleteSetting).
+      if (
+        !autocomplete.contains(e.target) &&
+        e.target !== inp &&
+        !autocompleteBtn.contains(e.target)
+      ) {
         hideAC();
       }
     });
@@ -32405,6 +33784,10 @@
     }
     if (settingsPanel) {
       const noteSettingsEdit = e => {
+        // The tunnel controls and "People who can sign in" act at once
+        // and are no fields of the form: an edit of one leaves nothing
+        // to save on close.
+        if (e.target.closest('#tunnel-controls, #allowed-users')) return;
         // The field now holds the user's own value.
         if (e.target && e.target.id) settingsEditedFields.add(e.target.id);
         if (e.target && e.target.id === 'cfg-max-budget') syncMaxBudgetNote();
@@ -32425,6 +33808,8 @@
       const body = document.getElementById(pair[1]);
       if (toggle && body) {
         toggle.addEventListener('click', () => {
+          // A header held open (pinInternetAccessPanel) folds nothing.
+          if (toggle.getAttribute('aria-disabled') === 'true') return;
           setConfigSubpanelExpanded(pair[0], pair[1], body.hidden);
         });
       }
@@ -33123,7 +34508,6 @@
     histIdx = -1;
     metaIdInserted = null;
     syncClearBtn();
-    dropSavedInput();
   }
 
   /**
@@ -33357,13 +34741,20 @@
     // stamp names the chat of the run.
     if (tab === voiceChatTab()) msg.voiceChat = true;
     // chatdefaults-coverage:start
-    // The folder the chat runs in on this machine (workDirForTab): its
-    // own pick, else its project's default, else the default of
-    // Settings.  Until the daemon has named one, and for a registered
-    // machine (whose tasks run in its own working directory), the
-    // command names none.
-    const workDir = msg.machine ? '' : workDirForTab(activeTabId);
-    if (workDir) msg.workDir = workDir;
+    // The folder the header shows is the one the task runs in.  On
+    // this machine that is workDirForTab (a chat in a project: its
+    // project's default folder; any other chat: its own pick, else
+    // the default of Settings), named as `workDir`.  On a registered
+    // machine it is that machine's folder, named as `machineWorkDir`:
+    // a `workDir` is a path of this machine, which the daemon does
+    // not forward.  Until a folder is known the command names none.
+    if (msg.machine) {
+      const dir = machineDirs(msg.machine).workDir;
+      if (dir) msg.machineWorkDir = dir;
+    } else {
+      const workDir = workDirForTab(activeTabId);
+      if (workDir) msg.workDir = workDir;
+    }
     // chatdefaults-coverage:end
     // The run's system prompt names the file open in the editor.
     Object.assign(msg, editorContext(false, msg.machine));
@@ -33990,8 +35381,9 @@
    * one group, whatever the search: *q* only hides rows.  The list is
    * the one of the machine the picker shows and marks the model of the
    * chat on screen; open for a "Default model" button (modelDDField)
-   * it is this daemon's, marks the button's model and, for a button
-   * that may hold none, starts with the entry for none.
+   * it is the one of the button's machine (pickFieldModels) and marks
+   * the button's model.  Open for a "Default working directory"
+   * button it lists folders instead (renderFolderRows).
    *
    * @param {string} q The search box's text.
    */
@@ -34002,14 +35394,14 @@
     const matches = m => !ql || m.name.toLowerCase().indexOf(ql) >= 0;
     // chatdefaults-coverage:start
     const field = modelDDField;
-    const models = field ? machineModels.get('').models : allModels;
+    if (field && field.dataset.kind === 'folder') {
+      renderFolderRows(field, ql);
+      positionModelDD();
+      return;
+    }
+    const models = field ? pickFieldModels(field).models : allModels;
     const current = field ? field.dataset.value : chatModel(activeTabId);
     // chatdefaults-coverage:end
-    // projects-coverage:start
-    if (field && field.dataset.none && matches({name: field.dataset.none})) {
-      modelList.appendChild(renderNoModelItem(field.dataset.none, current));
-    }
-    // projects-coverage:end
     const recent = models
       .filter(m => m.last > 0)
       .sort((a, b) => b.last - a.last)
@@ -34037,76 +35429,76 @@
     if (modelDropdown.classList.contains('open')) positionModelDD();
   }
 
-  // projects-coverage:start
-  /**
-   * The first row of the list of a "Default model" button that may
-   * hold no model of its own (a project's): picking it stores none.
-   *
-   * @param {string} label The row's text ("Same as ...").
-   * @param {string} current The button's model, '' for none.
-   * @returns {HTMLElement} The row.
-   */
-  function renderNoModelItem(label, current) {
-    const d = mkEl('div', 'model-item' + (current === '' ? ' active' : ''));
-    d.textContent = label;
-    d.addEventListener('click', () => {
-      pickModel('');
-    });
-    return d;
-  }
-  // projects-coverage:end
-
   // chatdefaults-coverage:start
   /**
    * A row of the open list was pressed: *name* is the model of the
    * chat on screen from now on (selectModel) or, in the list of a
-   * "Default model" button, the button's, which shows it and reports
-   * the edit to the form it is in (a `change` event).
+   * "Default model" button, the button's (pickFieldValue).
    *
-   * @param {string} name The model; '' for the entry for none.
+   * @param {string} name The model.
    */
   function pickModel(name) {
     const field = modelDDField;
-    if (!field) {
-      selectModel(name);
-      return;
-    }
+    if (field) pickFieldValue(field, name);
+    else selectModel(name);
+  }
+
+  /**
+   * The button *field* of a settings form takes *value*, picked in its
+   * list or in the folder picker one of the list's rows opened: the
+   * list closes, the button shows the value, reports the edit to the
+   * form it is in (a `change` event) and gets the keyboard back.
+   *
+   * @param {HTMLButtonElement} field A "Default model" or "Default
+   *     working directory" button (wirePickField).
+   * @param {string} value The model or the folder picked.
+   */
+  function pickFieldValue(field, value) {
     closeModelDD();
-    wireModelField(field, name, field.dataset.none);
+    wirePickField(field, field.dataset.kind, value);
     field.dispatchEvent(new Event('change', {bubbles: true}));
     field.focus();
   }
 
   /**
-   * Show model *value* in a "Default model" button and have a press on
-   * the button open the picker's drop-down under it (toggleModelDD).
-   * `field.dataset.value` keeps the model: '' for none of its own,
-   * which the button words as *noneLabel*.
+   * Show *value* in a "Default model" or "Default working directory"
+   * button of a settings form (the Settings sheet's, a project
+   * panel's) and have a press on the button open the picker's
+   * drop-down under it (toggleModelDD): the model list for a button of
+   * kind 'model', the folders selected so far for one of kind
+   * 'folder'.  The two are one widget.  `field.dataset.value` keeps
+   * the value, which the button always shows written out; a value too
+   * long for the button loses its beginning (main.css) and is whole in
+   * the tooltip of the text.
    *
    * @param {HTMLButtonElement} field The button, alone in its wrapper
-   *     (.model-field), which the drop-down moves into.
-   * @param {string} value The model to show, '' for none.
-   * @param {string} noneLabel The words for no model; '' for a button
-   *     that always holds one.
+   *     (.pick-field), which the drop-down moves into.
+   * @param {string} kind 'model' or 'folder'.
+   * @param {string} value The model or the folder to show.
    */
-  function wireModelField(field, value, noneLabel) {
+  function wirePickField(field, kind, value) {
+    field.dataset.kind = kind;
     field.dataset.value = value;
-    field.dataset.none = noneLabel;
-    field.textContent = value || noneLabel;
+    const text = mkEl('span', 'pick-field-value');
+    text.textContent = value;
+    text.title = value;
+    field.replaceChildren(text);
     if (field.dataset.wired) return;
     field.dataset.wired = '1';
-    field.addEventListener('click', onModelFieldClick);
+    field.addEventListener('click', onPickFieldClick);
   }
 
-  /** A press on a "Default model" button opens or closes its list. */
-  function onModelFieldClick(e) {
+  /** A press on a button of wirePickField opens or closes its list. */
+  function onPickFieldClick(e) {
     toggleModelDD(e.currentTarget);
   }
 
   /**
-   * A press on the composer's pill (*field* null) or on a "Default
-   * model" button: close the drop-down when it is open there, else
+   * A press on the composer's pill (*field* null) or on a button of
+   * wirePickField: close the drop-down when it is open there, else
    * open it there with an empty search box, the keyboard in the box.
+   * The box says what it searches: models, or the folders of a
+   * "Default working directory" button.
    *
    * @param {?HTMLButtonElement} field The button pressed, null for
    *     the pill.
@@ -34118,6 +35510,10 @@
     if (openHere) return;
     modelDDField = field;
     if (field) field.parentNode.appendChild(modelDropdown);
+    const what =
+      field && field.dataset.kind === 'folder' ? 'folders' : 'models';
+    modelSearch.placeholder = 'Search ' + what + '...';
+    modelSearch.setAttribute('aria-label', 'Search ' + what);
     modelDropdown.classList.add('open');
     // The open list is where a cc/ model's usage tooltip would be.
     refreshModelTooltip();
@@ -34126,17 +35522,15 @@
   }
 
   /**
-   * Repaint the Settings sheet's "Default model" from this daemon's
-   * default model (its last `models` reply) -- unless the user has
-   * picked another model there that the sheet has yet to save.
+   * Repaint the Settings sheet's "Default model" from the default
+   * model of the machine the sheet is for (its last `models` reply,
+   * pickFieldModels) -- unless the user has picked another model there
+   * that the sheet has yet to save.
    */
   function renderDefaultModelSetting() {
     if (settingsEditedFields.has('cfg-default-model')) return;
-    wireModelField(
-      document.getElementById('cfg-default-model'),
-      machineModels.get('').selected,
-      '',
-    );
+    const field = document.getElementById('cfg-default-model');
+    wirePickField(field, 'model', pickFieldModels(field).selected);
   }
   // chatdefaults-coverage:end
 
@@ -34144,11 +35538,23 @@
   // the pill's right edge (CSS `right: 0`), which pokes past the LEFT
   // viewport edge when the pill sits mid-row on a narrow phone or in a
   // narrow sidebar; shift it right just enough to fit, but never past
-  // the right margin.  Under a "Default model" button it hangs from
-  // the button's left edge (main.css) and needs no shift.
+  // the right margin.  Under a button of a settings form
+  // (wirePickField) it hangs from the button's left edge, pulled left
+  // as far as it takes to keep its right edge in the row the button is
+  // in, the list's containing block there (main.css): the last button
+  // of the row, and any button of a phone's row, is narrower than the
+  // list.
   function positionModelDD() {
     modelDropdown.style.right = '';
-    if (modelDDField) return;
+    // chatdefaults-coverage:start
+    if (modelDDField) {
+      const row = modelDDField.closest('.config-defaults-row');
+      const room = row.clientWidth - modelDropdown.offsetWidth;
+      modelDropdown.style.left =
+        Math.max(0, Math.min(modelDDField.offsetLeft, room)) + 'px';
+      return;
+    }
+    // chatdefaults-coverage:end
     const margin = 12;
     const rect = modelDropdown.getBoundingClientRect();
     let shift = rect.left < margin ? margin - rect.left : 0;
@@ -34164,6 +35570,75 @@
 
   // machinescope-coverage:start
   /**
+   * The machine a "Default model" or "Default working directory"
+   * button is about: the one the Settings sheet is for when the button
+   * is the sheet's; this one for a button of a project's panel (a
+   * project is this machine's).
+   *
+   * @param {HTMLButtonElement} field The button (wirePickField).
+   * @returns {string} The registered machine's name; '' for this one.
+   */
+  function pickFieldMachine(field) {
+    return field.closest('#settings-panel') ? settingsMachine : '';
+  }
+
+  /**
+   * What is known of the models of the machine a "Default model"
+   * button is about.
+   *
+   * @param {HTMLButtonElement} field The button.
+   * @returns {{models: Array<Object>, selected: string}} The machine's
+   *     models and its default model; none until its list has come.
+   */
+  function pickFieldModels(field) {
+    return (
+      machineModels.get(pickFieldMachine(field)) || {models: [], selected: ''}
+    );
+  }
+
+  /**
+   * What is known of the folders of the machine a "Default working
+   * directory" button is about.
+   *
+   * @param {HTMLButtonElement} field The button.
+   * @returns {{workDir: string, recent: Array<{path: string}>}} The
+   *     machine's default folder and the folders selected there so far.
+   */
+  function pickFieldDirs(field) {
+    const machine = pickFieldMachine(field);
+    return machine
+      ? machineDirs(machine)
+      : {workDir: configWorkDir, recent: recentWorkDirs};
+  }
+
+  /**
+   * A registered machine's configData, forwarded in answer to the
+   * settings sheet's getConfig or saveConfig.  Its default folder, the
+   * folders selected there and its default budget, which the sheet may
+   * just have changed, are what the sheet's "Default working
+   * directory" and the chats headed to that machine show from now on
+   * (handleMachineWorkDirs); the rest fills the form of a sheet that
+   * is still that machine's.  A default the machine did not adopt (a
+   * folder it cannot run tasks in, a model it does not offer: the
+   * reply's `notice`) is reported like a save it refused.
+   *
+   * @param {{machine: string, config?: Object, apiKeys?: Object,
+   *     notice?: string}} ev The reply.
+   */
+  function noteMachineConfig(ev) {
+    const cfg = ev.config || {};
+    handleMachineWorkDirs({
+      machine: ev.machine,
+      workDir: cfg.work_dir,
+      recentWorkDirs: cfg.recent_work_dirs,
+      maxBudget: cfg.max_budget,
+    });
+    if (replyIsForSettings(ev)) populateConfigForm(cfg, ev.apiKeys || {});
+    if (ev.notice)
+      notifySettingsMachineError({machine: ev.machine, error: ev.notice});
+  }
+
+  /**
    * Note a `models` reply: this daemon's list, or a registered
    * machine's (`forwarded`, stamped `machine`; the daemon forwards the
    * picker's getModels there).  Its `selected` is that machine's
@@ -34171,11 +35646,12 @@
    * was): the chats of that machine that have no model of their own
    * run on it from now on (chatModel), a chat the user picked a model
    * for keeps that one, and an agent's override stays on show
-   * (refreshModelLabel).  This daemon's default is also what the
-   * Settings sheet's "Default model" shows.  The picker repaints when
-   * it shows that machine, and so does a list that is open for a
-   * "Default model" button when the reply is this daemon's.  A machine
-   * that did not answer is reported instead.
+   * (refreshModelLabel).  It is also what the "Default model" of the
+   * Settings sheet shows while the sheet is that machine's.  The
+   * picker repaints when it shows that machine, and so does a list
+   * that is open for a "Default model" button of that machine
+   * (pickFieldMachine).  A machine that did not answer is reported
+   * instead.
    *
    * @param {{models?: Array<Object>, selected?: string, error?: string,
    *     forwarded?: boolean, machine?: string}} ev The reply.
@@ -34197,13 +35673,19 @@
       selected:
         String(ev.selected || '') || (previous ? previous.selected : ''),
     });
-    if (!machine) renderDefaultModelSetting();
+    if (machine === settingsMachine) renderDefaultModelSetting();
+    // This daemon's default model is also what the panel of every
+    // project that has none of its own shows.
+    if (!machine) paintProjectsPage();
     if (machine === modelsMachine) {
       allModels = models;
       refreshModelLabel();
     }
     // An open picker keeps the user's filter (a closed one's is '').
-    if (machine === (modelDDField ? '' : modelsMachine))
+    const listed = modelDDField
+      ? pickFieldMachine(modelDDField)
+      : modelsMachine;
+    if (machine === listed)
       renderModelList(modelSearch ? modelSearch.value : '');
   }
 
@@ -34316,9 +35798,11 @@
     modelDropdown.classList.remove('open');
     // chatdefaults-coverage:start
     if (modelDDField) {
-      // Back from under the "Default model" button it was open for to
-      // where the composer's pill opens it.
+      // Back from under the button it was open for (wirePickField) to
+      // where the composer's pill opens it, without the place it had
+      // in that button's row.
       modelBtn.parentNode.appendChild(modelDropdown);
+      modelDropdown.style.left = '';
       modelDDField = null;
     }
     // chatdefaults-coverage:end
@@ -38322,8 +39806,9 @@
    *
    * A "Default working directory" or "Default model" chosen in the
    * sheet takes effect with the daemon's answer (workDirChanged, its
-   * model list): the chats that have no folder or model of their own
-   * follow it.
+   * model list; a registered machine's forwarded configData and the
+   * model list asked for below): the chats of that machine that have
+   * no folder or model of their own follow it.
    */
   function saveSettingsIfPopulated() {
     if (settingsEditedFields.size === 0) return;
@@ -38660,6 +40145,9 @@
     renderCodexLogin(null);
     stopCodexLoginPoll();
     api.getCodexStatus(settingsCommand({}));
+    resetTunnelSettings();
+    pinInternetAccessPanel();
+    api.getTunnelStatus(settingsCommand({}));
   }
 
   /**
@@ -38864,6 +40352,619 @@
     api.startCodexLogin(settingsCommand({}));
   }
 
+  // ---- Settings > Access my machine from the Internet ----
+  // tunnelsettings-coverage:start
+
+  // After a mode switch or a sign-in code the sheet asks its machine
+  // for the tunnel status every TUNNEL_POLL_MS, until the tunnel is up
+  // with no sign-in waiting and for TUNNEL_POLL_LIMIT_MS at most (a
+  // daemon push would be dropped by the machine link, which forwards
+  // one reply per request).
+  const TUNNEL_POLL_MS = 2000;
+  const TUNNEL_POLL_LIMIT_MS = 5 * 60 * 1000;
+  let tunnelPoll = null;
+  // Whether the running poll has asked yet.  Only an answer to its own
+  // question tells how the user's action went: a status that was on
+  // its way when the poll started says how things stood before it.
+  let tunnelPollAsked = false;
+  // The last tunnelStatus of the sheet's machine: null until it
+  // answers, and after an answer that lists no modes.
+  let tunnelStatus = null;
+  // The mode the dropdown picked that is not in force yet ('' = none):
+  // a status keeps showing it until it is.
+  let tunnelModePick = '';
+  // Why the daemon refused the last mode picked ('' = it did not).
+  let tunnelModeError = '';
+  // The sheet's last tunnelLogin reply, and whether a sign-in button
+  // still waits for one.
+  let tunnelLoginReply = null;
+  let tunnelLoginWaiting = false;
+  // The server, name and tunnel-address boxes typed into since the
+  // sheet opened: a status does not repaint these.
+  const tunnelTypedBoxes = new Set();
+  // The machine ('' = this daemon) whose last tunnelStatus said that
+  // nobody is signed in there, null when the last one did not: that
+  // machine's sheet holds the subpanel open (pinInternetAccessPanel),
+  // from the moment it opens again.
+  let tunnelSignedOutMachine = null;
+  // What the daemon takes for an e-mail address (users.py _EMAIL):
+  // something, `@`, and a dotted host name; no white space.
+  const ALLOWED_USER_EMAIL = /^[^@\s]+@[^@\s.]+(\.[^@\s.]+)+$/;
+  // Whether "People who can sign in" waits for the answer to its last
+  // change.  A change carries the whole list: the controls are
+  // disabled meanwhile, so that the next one starts from the list this
+  // one made.
+  let allowedUsersWaiting = false;
+  // Why the address in the box was not added, or why the daemon
+  // refused the last change ('' = neither).
+  let allowedUsersError = '';
+
+  /**
+   * Whether `url` is an https one: the only kind of address in a
+   * daemon's reply that is ever turned into a link.
+   * @param {string} url
+   * @returns {boolean}
+   */
+  function isHttpsUrl(url) {
+    return /^https:\/\//i.test(url);
+  }
+
+  /**
+   * The dropdown's option for one mode of a tunnelStatus; a mode the
+   * machine cannot run says why and cannot be picked.
+   * @param {{id: string, label: string, unavailable?: string}} mode
+   * @returns {HTMLOptionElement}
+   */
+  function tunnelModeOption(mode) {
+    const option = document.createElement('option');
+    option.value = mode.id;
+    option.textContent = mode.unavailable
+      ? mode.label + ' (' + mode.unavailable + ')'
+      : mode.label;
+    option.disabled = !!mode.unavailable;
+    return option;
+  }
+
+  /**
+   * Paint the tunnel controls of the "Access my machine from the
+   * Internet" subpanel from what the sheet knows: its machine's last
+   * tunnelStatus, the mode picked but not in force, and the sign-in a
+   * button started.  Without a status the controls stay hidden.  While
+   * nobody is signed in (`signInRequired`) the sign-in is all there
+   * is; signed in, the account with its Sign out, the modes and the
+   * fields of the one selected.  The Google and Okta buttons are for
+   * a machine nobody is signed in on: an account that is signed in
+   * sees neither, and changes its server or name with the button of
+   * those fields.  A guest, a user the owner let sign in (`isOwner`
+   * false), may change none of this, and the daemon would refuse its
+   * commands: the page names the owner and shows neither the controls
+   * nor the remote password.
+   */
+  function renderTunnelSettings() {
+    const el = id => document.getElementById(id);
+    const status = tunnelStatus;
+    const guest = !!status && status.isOwner === false;
+    el('tunnel-controls').hidden = !status;
+    el('remote-password-row').hidden = guest;
+    el('cfg-remote-password-note').hidden = guest;
+    renderAllowedUsers(status);
+    renderTunnelMachineUrl(status ? status.url : '');
+    if (!status) return;
+    const signedOut = !!status.signInRequired;
+    el('tunnel-sign-in-note').hidden = !signedOut || guest;
+    el('tunnel-account-row').hidden = !status.account;
+    el('tunnel-account').textContent = status.account
+      ? (guest ? 'The owner of this machine is ' : 'Signed in as ') +
+        status.account
+      : '';
+    el('tunnel-logout').hidden = guest;
+    el('tunnel-guest-note').hidden = !guest;
+    el('tunnel-mode-fields').hidden = signedOut || guest;
+    const select = el('cfg-tunnel-mode');
+    // Rebuilt only when the modes changed: a poll's repaint must not
+    // close a list the user has open.
+    const listed = JSON.stringify(status.modes);
+    if (select.dataset.modes !== listed) {
+      select.replaceChildren(...status.modes.map(tunnelModeOption));
+      select.dataset.modes = listed;
+    }
+    select.value = tunnelModePick || status.mode;
+    select.disabled = !!status.locked;
+    const mode = status.modes.find(m => m.id === select.value) || {};
+    const note = el('tunnel-mode-note');
+    note.textContent =
+      tunnelModeError || status.locked || tunnelModeHint(mode, status);
+    note.classList.toggle('config-field-note-error', !!tunnelModeError);
+    note.hidden = !note.textContent;
+    el('tunnel-cut-note').hidden = !pageCameThroughTunnel(status);
+    el('tunnel-token-fields').hidden = !mode.token;
+    el('cfg-tunnel-token').placeholder = status.tokenSet
+      ? 'A token is stored; enter another to replace it'
+      : "Paste the tunnel's token";
+    el('tunnel-server-fields').hidden = !mode.server;
+    const boxes = [
+      ['cfg-tunnel-url', status.tunnelUrl],
+      ['cfg-tunnel-server', status.server],
+      ['cfg-tunnel-name', status.name],
+    ];
+    for (const [id, stored] of boxes) {
+      if (!tunnelTypedBoxes.has(id)) el(id).value = stored || '';
+    }
+    el('tunnel-login-row').hidden =
+      guest || !!status.account || (!signedOut && !mode.server);
+    for (const btn of [el('tunnel-login-google'), el('tunnel-login-okta')]) {
+      btn.hidden = !(status.providers || []).includes(btn.dataset.provider);
+      btn.disabled = tunnelLoginWaiting;
+    }
+    el('tunnel-server-apply-row').hidden = !status.account;
+    el('tunnel-server-apply').disabled = tunnelLoginWaiting;
+    renderTunnelLoginStatus(status);
+  }
+
+  /**
+   * What the selected mode still needs before it can be put in force
+   * ('' = nothing): the sign-in of a mode that goes through a tunnel
+   * server, the token of the user's own Cloudflare tunnel.
+   * @param {{server?: boolean, token?: boolean}} mode The selected mode.
+   * @param {object} status The sheet's tunnelStatus.
+   * @returns {string}
+   */
+  function tunnelModeHint(mode, status) {
+    if (mode.server && !status.account) return 'Sign in to turn this mode on.';
+    if (mode.token && !status.tokenSet) {
+      return 'Enter the tunnel\u2019s token, then press \u201cUse this tunnel\u201d.';
+    }
+    return '';
+  }
+
+  /**
+   * Paint "People who can sign in": the addresses of the status's
+   * `allowedUsers`, each with its trash button, and the box that adds
+   * one.  On show only to the owner (`isOwner`, which a daemon older
+   * than the list never says) of a machine that is signed in to the
+   * tunnel server: nobody else may change the list, and nobody gets in
+   * by it without that sign-in.
+   * @param {?object} status The sheet's tunnelStatus (null = none).
+   */
+  function renderAllowedUsers(status) {
+    const el = id => document.getElementById(id);
+    const shown = !!status && status.isOwner === true && !!status.account;
+    el('allowed-users').hidden = !shown;
+    if (!shown) return;
+    const list = el('allowed-users-list');
+    // Rebuilt only when the list changed: a poll's repaint must not
+    // fold a Delete / Cancel question the user is answering.
+    const listed = JSON.stringify(status.allowedUsers);
+    if (list.dataset.listed !== listed) {
+      list.replaceChildren(...status.allowedUsers.map(allowedUserRow));
+      list.dataset.listed = listed;
+    }
+    for (const btn of el('allowed-users').querySelectorAll('button')) {
+      btn.disabled = allowedUsersWaiting;
+    }
+    el('allowed-users-error').textContent = allowedUsersError;
+    el('allowed-users-error').hidden = !allowedUsersError;
+  }
+
+  /**
+   * One row of "People who can sign in": the address and its trash
+   * button, which asks (Delete / Cancel) before the address is taken
+   * off the list.
+   * @param {string} email The address the row is for.
+   * @returns {HTMLLIElement}
+   */
+  function allowedUserRow(email) {
+    const row = document.createElement('li');
+    row.className = 'allowed-user';
+    const address = document.createElement('span');
+    address.className = 'allowed-user-email';
+    address.textContent = email;
+    const del = makeSidebarDeleteConfirm({
+      ariaLabel: 'Remove ' + email,
+      onConfirm: () => removeAllowedUser(email),
+    });
+    del.delBtn.classList.add('custom-model-btn');
+    row.append(address, del.delBtn, del.confirmWrap);
+    return row;
+  }
+
+  /**
+   * Hold the subpanel open while its machine waits for a sign-in: the
+   * sheet then opens with it unfolded, a status that asks for the
+   * sign-in unfolds it, and its header is marked `aria-disabled`,
+   * which its click handler reads as "fold nothing".  Signed in, the
+   * header folds and unfolds it as it does every other subpanel.
+   */
+  function pinInternetAccessPanel() {
+    const pinned = tunnelSignedOutMachine === settingsMachine;
+    const toggle = document.getElementById('internet-access-toggle');
+    if (!pinned) {
+      toggle.removeAttribute('aria-disabled');
+      return;
+    }
+    toggle.setAttribute('aria-disabled', 'true');
+    setConfigSubpanelExpanded(
+      'internet-access-toggle',
+      'internet-access-body',
+      true,
+    );
+  }
+
+  /**
+   * Whether this page reached its own daemon through the tunnel of
+   * `status`: the address that a mode switch or a new sign-in takes
+   * away.  Never for a registered machine's sheet, whose tunnel is
+   * not this page's way in.
+   * @param {{url: string}} status The sheet's tunnelStatus.
+   * @returns {boolean}
+   */
+  function pageCameThroughTunnel(status) {
+    return (
+      !settingsMachine &&
+      (status.url || '').replace(/\/+$/, '') === location.origin
+    );
+  }
+
+  /**
+   * Paint the line under the sign-in buttons: the sign-in a button
+   * started (waiting for the daemon, then the page to open and the
+   * code to enter there until it is approved), else why the last one
+   * failed.  What a daemon sent is set as text.
+   * @param {object} status The sheet's tunnelStatus.
+   */
+  function renderTunnelLoginStatus(status) {
+    const line = document.getElementById('tunnel-login-status');
+    const reply = tunnelLoginReply || {};
+    const failure = reply.error || status.loginError;
+    // Repainted only when it changed: a poll's status must not replace
+    // the link under the pointer or the code being selected.
+    const shown = JSON.stringify([tunnelLoginWaiting, reply, failure]);
+    if (line.dataset.shown === shown) return;
+    line.dataset.shown = shown;
+    line.textContent = '';
+    line.classList.remove('tunnel-login-error');
+    if (tunnelLoginWaiting) {
+      line.textContent = 'Starting the sign-in\u2026';
+    } else if (reply.code) {
+      const code = document.createElement('code');
+      code.textContent = reply.code;
+      line.append(
+        'Open ',
+        tunnelLoginPage(reply),
+        ' and enter the code ',
+        code,
+      );
+    } else if (failure) {
+      line.textContent = failure;
+      line.classList.add('tunnel-login-error');
+    }
+    line.hidden = !line.textContent;
+  }
+
+  /**
+   * The sign-in page of a tunnelLogin reply as the link to open: it
+   * leads to the page that already carries the code when the daemon
+   * named one.  Anything but an https address stays plain text.
+   * @param {{url: string, completeUrl?: string}} reply
+   * @returns {Node}
+   */
+  function tunnelLoginPage(reply) {
+    const href = reply.completeUrl || reply.url;
+    if (!isHttpsUrl(href)) return document.createTextNode(reply.url);
+    const link = document.createElement('a');
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = reply.url;
+    return link;
+  }
+
+  /**
+   * Show the public URL of the registered machine the sheet is for,
+   * where this daemon's own URLs are hidden.  This daemon's sheet
+   * shows its URLs in #remote-url (remote_url events), nothing here.
+   * @param {string} url The machine's tunnelStatus `url` ('' = none).
+   */
+  function renderTunnelMachineUrl(url) {
+    const node = document.getElementById('tunnel-machine-url');
+    const shown = (settingsMachine && url) || '';
+    // Rebuilt only when it changed: a poll's status must not take the
+    // focus off its link or its copy button.
+    if (node.dataset.url === shown) return;
+    node.dataset.url = shown;
+    node.hidden = !shown;
+    node.replaceChildren();
+    if (!shown) return;
+    node.append(isHttpsUrl(shown) ? _buildRemoteUrlBar(shown, false) : shown);
+  }
+
+  /**
+   * Take a tunnelStatus reply of the sheet's machine and repaint the
+   * controls.  One that lists no modes (a daemon older than the
+   * command, a machine that did not answer) hides them.
+   * @param {object} ev The reply event.
+   */
+  function showTunnelStatus(ev) {
+    tunnelStatus = Array.isArray(ev.modes) ? ev : null;
+    // A guest cannot sign the machine in: its sheet holds nothing open.
+    tunnelSignedOutMachine =
+      tunnelStatus && ev.signInRequired && ev.isOwner !== false
+        ? settingsMachine
+        : null;
+    // Every status carries the list in force: the answer to a change
+    // of "People who can sign in" is one.
+    allowedUsersWaiting = false;
+    pinInternetAccessPanel();
+    if (tunnelStatus) {
+      if (ev.error) {
+        // The daemon refused the mode picked: the one in force is back
+        // in the dropdown, with the reason under it.
+        tunnelModeError = ev.error;
+        tunnelModePick = '';
+      }
+      if (ev.mode === tunnelModePick) tunnelModePick = '';
+      if (tunnelPollAsked && ev.login !== 'pending') {
+        if (tunnelLoginReply && tunnelLoginReply.code) {
+          // The sign-in whose code is on show is over.  Approved, the
+          // boxes take the address and name the daemon stored for it.
+          tunnelLoginReply = null;
+          if (!ev.loginError) tunnelTypedBoxes.clear();
+        }
+        // The tunnel is up and no sign-in waits: nothing left to watch.
+        if (ev.url) stopTunnelPoll();
+      }
+    }
+    renderTunnelSettings();
+  }
+
+  /**
+   * Take the tunnelLogin reply of a sign-in button: the page to open
+   * and the code to enter there, whose approval the poll then watches
+   * for, or why the sign-in could not start.
+   * @param {object} ev The reply event.
+   */
+  function showTunnelLogin(ev) {
+    tunnelLoginWaiting = false;
+    tunnelLoginReply = ev;
+    if (ev.code) startTunnelPoll();
+    renderTunnelSettings();
+  }
+
+  /**
+   * The dropdown picked a mode.  It is put in force at once and the
+   * poll watches its tunnel come up; but a mode that still needs
+   * something (tunnelModeHint: a sign-in, the tunnel's token) is only
+   * kept in the dropdown: the daemon would refuse it, and its sign-in
+   * or its "Use this tunnel" button turns it on.
+   */
+  function pickTunnelMode() {
+    const id = document.getElementById('cfg-tunnel-mode').value;
+    const mode = tunnelStatus.modes.find(m => m.id === id);
+    tunnelModePick = id;
+    tunnelModeError = '';
+    if (!tunnelModeHint(mode, tunnelStatus)) {
+      api.setTunnelMode(settingsCommand({mode: id}));
+      startTunnelPoll();
+    }
+    renderTunnelSettings();
+  }
+
+  /**
+   * "Use this tunnel": put the selected mode in force with the token
+   * and the address in its boxes (an empty box keeps what the machine
+   * has stored).  The token leaves the page with the command.
+   */
+  function applyTunnelToken() {
+    const el = id => document.getElementById(id);
+    tunnelModePick = el('cfg-tunnel-mode').value;
+    tunnelModeError = '';
+    api.setTunnelMode(
+      settingsCommand({
+        mode: tunnelModePick,
+        token: el('cfg-tunnel-token').value.trim(),
+        url: el('cfg-tunnel-url').value.trim(),
+      }),
+    );
+    el('cfg-tunnel-token').value = '';
+    startTunnelPoll();
+    renderTunnelSettings();
+  }
+
+  /**
+   * A sign-in button: ask the sheet's machine to start a sign-in.  The
+   * Google and Okta buttons, on show while nobody is signed in, name
+   * their provider; "Use this server and name", on show for an account
+   * that is signed in, signs it in again with the provider it signed
+   * in with.  With the fields of a mode that goes through a tunnel
+   * server on show, the sign-in is for the server in the address box
+   * and the name in the name box; the sign-in a tunnel waits for
+   * leaves both to the machine.  The buttons wait for the tunnelLogin
+   * reply.
+   * @param {MouseEvent} e The click on the button.
+   */
+  function startTunnelLogin(e) {
+    const el = id => document.getElementById(id);
+    const typed = !tunnelStatus.signInRequired;
+    tunnelLoginWaiting = true;
+    tunnelLoginReply = null;
+    tunnelModeError = '';
+    api.startTunnelLogin(
+      settingsCommand({
+        provider: e.currentTarget.dataset.provider || tunnelStatus.provider,
+        server: typed ? el('cfg-tunnel-server').value.trim() : '',
+        name: typed ? el('cfg-tunnel-name').value.trim() : '',
+      }),
+    );
+    renderTunnelSettings();
+  }
+
+  /**
+   * "Sign out": the sheet's machine forgets its sign-in and stops its
+   * tunnel; its tunnelStatus reply then asks for a sign-in again.
+   */
+  function logoutTunnel() {
+    tunnelModePick = '';
+    tunnelModeError = '';
+    tunnelLoginReply = null;
+    api.tunnelLogout(settingsCommand({}));
+    renderTunnelSettings();
+  }
+
+  /**
+   * Send the sheet's machine the whole new list of the people who can
+   * sign in.  The list's controls then wait for the answer: the
+   * tunnelStatus that carries the list as stored, or the error that
+   * says why it was not (relayAllowedUsersError).
+   * @param {string[]} emails The addresses to allow.
+   */
+  function changeAllowedUsers(emails) {
+    allowedUsersWaiting = true;
+    allowedUsersError = '';
+    api.setAllowedUsers(settingsCommand({emails}));
+    renderTunnelSettings();
+  }
+
+  /**
+   * "Add", or Enter in the box: allow the address typed there.  What
+   * is no address, or is on the list already, stays in the box with
+   * the reason under it; nothing happens while the list waits for the
+   * answer to its last change.
+   */
+  function addAllowedUser() {
+    const box = document.getElementById('allowed-users-new');
+    const email = box.value.trim().toLowerCase();
+    if (!email || allowedUsersWaiting) return;
+    const listed = tunnelStatus.allowedUsers;
+    if (!ALLOWED_USER_EMAIL.test(email)) {
+      allowedUsersError = 'That is not an e-mail address.';
+    } else if (listed.includes(email)) {
+      allowedUsersError = 'That address is on the list already.';
+    } else {
+      box.value = '';
+      changeAllowedUsers([...listed, email]);
+      return;
+    }
+    renderTunnelSettings();
+  }
+
+  /**
+   * A key in the box of "People who can sign in": Enter adds the
+   * address, as the button beside it does.
+   * @param {KeyboardEvent} e The keydown.
+   */
+  function onAllowedUserKey(e) {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    addAllowedUser();
+  }
+
+  /**
+   * The confirmed trash button of an address: take it off the list,
+   * which ends that user's sessions.
+   * @param {string} email The address to remove.
+   */
+  function removeAllowedUser(email) {
+    changeAllowedUsers(tunnelStatus.allowedUsers.filter(e => e !== email));
+  }
+
+  /**
+   * An unaddressed error arrived.  While "People who can sign in"
+   * waits for the answer to its last change this is it (the list is
+   * full, the settings could not be written): the reason goes under
+   * the list and its controls work again.
+   * @param {string} text The error's text.
+   */
+  function relayAllowedUsersError(text) {
+    if (!allowedUsersWaiting) return;
+    allowedUsersWaiting = false;
+    allowedUsersError = text;
+    renderTunnelSettings();
+  }
+
+  /**
+   * The user typed in the server, name or tunnel-address box: a status
+   * leaves that box alone from now on.
+   * @param {Event} e The box's input event.
+   */
+  function noteTunnelBoxTyped(e) {
+    tunnelTypedBoxes.add(e.target.id);
+  }
+
+  /**
+   * Start (or restart) asking the sheet's machine for its tunnel
+   * status, for TUNNEL_POLL_LIMIT_MS from now.  A closed sheet starts
+   * none: a reply that arrives late has no sheet to update.
+   */
+  function startTunnelPoll() {
+    stopTunnelPoll();
+    if (!settingsPanel.classList.contains('open')) return;
+    tunnelPoll = setInterval(
+      pollTunnelStatus,
+      TUNNEL_POLL_MS,
+      Date.now() + TUNNEL_POLL_LIMIT_MS,
+    );
+  }
+
+  /**
+   * One tick of the tunnel poll: it ends past `deadline`, and asks
+   * nothing while the page is hidden or the daemon is away.
+   * @param {number} deadline When the poll gives up (epoch ms).
+   */
+  function pollTunnelStatus(deadline) {
+    if (Date.now() > deadline) stopTunnelPoll();
+    else if (!document.hidden && daemonConnected) {
+      tunnelPollAsked = true;
+      api.getTunnelStatus(settingsCommand({}));
+    }
+  }
+
+  /** Stop the poll started by startTunnelPoll, if any. */
+  function stopTunnelPoll() {
+    clearInterval(tunnelPoll);
+    tunnelPoll = null;
+    tunnelPollAsked = false;
+  }
+
+  /**
+   * Forget the tunnel of the machine the sheet showed: the sheet opens,
+   * or turns to another machine, with the controls hidden until its
+   * machine answers getTunnelStatus.
+   */
+  function resetTunnelSettings() {
+    stopTunnelPoll();
+    tunnelStatus = null;
+    tunnelModePick = '';
+    tunnelModeError = '';
+    tunnelLoginReply = null;
+    tunnelLoginWaiting = false;
+    tunnelTypedBoxes.clear();
+    allowedUsersWaiting = false;
+    allowedUsersError = '';
+    // A token typed for that machine and not applied is no token of the
+    // next machine's, nor is an address typed and not added one of its
+    // people: no status ever refills these boxes.
+    document.getElementById('cfg-tunnel-token').value = '';
+    document.getElementById('allowed-users-new').value = '';
+    renderTunnelSettings();
+  }
+
+  /** Bind the tunnel controls of the settings sheet (once, at boot). */
+  function wireTunnelSettings() {
+    const el = id => document.getElementById(id);
+    el('cfg-tunnel-mode').addEventListener('change', pickTunnelMode);
+    el('cfg-tunnel-url').addEventListener('input', noteTunnelBoxTyped);
+    el('cfg-tunnel-server').addEventListener('input', noteTunnelBoxTyped);
+    el('cfg-tunnel-name').addEventListener('input', noteTunnelBoxTyped);
+    el('tunnel-token-apply').addEventListener('click', applyTunnelToken);
+    el('tunnel-login-google').addEventListener('click', startTunnelLogin);
+    el('tunnel-login-okta').addEventListener('click', startTunnelLogin);
+    el('tunnel-server-apply').addEventListener('click', startTunnelLogin);
+    el('tunnel-logout').addEventListener('click', logoutTunnel);
+    el('allowed-users-add').addEventListener('click', addAllowedUser);
+    el('allowed-users-new').addEventListener('keydown', onAllowedUserKey);
+  }
+  // tunnelsettings-coverage:end
+
   /**
    * Blank the settings form's text boxes (the fields collectConfigForm
    * reads), so what the sheet shows until its machine answers is
@@ -38915,6 +41016,7 @@
     settingsEditedFields.clear();
     setSettingsUpdateStatus('', false);
     stopCodexLoginPoll();
+    stopTunnelPoll();
     setPanelOpen(settingsPanel, settingsOverlay, false);
     if (settingsMachine) {
       // The form and the custom-model list showed another machine's
@@ -38935,9 +41037,11 @@
    * Edit of one of its custom-model rows would post that model's
    * endpoint and key to the new machine.  So the form is blanked (a
    * quick reopen does not show them either) and the custom models
-   * dropped.  Back on this daemon, its run toggles return at once: a
-   * submit before the reply must carry this daemon's settings, not the
-   * other machine's.
+   * dropped.  The "Default working directory" and "Default model"
+   * buttons show what is known of the new machine's (its last
+   * replies; nothing until one came).  Back on this daemon, its run
+   * toggles return at once: a submit before the reply must carry this
+   * daemon's settings, not the other machine's.
    *
    * @param {string} machine The machine the sheet now shows.
    */
@@ -38946,12 +41050,15 @@
     // The other machine's answer to a save is not for these boxes.
     pendingCustomModelSaves = [];
     clearConfigForm();
+    renderDefaultWorkDirSetting();
+    renderDefaultModelSetting();
     myModels = [];
     renderCustomModels();
     if (machine) return;
     if (webToolsToggleBtn) webToolsToggleBtn.checked = localUseWebBrowser;
     if (memoryToggleBtn) memoryToggleBtn.checked = localUseMemory;
     if (compactionToggleBtn) compactionToggleBtn.checked = localCompaction;
+    if (summariesToggleBtn) summariesToggleBtn.checked = localSummaries;
   }
 
   function openTricksPanel() {
@@ -39765,6 +41872,8 @@
 
   // toggle-button id / body id of every collapsible settings subpanel.
   const CONFIG_SUBPANELS = [
+    ['internet-access-toggle', 'internet-access-body'],
+    ['voice-speech-toggle', 'voice-speech-body'],
     ['api-keys-toggle', 'api-keys-body'],
     ['custom-models-toggle', 'custom-models-body'],
     ['bedrock-toggle', 'bedrock-body'],
@@ -40263,12 +42372,12 @@
   function applyLocalConfig(cfg) {
     // The daemon's working directory is the default folder of this
     // machine's chats, shown in the Settings sheet ("Default working
-    // directory"); a chat's own pick and its project's default come
-    // before it (workDirForTab).  The config reply decides what the
-    // chats that follow it browse.  Only the Explorer / Source Control
-    // views are re-scoped: the tab bar and the CHATS list show the
-    // same registry tabs and history on every client, whatever folder
-    // each task runs in.
+    // directory"); its project's default comes before it, and so does
+    // the own pick of a chat in no project (workDirForTab).  The
+    // config reply decides what the chats that follow it browse.
+    // Only the Explorer / Source Control views are re-scoped: the tab
+    // bar and the CHATS list show the same registry tabs and history
+    // on every client, whatever folder each task runs in.
     const prevConfigWorkDir = configWorkDir;
     configWorkDir = cfg.work_dir || '';
     renderDefaultWorkDirSetting();
@@ -40301,14 +42410,16 @@
     localUseWebBrowser = cfg.use_web_browser !== false;
     localUseMemory = cfg.use_memory !== false;
     localCompaction = cfg.compaction !== false;
+    localSummaries = cfg.summaries !== false;
   }
 
   // This daemon's "Use web tools" / "Use persistent memory" /
-  // "Compaction" settings (the same defaults as user_config.DEFAULTS
-  // until its config arrives).
+  // "Compaction" / "Show/hide summaries" settings (the same defaults
+  // as user_config.DEFAULTS until its config arrives).
   let localUseWebBrowser = true;
   let localUseMemory = true;
   let localCompaction = true;
+  let localSummaries = true;
 
   /**
    * Fill the settings form from a configData reply (this daemon's, or
@@ -40346,6 +42457,8 @@
     // On unless the user turned it off (user_config.DEFAULTS.compaction
     // is true).
     setChecked(compactionToggleBtn, cfg.compaction !== false);
+    // So is "Show/hide summaries" (user_config.DEFAULTS.summaries).
+    setChecked(summariesToggleBtn, cfg.summaries !== false);
     // On unless the user turned it off (user_config.DEFAULTS.chrome_bridge
     // is true).
     setChecked(
@@ -40438,7 +42551,7 @@
     const want = id => settingsEditedFields.has(id);
     const cfg = {};
     if (want('cfg-default-work-dir')) {
-      cfg.work_dir = el('cfg-default-work-dir').value;
+      cfg.work_dir = el('cfg-default-work-dir').dataset.value;
     }
     if (want('cfg-default-model')) {
       cfg.default_model = el('cfg-default-model').dataset.value;
@@ -40462,6 +42575,9 @@
     }
     if (want('cfg-compaction')) {
       cfg.compaction = !!(compactionToggleBtn && compactionToggleBtn.checked);
+    }
+    if (want('cfg-summaries')) {
+      cfg.summaries = summariesToggleBtn.checked;
     }
     if (want('cfg-chrome-bridge')) {
       cfg.chrome_bridge = el('cfg-chrome-bridge').checked;

@@ -542,6 +542,7 @@ class TestWithTaskSettingsSynthesis(_DBRedirect):
                 "max_budget": 4.25,
                 "startTs": 1234,
                 "subagent": {"parent_task_id": PARENT_ID},
+                "user": "ann@example.org",
             },
         )
         _append_chat_event({"type": "prompt", "text": "old"}, task_id=task_id)
@@ -562,6 +563,7 @@ class TestWithTaskSettingsSynthesis(_DBRedirect):
             "max_budget": 4.25,
             "is_subagent": True,
             "parent_task_id": PARENT_ID,
+            "user": "ann@example.org",
         }
 
     def test_zero_budget_omitted_and_start_ts_falls_back(self) -> None:
@@ -576,6 +578,7 @@ class TestWithTaskSettingsSynthesis(_DBRedirect):
         assert s["start_ts"] > 0
         assert s["is_subagent"] is False
         assert "parent_task_id" not in s
+        assert "user" not in s  # a task that nobody signed in started
         assert s["chat_id"] == chat_id
 
     def test_settings_only_events_still_get_prompt_and_result(self) -> None:
@@ -587,6 +590,7 @@ class TestWithTaskSettingsSynthesis(_DBRedirect):
             task_id=task_id,
         )
         agent = ChatSorcarAgent("recover")
+        agent.user = "ann@example.org"
         agent._persist_replay_events_if_missing(
             task_id=task_id,
             prompt="crashed early",
@@ -598,6 +602,8 @@ class TestWithTaskSettingsSynthesis(_DBRedirect):
         assert session is not None
         types = [e.get("type") for e in _events(session)]
         assert types == ["task_settings", "prompt", "result"]
+        # The recovered prompt names the user the run was for, as a recorded one does.
+        assert [e.get("user") for e in _events(session)] == [None, "ann@example.org", None]
         # A second call must not duplicate the recovery events.
         agent._persist_replay_events_if_missing(
             task_id=task_id,

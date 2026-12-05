@@ -124,7 +124,6 @@ def build() -> dict[str, Any]:
             "Write a launch checklist with owners, rollback steps, and success metrics.",
         ],
         "inputHistoryNewest": world.NOW.timestamp() - 600,
-        "inputDraftPath": f"{world.HOME}/.kiss/saved_input.txt",
         "offsiteTask": world.OFFSITE_TASK,
         "completions": [
             # The top row is the one the ghost text completes (daemon_composer.js);

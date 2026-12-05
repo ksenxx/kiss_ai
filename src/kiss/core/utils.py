@@ -338,7 +338,9 @@ def read_bytes_waiting_for_writer(path: Path) -> bytes:
     only while a staged ``.<name>-*`` sibling (the file
     :func:`atomic_write_text` is about to publish) exists or *path* has
     reappeared since the failed open, so a file that is genuinely absent
-    still raises at once.
+    still raises at once.  The sibling is looked for first: a publish
+    that ends between the two looks has made *path* reappear by the
+    second, while in the other order neither look would see it.
 
     Args:
         path: The file to read.
@@ -363,7 +365,7 @@ def read_bytes_waiting_for_writer(path: Path) -> bytes:
                 raise
         except FileNotFoundError:
             if not _sharing_violation_may_clear(path, deadline) or not (
-                path.exists() or _publish_in_flight(path)
+                _publish_in_flight(path) or path.exists()
             ):
                 raise
         time.sleep(_SHARING_RETRY_INTERVAL)

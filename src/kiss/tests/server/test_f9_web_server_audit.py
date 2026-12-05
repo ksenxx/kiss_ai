@@ -83,6 +83,10 @@ class _LoopbackServerCase(IsolatedAsyncioTestCase):
         for task in (self.server._version_check_task, self.server._watchdog_task):
             if task is not None:
                 await ws._cancel_task(task)
+        # So would the ``seaCommands`` the SEA registry watcher broadcasts
+        # when its first rescan ends: after the test's client connected,
+        # on a loaded machine.
+        await asyncio.to_thread(self.server._stop_sea_command_watcher)
         self._orig_ping_timeout = ws._WS_PING_TIMEOUT
 
     async def asyncTearDown(self) -> None:

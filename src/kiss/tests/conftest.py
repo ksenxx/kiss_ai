@@ -46,6 +46,7 @@ body runs.
 import atexit
 import contextlib
 import functools
+import http.server
 import json
 import os
 import random
@@ -861,6 +862,20 @@ def install_fake_cloudflared(directory: Path, body: str) -> Path:
         encoding="utf-8",
     )
     return fake
+
+
+class PageServer(http.server.ThreadingHTTPServer):
+    """A web server for a page that opens many connections at once.
+
+    The remote page fetches some thirty scripts at once.  The listen queue
+    of the stdlib's servers holds five connections, and while the thread
+    that accepts them gets no CPU under full-suite load, macOS resets every
+    connection the queue has no room for: Chromium reports
+    ``net::ERR_CONNECTION_RESET`` and the page ends on its error page
+    (full-suite run of 2026-12-04, ``test_remote_desktop_layout``).
+    """
+
+    request_queue_size = 128
 
 
 def goto_retrying_network_change(page, url: str, **goto_kwargs) -> None:

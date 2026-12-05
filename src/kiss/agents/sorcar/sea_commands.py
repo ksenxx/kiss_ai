@@ -1965,7 +1965,7 @@ def _listed_as_model(sea_path: Path) -> bool:
             return result
 
 
-def model_seas() -> dict[str, Path]:
+def model_seas(only: str | None = None) -> dict[str, Path]:
     """Return the registered SEAs that are model-picker entries, by command name.
 
     A SEA is a model-picker entry when its ``register_as_model()``
@@ -1974,12 +1974,23 @@ def model_seas() -> dict[str, Path]:
     the SEA (``task_runner._resolve_sea_model``).  A SEA that takes
     longer than :data:`MODEL_CHECK_TIMEOUT_SECONDS` to answer is left
     out until it has (:func:`_listed_as_model`), so one that never
-    does cannot keep the picker from listing the others.
+    does cannot keep the picker from listing the others.  The SEAs are
+    asked one after the other.
+
+    Args:
+        only: The one command name to ask about instead of every
+            registered one: whether a model of that name is offered is
+            then known in the time of one check, however many SEAs are
+            slow to answer.
 
     Returns:
         ``{command_name: absolute_sea_path}``, sorted by name.
     """
-    return {name: path for name, path in registered_entries() if _listed_as_model(path)}
+    return {
+        name: path
+        for name, path in registered_entries()
+        if only in (None, name) and _listed_as_model(path)
+    }
 
 
 def model_sea(name: str, bundled: bool = False) -> Path | None:

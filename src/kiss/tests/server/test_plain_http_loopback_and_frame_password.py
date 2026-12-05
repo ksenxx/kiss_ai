@@ -653,6 +653,8 @@ class TestFramePassword(_ServerCase):
         self.assertEqual(reply["config"]["remote_password"], "Other-Password-2")
         self.assertEqual(reply["config"]["max_budget"], 7)
         self.assertEqual(load_config()["remote_password"], "Other-Password-2")
+        while (await self._recv(ws))["type"] != "models":  # the save's last reply
+            pass
         await ws.send(json.dumps({"type": "ping", "password": "Other-Password-2"}))
         self.assertEqual((await self._recv(ws))["type"], "pong")
         await ws.close()

@@ -124,6 +124,13 @@ _REPLY_MARGIN_MIN_SECS = 0.3
 # core busy its "deadline exceeded" reply came more than _REPLY_MARGIN_SECS after the
 # deadline in 24 rounds of 200 (load average 16 to 41) and up to 7.9 s after it (16 to 50).
 _LATE_REPLY_SECS = 10.0
+# A command that gets the connection with less than this left of its timeout is not sent.  The
+# watchdog of its write is set for what is left, and that has to outlast a write to an
+# extension that is reading: 0.3 ms as a rule, 11 ms for the slowest of 1000 with every core
+# busy.  A watchdog of nothing shut the socket down before the frame was written, every time,
+# and one of 9 microseconds right after it.  Nothing is what is left when the wait for the
+# connection ends late and still gets it: on macOS a timed wait woke up to 0.15 s after its time.
+_SEND_MIN_SECS = 0.05
 _PONG_TIMEOUT_SECS = 5.0  # a pong not written by then: the extension stopped reading
 _SERVER_EXIT_SECS = 5.0  # a shut-down server's thread leaves its accept loop within moments
 
@@ -849,7 +856,8 @@ class ChromeBridge:
         fut: Future = Future()
         # The deadline covers queueing behind other sends too: a caller whose
         # command never got on the wire inside its timeout fails instead of
-        # stacking up behind a wedged peer.
+        # stacking up behind a wedged peer.  So does one that gets the
+        # connection only as its timeout ends (_send does not write it).
         deadline = time.monotonic() + timeout
         # Registered through completion inside one try, every lock taken
         # through locked_call: a Stop (an injected KeyboardInterrupt) landing
@@ -904,10 +912,15 @@ class ChromeBridge:
         the connection and every other command in flight.
 
         Raises:
+            LockTimeoutError: less than _SEND_MIN_SECS is left before
+                *deadline*, the send lock having come that late: nothing
+                is written, and the connection stays.
             ChromeBridgeError: the frame could not be written; the
                 connection is dropped.
         """
         budget = max(deadline - time.monotonic(), 0.0)
+        if budget < _SEND_MIN_SECS:
+            raise LockTimeoutError(f"{budget:.3f}s were left to send '{cmd}' in")
         margin = min(max(budget / 10, _REPLY_MARGIN_MIN_SECS), _REPLY_MARGIN_SECS, budget / 2)
         timeout_ms = round((budget - margin) * 1000)
         frame = json.dumps({"id": msg_id, "cmd": cmd, "args": args or {}, "timeout_ms": timeout_ms})

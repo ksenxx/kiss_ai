@@ -92,13 +92,24 @@ _POLL = 0.1
 
 _LEASH = (
     "/bin/sh", "-c",
-    'exec 3<&0 </dev/null; ( (read _ <&3; kill -9 0) >/dev/null 2>&1 & ); exec "$@" 3<&-', "sh",
+    'exec 3<&0 </dev/null; ( (set -m) && set -m; (read _ <&3; n=0; '
+    'while [ $n -lt 100 ] && kill -9 -$$; do n=$((n+1)); sleep 0.1; done) >/dev/null 2>&1 & ) '
+    '2>/dev/null; exec "$@" 3<&-', "sh",
 )
-"""What a stage's command is prefixed with on POSIX: a watcher in the
-stage's process group kills that group once the stage's stdin pipe (the
-leash, moved to fd 3) closes.  :func:`_stop_stage` closes it, and the
-kernel does when ``check`` itself is killed, so no stage outlives it.
-A subshell that exits at once starts the watcher, so the stage has no
+"""What a stage's command is prefixed with on POSIX: a watcher kills the
+stage's process group once the stage's stdin pipe (the leash, moved to
+fd 3) closes.  :func:`_stop_stage` closes it, and the kernel does when
+``check`` itself is killed, so no stage outlives it.  One kill does not
+do on macOS, where it passes over a child that a member of the group is
+forking at that instant: the watcher kills every 0.1 s until no member
+is left (100 times at most: on Linux a member that is dead but not yet
+reaped still counts).  To outlive its own kill it is a background job
+under job control (``set -m``), with a process group of its own, still
+in the stage's session, so that the group's id is not handed out again
+meanwhile.  A shell that grants no job control here (dash, zsh) leaves
+it in the stage's group, where its first kill is its last; that is
+enough on Linux, where no fork slips through a kill of the group.  A
+subshell that exits at once starts the watcher, so the stage has no
 child it did not start and may wait until it has none left."""
 
 

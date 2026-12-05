@@ -16,10 +16,14 @@ therefore runs this module as a short-lived subprocess::
 
 which prints one JSON array on stdout, one object per channel::
 
-    {"name": "slack", "label": "Slack", "authenticated": true, "error": ""}
+    {"name": "slack", "label": "Slack", "authenticated": true, "error": "",
+     "gateway": true}
 
 :func:`probe_statuses` runs that subprocess and parses its answer; it
 serves the sidebar's Connectors panel and the ``/recommendations`` agent.
+The panel's Disconnect button runs the module the same way with
+``--disconnect <channel>`` (:func:`disconnect`), which forgets that
+channel's sign-in on this machine.
 
 Channels are probed concurrently, each with a deadline: a channel whose
 constructor hangs (a network call, a stuck bridge) is reported with
@@ -63,6 +67,27 @@ PROBE_TIMEOUT_SECONDS = 20.0
 PROBE_PROCESS_TIMEOUT_SECONDS = 45.0
 
 
+def _run_module(*args: str) -> Any:
+    """Run this module as a subprocess and return the JSON of its last output line.
+
+    Args:
+        *args: The command-line arguments (none: the status probe).
+
+    Raises:
+        OSError, subprocess.TimeoutExpired, ValueError, IndexError: The
+            subprocess did not start, did not finish in
+            :data:`PROBE_PROCESS_TIMEOUT_SECONDS`, or printed no JSON.
+    """
+    proc = subprocess.run(
+        [sys.executable, "-m", "kiss.agents.third_party_agents.auth_status", *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=PROBE_PROCESS_TIMEOUT_SECONDS,
+        check=False,
+    )
+    return json.loads(proc.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+
+
 def probe_statuses() -> list[dict[str, Any]]:
     """Run the auth-status probe subprocess and parse its JSON answer.
 
@@ -71,18 +96,31 @@ def probe_statuses() -> list[dict[str, Any]]:
         the probe failed.
     """
     try:
-        proc = subprocess.run(
-            [sys.executable, "-m", "kiss.agents.third_party_agents.auth_status"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=PROBE_PROCESS_TIMEOUT_SECONDS,
-            check=False,
-        )
-        data = json.loads(proc.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        data = _run_module()
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
         logger.warning("apps auth-status probe failed", exc_info=True)
         return []
     return data if isinstance(data, list) else []
+
+
+def disconnect(name: str) -> str:
+    """Forget channel *name*'s sign-in on this machine, in a subprocess.
+
+    Building the channel's agent means heavy imports, so the daemon
+    runs :func:`disconnect_channel` the way it runs the probe.
+
+    Args:
+        name: The channel name, e.g. ``"slack"``.
+
+    Returns:
+        ``""`` when the sign-in is forgotten, else why it is not.
+    """
+    try:
+        answer = _run_module("--disconnect", name)
+        return str(answer["error"])
+    except (OSError, subprocess.TimeoutExpired, ValueError, LookupError, TypeError):
+        logger.warning("disconnecting %s failed", name, exc_info=True)
+        return "the disconnect did not finish"
 
 
 def _agent_class(module: Any) -> type[BaseChannelAgent] | None:
@@ -104,6 +142,25 @@ def _agent_class(module: Any) -> type[BaseChannelAgent] | None:
         ):
             return value
     return None
+
+
+def _channel_module(name: str) -> tuple[Any, type[BaseChannelAgent]]:
+    """Import channel *name*'s module and return it with the agent class it defines.
+
+    Args:
+        name: The channel name, e.g. ``"slack"``.
+
+    Raises:
+        ImportError: The channel has no importable ``<name>_sea`` module.
+        RuntimeError: The module defines no channel agent.
+    """
+    module = importlib.import_module(f"kiss.agents.third_party_agents.{name}.{name}_sea")
+    agent_cls = _agent_class(module)
+    if agent_cls is None:
+        raise RuntimeError("module defines no channel agent")
+    return module, agent_cls
+
+
 _MAX_WORKERS = 8
 
 # Muse vault service names that differ from the channel name and are
@@ -179,16 +236,17 @@ def channel_status(name: str, enrolled: set[str] | None = None) -> dict[str, Any
             connected whatever its credential files say.
 
     Returns:
-        ``{"name", "label", "authenticated", "error"}`` where
+        ``{"name", "label", "authenticated", "error", "gateway"}`` where
         ``authenticated`` is ``True``/``False``, or ``None`` when the
-        agent could not be built (``error`` then says why).
+        agent could not be built (``error`` then says why), and
+        ``gateway`` tells whether the channel has a gateway (poll) mode:
+        a chat of it can take tasks and get their results back.
     """
     agent_cls: type | None = None
+    gateway = False
     try:
-        module = importlib.import_module(f"kiss.agents.third_party_agents.{name}.{name}_sea")
-        agent_cls = _agent_class(module)
-        if agent_cls is None:
-            raise RuntimeError("module defines no channel agent")
+        module, agent_cls = _channel_module(name)
+        gateway = callable(getattr(module, "_make_backend", None))
         service = getattr(module, "_SERVICE", None) or _MUSE_SERVICES.get(name, name)
         # The agents are built with Muse-auth off (see ``main``), so a
         # sign-in the vault holds is recognised here.  A Google one is its
@@ -208,7 +266,34 @@ def channel_status(name: str, enrolled: set[str] | None = None) -> dict[str, Any
         "label": channel_label(name, agent_cls),
         "authenticated": authenticated,
         "error": error,
+        "gateway": gateway,
     }
+
+
+def disconnect_channel(name: str) -> str:
+    """Forget channel *name*'s sign-in on this machine.
+
+    Calls the ``clear_*_auth`` tool of the channel's agent: the stored
+    credential (its files, its Muse-auth vault entry) goes; the account
+    at the service is not touched.
+
+    Args:
+        name: The channel name, e.g. ``"slack"``.
+
+    Returns:
+        ``""`` when the tool ran, else why it did not.
+    """
+    if name not in available_channels():
+        return f"unknown connector {name!r}"
+    try:
+        _, agent_cls = _channel_module(name)
+        (clear,) = (
+            tool for tool in agent_cls()._get_auth_tools() if tool.__name__.startswith("clear_")
+        )
+        clear()
+    except Exception as exc:  # noqa: BLE001 - whatever stops the tool is the answer
+        return f"{type(exc).__name__}: {exc}"[:300]
+    return ""
 
 
 def all_channel_statuses(
@@ -241,6 +326,7 @@ def all_channel_statuses(
                 "label": channel_label(name),
                 "authenticated": None,
                 "error": "status check timed out",
+                "gateway": False,
             })
     return results
 
@@ -252,11 +338,20 @@ def main() -> None:
     for this process so building the agents mints and migrates nothing.
     Exits through ``os._exit`` so a probe thread stuck in a hung
     constructor cannot keep the process alive after the answer is out.
+
+    With the arguments ``--disconnect <channel>`` it forgets that
+    channel's sign-in instead (:func:`disconnect_channel`, with
+    Muse-auth as configured, so the vault entry goes too) and prints
+    ``{"error": "..."}``.
     """
-    enrolled = vault_services()
-    os.environ["KISS_MUSE_AUTH"] = "0"
-    statuses = all_channel_statuses(enrolled=enrolled)
-    sys.stdout.write(json.dumps(statuses) + "\n")
+    answer: Any
+    if len(sys.argv) == 3 and sys.argv[1] == "--disconnect":
+        answer = {"error": disconnect_channel(sys.argv[2])}
+    else:
+        enrolled = vault_services()
+        os.environ["KISS_MUSE_AUTH"] = "0"
+        answer = all_channel_statuses(enrolled=enrolled)
+    sys.stdout.write(json.dumps(answer) + "\n")
     sys.stdout.flush()
     os._exit(0)
 
