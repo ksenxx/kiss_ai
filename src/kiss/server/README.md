@@ -1077,37 +1077,6 @@ result's `success` is true, 1 otherwise; a SEA that fails to load
 (`SeaError`) exits with the message.  The `run_agent` /
 `run_parallel` tools need the daemon, so a SEA meant for headless runs
 leaves the `agents` tool group out of its `tool_profile`.
-`examples/rl_episode/rl_episode_sea.py` is a worked example: an
-RL-style environment SEA (a `@tool_schema` `guess` action with
-integer bounds; `tool_call_hook` ends the run with `end_run(<outcome
-JSON>)` on the winning guess and refuses `finish` while the episode
-is open, `llm_response_hook` ends it with `success=False` at
-`MAX_TURNS`, 10, replies; `settings()` fixes `tool_profile: none`,
-`max_budget: 0.25` and `model_config: {"plain_io": True}`, takes the
-model from `RL_POLICY_MODEL` and points `base_url` at `RL_POLICY_URL`
-when that is set, so a trainer's OpenAI-compatible policy server
-serves the episode; `episode_outcome(result)` reads the outcome dict
-(`solved`, `reward`, `attempts`, `secret`, `guesses`, `turns`,
-`output_tokens`) back from the run's `result` and raises `ValueError`
-when there is none; `output_tokens` sums the replies
-`llm_response_hook` had seen when the outcome was built, which on a
-provider that runs the winning `guess` natively inside the turn
-(Codex) excludes that turn, so `SeaRunResult.total_tokens_used` is
-the authoritative total) that a trainer runs through `run_sea()` or that
-command line; `src/kiss/tests/agents/seas/test_rl_episode_example.py` runs it
-both ways against the scripted local model.
-`examples/rl_episode/wire_check.py [episode] [-m MODEL] [--upstream
-ORIGIN] [--sea FILE] [--record FILE]` (the episode id defaults to
-`episode-3`, `--sea` to the example SEA next to it) checks the prompt
-on the wire: a recording proxy in front of a live model (`https://api.openai.com`,
-signed with `OPENAI_API_KEY`, or `--upstream` for a policy server)
-runs one episode as a trainer would (`scripts/run_sea.py --json` as a
-subprocess with `RL_POLICY_URL` at the proxy and `RL_POLICY_MODEL`
-from `-m`), records every request, prints the lengths and SHA-256
-digests and the first differing byte offset on a mismatch, and exits
-0 only when the episode succeeded and every request carried exactly
-one system message equal to the SEA's `SYSTEM_PROMPT` byte for byte
-(`--record FILE` keeps the requests as JSON lines).
 
 ### Running a SEA: `run_agent`, `run_parallel` and `/xxx` commands
 
@@ -3196,8 +3165,7 @@ result reads `(empty result)`, and `isError` prefixes `Error: `.
 Every MCP tool built this way is defined in every model request.  A
 user can have servers deferred instead (`"alwaysLoad": false` in a
 server's `mcp.json` entry, or an `mcp_upfront_tool_chars` budget in
-`$KISS_HOME/config.json`; neither is set by default, see
-`connectors/README.md`).  The split is made after the permission
+`$KISS_HOME/config.json`; neither is set by default).  The split is made after the permission
 rules dropped the denied tools (`mcp_tool_search.split_by_budget`):
 a server whose entry says `"alwaysLoad": false` is deferred and one
 whose entry says `true` loads upfront whatever the budget; the
@@ -8267,7 +8235,7 @@ event of which carries a cost.
   message id where higher monotonic `rev` wins (thread reply counts
   come from the root's `edit` event, never local addition) and
   `client_id` deduplicates retries.
-- On the KISS tunnel server (`projects/relay/`), `login.go` extends
+- On the KISS tunnel server (`src/kiss/relay/`), `login.go` extends
   `POST /v1/visit/start` with optional `{"any_account": true,
   "provider": "google"|"okta"}` (absent or false keeps owner-only
   sign-in for older daemons) and has `POST /v1/visit/poll` return

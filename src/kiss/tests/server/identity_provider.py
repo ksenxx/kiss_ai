@@ -4,11 +4,11 @@
 # add your name here
 """Stand-in for the identity provider of the KISS tunnel server: an OpenID Connect issuer.
 
-The tunnel server (``projects/relay``) signs the owner of a machine and its
+The tunnel server (``src/kiss/relay``) signs the owner of a machine and its
 visitors in with Google or Okta, services on the Internet that a test cannot
 use.  The issuer of this module is the one stand-in that the tests of the real
 tunnel server have.  It answers what the tunnel server asks of Okta
-(``projects/relay/login.go``): discovery, the device authorization grant
+(``src/kiss/relay/login.go``): discovery, the device authorization grant
 (RFC 8628), the token endpoint, the signing keys and UserInfo.  Like Okta in a
 device login it leaves ``email_verified`` out of the ID token and serves it
 from UserInfo.  A test plays the person at the approval page: it approves a

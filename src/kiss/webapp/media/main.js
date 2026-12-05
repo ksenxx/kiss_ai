@@ -3964,8 +3964,8 @@
    * window.  Split layout: fold the content pane away, so the chat
    * alone fills #app with the task-info panel docked beside it (the
    * next content tab shown unfolds it).  The panel's sections are
-   * arranged for the run: Task Info and Task update expanded, the
-   * rest collapsed (showMetaSectionsForRun).
+   * arranged for the run: Task Info expanded, the rest collapsed
+   * (showMetaSectionsForRun).
    */
   function showChatForRun() {
     if (splitLayout()) setContentPaneHidden(true);
@@ -8809,7 +8809,7 @@
   // ---- Task-info panel sections: collapse, scroll, vertical resize ----
   //
   // #meta-panel stacks <section class="meta-section"> elements (Task
-  // Info, Task update, whatever comes next).  Each is a header row with
+  // Info, Explorer, whatever comes next).  Each is a header row with
   // a chevron toggle button (.meta-section-toggle) and a scrolling body
   // (.meta-section-body); the section wrappers are `display: contents`,
   // so headers and bodies are the panel's own flex items and a header
@@ -8860,14 +8860,9 @@
       : null;
   }
 
-  /**
-   * Whether a section is currently displayed at all: not `hidden`, and,
-   * for the Task update section (which hides while it has nothing to
-   * show, see setMetaInfoHTML), carrying `visible`.
-   */
+  /** Whether a section is currently displayed at all: not `hidden`. */
   function metaSectionShown(section) {
-    if (section.hidden) return false;
-    return section.id !== 'meta-info' || section.classList.contains('visible');
+    return !section.hidden;
   }
 
   function metaSectionExpanded(section) {
@@ -9019,13 +9014,13 @@
   }
 
   /** The sections a task start expands (ids); every other one folds. */
-  const RUN_START_SECTIONS = ['meta-section-info', 'meta-info'];
+  const RUN_START_SECTIONS = ['meta-section-info'];
 
   /**
-   * A task just started: expand Task Info and Task update and collapse
-   * every other section of the stack, so the panel shows the run's
-   * figures and its report.  The choice persists like a click on the
-   * chevrons; the user folds or unfolds sections again as they like.
+   * A task just started: expand Task Info and collapse every other
+   * section of the stack, so the panel shows the run's progress and
+   * its figures.  The choice persists like a click on the chevrons;
+   * the user folds or unfolds sections again as they like.
    */
   function showMetaSectionsForRun() {
     for (const section of stackedMetaSections())
@@ -9276,17 +9271,19 @@
   setupMetaSections();
   // metasections-coverage:end
 
-  // The info subpanel of the task-info panel (#meta-info) shows the
-  // TASK UPDATE: the /ask agent's (src/kiss/agents/seas/ask/ask_sea.py)
-  // short answer to "what has this task done so far, and what are its
-  // partial results?" for the task running in the visible tab.  The
-  // daemon owns the update (kiss.server.task_update): it runs the
-  // agent once the tab's task is a minute old, again every 10 minutes
-  // while the panel keeps polling, and at once when the subpanel's
-  // refresh button is pressed.  So the client polls getTaskUpdate every
+  // The progress block of the Task Info section (#meta-info, the first
+  // thing in the section's body, over the list of the task's
+  // properties) shows the TASK UPDATE: the /ask agent's
+  // (src/kiss/agents/seas/ask/ask_sea.py) short answer to "what has
+  // this task done so far, and what are its partial results?" for the
+  // task running in the visible tab.  The daemon owns the update
+  // (kiss.server.task_update): it runs the agent once the tab's task
+  // is a minute old, again every 10 minutes while the panel keeps
+  // polling, and at once when the refresh button in the section's
+  // header is pressed.  So the client polls getTaskUpdate every
   // META_INFO_POLL_MS while the task runs; the reply's sig makes an
   // unchanged update cost one small message per poll, a task younger
-  // than a minute renders as the subpanel's "first update due" state
+  // than a minute renders as the block's "first update due" state
   // and a run in flight as its "updating" state.
   const metaInfoEl = document.getElementById('meta-info');
   const metaInfoContent = document.getElementById('meta-info-content');
@@ -9308,17 +9305,21 @@
   let metaInfoGen = 0;
 
   /**
-   * Paint *html* into the info subpanel's content div.  The `visible`
-   * class on #meta-info follows: while there is nothing to show the
-   * WHOLE subpanel — header and refresh button included — stays
-   * hidden, so an idle tab leaves no trace in the panel.
+   * Paint *html* into the progress block's content div.  The `visible`
+   * class on #meta-info and the refresh button in the Task Info header
+   * follow: while there is nothing to show both stay hidden, so an
+   * idle tab's Task Info section is the list of its properties alone.
    *
    * @param {string} html Sanitized markup, '' to empty and hide.
    */
   function setMetaInfoHTML(html) {
     if (!metaInfoContent) return;
     metaInfoContent.innerHTML = html;
-    if (metaInfoEl) metaInfoEl.classList.toggle('visible', html !== '');
+    const shown = html !== '';
+    if (metaInfoEl) metaInfoEl.classList.toggle('visible', shown);
+    if (metaInfoRefreshBtn) metaInfoRefreshBtn.hidden = !shown;
+    // The button is taller than the header's title, and the bodies
+    // share the height the headers leave.
     applyMetaSectionLayout();
   }
 
@@ -9345,7 +9346,7 @@
   }
 
   // tasketa-coverage:start
-  // ---- Task Progress: the time the task has left ----
+  // ---- The task's progress: the time the task has left ----
   //
   // A task update carries the update agent's estimate of when the task
   // finishes (the taskUpdate fields etaAt, etaLowAt and etaHighAt: the
@@ -9355,7 +9356,7 @@
   // counts it down between updates: the line is rewritten every
   // META_ETA_TICK_MS while an estimate is shown.  No estimate, no
   // timer: the line empties and the timer stops when an update has no
-  // estimate and whenever the subpanel empties (renderTaskUpdate(null):
+  // estimate and whenever the progress block empties (renderTaskUpdate(null):
   // the task ended, another tab or task took the panel, or the daemon
   // has no update any more).
   const metaInfoEta = document.getElementById('meta-info-eta');
@@ -9464,9 +9465,7 @@
 
   /**
    * Show *eta* as the time the task has left and count it down from
-   * now on; null empties the line and stops the countdown.  The
-   * caller lays the sections out: the line counts in the heights the
-   * bodies share.
+   * now on; null empties the line and stops the countdown.
    *
    * @param {{at: number, low: number, high: number}|null} eta The
    *     estimate of the shown task update.
@@ -9481,20 +9480,18 @@
   /** The countdown's tick: the estimate line for the present moment. */
   function tickMetaEta() {
     metaInfoEta.textContent = etaText(metaEta, Date.now());
-    // The line may wrap differently now.
-    applyMetaSectionLayout();
   }
   // tasketa-coverage:end
 
   /**
-   * Paint one task-update state into the info subpanel: the answer
-   * body, the status line under the header ("Updating…", the time the
-   * first update is due, or the time and cost of the last run, plus
-   * the last run's failure) and the refresh button's spinning /
-   * disabled state.
+   * Paint one task-update state into the progress block: the answer
+   * body, the status line over it ("Updating…", the time the first
+   * update is due, or the time and cost of the last run, plus the
+   * last run's failure) and the refresh button's spinning / disabled
+   * state.
    *
    * @param {object|null} state {content, running, updatedAt, dueAt,
-   *   cost, error, eta}, or null to empty and hide the subpanel.
+   *   cost, error, eta}, or null to empty and hide the block.
    */
   function renderTaskUpdate(state) {
     if (!metaInfoContent) return;
@@ -9503,7 +9500,7 @@
     const running = !!(state && state.running);
     const error = state && typeof state.error === 'string' ? state.error : '';
     // The daemon dates the first run a minute after the task started;
-    // until it has run the subpanel says so instead of staying blank.
+    // until it has run the block says so instead of staying blank.
     const firstDueAt =
       state && !state.updatedAt && Number(state.dueAt) > 0
         ? Number(state.dueAt)
@@ -9518,8 +9515,6 @@
       }
       return;
     }
-    // The status line's height counts in the section layout that
-    // setMetaInfoHTML applies, so it is set first.
     if (metaInfoStatus) {
       let status = '';
       if (running) {
@@ -9536,7 +9531,6 @@
       }
       metaInfoStatus.textContent = status;
     }
-    // So does the estimate line's.
     setMetaEta(state.eta);
     if (content.trim()) {
       setMetaInfoHTML(taskUpdateBodyHTML(content));
@@ -9568,7 +9562,7 @@
   function requestTaskUpdate(refresh) {
     if (!metaInfoContent || !daemonConnected) return;
     // Only a RUNNING task has an update worth showing; an idle tab's
-    // subpanel stays empty and costs the daemon nothing.  The POLLED
+    // progress block stays empty and costs the daemon nothing.  The POLLED
     // tab's own flag decides, not the module-level isRunning: that one
     // lags around tab switches (restoreTab retargets before the switch
     // applies the destination's running state, which would fire one
@@ -9607,7 +9601,7 @@
   }
 
   /**
-   * Adopt the visible chat tab as the target the info subpanel reports
+   * Adopt the visible chat tab as the target the progress block reports
    * on.  A change of tab invalidates the held signature and clears the
    * shown report right away — another tab's update must not survive a
    * tab switch, and a late reply for the former target no longer
@@ -9632,9 +9626,9 @@
   let metaInfoSawRunning = false;
 
   /**
-   * Track the visible tab's running state for the info subpanel.
+   * Track the visible tab's running state for the progress block.
    * Called by setRunningState on every repaint: when the task ends
-   * (or the user switches to an idle tab) the subpanel empties and
+   * (or the user switches to an idle tab) the block empties and
    * hides right away — a late reply for the finished task no longer
    * matches the bumped generation — and when one starts, the first
    * poll fires immediately instead of waiting out the interval.
@@ -9656,7 +9650,7 @@
     }
   }
 
-  /** Paint one taskUpdate reply into the info subpanel. */
+  /** Paint one taskUpdate reply into the progress block. */
   function renderTaskUpdateEvent(ev) {
     if (!metaInfoContent) return;
     // A reply for a tab the panel no longer shows (the poll moved on
@@ -21670,7 +21664,7 @@
    * machine it goes to, that machine's working directory and its
    * configured default budget — this daemon's, or the picked
    * machine's as its machineWorkDirs reply told them — and shows '—'
-   * for the rest.  The info subpanel's poll target follows the same
+   * for the rest.  The progress block's poll target follows the same
    * tab (setMetaInfoTarget), keeping the rows and the task update on
    * the same task, and so does the Time row (paintMetaTime).
    *

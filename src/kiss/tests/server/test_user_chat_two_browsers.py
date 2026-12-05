@@ -7,7 +7,7 @@
 """E2E: the chat between two users of one machine, in two real browsers.
 
 One real daemon, the real KISS tunnel server (``kiss-relay`` of
-``projects/relay``, built from this tree) and a Chromium of their own for the
+``src/kiss/relay``, built from this tree) and a Chromium of their own for the
 owner and for a guest.  The machine is signed in to the tunnel server by the
 tunnel server's client, the guest signs in through it, and the chat is
 stored on it; the identity provider alone is the test's own.  From there on

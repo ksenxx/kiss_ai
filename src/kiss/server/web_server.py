@@ -10089,7 +10089,7 @@ class RemoteAccessServer:
         """Send a client the task update for the task its tab shows.
 
         Handles the ``getTaskUpdate`` command polled by ``media/main.js``
-        for the info subpanel of the task-info panel: the subpanel shows
+        for the top of the task-info panel's Task Info section, which shows
         the :mod:`~kiss.agents.seas.ask.ask_sea` agent's short answer
         to what the task RUNNING in the tab (:meth:`_tab_task_state`)
         has done so far, never a file the task left on disk.

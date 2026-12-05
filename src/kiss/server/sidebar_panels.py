@@ -1009,7 +1009,7 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
 def machine_task_update_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     """Forward the task-info panel's ``getTaskUpdate`` *cmd* to registered machine *name*.
 
-    The panel's Task update subpanel polls for the update of the task
+    The panel's Task Info section polls for the update of the task
     running in the visible tab.  A tab bound to a machine
     (:mod:`kiss.server.remote_tabs`) runs its tasks there under the
     same tab id, so the machine's daemon owns the update (it runs the
