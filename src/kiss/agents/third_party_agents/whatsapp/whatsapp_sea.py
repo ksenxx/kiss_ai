@@ -4,7 +4,7 @@
 # add your name here
 """WhatsApp Agent — channel agent for a personal WhatsApp account, QR-paired.
 
-Uses the same approach as the ``whatsapp`` entry in ``connectors/``: the
+Uses the same approach as the ``whatsapp`` MCP connector: the
 `lharries/whatsapp-mcp <https://github.com/lharries/whatsapp-mcp>`_ Go
 bridge speaks the WhatsApp Web multidevice protocol (whatsmeow), pairs
 once via a QR code scanned from the phone, and mirrors all message
@@ -112,7 +112,7 @@ def _default_repo_dir() -> Path:
     """Return the default whatsapp-mcp clone location.
 
     Reuses an existing ``$KISS_HOME/connectors/whatsapp-mcp`` clone (made by
-    ``connectors/enable.py enable whatsapp``) so the device is paired only
+    the former ``connectors/enable.py enable whatsapp``) so the device is paired only
     once; otherwise a clone inside the channel directory is used.
     """
     connectors_clone = kiss_home() / "connectors" / "whatsapp-mcp"

@@ -422,62 +422,62 @@
            more <section class="meta-section"> (a unique id, a header
            with a .meta-section-toggle, a .meta-section-body) followed
            by its .meta-section-resizer before #meta-footer. -->
+      <!-- Task Info section: the task's progress, then the list of
+           its figures and settings; the body scrolls the two as one.
+           The progress (#meta-info) is the RUNNING task's task update
+           — the /ask agent's (src/kiss/agents/seas/ask/ask_sea.py)
+           short answer to what the task has done so far and its
+           partial results.  main.js polls getTaskUpdate while the task
+           runs; the daemon runs the agent once the task is a minute
+           old, every 10 minutes after that, and when the refresh
+           button (header, right) is pressed.  #meta-info-eta is the
+           time the task has left by the update's estimate, counted
+           down by main.js between updates.  While there is nothing to
+           show — no running task — main.js keeps the `visible` class
+           off #meta-info and the refresh button hidden: the list is
+           all the section shows. -->
       <section class="meta-section" id="meta-section-info">
-        <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-list"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Task Info</span></button>
-        </div>
-        <ul id="meta-list" class="meta-section-body">
-          <li class="meta-item"><span class="meta-label">Tokens:</span><span id="meta-tokens" class="meta-value">&mdash;</span></li>
-          <li class="meta-item"><span class="meta-label">Cost:</span><span id="meta-cost" class="meta-value">&mdash;</span></li>
-          <li class="meta-item"><span class="meta-label">Steps:</span><span id="meta-steps" class="meta-value">&mdash;</span></li>
-          <li class="meta-item"><span class="meta-label">Time:</span><span id="meta-time" class="meta-value">Ready</span></li>
-          <!-- The registered machine the task runs on (the tab's bound
-               machine, else this daemon's). -->
-          <li class="meta-item"><span class="meta-label">Machine:</span><span id="meta-machine" class="meta-value">&mdash;</span></li>
-          <li class="meta-item"><span class="meta-label">Workdir:</span><span id="meta-workdir" class="meta-value">&mdash;</span></li>
-          <li class="meta-item"><span class="meta-label">Max budget:</span><span id="meta-max-budget" class="meta-value">&mdash;</span></li>
-          <!-- The task's own settings (a task_settings event).  The
-               user whose command started the task (`user`, a login
-               e-mail address) is hidden for a task that names none. -->
-          <li class="meta-item" id="meta-user-item" hidden><span class="meta-label">User:</span><span id="meta-user" class="meta-value">&mdash;</span></li>
-          <li class="meta-item"><span class="meta-label">Date:</span><span id="meta-date" class="meta-value">&mdash;</span></li>
-          <li class="meta-item"><span class="meta-label">Base model:</span><span id="meta-model" class="meta-value">&mdash;</span></li>
-          <li class="meta-item"><span class="meta-label">Chat id:</span><span id="meta-chat-id" class="meta-value">&mdash;</span></li>
-          <li class="meta-item"><span class="meta-label">Task id:</span><span id="meta-task-id" class="meta-value">&mdash;</span></li>
-          <li class="meta-item" id="meta-parent-item" hidden><span class="meta-label">Parent task:</span><span id="meta-parent-id" class="meta-value">&mdash;</span></li>
-          <!-- The SEA the task ran as and what it did to the
-               caller's settings (task_settings keys sea, kind,
-               tool_profile, timeout, overridden); hidden for a plain run. -->
-          <li class="meta-item" id="meta-agent-item" hidden><span class="meta-label">Agent:</span><span id="meta-agent" class="meta-value">&mdash;</span></li>
-          <!-- The task's tags (a taskTags reply): a chip each with a
-               remove button, then a select of the names left to add,
-               once the task has ended (main.js, renderMetaTags). -->
-          <li class="meta-item"><span class="meta-label">Tags:</span><span id="meta-tags" class="meta-value">&mdash;</span></li>
-        </ul>
-      </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Task Info section" aria-controls="meta-list" tabindex="0"></div>
-      <!-- Task Progress section: the RUNNING task's task update — the
-           /ask agent's (src/kiss/agents/seas/ask/ask_sea.py) short answer
-           to what the task has done so far and its partial results.
-           main.js polls getTaskUpdate while the task runs; the daemon
-           runs the agent once the task is a minute old, every 10
-           minutes after that, and when the refresh button (header,
-           right) is pressed.  #meta-info-eta is the time the task has
-           left by the update's estimate, counted down by main.js
-           between updates.  While there is
-           nothing to show — no running task — main.js keeps the
-           `visible` class off and the whole section, header included,
-           stays hidden. -->
-      <section class="meta-section" id="meta-info" aria-label="Task Progress">
         <div class="sidebar-hdr meta-section-hdr meta-info-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-info-content"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Task Progress</span></button>
-          <button type="button" id="meta-info-refresh" class="meta-section-refresh" title="Update the task progress now" aria-label="Refresh task progress"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
+          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-section-info-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Task Info</span></button>
+          <button type="button" id="meta-info-refresh" class="meta-section-refresh" title="Update the task progress now" aria-label="Refresh task progress" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
         </div>
-        <div id="meta-info-status" class="meta-info-status" aria-live="polite"></div>
-        <div id="meta-info-eta" class="meta-info-eta" role="timer"></div>
-        <div id="meta-info-content" class="md-body meta-section-body"></div>
+        <div id="meta-section-info-body" class="meta-section-body">
+          <div id="meta-info" role="group" aria-label="Task Progress">
+            <div id="meta-info-status" class="meta-info-status" aria-live="polite"></div>
+            <div id="meta-info-eta" class="meta-info-eta" role="timer"></div>
+            <div id="meta-info-content" class="md-body"></div>
+          </div>
+          <ul id="meta-list">
+            <li class="meta-item"><span class="meta-label">Tokens:</span><span id="meta-tokens" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Cost:</span><span id="meta-cost" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Steps:</span><span id="meta-steps" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Time:</span><span id="meta-time" class="meta-value">Ready</span></li>
+            <!-- The registered machine the task runs on (the tab's bound
+                 machine, else this daemon's). -->
+            <li class="meta-item"><span class="meta-label">Machine:</span><span id="meta-machine" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Workdir:</span><span id="meta-workdir" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Max budget:</span><span id="meta-max-budget" class="meta-value">&mdash;</span></li>
+            <!-- The task's own settings (a task_settings event).  The
+                 user whose command started the task (`user`, a login
+                 e-mail address) is hidden for a task that names none. -->
+            <li class="meta-item" id="meta-user-item" hidden><span class="meta-label">User:</span><span id="meta-user" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Date:</span><span id="meta-date" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Base model:</span><span id="meta-model" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Chat id:</span><span id="meta-chat-id" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Task id:</span><span id="meta-task-id" class="meta-value">&mdash;</span></li>
+            <li class="meta-item" id="meta-parent-item" hidden><span class="meta-label">Parent task:</span><span id="meta-parent-id" class="meta-value">&mdash;</span></li>
+            <!-- The SEA the task ran as and what it did to the
+                 caller's settings (task_settings keys sea, kind,
+                 tool_profile, timeout, overridden); hidden for a plain run. -->
+            <li class="meta-item" id="meta-agent-item" hidden><span class="meta-label">Agent:</span><span id="meta-agent" class="meta-value">&mdash;</span></li>
+            <!-- The task's tags (a taskTags reply): a chip each with a
+                 remove button, then a select of the names left to add,
+                 once the task has ended (main.js, renderMetaTags). -->
+            <li class="meta-item"><span class="meta-label">Tags:</span><span id="meta-tags" class="meta-value">&mdash;</span></li>
+          </ul>
+        </div>
       </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Task Progress section" aria-controls="meta-info-content" tabindex="0"></div>
+      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Task Info section" aria-controls="meta-section-info-body" tabindex="0"></div>
       <!-- Explorer section (remote webapp only; main.js lifts `hidden`
            under body.remote-chat): the workspace's folders and files as
            an expandable tree (listDir -> dirListing).  A file click
@@ -761,134 +761,6 @@
              this daemon. -->
         <div id="settings-machine" class="settings-machine" hidden></div>
         <div>
-          <!-- How the web app of the machine the sheet is for is
-               reached from other devices: the Google or Okta sign-in
-               that Internet access requires, how the machine is
-               published, its URLs and its remote password.  A subpanel
-               like the ones at the end of the form (main.js
-               CONFIG_SUBPANELS): collapsed on every open, but held
-               open while nobody is signed in (main.js
-               pinInternetAccessPanel). -->
-          <div class="config-subpanel">
-            <button type="button" id="internet-access-toggle" class="config-subpanel-toggle" aria-expanded="false" aria-controls="internet-access-body"><svg class="config-subpanel-chevron" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Access my machine from the Internet</span></button>
-            <div id="internet-access-body" class="config-subpanel-body" hidden>
-          <!-- The sign-in and the tunnel that publishes the web app,
-               painted by main.js (renderTunnelSettings) from the
-               daemon's tunnelStatus and tunnelLogin replies; hidden
-               until a status lists the modes, which a daemon older
-               than the command never does.  These controls act at
-               once: they are not fields of the form and saveConfig
-               never carries them.  Only the owner of the machine may
-               use them: the page of a user the owner let sign in
-               (tunnelStatus.isOwner false) shows who the owner is and
-               none of the controls, nor the remote password below. -->
-          <div id="tunnel-controls" hidden>
-            <!-- Nobody is signed in (tunnelStatus.signInRequired): the
-                 machine is not published, and only the sign-in
-                 buttons below are offered. -->
-            <div id="tunnel-sign-in-note" class="config-field-note" hidden>Sign in to reach this machine from the Internet. Nothing is published until you do.</div>
-            <!-- Who is signed in, and the way out. -->
-            <div id="tunnel-account-row" class="config-label codex-login-row" hidden>
-              <span id="tunnel-account" class="tunnel-login-ok"></span>
-              <button type="button" id="tunnel-logout" class="config-update-btn" title="Sign this machine out: it is no longer reachable from the Internet until someone signs in again.">Sign out</button>
-            </div>
-            <!-- Why the page of a user who is not the owner has none
-                 of the controls. -->
-            <div id="tunnel-guest-note" class="config-field-note" hidden>Only the owner can change how this machine is reached and who can sign in.</div>
-            <!-- How the machine is published; hidden while nobody is
-                 signed in. -->
-            <div id="tunnel-mode-fields">
-              <label class="config-label">Tunneling mode
-                <select id="cfg-tunnel-mode" aria-describedby="tunnel-mode-note" title="How this machine's web app is published to the Internet. A change takes effect at once."></select>
-              </label>
-              <div id="tunnel-mode-note" class="config-field-note" aria-live="polite" hidden></div>
-              <!-- Shown to a page that reached its daemon through the
-                   tunnel these controls replace. -->
-              <div id="tunnel-cut-note" class="config-field-note" hidden>This page is connected through the tunnel: changing the mode, signing in again or signing out cuts it off. The new address is then shown in Settings on the machine itself.</div>
-              <!-- Shown while the selected mode is a Cloudflare tunnel
-                   of the user's own account: its token (never sent
-                   back by the daemon, which only says whether one is
-                   stored) and its public address.  Sent by the button,
-                   with the mode. -->
-              <div id="tunnel-token-fields" hidden>
-                <label class="config-label">Tunnel token
-                  <input type="password" id="cfg-tunnel-token" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="tunnel-token-hint">
-                </label>
-                <label class="config-label">Tunnel address
-                  <input type="text" id="cfg-tunnel-url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://kiss.example.com" aria-describedby="tunnel-token-hint">
-                </label>
-                <div id="tunnel-token-hint" class="config-field-note">The token of a tunnel made in your Cloudflare account (Zero Trust &gt; Networks &gt; Tunnels) and the public address that tunnel routes to this machine.</div>
-                <div class="config-label codex-login-row">
-                  <button type="button" id="tunnel-token-apply" class="config-update-btn">Use this tunnel</button>
-                </div>
-              </div>
-              <!-- Shown while the selected mode goes through a tunnel
-                   server: that server's address and the name asked of
-                   it by the next sign-in.  While nobody is signed in
-                   that is the sign-in buttons below; signed in, those
-                   are gone and the button here signs the account in
-                   again, with the provider it signed in with. -->
-              <div id="tunnel-server-fields" hidden>
-                <label class="config-label">Tunnel server address
-                  <input type="text" id="cfg-tunnel-server" autocomplete="off" autocapitalize="off" spellcheck="false">
-                </label>
-                <label class="config-label">Name
-                  <input type="text" id="cfg-tunnel-name" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="tunnel-name-hint">
-                </label>
-                <div id="tunnel-name-hint" class="config-field-note">The machine's address becomes https://&lt;name&gt;.&lt;the server's domain&gt;. Leave the name empty to let the server choose one. A change of the server or the name takes a new sign-in.</div>
-                <div id="tunnel-server-apply-row" class="config-label codex-login-row" hidden>
-                  <button type="button" id="tunnel-server-apply" class="config-update-btn" title="Sign in again, with the account that is signed in, for the server and the name above.">Use this server and name</button>
-                </div>
-              </div>
-            </div>
-            <!-- The sign-in, for a machine nobody is signed in on: all
-                 there is while its tunnel waits for one.  Hidden once
-                 an account is signed in.  The logos are the symbols
-                 of #brand-logos. -->
-            <div id="tunnel-login-row" class="config-label codex-login-row" hidden>
-              <button type="button" id="tunnel-login-google" class="config-update-btn" data-provider="google"><svg class="brand-logo" aria-hidden="true" focusable="false"><use href="#brand-logo-google"/></svg>Sign in with Google</button>
-              <button type="button" id="tunnel-login-okta" class="config-update-btn" data-provider="okta"><svg class="brand-logo" aria-hidden="true" focusable="false"><use href="#brand-logo-okta"/></svg>Sign in with Okta</button>
-            </div>
-            <div id="tunnel-login-status" class="config-label tunnel-login-status" aria-live="polite" hidden></div>
-          </div>
-          <!-- This daemon's URLs (remote_url events), then the public
-               URL of the registered machine the sheet is for (its
-               tunnelStatus), where this daemon's are hidden. -->
-          <div id="remote-url"></div>
-          <div id="tunnel-machine-url" hidden></div>
-          <!-- remote_password: the plaintext remote access password
-               (a sign-in or the first install chooses a random one;
-               updates keep it).  Editable: saved with the rest of the
-               form through saveConfig and in force from the daemon's
-               next frame; empty disables remote access.  main.js
-               (setupRemotePasswordField) masks the box, adds the eye
-               toggle (#cfg-remote-password-toggle) and a refresh
-               button (#cfg-remote-password-refresh) that fills in a
-               new random 20-character password. -->
-          <label id="remote-password-row" class="config-label">Remote password
-            <input type="text" id="cfg-remote-password" autocomplete="off" spellcheck="false" aria-label="Remote password" aria-describedby="cfg-remote-password-note" title="The remote access password: type it in the web app on another device. Edit it to change it; leave it empty to disable remote access.">
-          </label>
-          <div id="cfg-remote-password-note" class="config-field-note">A device on which you sign in with your own Google or Okta account gets this password automatically. Changing it signs out every device that got in with it; the people you let sign in with their own account stay signed in until you remove them.</div>
-          <!-- allowed_users: the people who get in by signing in with
-               a Google or Okta account of their own, painted by
-               main.js (renderAllowedUsers) from tunnelStatus
-               (allowedUsers).  On show only to the owner of a machine
-               that is signed in to the tunnel server.  A change acts
-               at once (setAllowedUsers carries the whole new list):
-               saveConfig never carries it. -->
-          <div id="allowed-users" hidden>
-            <div id="allowed-users-label" class="config-label">People who can sign in</div>
-            <ul id="allowed-users-list" aria-labelledby="allowed-users-label"></ul>
-            <div class="config-label allowed-users-add-row">
-              <input type="text" id="allowed-users-new" inputmode="email" maxlength="254" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="name@example.com" aria-label="E-mail address of a person who can sign in" aria-describedby="allowed-users-error allowed-users-note">
-              <button type="button" id="allowed-users-add" class="config-update-btn">Add</button>
-            </div>
-            <div id="allowed-users-error" class="config-field-note config-field-note-error" aria-live="polite" hidden></div>
-            <div id="allowed-users-note" class="config-field-note">They sign in with their own Google or Okta account and can do everything on this machine that you can, including reading its password and keys. Removing someone ends their sessions; change the password too if they should not come back.</div>
-          </div>
-            </div>
-          </div>
-          <div class="config-divider"></div>
           <template id="secret-toggle-template">
             <button type="button" class="config-password-toggle" aria-label="Show" aria-pressed="false" title="Show">
               <svg class="icon-eye" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
@@ -1010,11 +882,138 @@
           </div>
 
           <div class="config-divider"></div>
-          <!-- Collapsible subpanels (Voice and Speech, API Keys, Custom
-               Models, Bedrock, Claude Code):
+          <!-- Collapsible subpanels (Access my machine from the Internet,
+               Voice and Speech, API Keys, Custom Models, Bedrock, Claude
+               Code, Codex):
                same toggle pattern as the history panel's Filters drawer;
                main.js re-collapses all of them every time the settings
                panel opens, so they always START collapsed. -->
+          <!-- How the web app of the machine the sheet is for is
+               reached from other devices: the Google or Okta sign-in
+               that Internet access requires, how the machine is
+               published, its URLs and its remote password.  The first
+               of the subpanels (main.js CONFIG_SUBPANELS): collapsed on
+               every open like the others, but held open while nobody
+               is signed in (main.js pinInternetAccessPanel). -->
+          <div class="config-subpanel">
+            <button type="button" id="internet-access-toggle" class="config-subpanel-toggle" aria-expanded="false" aria-controls="internet-access-body"><svg class="config-subpanel-chevron" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Access my machine from the Internet</span></button>
+            <div id="internet-access-body" class="config-subpanel-body" hidden>
+          <!-- The sign-in and the tunnel that publishes the web app,
+               painted by main.js (renderTunnelSettings) from the
+               daemon's tunnelStatus and tunnelLogin replies; hidden
+               until a status lists the modes, which a daemon older
+               than the command never does.  These controls act at
+               once: they are not fields of the form and saveConfig
+               never carries them.  Only the owner of the machine may
+               use them: the page of a user the owner let sign in
+               (tunnelStatus.isOwner false) shows who the owner is and
+               none of the controls, nor the remote password below. -->
+          <div id="tunnel-controls" hidden>
+            <!-- Nobody is signed in (tunnelStatus.signInRequired): the
+                 machine is not published, and only the sign-in
+                 buttons below are offered. -->
+            <div id="tunnel-sign-in-note" class="config-field-note" hidden>Sign in to reach this machine from the Internet. Nothing is published until you do.</div>
+            <!-- Who is signed in, and the way out. -->
+            <div id="tunnel-account-row" class="config-label codex-login-row" hidden>
+              <span id="tunnel-account" class="tunnel-login-ok"></span>
+              <button type="button" id="tunnel-logout" class="config-update-btn" title="Sign this machine out: it is no longer reachable from the Internet until someone signs in again.">Sign out</button>
+            </div>
+            <!-- Why the page of a user who is not the owner has none
+                 of the controls. -->
+            <div id="tunnel-guest-note" class="config-field-note" hidden>Only the owner can change how this machine is reached and who can sign in.</div>
+            <!-- How the machine is published; hidden while nobody is
+                 signed in. -->
+            <div id="tunnel-mode-fields">
+              <label class="config-label">Tunneling mode
+                <select id="cfg-tunnel-mode" aria-describedby="tunnel-mode-note" title="How this machine's web app is published to the Internet. A change takes effect at once."></select>
+              </label>
+              <div id="tunnel-mode-note" class="config-field-note" aria-live="polite" hidden></div>
+              <!-- Shown to a page that reached its daemon through the
+                   tunnel these controls replace. -->
+              <div id="tunnel-cut-note" class="config-field-note" hidden>This page is connected through the tunnel: changing the mode, signing in again or signing out cuts it off. The new address is then shown in Settings on the machine itself.</div>
+              <!-- Shown while the selected mode is a Cloudflare tunnel
+                   of the user's own account: its token (never sent
+                   back by the daemon, which only says whether one is
+                   stored) and its public address.  Sent by the button,
+                   with the mode. -->
+              <div id="tunnel-token-fields" hidden>
+                <label class="config-label">Tunnel token
+                  <input type="password" id="cfg-tunnel-token" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="tunnel-token-hint">
+                </label>
+                <label class="config-label">Tunnel address
+                  <input type="text" id="cfg-tunnel-url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://kiss.example.com" aria-describedby="tunnel-token-hint">
+                </label>
+                <div id="tunnel-token-hint" class="config-field-note">The token of a tunnel made in your Cloudflare account (Zero Trust &gt; Networks &gt; Tunnels) and the public address that tunnel routes to this machine.</div>
+                <div class="config-label codex-login-row">
+                  <button type="button" id="tunnel-token-apply" class="config-update-btn">Use this tunnel</button>
+                </div>
+              </div>
+              <!-- Shown while the selected mode goes through a tunnel
+                   server: that server's address and the name asked of
+                   it by the next sign-in.  While nobody is signed in
+                   that is the sign-in buttons below; signed in, those
+                   are gone and the button here signs the account in
+                   again, with the provider it signed in with. -->
+              <div id="tunnel-server-fields" hidden>
+                <label class="config-label">Tunnel server address
+                  <input type="text" id="cfg-tunnel-server" autocomplete="off" autocapitalize="off" spellcheck="false">
+                </label>
+                <label class="config-label">Name
+                  <input type="text" id="cfg-tunnel-name" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="tunnel-name-hint">
+                </label>
+                <div id="tunnel-name-hint" class="config-field-note">The machine's address becomes https://&lt;name&gt;.&lt;the server's domain&gt;. Leave the name empty to let the server choose one. A change of the server or the name takes a new sign-in.</div>
+                <div id="tunnel-server-apply-row" class="config-label codex-login-row" hidden>
+                  <button type="button" id="tunnel-server-apply" class="config-update-btn" title="Sign in again, with the account that is signed in, for the server and the name above.">Use this server and name</button>
+                </div>
+              </div>
+            </div>
+            <!-- The sign-in, for a machine nobody is signed in on: all
+                 there is while its tunnel waits for one.  Hidden once
+                 an account is signed in.  The logos are the symbols
+                 of #brand-logos. -->
+            <div id="tunnel-login-row" class="config-label codex-login-row" hidden>
+              <button type="button" id="tunnel-login-google" class="config-update-btn" data-provider="google"><svg class="brand-logo" aria-hidden="true" focusable="false"><use href="#brand-logo-google"/></svg>Sign in with Google</button>
+              <button type="button" id="tunnel-login-okta" class="config-update-btn" data-provider="okta"><svg class="brand-logo" aria-hidden="true" focusable="false"><use href="#brand-logo-okta"/></svg>Sign in with Okta</button>
+            </div>
+            <div id="tunnel-login-status" class="config-label tunnel-login-status" aria-live="polite" hidden></div>
+          </div>
+          <!-- This daemon's URLs (remote_url events), then the public
+               URL of the registered machine the sheet is for (its
+               tunnelStatus), where this daemon's are hidden. -->
+          <div id="remote-url"></div>
+          <div id="tunnel-machine-url" hidden></div>
+          <!-- remote_password: the plaintext remote access password
+               (a sign-in or the first install chooses a random one;
+               updates keep it).  Editable: saved with the rest of the
+               form through saveConfig and in force from the daemon's
+               next frame; empty disables remote access.  main.js
+               (setupRemotePasswordField) masks the box, adds the eye
+               toggle (#cfg-remote-password-toggle) and a refresh
+               button (#cfg-remote-password-refresh) that fills in a
+               new random 20-character password. -->
+          <label id="remote-password-row" class="config-label">Remote password
+            <input type="text" id="cfg-remote-password" autocomplete="off" spellcheck="false" aria-label="Remote password" aria-describedby="cfg-remote-password-note" title="The remote access password: type it in the web app on another device. Edit it to change it; leave it empty to disable remote access.">
+          </label>
+          <div id="cfg-remote-password-note" class="config-field-note">A device on which you sign in with your own Google or Okta account gets this password automatically. Changing it signs out every device that got in with it; the people you let sign in with their own account stay signed in until you remove them.</div>
+          <!-- allowed_users: the people who get in by signing in with
+               a Google or Okta account of their own, painted by
+               main.js (renderAllowedUsers) from tunnelStatus
+               (allowedUsers).  On show only to the owner of a machine
+               that is signed in to the tunnel server.  A change acts
+               at once (setAllowedUsers carries the whole new list):
+               saveConfig never carries it. -->
+          <div id="allowed-users" hidden>
+            <div id="allowed-users-label" class="config-label">People who can sign in</div>
+            <ul id="allowed-users-list" aria-labelledby="allowed-users-label"></ul>
+            <div class="config-label allowed-users-add-row">
+              <input type="text" id="allowed-users-new" inputmode="email" maxlength="254" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="name@example.com" aria-label="E-mail address of a person who can sign in" aria-describedby="allowed-users-error allowed-users-note">
+              <button type="button" id="allowed-users-add" class="config-update-btn">Add</button>
+            </div>
+            <div id="allowed-users-error" class="config-field-note config-field-note-error" aria-live="polite" hidden></div>
+            <div id="allowed-users-note" class="config-field-note">They sign in with their own Google or Okta account and can do everything on this machine that you can, including reading its password and keys. Removing someone ends their sessions; change the password too if they should not come back.</div>
+          </div>
+            </div>
+          </div>
           <!-- Voice and Speech: what the microphone hears and where the
                page's sounds go, all kept per browser (localStorage).
                voice.js owns the first two fields; audioPrefs.js the

@@ -2432,13 +2432,12 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
    chevron folds or opens it. */
 .meta-section { display: contents; }
 
-.meta-section[hidden],
-#meta-info:not(.visible) { display: none; }
+.meta-section[hidden] { display: none; }
 
 .meta-section.collapsed > :not(.meta-section-hdr) { display: none !important; }
 
-/* Everything in a section except its body (the header, the Task
-   update status line) keeps its own height; only bodies flex. */
+/* Everything in a section except its body (the header, a status
+   line) keeps its own height; only bodies flex. */
 .meta-section > :not(.meta-section-body) { flex: 0 0 auto; }
 
 /* A short header row: a tight text line (a plain title row is 12px)
@@ -2600,9 +2599,9 @@ body.meta-section-resizing {
 
 /* A section header's action buttons (refresh, add), ghost icon
    buttons at the right of the toggle.  A refresh button turns, in the
-   working colour, while its data is being fetched; the Task update
-   one is disabled meanwhile (a second press cannot start a second
-   task-update run). */
+   working colour, while its data is being fetched; Task Info's, which
+   asks for the task's progress, is disabled meanwhile (a second press
+   cannot start a second task-update run). */
 .meta-info-hdr { justify-content: space-between; }
 
 .meta-section-refresh {
@@ -2639,8 +2638,9 @@ body.meta-section-resizing {
 
 .meta-section-refresh:disabled { cursor: default; }
 
-/* "Add Folder to Explorer..." is withdrawn while the Explorer shows a
-   remote machine's folder (the added folders are this machine's). */
+/* A withdrawn button: "Add Folder to Explorer..." while the Explorer
+   shows a remote machine's folder (the added folders are this
+   machine's), Task Info's refresh while no task runs. */
 .meta-section-refresh[hidden] { display: none; }
 
 .meta-section-refresh.spinning svg {
@@ -2648,11 +2648,12 @@ body.meta-section-resizing {
   animation: status-spin 1s linear infinite;
 }
 
-/* The line under the header: "Updating…", or when and at what cost
-   the shown report was produced, and the last run's failure.  Capped
-   so a long error never pushes the report below it out of a short
-   panel: past a few lines the status scrolls instead.  Set like the
-   report under it (#meta-info-content in remote-codex.css). */
+/* A status line: of the task's progress, "Updating…", or when and at
+   what cost the shown report was produced, and the last run's
+   failure.  Capped so a long error never pushes the report below it
+   out of a short panel: past a few lines the status scrolls instead.
+   Set like the report under it (#meta-info-content in
+   remote-codex.css). */
 .meta-info-status {
   font-size: var(--fs-base);
   line-height: 1.35;
@@ -2716,6 +2717,24 @@ body.meta-section-resizing {
 .meta-info-eta:empty { display: none; }
 
 .meta-info-pending { color: var(--faint); }
+
+/* The task's progress (its status line, the time left, the report) is
+   the first thing in the Task Info body, over the list of the task's
+   properties; main.js gives it `visible` while the running task has
+   an update to show.  A hairline parts it from the list, as a
+   separator parts two sections: a report may end in a list of its
+   own. */
+#meta-info:not(.visible) { display: none; }
+
+#meta-info {
+  margin-bottom: var(--space-2);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+/* Its status line is the body's first line: it has no header right
+   above it to tuck under. */
+#meta-info-status { margin-top: 0; }
 
 /* Schedule and Users rows (every surface).  A row is a name with an
    optional badge, over a dim second line (a job's schedule and next

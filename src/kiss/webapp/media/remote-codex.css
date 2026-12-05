@@ -633,13 +633,13 @@ body.remote-chat .meta-section-resizer:not(.static):focus-visible::after {
   border-top-color: var(--ring-focus);
 }
 
-/* The list is a section body: it spans the panel (main.css,
-   #meta-panel .meta-section-body), so its bullets' indent counts the
-   panel's padding in. */
+/* The list of the task's properties, under the task's progress in
+   the Task Info body (which spans the panel and holds its padding:
+   main.css, #meta-panel .meta-section-body). */
 body.remote-chat #meta-list {
   list-style: disc outside;
   margin-block: 0;
-  padding-left: calc(var(--meta-pad-x) + var(--space-5));
+  padding-left: var(--space-5);
   display: flex;
   flex-direction: column;
   gap: calc(var(--space-2-5) / 2);
@@ -666,12 +666,12 @@ body.remote-chat .meta-item .meta-label {
   margin-right: var(--space-1-5);
 }
 
-/* The Task update section below the task-info list shows the running
-   task's task update (getTaskUpdate poll in main.js).  While there is
-   nothing to show (no running task) main.js drops the `visible`
-   class and the WHOLE section disappears, header included.  The
-   report's text is set like the Task Info rows above it, and so like
-   a chat's summary in the Chats sidebar. */
+/* Over the list, the Task Info body shows the running task's task
+   update (getTaskUpdate poll in main.js).  While there is nothing to
+   show (no running task) main.js drops the `visible` class of
+   #meta-info and the list is all the body holds.  The report's text
+   is set like the rows under it, and so like a chat's summary in the
+   Chats sidebar. */
 body.remote-chat #meta-info-content {
   font-size: var(--fs-base);
   line-height: 1.35;
@@ -1036,8 +1036,9 @@ body.remote-chat.remote-desktop.content-pane-open #meta-panel > .meta-section:fi
     --meta-pad-x: min(var(--space-4), calc(var(--meta-w, var(--meta-panel-w)) / 4));
 
     /* The PANEL never scrolls — overflowing values scroll inside
-       #meta-list, exactly like #history-list inside the history
-       panel.  If the panel itself scrolled, the absolutely-positioned
+       the section bodies, exactly like #history-list inside the
+       history panel.  If the panel itself scrolled, the
+       absolutely-positioned
        #meta-resizer would scroll away with the content and the mouse
        could no longer reach it.  `clip`, not `hidden`: a hidden
        overflow still scrolls from script and from focus (tabbing to a

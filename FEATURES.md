@@ -218,7 +218,6 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 - **Twelve SEAs added** to `src/kiss/agents/seas/` (17 to 29, not counting the shared `base` folder):
   - Slash commands: `/discover` (AI discovery loop, section 3), `/devtools`, `/machine`, `/sync`, `/sync_history_and_memory`, `/install`, `/recommendations`, `/good_morning`, `/write_patent` and `/review_patent`.
   - Model-picker routers: `orbestrouter` and `ccxbestrouter`.
-- `examples/rl_episode/` holds an RL-style example SEA.
 - **Updates to existing SEAs**:
   - `/write`, `/review_paper` and `/revise_and_review_paper` moved to `bestrouter` (10-26), where `/discover` and `/review_patent` ran too until all five went back to the caller's model (11-16).
   - `/write_paper` and both paper-review SEAs were aligned with 20 ICLR 2027 reviews (11-07: a contribution step before the outline, four more `check_paper` gates, rating caps).
@@ -240,7 +239,7 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 - Enrolled machines authenticate with client certificates (`tls/trusted-clients/`).
 - `install.sh` defers a restart while a task runs and the daemon finishes it when idle (`deferred_restart.py`).
 - A lost `cloudflared` tunnel is adopted again, `/webclip.mobileconfig` serves a signed iOS Web Clip profile, and the daemon supervises a brand's `services.d` helpers and gzips text responses (`http_speed.py`).
-- Multiple users on one machine (12-04): the owner can list allowed Google or Okta e-mail addresses in Settings or add one inline from the Users subpanel's `+` button; each allowed guest signs in from the unlock dialog to receive a per-user session token stored hashed in `~/.kiss/users.json`, gets their own chat tabs in `~/.kiss/tabs.json`, and is blocked from owner-only settings and tunnel controls; the KISS tunnel server (`projects/relay/`) gained any-account visitor sign-in and a SQLite chat and notes store behind `/v1/chat/*`. Details in section 14.
+- Multiple users on one machine (12-04): the owner can list allowed Google or Okta e-mail addresses in Settings or add one inline from the Users subpanel's `+` button; each allowed guest signs in from the unlock dialog to receive a per-user session token stored hashed in `~/.kiss/users.json`, gets their own chat tabs in `~/.kiss/tabs.json`, and is blocked from owner-only settings and tunnel controls; the KISS tunnel server (`src/kiss/relay/`) gained any-account visitor sign-in and a SQLite chat and notes store behind `/v1/chat/*`. Details in section 14.
 - **Commits**: `b609fc4a21` `ff16b5e867` `8b21af4183` `d93d4f203e` `daa030172a` `1217765d98` `751cad3582` `558f857658`
 
 ### Web app layout and panels
@@ -255,7 +254,7 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 - **Skills · Extensions · Plugins subpanel** (11-20; **CHANGED** 11-27): Three tabs (**Skills**, **Extensions**, **Plugins**) for listing, searching, security-checking, adding and deleting skills (skills.sh), Gemini CLI extensions (geminicli.com) and Claude Code plugins (Anthropic's marketplaces on GitHub), plus direct GitHub repository lookups (sections 7 and 16).
 - **Projects** (11-21): Groups chats on this machine and gives their tasks settings and API keys of their own, edited on a Projects page and listed as foldable groups in the Chats panel (sections 11 and 16).
 - **Default working directory and default model** (11-21; **CHANGED** 11-28): Global **Default working directory** (`work_dir`, initialized to the home directory on a first installation and shown selected in the chat header drop-down) and **Default model** (`default_model`) pickers in **Settings**, overridable per project in **Projects** and per chat in the chat header and model picker (sections 6, 8, 11 and 16). Since 12-03 a chat in a project always runs in its project's folder: the header's folder drop-down is the pick of a chat in no project only. The retired `default_work_dir` key is folded into `work_dir` at startup.
-- **Task Progress** (renamed from **Task update**, 11-19): Is the `/ask` agent's answer (10-03), for tasks on other machines too, and runs only while the panel polls:
+- **Task Progress** (renamed from **Task update**, 11-19; shown at the top of **Task Info** instead of in a section of its own since 12-05): Is the `/ask` agent's answer (10-03), for tasks on other machines too, and runs only while the panel polls:
   - Once the task is 60 s old, then 10 minutes after the last run ended, or after half of the time that run estimated to be left, at least 60 s and at most 10 minutes (11-20).
   - Or at once on refresh.
   - The answer ends with an estimate of the time left, which the panel shows and counts down (11-20).
@@ -267,6 +266,7 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 - **Show/hide summaries, Voice and Speech** (12-03): A **Show/hide summaries** check box in the Settings sheet and in every project panel, on by default, turns the agents' every-10-steps summaries off: a run then has no `summary` tool and no rule about one in its prompt, so it spends no token on a summary. **Auto submit spoken task** and the wake phrase's sensitivity moved into a folded **Voice and Speech** subpanel, which also picks the microphone and the speaker and has a **Mute sounds and speech** button. Details in sections 16 and 18.
 - **Users subpanel, Notes and direct user chat** (12-04): The right sidebar always shows **Users**, listing the owner and every allowed user (including those who have never signed in) across this machine and every reachable registered machine with presence dots, `owner` badges, machine names, unread counts, a header `+` for the owner of the chat header's machine to add a user inline, and a header refresh button. Once more than one user is listed, task panels name who sent each task, message and answer. With the machine signed in to the KISS tunnel server, clicking another user opens a direct chat tab and clicking your own row opens a personal **Notes** notepad tab in the content pane, both supporting Slack-style formatting, files, snippets, recorded clips, link previews, mentions, emoji, reactions and threads (sections 14 and 16).
 - **Connectors inline questions, machine Settings, Projects and New chat** (12-04): Clicking a connected Connectors tile opens an inline question box in the grid (Stop channel, Use for tasks, Disconnect) instead of a notification; a registered machine's Settings sheet shows and saves that machine's Default working directory, Default model and Max budget; the Projects page hides its **New project** button while the **New project** panel is open; and **New chat** opens on the machine currently shown in the active chat header's drop-down (sections 15 and 16).
+- **Task progress in Task Info, Settings order** (12-05): The **Task Progress** section is gone. What it showed (the status line, the time left and the answer) is now the top of **Task Info**, above the task's rows and in the same scrolling body, and its refresh button sits at the right end of the Task Info header while there is progress to show. In **Settings**, **Access my machine from the Internet** moved from the top of the sheet to just before **Voice and Speech**.
 - **UI additions**: Swipe between screens on phones, Auto mode (dark from 7 pm to 7 am) and High contrast, refresh and Reload from disk buttons with a page reload after a daemon restart, and the commit hash next to the version in Settings. Details in sections 14 and 16.
 - **Commits**: `4691d3a0d6` `29cd0b5525` `d655783f6d` `7e3e85ee9c` `c94088ebb8` `a185d2a96f` `90bde13051`
 
@@ -2002,9 +2002,6 @@ Base classes replaced the `kind` and `channel` settings on 10-07:
 - Its `model`, `work_dir` and `max_budget` arguments rank below the SEA's settings: each applies only when the SEA sets none.
 - `run_agent` and `run_parallel` need the daemon, so a SEA meant for headless runs leaves the `agents` tool group out of its profile.
 - `scripts/run_sea.py` (73 lines) is the command-line form.
-- **Example**:
-  - `examples/rl_episode/rl_episode_sea.py` (220 lines) uses run-ending verdicts, the response hook, a declared tool schema and `plain_io` together as a guess-the-number episode.
-  - `wire_check.py` next to it checks that the model reads the system prompt byte for byte.
 
 ### Lint and generated docs
 
@@ -3191,7 +3188,7 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
     - `tailscale`: Tailscale Funnel, `https://<machine>.<tailnet>.ts.net`.
     - `kiss-relay`: the KISS tunnel server, `https://<name>.<its domain>`, whose client program the daemon downloads from that server and verifies.
   - A visiting browser can sign in instead of typing the remote password **CHANGED** (12-04; `visitor_login.py`, `users.py`): `GET /api/sign-in/start?provider=<google|okta>` and `GET /api/sign-in/poll`, both needing the `X-Kiss-Sign-In` header (`start`, then the issued ticket), ask the KISS tunnel server for an any-account device sign-in (`{"any_account": true, "provider": ...}`). When approved, the daemon hands the machine's owner the stored `remote_password` and hands an allowed guest a new per-user session token (both returned in the `password` field along with `user`). Any other account is refused (`"That account is not allowed to sign in to this machine."`) and counted as a failed login; starts are limited to 3 per address in 10 minutes (32 pending total), and a tunnel server older than this version handles owner-only visits (a missing `owner` field in the poll response is read as `true`) or leaves the password as the only way in.
-  - **KISS tunnel server (`projects/relay/`)** **NEW** (12-04):
+  - **KISS tunnel server (`src/kiss/relay/`)** **NEW** (12-04):
     - **Any-account visitor sign-in** (`login.go`): `POST /v1/visit/start` accepts optional `{"any_account": true, "provider": "google"|"okta"}` (absent or false keeps owner-only behaviour for older daemons); `POST /v1/visit/poll` returns `{"email", "provider", "owner": true|false}` for any verified account and records non-owner approvals in the audit log, leaving admission to the machine's daemon.
     - **Chat API and SQLite store** (`api.go`, `chatapi.go`, `chatstore.go`): 11 tenant-token-authenticated routes under `/v1/chat/*` (`POST` `open`, `list`, `history`, `send`, `edit`, `delete`, `react`, `read`, `files`; `GET` `files/{id}`, `events` long-polling up to 25 s with `after=-1` starting at the tip). All tenants owned by the same account share one **workspace** (`<provider>:<subject>`, or `tenant:<name>` without an owner subject) in a single SQLite WAL database (`chat.db`, schema v2, exclusive `chat.db.lock`, mode 0600). Conversations store a `kind` (`"dm"` for two distinct users, or `"note"` for a one-member self-conversation opened by passing `[user, user]` and listed with `unread: 0`) and separate `members` rows; every message carries a monotonic `rev` counter incremented on send, edit, delete, react, and on a thread root when a reply is sent or deleted (appending an `edit` event for the root alongside the reply event). Files are stored in 256 KiB chunks; deleting a message leaves a **tombstone** (a placeholder keeping the message id and thread intact while clearing its text, previews and reactions) and frees its file bytes; unattached uploads and events older than 24 h are pruned.
     - **Flags and limits** (`main.go`, `chatapi.go`, `chatstore.go`): `kiss-relay server` adds `-chat-max-file-mb` (default 25 MiB per file) and `-chat-quota-mb` (default 1024 MiB of files per workspace, with non-file rows capped at the same size). Fixed limits: 40,000 characters per message, 10 files per message, 5 link previews (8 KiB encoded), 50 distinct reaction emoji (1 to 64 bytes each), 1,000 conversations per user, 256 KiB JSON request body, 1 MiB response budget, per-tenant rate limit of 20 req/s (burst 200, 32 in-flight) and a 512 MiB global in-flight memory cap.
@@ -3637,7 +3634,7 @@ The left sidebar, a drawer on a phone:
 
 ### Right sidebar
 
-- Ten sections, up from five on 09-30 **CHANGED** (Skills is the tenth, 11-20; Users took the place of Machines on 12-04 and is always shown), each collapsible and resizable with its state kept in the browser.
+- Nine sections, up from five on 09-30 **CHANGED** (Skills made it ten on 11-20; Users took the place of Machines on 12-04 and is always shown; nine again since 12-05, when Task Progress became part of Task Info), each collapsible and resizable with its state kept in the browser.
 - **Look** **CHANGED** (11-20): set like the Chats sidebar.
   - One UI font at two sizes: a row's text (a Task Info row, the Task Progress report, the name of a job, app, model, file or commit, a recommendation) has a chat summary's size and weight, and what is secondary to it (a job's schedule line, a badge, a count, an age, an app's state, a group or form label) a day label's size; the Source Control branch and status letters left the monospace font.
   - The Task Progress report keeps to those sizes whatever it is written in: a heading is a small grey label over its part, bold text and a table's header are the medium weight, and code keeps the monospace font at the label's size.
@@ -3652,13 +3649,14 @@ The left sidebar, a drawer on a phone:
 - **Folding behaviour**:
   - The first page load after an install or update, once per browser, leaves only Recommendations open **NEW** (10-12), opening it again if it was folded.
   - A click on the header of a folded section opens it and folds every other section, while a click on an open section folds only that one **CHANGED** (10-11; before, a click toggled its own section alone). Recommendations is apart from this since 11-23: only its own header folds or opens it, alone.
-  - A task that starts in the chat on screen opens Task Info and Task Progress and folds the other sections **NEW** (10-09), leaving Recommendations as it is; in the split layout it folds the content pane away too.
+  - A task that starts in the chat on screen opens Task Info (and, until 12-05, the Task Progress section that is now part of it) and folds the other sections **NEW** (10-09), leaving Recommendations as it is; in the split layout it folds the content pane away too.
 - **Machine routing and polling**:
   - Schedule, Skills, Connectors, Spend and Recommendations show the machine picked in the chat header **NEW** (10-18) and are re-read every 30 s while the page is visible. Users merges the owner and every allowed user across this machine and every reachable registered machine (plus any chat partner no listed machine names), while its header **+** button adds a user to the machine picked in the chat header.
   - A re-read replaces the rows in place when its answer arrives. A change of the chat's machine or folder keeps the old rows on screen, out of reach, until the new answer replaces them; "Loading…" shows only in a view that has shown nothing yet **CHANGED** (11-20; before, a folder broadcast from another window or a machine binding that dropped out and came back blanked the views).
 - **Sections**:
   - **Task Info**:
     - **Shows**:
+      - The task's progress while there is some to show (**Task progress** below), then a hairline and the rows, all in one scrolling body **CHANGED** (12-05; the progress had a section of its own under Task Info).
       - Tokens, Cost, Steps, Time, Machine, Workdir, Max budget, Date, Base model, Chat id, Task id; Parent task, Agent and User (**NEW** 12-04: shown once more than one user is listed and the task records a sender) when they apply.
       - Time is `Running 2m 5s` while the task runs and the time it took (`2m 5s`) once it is over, however it ended **CHANGED** (11-12; it read `Done (2m 5s)`, `Error` or `Stopped` after a live end and `Ready` for a finished task opened from the history list), and `—` when the task's row records no end.
       - The Parallel mode row left on 10-12.
@@ -3667,18 +3665,18 @@ The left sidebar, a drawer on a phone:
       - A click, Enter or Space inserts the id into the composer at the caret, in place of a selection when there is one.
       - A folded composer unfolds, and below 900 px, where the sidebar is a drawer, the drawer closes first.
       - A click that ends a drag or a double-click that selects the id inserts nothing, so the id can still be copied; an unknown id (`—`) is plain text.
-  - **Task Progress** **CHANGED** (10-03; renamed from **Task update** on 11-19; time left 11-20):
-    - **Shows**: The /ask agent's answer to what the task has done so far:
-      - Cadence (each run capped at $1):
-        1. First asked 60 s after the start.
-        2. Then asked when the last answer is 10 minutes old, or sooner when that answer estimated the time left: after half of it, 60 s at least (11-20).
-      - Read every 5 s while on screen; also for a task on another machine (10-24).
-      - **Time left** **NEW** (11-20): A line above the answer words the estimate the answer ended with, such as "About 12 min left (8 to 20 min), done around 10:50 AM" (the range and its measured accuracy are in section 14):
-        - The line is rewritten every 15 s from the three finish times of the `taskUpdate` reply, so it counts down between two answers.
-        - It reads "Less than a minute left" near the end and "Taking longer than estimated" once the latest time has passed.
-        - A time of an hour or more is written as "1 h 20 min", and the finish time is led by its weekday when it falls on another day.
-        - An answer without an estimate, or the end of the task, empties the line.
-    - **Actions**: Refresh runs it now.
+    - **Task progress** **CHANGED** (12-05: the top of Task Info; until then the section **Task Progress** under it, named **Task update** before 11-19; answer 10-03; time left 11-20):
+      - **Shows**: The /ask agent's answer to what the task has done so far:
+        - Cadence (each run capped at $1):
+          1. First asked 60 s after the start.
+          2. Then asked when the last answer is 10 minutes old, or sooner when that answer estimated the time left: after half of it, 60 s at least (11-20).
+        - Read every 5 s while on screen; also for a task on another machine (10-24).
+        - **Time left** **NEW** (11-20): A line above the answer words the estimate the answer ended with, such as "About 12 min left (8 to 20 min), done around 10:50 AM" (the range and its measured accuracy are in section 14):
+          - The line is rewritten every 15 s from the three finish times of the `taskUpdate` reply, so it counts down between two answers.
+          - It reads "Less than a minute left" near the end and "Taking longer than estimated" once the latest time has passed.
+          - A time of an hour or more is written as "1 h 20 min", and the finish time is led by its weekday when it falls on another day.
+          - An answer without an estimate, or the end of the task, empties the line.
+      - **Actions**: Refresh, a button at the right end of the Task Info header that is shown while there is progress to show (12-05), runs it now.
   - **Explorer, Source Control**: See Explorer and Source Control below.
   - **Schedule**:
     - **Shows**: Cron jobs: name, schedule, next or last run, a running or paused badge (section 20).
@@ -3763,12 +3761,12 @@ The left sidebar, a drawer on a phone:
 ### Settings
 
 - A sheet titled with the product name, the version and the commit hash (11-07).
-- **Daemon addresses** (listed above the controls; a daemon in Docker lists none, 10-16, section 14):
+- **Daemon addresses** (listed in the **Access my machine from the Internet** subpanel, which opened the sheet, above the controls, until 12-05 and now sits below the buttons, just before **Voice and Speech**; a daemon in Docker lists none, 10-16, section 14):
   - Addresses, each a link with a Copy URL button:
     - The machine's `ntfy.sh` topic page, where a tunnel's URL is posted (the active URL itself when no topic can be derived).
     - Local (this machine).
     - When other devices can connect, LAN (local network).
-  - **Access my machine from the Internet** (12-03; **CHANGED** 12-04) **NEW**: open, with **Sign in with Google** and **Sign in with Okta** buttons, until somebody is signed in. After the sign-in the two buttons are gone in every mode (**CHANGED** 12-03: they used to come back in the KISS tunnel server mode) and it shows the account with a Sign out button, the tunneling mode (Free Cloudflare tunnel by default, Cloudflare tunnel asking for token and address, Tailscale Funnel, or KISS tunnel server asking for server and machine name with **Use this server and name**), and, for the machine's owner, **People who can sign in** (**NEW** 12-04): a list of allowed Google or Okta e-mail addresses with an Add input and per-row remove buttons (the owner can also add a user inline from the Users subpanel's `+` button via `addAllowedUser`). Changes here act at once via `setAllowedUsers` (never `saveConfig`); removing a person ends their sessions and chat tabs immediately. Its note states that allowed users can do everything on the machine that the owner can through tasks, including reading its password and keys, and to change the password too if a removed person should not come back. A guest sees none of the owner-only tunnel controls, the remote password, or the allowed-users list.
+  - **Access my machine from the Internet** (12-03; **CHANGED** 12-04; moved on 12-05 from the top of the sheet to just before **Voice and Speech**) **NEW**: open, with **Sign in with Google** and **Sign in with Okta** buttons, until somebody is signed in. After the sign-in the two buttons are gone in every mode (**CHANGED** 12-03: they used to come back in the KISS tunnel server mode) and it shows the account with a Sign out button, the tunneling mode (Free Cloudflare tunnel by default, Cloudflare tunnel asking for token and address, Tailscale Funnel, or KISS tunnel server asking for server and machine name with **Use this server and name**), and, for the machine's owner, **People who can sign in** (**NEW** 12-04): a list of allowed Google or Okta e-mail addresses with an Add input and per-row remove buttons (the owner can also add a user inline from the Users subpanel's `+` button via `addAllowedUser`). Changes here act at once via `setAllowedUsers` (never `saveConfig`); removing a person ends their sessions and chat tabs immediately. Its note states that allowed users can do everything on the machine that the owner can through tasks, including reading its password and keys, and to change the password too if a removed person should not come back. A guest sees none of the owner-only tunnel controls, the remote password, or the allowed-users list.
   - While the daemon serves a certificate from its own CA, followed by a line on trusting it (`kiss-web --trust-ca`, a `ca.crt` link).
 - **Saving and remote-machine behaviour**:
   - Edits to the daemon's settings are saved when the sheet closes, by its close button, a click outside it or Escape: the fields edited since it opened are sent and no others **CHANGED** (10-28; before, the whole form was written back).
@@ -4152,10 +4150,6 @@ The left sidebar, a drawer on a phone:
     - CIMD, dynamic client registration, or a pre-registered app given in `KISS_MCP_<NAME>_CLIENT_ID` with an optional `KISS_MCP_<NAME>_CLIENT_SECRET`, the path the module documents for Zoom.
     - Loopback redirect on port 53683; the wait for the redirect expires after 600 s.
     - Tokens in `~/.kiss/mcp_auth/<name>.<digest>.json`, one file per server name and URL since 11-01 **CHANGED**.
-  - `connectors/` at the repository root is a catalogue of 16 MCP servers (`catalog.json`: 14 launched locally, 2 remote without sign-in; 7 flagged default, none enabled automatically):
-    - `enable.py list|enable|disable` writes `~/.kiss/mcp.json` or, with `--scope project`, `<project>/.kiss/mcp.json`.
-    - `verify.py` connects to every configured server.
-    - Includes two organisation cost reports over the providers' admin APIs (`bin/anthropic_costs.sh`, `bin/openai_costs.sh`).
   - Section 7 covers the MCP tools themselves.
 - **Recorded use**:
   - Runs in the `sea` column: `gmail_sea` 852 runs (822 of them inside cron-launched tasks), `slack_sea` 80, `github_sea` 5, `whatsapp_sea` 3, `gcal_sea` 3, `gdrive_sea` 3 and one each of `telegram_sea`, `overleaf_sea`, `ntfy_sea`, `gsheets_sea`, `gdocs_sea` and `dingtalk_sea`.

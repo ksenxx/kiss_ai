@@ -312,10 +312,10 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
     browser: Browser,
     remote_url: str,
 ) -> None:
-    """Long meta values on a short window overflow the panel; the list
-    scrolls INSIDE the panel (like the history panel's #history-list)
-    so the drag handle keeps covering the panel's whole edge and stays
-    under the mouse at any scroll position."""
+    """Long meta values on a short window overflow the panel; the Task
+    Info body, which holds the list, scrolls INSIDE the panel (like the
+    history panel's #history-list) so the drag handle keeps covering the
+    panel's whole edge and stays under the mouse at any scroll position."""
     page = _open_desktop_page(browser, remote_url, 1000)
     try:
         page.set_viewport_size({"width": 1000, "height": 300})
@@ -339,8 +339,8 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
             """
             () => {
               const panel = document.getElementById('meta-panel');
-              const list = document.getElementById('meta-list');
-              list.scrollTop = list.scrollHeight;
+              const body = document.getElementById('meta-section-info-body');
+              body.scrollTop = body.scrollHeight;
               panel.scrollTop = panel.scrollHeight;
               const pr = panel.getBoundingClientRect();
               const rr = document
@@ -351,7 +351,8 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
                 window.innerHeight - 20,
               );
               return {
-                overflows: list.scrollHeight > list.clientHeight,
+                overflows: body.scrollHeight > body.clientHeight,
+                bodyScrolled: body.scrollTop,
                 panelScrolled: panel.scrollTop,
                 resizerTop: rr.top,
                 resizerBottom: rr.bottom,
@@ -363,9 +364,12 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
         assert state["overflows"] is True, (
             f"the long values must overflow the collapsed panel: {state}"
         )
+        assert state["bodyScrolled"] > 0, (
+            f"the Task Info body is what scrolls the list: {state}"
+        )
         assert state["panelScrolled"] == 0, (
-            "the PANEL itself must not scroll (the list scrolls inside "
-            f"it), or the handle scrolls away with the content: {state}"
+            "the PANEL itself must not scroll (the Task Info body scrolls "
+            f"inside it), or the handle scrolls away with the content: {state}"
         )
         assert state["resizerTop"] == pytest.approx(0, abs=2), state
         assert state["resizerBottom"] == pytest.approx(300, abs=2), (

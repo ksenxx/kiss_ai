@@ -3,8 +3,9 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// End-to-end tests for the docked task-info panel's rows and its
-// "Task update" info subpanel (media/chat.html + media/main.js, remote
+// End-to-end tests for the docked task-info panel's rows and the
+// task's progress over them, the info subpanel at the top of the Task
+// Info body (media/chat.html + media/main.js, remote
 // desktop mode). The subpanel shows the /ask agent's
 // (src/kiss/agents/seas/ask/ask_sea.py) short answer on what the visible
 // tab's RUNNING task has done so far, fetched from the daemon through
@@ -86,7 +87,7 @@ function setRunning(win, running) {
   send(win, {type: 'status', running});
 }
 
-/** Whether the #meta-info subpanel (header included) is shown. */
+/** Whether the #meta-info subpanel is shown. */
 function infoVisible(win) {
   return win.document.getElementById('meta-info').classList.contains('visible');
 }
@@ -191,9 +192,9 @@ async function main() {
       wv.clock.tick(POLL_MS);
       assert.strictEqual(polls(wv).length, 3, 'and keeps polling');
       assert.strictEqual(
-        win.document.querySelector('#meta-info .sidebar-hdr span').textContent,
-        'Task Progress',
-        'the subpanel header must read "Task Progress"',
+        win.document.getElementById('meta-info').closest('.meta-section').id,
+        'meta-section-info',
+        'the subpanel is part of the Task Info section',
       );
       const poll = lastPoll(wv);
       assert.deepStrictEqual(Object.keys(poll).sort(), [
@@ -263,7 +264,7 @@ async function main() {
       assert.strictEqual(content.innerHTML, html);
 
       // No report any more: the subpanel empties AND hides entirely —
-      // the header must not linger over a blank body.
+      // nothing of it may linger, blank, over the list.
       replyToPoll(win, poll, {exists: false, sig: ''});
       assert.strictEqual(content.innerHTML, '');
       assert.strictEqual(statusText(win), '');

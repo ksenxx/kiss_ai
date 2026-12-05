@@ -397,8 +397,7 @@ def save_mcp_server(cfg: MCPServerConfig, scope: str, work_dir: str) -> Path:
 def remove_mcp_server(name: str, work_dir: str) -> list[Path]:
     """Remove server *name* from every writable MCP config file.
 
-    The write path's counterpart of :func:`save_mcp_server`; its caller
-    is ``connectors/enable.py disable``, outside ``src/``.
+    The write path's counterpart of :func:`save_mcp_server`.
 
     Args:
         name: The server name to remove.
