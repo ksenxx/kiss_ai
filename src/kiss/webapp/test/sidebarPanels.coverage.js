@@ -4,10 +4,10 @@
 // add your name here
 
 // Coverage gate: requires 100% line coverage of the right sidebar's
-// subpanel code in media/main.js -- Schedule, Machines, Apps,
-// Recommendations and Spend, plus the chat-machine drop-down
-// (`renderChatMachine`, `tabChatMachine`) that shares their machine
-// state; the region fenced by `// sidebarpanels-coverage:start` /
+// subpanel code in media/main.js -- Schedule, Apps, Recommendations
+// and Spend, plus the chat-machine drop-down (`renderChatMachine`,
+// `tabChatMachine`) that shares their machine state and the machine
+// registry it lists; the region fenced by `// sidebarpanels-coverage:start` /
 // `// sidebarpanels-coverage:end` -- when running the functional jsdom
 // suite in test/sidebarPanels.test.js.  A line counts as covered only
 // when every byte of its code ran, so an untaken `return` or `||`

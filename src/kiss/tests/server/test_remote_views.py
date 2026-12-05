@@ -162,7 +162,7 @@ class RemoteViewsTest(TwoClientHarness):
         return self.wait_event(client, "terminalOpened", timeout=60, tab_id=tab_id)
 
     def _machine_action(self, client: Client, generation: int, **action: str) -> None:
-        """Run a MACHINES subpanel action of *client* to its error-free answer."""
+        """Run a ``machineAction`` of *client* to its error-free answer."""
         client.send({"type": "machineAction", "generation": generation, **action})
         answer = self.wait_event(client, "machines", timeout=60, generation=generation)
         self.assertEqual(answer["error"], "")

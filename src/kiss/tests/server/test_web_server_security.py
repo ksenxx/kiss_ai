@@ -119,8 +119,9 @@ class TestH1NoTunnelWithoutPassword(IsolatedAsyncioTestCase):
 
 
 @posix_only("fake cloudflared on PATH is a bash script")
+@pytest.mark.usefixtures("signed_in")
 class TestH1TunnelStartsWhenPasswordSet(IsolatedAsyncioTestCase):
-    """Symmetric check: with a password set, the tunnel-start path runs."""
+    """Symmetric check: with a password set and somebody signed in, the tunnel-start path runs."""
 
     async def asyncSetUp(self) -> None:
         self._snap = _ConfigSnapshot().__enter__()

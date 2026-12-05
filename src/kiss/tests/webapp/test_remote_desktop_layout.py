@@ -39,7 +39,7 @@ import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
 from kiss.server.web_server import MEDIA_DIR, _build_html
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.conftest import PageServer, goto_retrying_network_change
 
 # Widths at or above the 900px desktop breakpoint that the remote
 # webapp uses to dock the history panel.
@@ -96,7 +96,7 @@ def _serve(directory: Path) -> Iterator[str]:
         http.server.SimpleHTTPRequestHandler,
         directory=str(directory),
     )
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    httpd = PageServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:

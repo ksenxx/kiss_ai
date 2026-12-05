@@ -54,6 +54,7 @@ from kiss.core.locked import locked_call
 from kiss.core.models.model import (
     Attachment,
     Model,
+    collect_transcription_fees,
     hand_off_conversation,
     parse_binary_attachments,
     plain_io,
@@ -240,12 +241,19 @@ class _UsageTotals(NamedTuple):
     (``Model.helper_usage``) already included in the totals, so
     ``KISSAgent._bill_helper_usage`` bills each helper dollar exactly
     once with the same single store, wherever a stop lands.
+
+    ``fee_mark`` is the transcription-fee collector of a run
+    (``KISSAgent._transcription_fees``, a list only ever appended to)
+    and how many of its fees the totals include, so each fee is billed
+    exactly once with that same store: a stop before it leaves the fee
+    unbilled in the list, a stop after it finds it billed.
     """
 
     budget_used: float
     total_tokens_used: int
     step_count: int
     helper_mark: tuple[object, float, int] = (None, 0.0, 0)
+    fee_mark: tuple[object, int] = (None, 0)
 
 
 _ZERO_USAGE = _UsageTotals(0.0, 0, 0)
@@ -735,10 +743,14 @@ class KISSAgent(Base):
         Called at construction, by :meth:`_reset` and by the task runner
         before a run (``task_runner._zero_usage_counters``).  Helper
         spend the model already holds belongs to an earlier run, so the
-        mark starts at it.
+        mark starts at it.  The transcription fees billed so far stay
+        billed (``fee_mark`` is kept): zeroing the counters must not
+        make a later call pay them again.
         """
         mark = _helper_usage_of(getattr(self, "model", None)) or _ZERO_USAGE.helper_mark
-        self._usage_totals = _ZERO_USAGE._replace(helper_mark=mark)
+        self._usage_totals = _ZERO_USAGE._replace(
+            helper_mark=mark, fee_mark=self._usage_totals.fee_mark
+        )
         self.tool_calls_made = 0
         """Tool calls other than ``finish`` the model issued during the
         current run (blocked ones included: the model still acted).
@@ -778,6 +790,15 @@ class KISSAgent(Base):
         it; it may see a key twice and must record it once.  ``SorcarAgent``
         installs it (through ``RelentlessAgent`` for its sessions)."""
         self._helper_calls_filed: frozenset[str] = frozenset()
+        self._transcription_fees: list[float] = []
+        """What OpenAI charged (USD) for each piece of audio transcribed
+        for this agent's requests: the collector :meth:`run` opens
+        (``collect_transcription_fees``), a new list per run that is only
+        ever appended to (by the run's thread and by its prompt-cache
+        keep-alive).  The totals' ``fee_mark`` says how many of them are
+        billed; the next billed model call
+        (:meth:`_update_tokens_and_budget_from_response`) bills the rest
+        or, failing one, the end of the run does."""
         self._model_overlay: dict[str, Any] = {}
         """The ``Config`` overlay (``config.run_overlay``) of the run that
         built ``model``; see :meth:`_reset`."""
@@ -1075,44 +1096,51 @@ class KISSAgent(Base):
         self.tool_call_hook = tool_call_hook
         self.llm_response_hook = llm_response_hook
         try:
-            if system_prompt:
-                model_config = dict(model_config) if model_config else {}
-                model_config.setdefault("system_instruction", system_prompt)
-            self._reset(
-                model_name,
-                is_agentic,
-                max_steps,
-                max_budget,
-                model_config,
-                printer,
-                verbose,
-                print_prompts=print_prompts,
-                compaction=compaction,
-            )
-
-            if not self.is_agentic and tools is not None:
-                raise KISSError(
-                    f"Tools cannot be provided for a non-agentic agent "
-                    f"{self.name} with id {self.id}."
+            # Audio a Claude model is sent is transcribed (a paid OpenAI
+            # call) wherever the conversation is converted: the prompt's
+            # attachments here, a tool result's or a hand-off's later.
+            with collect_transcription_fees() as self._transcription_fees:
+                if system_prompt:
+                    model_config = dict(model_config) if model_config else {}
+                    model_config.setdefault("system_instruction", system_prompt)
+                self._reset(
+                    model_name,
+                    is_agentic,
+                    max_steps,
+                    max_budget,
+                    model_config,
+                    printer,
+                    verbose,
+                    print_prompts=print_prompts,
+                    compaction=compaction,
                 )
-            self._setup_tools(tools)
-            if system_prompt and self.printer and self.print_prompts:
-                self.printer.print(strip_system_cache_break(system_prompt), type="system_prompt")
-            self._set_prompt(prompt_template, arguments, attachments=attachments)
 
-            if not self.is_agentic:
-                return self._run_non_agentic()
+                if not self.is_agentic and tools is not None:
+                    raise KISSError(
+                        f"Tools cannot be provided for a non-agentic agent "
+                        f"{self.name} with id {self.id}."
+                    )
+                self._setup_tools(tools)
+                if system_prompt and self.printer and self.print_prompts:
+                    self.printer.print(
+                        strip_system_cache_break(system_prompt), type="system_prompt"
+                    )
+                self._set_prompt(prompt_template, arguments, attachments=attachments)
 
-            # Records made by tools and hooks during the run (a gate stage)
-            # reach this run's event log through the thread's printer.
-            previous_printer = bind_printer(self.printer)
-            try:
-                with step_interrupt.scope():
-                    return self._run_agentic_loop()
-            finally:
-                bind_printer(previous_printer)
+                if not self.is_agentic:
+                    return self._run_non_agentic()
+
+                # Records made by tools and hooks during the run (a gate stage)
+                # reach this run's event log through the thread's printer.
+                previous_printer = bind_printer(self.printer)
+                try:
+                    with step_interrupt.scope():
+                        return self._run_agentic_loop()
+                finally:
+                    bind_printer(previous_printer)
 
         finally:
+            self._bill_unclaimed_transcription_fees()
             # Spend the model still holds (a description made in the last
             # step before the step limit, or before an error ended the
             # run) joins the totals before they are saved.
@@ -3578,6 +3606,12 @@ class KISSAgent(Base):
         parent's ``except BaseException`` recovery bank then recorded a
         permanently torn source triple — tokens without their cost
         (round-4 review, finding 1).
+
+        What OpenAI charged for audio transcribed since the last billed
+        call (:attr:`_transcription_fees`) joins this call's cost, also
+        when the call itself is priced by the provider or not billed at
+        all, and is named in its usage record as ``transcription_cost``:
+        ``cost - transcription_cost`` is the price of the tokens.
         """
         try:
             usage, call_tokens = self._usage_of_response(response)
@@ -3590,22 +3624,79 @@ class KISSAgent(Base):
                 context_tokens = call_tokens
             if context_tokens > 0:
                 self.context_tokens_used = context_tokens
+            totals = self._usage_totals
+            fee, fee_mark = self._unbilled_transcription_fees(totals)
+            if fee:
+                usage["cost"] += fee
+                usage["transcription_cost"] = fee
             self.last_call_usage = usage
             # ONE store publishes tokens and cost together (see the
             # docstring): a stop injected anywhere in this method now
             # leaves either the previous complete triple (the response
             # is simply unaccounted, exactly as if the stop had landed
-            # before the call) or the next complete triple.
-            totals = self._usage_totals
+            # before the call) or the next complete triple.  The fees
+            # counted in this cost are marked billed by the same store:
+            # before it they are still owed (the end of the run bills
+            # them), after it they are paid.
             self._usage_totals = totals._replace(
                 budget_used=totals.budget_used + usage["cost"],
                 total_tokens_used=totals.total_tokens_used + call_tokens,
+                fee_mark=fee_mark,
             )
         except KISSError:
             raise
         except Exception as e:  # pragma: no cover
             logger.debug("Exception caught", exc_info=True)
             logger.error("Error updating tokens and budget from response: %s", e, exc_info=True)
+
+    def _unbilled_transcription_fees(
+        self, totals: _UsageTotals
+    ) -> tuple[float, tuple[object, int]]:
+        """Return the transcription fees *totals* do not include yet, and the mark that bills them.
+
+        The fees are those of the run's collector
+        (:attr:`_transcription_fees`) past the ones ``totals.fee_mark``
+        counts; a mark of another list is an earlier run's and counts
+        none of this one.  Nothing is written here: storing the returned
+        mark together with the fee, in ONE ``_usage_totals`` store, is
+        what bills them.  A fee another thread appends meanwhile (the
+        prompt-cache keep-alive) lies past the returned mark and is
+        billed by the next call.
+
+        Args:
+            totals: The usage snapshot the caller is about to replace.
+
+        Returns:
+            The unbilled fees' sum (USD) and the ``fee_mark`` to store with it.
+        """
+        fees = self._transcription_fees
+        count = len(fees)
+        marked, billed = totals.fee_mark
+        start = min(billed, count) if marked is fees else 0
+        return sum(fees[start:count]), (fees, count)
+
+    def _bill_unclaimed_transcription_fees(self) -> None:
+        """Bill the transcription fees that no model call of the run was billed after.
+
+        A run whose every request failed unbilled, or that ended right
+        after a tool result's audio was transcribed, has paid OpenAI for
+        a transcript all the same.  The fee is added to the budget and
+        recorded as an ``llm_call`` event of no tokens, so the events
+        still add up to the run's cost and the fee waits for no later
+        run.  :attr:`last_call_usage` stays the last model call's.  One
+        store adds the fee and marks it billed, as a model call's does.
+        """
+        totals = self._usage_totals
+        fee, fee_mark = self._unbilled_transcription_fees(totals)
+        if not fee:
+            return
+        last_call_usage = self.last_call_usage
+        self._usage_totals = totals._replace(
+            budget_used=totals.budget_used + fee, fee_mark=fee_mark
+        )
+        self.last_call_usage = zero_usage() | {"cost": fee, "transcription_cost": fee}
+        self._print_llm_call(time.time())
+        self.last_call_usage = last_call_usage
 
     def _usage_of_response(self, response: Any) -> tuple[dict[str, Any], int]:
         """Return the usage record of one model *response* and its token count.
@@ -3719,7 +3810,9 @@ class KISSAgent(Base):
         """Emit an ``llm_call`` event for the model call that just returned.
 
         One event per call, carrying the model, the call's own tokens and
-        USD cost (:attr:`last_call_usage`) and its wall-clock duration —
+        USD cost (:attr:`last_call_usage`; ``transcription_cost`` is the
+        part of the cost that is a Whisper fee, present when there is
+        one) and its wall-clock duration —
         the per-call price record the autorouter's cost tools read back
         from the events table.  Nothing is emitted when the call was not
         billed (no usage in the response) or there is no printer.  A

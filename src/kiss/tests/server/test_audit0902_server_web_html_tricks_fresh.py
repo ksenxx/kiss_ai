@@ -47,11 +47,22 @@ def _tricks_file(*tricks: str) -> str:
 
 
 class _RecordingPrinter:
-    def __init__(self) -> None:
+    """Keeps what a running daemon broadcasts; in everything else it is the daemon's printer.
+
+    The daemon goes on serving its pages while this printer stands in for
+    its own: the thread that sends them their tabs asks the printer who is
+    connected (``connected_users``) and sends to each (``broadcast_to_user``).
+    """
+
+    def __init__(self, real: Any) -> None:
         self.events: list[dict[str, Any]] = []
+        self._real = real
 
     def broadcast(self, event: dict[str, Any]) -> None:
         self.events.append(event)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
 
 
 class TestServedTricksFollowFileEdits(IsolatedAsyncioTestCase):
@@ -108,9 +119,9 @@ class TestServedTricksFollowFileEdits(IsolatedAsyncioTestCase):
                 return event["tricks"], event["userCount"]
 
     def _daemon_trick_completions(self, query: str) -> list[str]:
-        printer = _RecordingPrinter()
         backend = self.server._agent_server
         saved = backend.printer
+        printer = _RecordingPrinter(saved)
         backend.printer = printer  # type: ignore[assignment]
         try:
             backend._complete_seq_latest[""] = 1

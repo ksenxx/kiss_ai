@@ -1303,28 +1303,29 @@ class ChannelRunner:
         self._save_state()
 
     def _effective_allow(self) -> set[str] | None:
-        """Return the effective allow set: allow list plus approved users.
+        """Return the effective allow set: the allow list, plus the approved users of pairing.
 
         With DM pairing enabled the allow set is always closed: the
         union of the configured allow list (possibly empty) and the
         state's ``approved_users``, so with no static ``--allow-users``
         only approved senders pass and everyone else gets the pairing
-        flow.  Without pairing, ``None`` (everyone allowed) is returned
-        when no allow list is configured, matching the legacy
-        behaviour.
+        flow.  Without pairing the allow list is exact: an approval is
+        pairing's, and one a sender got while an earlier gateway of the
+        chat had pairing on lets nobody into a gateway set up for the
+        listed senders only (it stays in the state for a gateway with
+        pairing).  Without either, ``None`` (everyone allowed) is
+        returned, matching the legacy behaviour.
 
         Returns:
             The effective allow set, or ``None`` when everyone is
             allowed.
         """
+        if not self._dm_pairing:
+            return None if self._allow_users is None else set(self._allow_users)
         approved: set[str] = set()
         if self._state is not None:
             approved = {str(u) for u in self._state.get("approved_users", [])}
-        if self._dm_pairing:
-            return (self._allow_users or set()) | approved
-        if self._allow_users is None:
-            return None
-        return set(self._allow_users) | approved
+        return (self._allow_users or set()) | approved
 
     def _pairing_reply_text(self, code: str) -> str:
         """Build the pairing reply naming the approval CLI command.

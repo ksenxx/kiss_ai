@@ -957,6 +957,7 @@ class AgentServer(
         # chat instead of silently starting a fresh one.
         self._tab_chat_views: dict[str, str] = self.tab_registry.bindings()
         self.printer.end_subagent_view = self._end_subagent_view
+        self.printer.tab_user = self.tab_user
         # ``tabs_state`` publication bookkeeping, all under the
         # condition: every registry mutation requests a generation,
         # one sender at a time ships snapshots until the generation on
@@ -1205,14 +1206,20 @@ class AgentServer(
                 if claim is None:
                     return
                 generation, acks = claim
-                self.printer.broadcast(
-                    {
-                        "type": "tabs_state",
-                        "tabs": self.tab_registry.snapshot(),
-                        "acks": acks,
-                        "tabId": "",
-                    }
-                )
+                # One snapshot per connected user, of that user's tabs,
+                # each taken after the requests it covers.  The tokens
+                # ride every one of them: a token is a random string of
+                # the page that made it, which looks only for its own.
+                for user in self.printer.connected_users():
+                    self.printer.broadcast_to_user(
+                        user,
+                        {
+                            "type": "tabs_state",
+                            "tabs": self.tab_registry.snapshot(user),
+                            "acks": acks,
+                            "tabId": "",
+                        },
+                    )
                 locked_call(self._tabs_state_cond, self._tabs_state_mark_sent, generation)
         finally:
             unsent = locked_call(self._tabs_state_cond, self._tabs_state_abandon)
@@ -1364,21 +1371,26 @@ class AgentServer(
     def ready_tab_sync(
         self,
         restored: list[dict[str, str]],
+        user: str = "",
     ) -> tuple[list[tuple[str, str, str]], bool]:
-        """Synchronize a (re)connecting client with the tab registry.
+        """Synchronize a (re)connecting client with the tabs of its user.
 
-        Adopts the client's legacy ``restoredTabs`` when the registry
-        is still empty (one-time migration from pre-registry clients),
+        Adopts the client's legacy ``restoredTabs`` when its user has
+        no tab and the registry never had a tab list
+        (:meth:`TabRegistry.merge_if_empty`: one-time migration from
+        pre-registry clients),
         rebinds the in-memory chat views from the registry, and
-        broadcasts the canonical ``tabs_state`` snapshot.
+        broadcasts the canonical ``tabs_state`` snapshots.
 
         Args:
             restored: Sanitized ``restoredTabs`` entries from the
                 client's ``ready`` command.
+            user: Whose tabs the client is told: a guest's address,
+                ``""`` for the owner.
 
         Returns:
             ``(bound, adopted)``.  ``bound`` holds ``(tab_id, chat_id,
-            task_id)`` triples for every chat-bound registry tab — the
+            task_id)`` triples for every chat-bound tab of *user* — the
             caller replays each to the (re)connecting client so it
             converges on the transcripts the other clients show.
             ``task_id`` is the specific historical task the tab was
@@ -1386,22 +1398,36 @@ class AgentServer(
             task); replaying it verbatim keeps a tab pinned to an
             older task from being silently switched to the chat's
             latest task by any client's reconnect.  ``adopted`` is
-            ``True`` when this call seeded the empty registry from
+            ``True`` when this call seeded the user's tabs from
             *restored*: the tabs are then new to EVERY connected
-            client, so the caller broadcasts their replays instead of
-            scoping them to the announcing connection.
+            client of the user, so the caller broadcasts their replays
+            instead of scoping them to the announcing connection.
         """
-        adopted = self.tab_registry.merge_if_empty(restored)
+        adopted = self.tab_registry.merge_if_empty(restored, user)
         # The registry is read in the ``_state_lock`` section that
         # writes the views (as ``_defer_replay`` does): a ``closeTab``
         # landing between a read and the write would have its teardown
         # undone, the closed tab left a viewer of its chat for good.
         with self._state_lock:
-            bound = self.tab_registry.bound_tabs()
+            bound = self.tab_registry.bound_tabs(user)
             for tab_id, chat_id, _task_id in bound:
                 self._tab_chat_views.setdefault(tab_id, chat_id)
         self._publish_tabs_state()
         return bound, adopted
+
+    def tab_user(self, tab_id: str) -> str:
+        """Return whose chat tab *tab_id* is; the printer's ``tab_user``.
+
+        Asked of the registry in use (:meth:`use_tab_registry` may
+        replace it), under the registry's lock alone.
+
+        Args:
+            tab_id: A chat tab or a sub-agent's tab.
+
+        Returns:
+            A guest's address, or ``""`` for the owner of the machine.
+        """
+        return self.tab_registry.user_of(tab_id)
 
     def _tab_model(self, tab_id: str) -> str:
         """Return the model picked in *tab_id*, else the default model.
@@ -1541,7 +1567,7 @@ class AgentServer(
             return ""
         return str(state.task_id or "")
 
-    def _offered_models(self) -> list[dict[str, Any]]:
+    def _offered_models(self, sea: str | None = None) -> list[dict[str, Any]]:
         """Return the models this daemon offers, as the entries of the ``models`` reply.
 
         In the picker's order: the model-routing SEAs, the custom models
@@ -1557,6 +1583,13 @@ class AgentServer(
         API key instead (the subscription switch off and a key for the
         CLI to use), its entry is priced as the turn is
         (:func:`_api_billed_cli_prices`).
+
+        Args:
+            sea: The one SEA to ask whether it is a model, by its command
+                name, instead of every registered one; the list then
+                holds no other SEA (``sea_commands.model_seas``).  A
+                ``saveConfig`` passes the default model it names, so its
+                answer waits for one check at most, never for a listing.
 
         Returns:
             One entry per model: its ``name``, prices and ``vendor``
@@ -1624,7 +1657,7 @@ class AgentServer(
         # (``_picker_sea`` in the task runner) on catalog models —
         # so the entries are offered only when at least one catalog model
         # is runnable.  They head the list.
-        routers = sea_commands.model_seas() if catalog_names else {}
+        routers = sea_commands.model_seas(sea) if catalog_names else {}
         models_list[:0] = [
             {
                 "name": name,
@@ -1895,6 +1928,9 @@ class AgentServer(
                 # the row in; label_synced_rows turns it into the row's
                 # machine.
                 "origin": str(entry.get("machine") or ""),
+                # The user whose command started the task (the e-mail
+                # address of that sign-in), "" when nobody was signed in.
+                "user": str(entry.get("user") or ""),
             }
             extra_obj = _extra_dict(entry.get("extra"))
             if extra_obj:

@@ -204,8 +204,552 @@ function installFakeServiceWorker(window, mode, calls) {
   });
 }
 
+/**
+ * Give `window` a `fetch` that plays the daemon's two sign-in routes:
+ * every request to them is recorded with the means to answer it
+ * (`answer(json)`, `fail()` for a dead link, `answerHtml()` for a
+ * proxy's error page).  The shim's other request, GET /api/daemon after
+ * `auth_ok`, gets a 404, which it ignores.
+ */
+function installSignInFetch(window) {
+  const requests = [];
+  window.fetch = function (path, opts) {
+    if (!path.startsWith('/api/sign-in/')) {
+      return Promise.resolve({ok: false, status: 404});
+    }
+    return new Promise((resolve, reject) => {
+      const request = {
+        path,
+        opts,
+        answer: body => resolve({json: () => Promise.resolve(body)}),
+        fail: () => reject(new TypeError('Failed to fetch')),
+        answerHtml: () =>
+          resolve({json: () => Promise.reject(new SyntaxError('not JSON'))}),
+      };
+      requests.push(request);
+      if (opts.signal) {
+        const abort = () => reject(new window.DOMException('Aborted', 'AbortError'));
+        if (opts.signal.aborted) abort();
+        else opts.signal.addEventListener('abort', abort, {once: true});
+      }
+    });
+  };
+  return requests;
+}
+
+/**
+ * A page whose daemon asked for the password and named `provider` as
+ * its sign-in (none when undefined), with the sign-in routes played by
+ * `requests`.  `el(id)` is the page's element of that id.  A daemon
+ * that also lists the providers a visitor may pick is one of
+ * `providers` (absent: an older daemon, which names the one alone).
+ */
+function signInPage(provider, providers) {
+  const pg = page();
+  pg.requests = installSignInFetch(pg.window);
+  bootShim(pg.window);
+  pg.sock = pg.sockets[0];
+  pg.sock.fireOpen();
+  pg.sock.fireMessage(authRequired(provider, providers));
+  pg.sock.sent.length = 0;
+  pg.el = id => pg.window.document.getElementById(id);
+  return pg;
+}
+
+/** The `auth_required` of a daemon that names `provider`, and `providers` when given. */
+function authRequired(provider, providers) {
+  const frame = {type: 'auth_required', signIn: provider};
+  if (providers) frame.signInProviders = providers;
+  return frame;
+}
+
+/** The dialog's sign-in buttons of `pg`, in their order. */
+function signInButtons(pg) {
+  return Array.from(pg.window.document.querySelectorAll('.auth-modal-sign-in'));
+}
+
+// The poll intervals of these tests: the daemon's 5 s, and the 1 s floor.
+// No other timer of the shim is armed for either.
+const POLL_INTERVALS_MS = [1000, 5000];
+
+/** The sign-in's poll timers of `pg` that are still to fire. */
+function pollTimers(pg) {
+  return pg.timers.filter(
+    t => !t.ran && !t.cleared && POLL_INTERVALS_MS.includes(t.ms),
+  );
+}
+
+/** Fire the one pending poll timer of `pg`, armed for `ms`, now. */
+function firePoll(pg, ms) {
+  const pending = pollTimers(pg);
+  assert.deepStrictEqual(
+    pending.map(t => t.ms),
+    [ms],
+    'one poll is armed',
+  );
+  pg.timers.cancel(pending[0].id);
+  pending[0].ran = true;
+  pending[0].fn();
+}
+
+/**
+ * Press the first sign-in button of `pg` and answer the start request
+ * with `reply` (a ticket, page and code by default, with `reply` on
+ * top).
+ */
+async function startSignIn(pg, reply) {
+  const btn = signInButtons(pg)[0];
+  btn.click();
+  const request = pg.requests[pg.requests.length - 1];
+  assert.strictEqual(
+    request.path,
+    '/api/sign-in/start?provider=' + btn.dataset.provider,
+  );
+  request.answer({
+    ticket: 'T-1',
+    url: 'https://tunnel.example.com/device',
+    code: 'ABCD-EFGH',
+    ...reply,
+  });
+  await tick();
+}
+
+/** Fire the poll armed for `ms` and answer it with `reply`. */
+async function answerPoll(pg, ms, reply) {
+  firePoll(pg, ms);
+  pg.requests[pg.requests.length - 1].answer(reply);
+  await tick();
+}
+
+/** The `auth` frames `pg`'s socket was sent, as passwords. */
+function authPasswords(pg) {
+  return pg.sock.sent
+    .map(d => JSON.parse(d))
+    .filter(f => f.type === 'auth')
+    .map(f => f.password);
+}
+
+/**
+ * The password dialog of a daemon that names a sign-in provider: the
+ * button with the provider's logo beside the password box, the code
+ * to enter, the polls, and the password of an approved sign-in sent as
+ * a typed one and stored only after `auth_ok`.
+ */
+async function testDialogSignInApproved() {
+  const pg = signInPage('google');
+  const {window, sock, requests, el} = pg;
+  const btn = el('auth-modal-sign-in-google');
+  const note = el('auth-modal-sign-in-note');
+  const input = el('auth-modal-input');
+  assert.deepStrictEqual(signInButtons(pg), [btn], 'the one provider has the one button');
+  assert.strictEqual(btn.textContent, 'Sign in with Google');
+  assert.strictEqual(btn.type, 'button', 'the button submits nothing');
+  const logo = btn.querySelector('svg.brand-logo');
+  assert.strictEqual(logo.getAttribute('aria-hidden'), 'true');
+  assert.strictEqual(
+    logo.querySelector('use').getAttribute('href'),
+    '#brand-logo-google',
+  );
+  assert.ok(
+    btn.compareDocumentPosition(input) &
+      window.Node.DOCUMENT_POSITION_FOLLOWING,
+    'the button stands above the password box, which stays',
+  );
+  assert.ok(isVisible(el('auth-modal')));
+  assert.strictEqual(note.getAttribute('aria-live'), 'polite');
+
+  // The auth_required of a quiet reconnect leaves the button alone.
+  sock.fireMessage({type: 'auth_required', signIn: 'google'});
+  assert.strictEqual(el('auth-modal-sign-in-google'), btn);
+
+  // The button asks the daemon to start a sign-in with its provider,
+  // with the header a cross-site page cannot send.
+  btn.click();
+  assert.strictEqual(requests[0].path, '/api/sign-in/start?provider=google');
+  assert.strictEqual(requests[0].opts.cache, 'no-store');
+  assert.deepStrictEqual(plain(requests[0].opts.headers), {'X-Kiss-Sign-In': 'start'});
+  assert.ok(requests[0].opts.signal instanceof window.AbortSignal);
+  assert.deepStrictEqual(
+    [btn.disabled, note.textContent],
+    [true, 'Starting the sign-in ...'],
+  );
+  requests[0].answer({
+    ticket: 'T-1',
+    url: 'https://tunnel.example.com/device',
+    completeUrl: 'https://tunnel.example.com/device?user_code=ABCD-EFGH',
+    code: 'ABCD-EFGH',
+    provider: 'google',
+    interval: 5,
+    expiresIn: 600,
+  });
+  await tick();
+  const link = note.querySelector('a');
+  assert.deepStrictEqual(
+    [link.href, link.textContent, link.target, link.rel],
+    [
+      'https://tunnel.example.com/device?user_code=ABCD-EFGH',
+      'https://tunnel.example.com/device',
+      '_blank',
+      'noopener noreferrer',
+    ],
+  );
+  assert.strictEqual(
+    note.textContent,
+    'Open https://tunnel.example.com/device and enter the code ABCD-EFGH',
+  );
+  assert.strictEqual(note.querySelector('code').textContent, 'ABCD-EFGH');
+  assert.strictEqual(btn.disabled, false);
+
+  // The poll names the ticket.  Told to wait, or left without an
+  // answer (a dead link, a proxy's error page), it asks again.
+  await answerPoll(pg, 5000, {status: 'pending'});
+  assert.strictEqual(requests[1].path, '/api/sign-in/poll');
+  assert.strictEqual(requests[1].opts.cache, 'no-store');
+  assert.deepStrictEqual(plain(requests[1].opts.headers), {'X-Kiss-Sign-In': 'T-1'});
+  assert.ok(requests[1].opts.signal instanceof window.AbortSignal);
+  firePoll(pg, 5000);
+  requests[2].fail();
+  await tick();
+  firePoll(pg, 5000);
+  requests[3].answerHtml();
+  await tick();
+  assert.strictEqual(el('auth-modal-error').textContent, '');
+
+  // Approved by the owner's account: the password goes out as a typed
+  // one and is stored only once the server has accepted it.
+  await answerPoll(pg, 5000, {status: 'ok', password: 's3cret'});
+  assert.deepStrictEqual(
+    sock.sent.map(d => JSON.parse(d)),
+    [{type: 'auth', password: 's3cret', parts: true}],
+  );
+  assert.strictEqual(window.localStorage.getItem('sorcar-remote-pwd'), null);
+  assert.deepStrictEqual([note.textContent, pollTimers(pg).length], ['', 0]);
+  sock.fireMessage({type: 'auth_ok'});
+  assert.strictEqual(
+    window.localStorage.getItem('sorcar-remote-pwd'),
+    's3cret',
+  );
+  assert.ok(!isVisible(el('auth-modal')));
+  const stored =
+    JSON.stringify(window.localStorage) + JSON.stringify(window.sessionStorage);
+  assert.ok(
+    !/T-1|ABCD-EFGH/.test(stored),
+    'neither the ticket nor the code is stored',
+  );
+  window.close();
+}
+
+/**
+ * The ways a dialog sign-in ends without a password: the daemon's
+ * refusal, a dead link, a denial, an expiry; and the answers that
+ * arrive for a sign-in that is no longer the running one.
+ */
+async function testDialogSignInRefused() {
+  const pg = signInPage('okta');
+  const {window, sock, requests, el} = pg;
+  const btn = el('auth-modal-sign-in-okta');
+  const note = el('auth-modal-sign-in-note');
+  const error = el('auth-modal-error');
+  assert.strictEqual(btn.textContent, 'Sign in with Okta');
+  assert.strictEqual(
+    btn.querySelector('use').getAttribute('href'),
+    '#brand-logo-okta',
+  );
+
+  // The daemon's refusal (403, 429, 502) is shown in its words.
+  btn.click();
+  requests[0].answer({
+    error: 'Too many sign-in attempts. Try again in a minute.',
+  });
+  await tick();
+  assert.deepStrictEqual(
+    [error.textContent, note.textContent, btn.disabled, pollTimers(pg).length],
+    ['Too many sign-in attempts. Try again in a minute.', '', false, 0],
+  );
+
+  // A new try clears the line; a dead link and an answer without a
+  // ticket have their own words.
+  btn.click();
+  assert.strictEqual(error.textContent, '');
+  requests[1].fail();
+  await tick();
+  assert.strictEqual(
+    error.textContent,
+    'The server did not answer. Try again.',
+  );
+  await startSignIn(pg, {ticket: ''});
+  assert.strictEqual(error.textContent, 'The sign-in failed. Try again.');
+
+  // A page that is no https one is text, not a link; the polls come no
+  // faster than one a second.  Another account than the owner's is
+  // denied, and nothing was sent as a password.
+  await startSignIn(pg, {url: 'http://tunnel.test/device', interval: 0.2});
+  assert.strictEqual(note.querySelector('a'), null);
+  assert.strictEqual(
+    note.textContent,
+    'Open http://tunnel.test/device and enter the code ABCD-EFGH',
+  );
+  await answerPoll(pg, 1000, {
+    status: 'denied',
+    error: 'This account is not the owner of this machine.',
+  });
+  assert.deepStrictEqual(
+    [error.textContent, note.textContent, pollTimers(pg).length],
+    ['This account is not the owner of this machine.', '', 0],
+  );
+
+  // An approval that carries no password is a failed sign-in.
+  await startSignIn(pg, {});
+  await answerPoll(pg, 5000, {status: 'ok'});
+  assert.strictEqual(error.textContent, 'The sign-in failed. Try again.');
+
+  // Past the time the daemon gave it, the sign-in ends without
+  // another request.
+  await startSignIn(pg, {expiresIn: 10});
+  freezeClock(window, FROZEN_NOW_MS + 11_000);
+  const asked = requests.length;
+  firePoll(pg, 5000);
+  assert.deepStrictEqual(
+    [error.textContent, requests.length, pollTimers(pg).length],
+    ['The sign-in expired. Try again.', asked, 0],
+  );
+  freezeClock(window, FROZEN_NOW_MS);
+
+  // A second press replaces the running sign-in: the answer to the
+  // first one's poll is dropped, whatever it says.
+  await startSignIn(pg, {});
+  firePoll(pg, 5000);
+  const stalePoll = requests[requests.length - 1];
+  btn.click();
+  const staleStart = requests[requests.length - 1];
+  stalePoll.answer({status: 'ok', password: 'stale'});
+  await tick();
+  assert.deepStrictEqual(authPasswords(pg), []);
+
+  // A daemon that names no provider any more (its owner signed out),
+  // or one this page does not know, has the password box alone; the
+  // answer to the start then arms nothing.
+  sock.fireMessage({type: 'auth_required'});
+  assert.strictEqual(el('auth-modal-sign-in-block'), null);
+  staleStart.answer({ticket: 'T-2', url: 'https://t.test/device', code: 'X'});
+  await tick();
+  assert.strictEqual(pollTimers(pg).length, 0);
+  sock.fireMessage({type: 'auth_required', signIn: 'evil'});
+  assert.strictEqual(el('auth-modal-sign-in-block'), null);
+  sock.fireMessage({type: 'auth_required', signIn: 'okta'});
+  sock.fireMessage({type: 'auth_required', signIn: 'google'});
+  assert.deepStrictEqual(
+    signInButtons(pg).map(b => b.textContent),
+    ['Sign in with Google'],
+    'the button of the provider named last, alone',
+  );
+
+  // A wrong password typed while the sign-in runs: the approved
+  // sign-in's password waits for the server's answer to it, then goes.
+  await startSignIn(pg, {});
+  await unlockWith(pg, 'typo');
+  await answerPoll(pg, 5000, {status: 'ok', password: 'right'});
+  assert.deepStrictEqual(authPasswords(pg), ['typo']);
+  sock.fireMessage({type: 'auth_required', signIn: 'google'});
+  assert.deepStrictEqual(authPasswords(pg), ['typo', 'right']);
+
+  // A password the owner changed meanwhile is refused like a typed
+  // one: the dialog asks again.  Cancel then ends the running sign-in
+  // with the dialog.
+  sock.fireMessage({type: 'auth_required', signIn: 'google'});
+  await startSignIn(pg, {});
+  assert.strictEqual(pollTimers(pg).length, 1);
+  el('auth-modal-cancel').click();
+  await tick();
+  assert.deepStrictEqual(
+    [pollTimers(pg).length, isVisible(el('auth-modal'))],
+    [0, false],
+  );
+  window.close();
+
+  // A page without the dialog (the prompt() fallback) gets no button.
+  const bare = page({noModal: true});
+  bare.window.prompt = () => null;
+  bootShim(bare.window);
+  bare.sockets[0].fireOpen();
+  bare.sockets[0].fireMessage({type: 'auth_required', signIn: 'google'});
+  await tick();
+  assert.deepStrictEqual(signInButtons(bare), []);
+  bare.window.close();
+}
+
+/**
+ * A daemon whose owner let other people sign in lists every provider
+ * (`signInProviders`): the dialog has a button for each, in the
+ * daemon's order, and each starts a sign-in with its own provider.  The
+ * approval of a user the owner allowed carries a session token, which
+ * is sent and stored as a typed password is.
+ */
+async function testDialogSignInProviders() {
+  const pg = signInPage('google', ['google', 'okta']);
+  const {window, sock, requests, el} = pg;
+  const [google, okta] = signInButtons(pg);
+  const note = el('auth-modal-sign-in-note');
+  const input = el('auth-modal-input');
+  assert.strictEqual(signInButtons(pg).length, 2);
+  assert.deepStrictEqual(
+    [google.id, google.textContent, google.dataset.provider, google.type],
+    ['auth-modal-sign-in-google', 'Sign in with Google', 'google', 'button'],
+  );
+  assert.deepStrictEqual(
+    [okta.id, okta.textContent, okta.dataset.provider, okta.type],
+    ['auth-modal-sign-in-okta', 'Sign in with Okta', 'okta', 'button'],
+  );
+  assert.deepStrictEqual(
+    [google, okta].map(b => b.querySelector('use').getAttribute('href')),
+    ['#brand-logo-google', '#brand-logo-okta'],
+  );
+  const FOLLOWING = window.Node.DOCUMENT_POSITION_FOLLOWING;
+  assert.ok(google.compareDocumentPosition(okta) & FOLLOWING, 'the owner\u2019s provider is first');
+  assert.ok(okta.compareDocumentPosition(note) & FOLLOWING, 'one note under the buttons');
+  assert.ok(note.compareDocumentPosition(input) & FOLLOWING, 'the password box stays, below');
+
+  // Okta's button starts a sign-in with Okta; neither button can be
+  // pressed until the daemon has answered.
+  okta.click();
+  assert.strictEqual(requests[0].path, '/api/sign-in/start?provider=okta');
+  assert.deepStrictEqual(plain(requests[0].opts.headers), {'X-Kiss-Sign-In': 'start'});
+  assert.deepStrictEqual(
+    [google.disabled, okta.disabled, note.textContent],
+    [true, true, 'Starting the sign-in ...'],
+  );
+  requests[0].answer({ticket: 'T-okta', url: 'https://tunnel.example.com/device', code: 'OKTA-CODE'});
+  await tick();
+  assert.deepStrictEqual([google.disabled, okta.disabled], [false, false]);
+  assert.strictEqual(note.querySelector('code').textContent, 'OKTA-CODE');
+
+  // The auth_required of a quiet reconnect names the same providers:
+  // the buttons and the code on show stay.
+  sock.fireMessage(authRequired('google', ['google', 'okta']));
+  assert.deepStrictEqual(signInButtons(pg), [google, okta]);
+  assert.strictEqual(note.querySelector('code').textContent, 'OKTA-CODE');
+
+  // The other button replaces the running sign-in with one of its
+  // provider: the first one's poll answer is dropped.
+  firePoll(pg, 5000);
+  const stalePoll = requests[1];
+  google.click();
+  assert.strictEqual(requests[2].path, '/api/sign-in/start?provider=google');
+  assert.ok(stalePoll.opts.signal.aborted);
+  stalePoll.answer({status: 'ok', password: 'stale'});
+  requests[2].answer({ticket: 'T-google', url: 'https://tunnel.example.com/device', code: 'GOOG-CODE'});
+  await tick();
+  assert.deepStrictEqual(authPasswords(pg), []);
+  assert.strictEqual(note.querySelector('code').textContent, 'GOOG-CODE');
+
+  // Approved by a user the owner allowed: the session token of the
+  // answer goes out as a typed password and is stored after auth_ok.
+  await answerPoll(pg, 5000, {status: 'ok', password: 'token-of-b', user: 'b@y.org'});
+  assert.deepStrictEqual(plain(requests[3].opts.headers), {'X-Kiss-Sign-In': 'T-google'});
+  assert.deepStrictEqual(authPasswords(pg), ['token-of-b']);
+  assert.strictEqual(window.localStorage.getItem('sorcar-remote-pwd'), null);
+  sock.fireMessage({type: 'auth_ok'});
+  assert.strictEqual(window.localStorage.getItem('sorcar-remote-pwd'), 'token-of-b');
+  assert.ok(!isVisible(el('auth-modal')));
+
+  // The list is what counts once the daemon sends one: each provider
+  // once, those this page knows only, none for an empty list whatever
+  // `signIn` says.  A changed list replaces the buttons and ends the
+  // sign-in whose code was under them.
+  sock.fireMessage(authRequired('google', ['google', 'okta']));
+  await startSignIn(pg, {});
+  assert.strictEqual(pollTimers(pg).length, 1);
+  sock.fireMessage(authRequired('okta', ['okta', 'evil', 'okta', 7]));
+  assert.deepStrictEqual(signInButtons(pg).map(b => b.id), ['auth-modal-sign-in-okta']);
+  assert.deepStrictEqual(
+    [pollTimers(pg).length, el('auth-modal-sign-in-note').textContent],
+    [0, ''],
+  );
+  sock.fireMessage(authRequired('google', []));
+  assert.strictEqual(el('auth-modal-sign-in-block'), null);
+  window.close();
+}
+
+/** Fire the outstanding sign-in request's real watchdog now. */
+function fireRequestTimeout(pg) {
+  const pending = pg.timers.filter(t => !t.ran && !t.cleared && t.ms === 20_000);
+  assert.strictEqual(pending.length, 1, 'one request watchdog is armed');
+  pg.timers.cancel(pending[0].id);
+  pending[0].ran = true;
+  pending[0].fn();
+}
+
+/** A hung start or poll is aborted by its deadline, Cancel, or a new run. */
+async function testDialogSignInHungRequest() {
+  const pg = signInPage('google');
+  const {window, sock, requests, el} = pg;
+  const btn = el('auth-modal-sign-in-google');
+
+  btn.click();
+  fireRequestTimeout(pg);
+  await tick();
+  assert.ok(requests[0].opts.signal.aborted);
+  assert.strictEqual(el('auth-modal-error').textContent, 'The server did not answer. Try again.');
+  assert.strictEqual(btn.disabled, false);
+
+  await startSignIn(pg, {});
+  firePoll(pg, 5000);
+  fireRequestTimeout(pg);
+  await tick();
+  assert.ok(requests[2].opts.signal.aborted);
+  assert.strictEqual(el('auth-modal-error').textContent, '');
+  assert.strictEqual(pollTimers(pg).length, 1, 'a timed-out poll is retried');
+
+  firePoll(pg, 5000);
+  el('auth-modal-cancel').click();
+  assert.ok(requests[3].opts.signal.aborted, 'Cancel aborts its outstanding poll');
+  assert.ok(!isVisible(el('auth-modal')));
+
+  sock.fireMessage({type: 'auth_required', signIn: 'google'});
+  await startSignIn(pg, {});
+  firePoll(pg, 5000);
+  btn.click();
+  assert.ok(requests[5].opts.signal.aborted, 'a new run aborts the old poll');
+  assert.strictEqual(requests[6].path, '/api/sign-in/start?provider=google');
+  requests[6].answer({error: 'stopped'});
+  await tick();
+  window.close();
+}
+
+/** Type `text` into the dialog of `pg` and press Unlock. */
+async function unlockWith(pg, text) {
+  pg.el('auth-modal-input').value = text;
+  pg.el('auth-modal-ok').click();
+  await tick();
+}
+
 async function run() {
   const shimJs = readShimJs();
+
+  try {
+    await testDialogSignInApproved();
+    ok('the dialog signs in with the provider the daemon names');
+  } catch (err) {
+    fail('dialog sign-in (approved)', err);
+  }
+  try {
+    await testDialogSignInRefused();
+    ok('a refused, denied, expired or replaced dialog sign-in sends nothing');
+  } catch (err) {
+    fail('dialog sign-in (refused)', err);
+  }
+  try {
+    await testDialogSignInProviders();
+    ok('the dialog has a sign-in button for each provider the daemon lists');
+  } catch (err) {
+    fail('dialog sign-in (several providers)', err);
+  }
+  try {
+    await testDialogSignInHungRequest();
+    ok('a hung dialog request is aborted by its deadline, Cancel or replacement');
+  } catch (err) {
+    fail('dialog sign-in (hung request)', err);
+  }
 
   for (const mode of ['reject', 'throw']) {
     const {window, sockets} = page();

@@ -2261,25 +2261,59 @@ class BrowserTabService:
         agent, and the browser divides it by the zoom the page has when
         the event gets there: one sent at one zoom and met by another
         lands at half or twice its position.  So the block is entered
-        once no more are sent and the browser has answered those under
-        way (or has not for a second: a frame whose script hangs answers
-        none), and they flow again when it is left.
+        once no more are sent, the browser has answered those under way
+        and the page has handled them (:meth:`_handled`), or a second
+        has passed (a frame whose script hangs answers none), and they
+        flow again when it is left.
         """
         relay = self._relay
         rec.steady.clear()
         try:
+            patience = asyncio.get_running_loop().time() + _ANSWER_TIMEOUT
             with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(_ANSWER_TIMEOUT):
+                async with asyncio.timeout_at(patience):
                     await rec.idle.wait()
             try:
                 if relay is not None:
                     await relay.hold(rec.target_id)
+                await self._handled(rec, patience)
                 yield
             finally:
                 if relay is not None:
                     relay.release(rec.target_id)
         finally:
             rec.steady.set()
+
+    @staticmethod
+    async def _handled(rec: _PageRecord, by: float) -> None:
+        """Wait until *rec*'s page has handled the pointer events it was sent, or until *by*.
+
+        The browser's answer to a pointer event is no proof of that:
+        when the page has handled one, Chrome answers the oldest
+        unanswered one of every session.  With a viewer and an agent
+        pressing at once, the press of the one was answered when the
+        page had handled the other's, and a change of the zoom that
+        waited for these answers reached the page ahead of the press,
+        which landed at two or three times its position: one press in
+        some 300,000 on a machine with three times as much work as
+        cores (5 Dec 2026).  An answer does say that the browser has
+        passed the event on, and Chrome answers a scroll gesture once
+        the page has handled the input passed on before it: one that
+        scrolls nothing fires no event in the page, and was answered
+        in 30 to 260 ms where it was measured (it waits for the input
+        queued before it and for a frame; *by* is what bounds it).
+        *by* is when the second ends that the page had for
+        its answers, on the loop's clock: a page that used it up (its
+        script hangs, or it is far behind) is not asked, and is held
+        no longer than it was.  The frame of another site that has a
+        process of its own is not waited for: the gesture does not
+        pass through it.
+        """
+        assert rec.cdp is not None
+        if asyncio.get_running_loop().time() < by:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout_at(by):
+                    await rec.cdp.send("Input.synthesizeScrollGesture", {"x": 0, "y": 0})
 
     @staticmethod
     async def _draw(

@@ -340,11 +340,15 @@ class NtfyChannelBackend(ToolMethodBackend):
 
         Args:
             topic: Topic to poll.
-            oldest: ``since`` cursor (unix time as string, or empty for all).
+            oldest: ``since`` cursor: the id of the last message an
+                earlier poll returned (ntfy serves the messages after
+                it), or empty for all.  A unix time selects the
+                messages from that second on, that second's included.
             limit: Maximum number of messages to return.
 
         Returns:
-            Tuple of (normalized message dicts, newest seen time as string).
+            Tuple of (normalized message dicts, the cursor of the next
+            poll: the id of the last one, *oldest* when there is none).
 
         Raises:
             RuntimeError: If the poll request returns a non-200 status.
@@ -391,8 +395,7 @@ class NtfyChannelBackend(ToolMethodBackend):
                     "tags": list(event.get("tags") or []),
                 }
             )
-            if not newest or event_time > int(newest):
-                newest = str(event_time)
+            newest = str(event.get("id") or newest)
             if len(messages) >= limit:
                 break
         return messages, newest
@@ -402,21 +405,32 @@ class NtfyChannelBackend(ToolMethodBackend):
     ) -> tuple[list[dict[str, Any]], str]:
         """Poll an ntfy topic for new messages, swallowing failures.
 
+        A gateway tick runs every message returned here as a task, so a
+        message is returned once.  The cursor of an older version is the
+        unix time of the newest message that version had seen (an id
+        has 12 letters and digits), and ntfy serves that second's
+        messages again: they are left out, and the tick goes on from
+        the id of the last message served.
+
         Args:
             channel_id: Topic to poll when no topic is configured.
-            oldest: ``since`` cursor (unix time as string, or empty for all).
+            oldest: ``since`` cursor (the one an earlier poll returned, or empty for all).
             limit: Maximum number of messages to return.
 
         Returns:
-            Tuple of (normalized message dicts, newest seen time as string);
-            ``([], oldest)`` on any failure.
+            Tuple of (normalized message dicts, the cursor of the next
+            poll, see :meth:`_fetch_messages`); ``([], oldest)`` on any
+            failure.
         """
         topic = self._topic or channel_id
         try:
-            return self._fetch_messages(topic, oldest, limit)
+            messages, cursor = self._fetch_messages(topic, oldest, limit)
         except Exception:
             logger.debug("ntfy poll failed for topic %s", topic, exc_info=True)
             return [], oldest
+        if oldest.isdigit() and len(oldest) < 12:
+            messages = [msg for msg in messages if int(msg["ts"]) > int(oldest)]
+        return messages, cursor
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Publish a plain-text message to the ntfy topic.
@@ -519,8 +533,9 @@ class NtfyChannelBackend(ToolMethodBackend):
         """Read recent messages from the configured ntfy topic.
 
         Args:
-            since: ``since`` cursor — ``all`` for the full cache, or a
-                unix timestamp string returned by a previous poll.
+            since: ``since`` cursor — ``all`` for the full cache, or the
+                ``ts`` (a unix time) of a message of a previous poll:
+                the messages from that second on, that one included.
             limit: Maximum number of messages to return.
 
         Returns:

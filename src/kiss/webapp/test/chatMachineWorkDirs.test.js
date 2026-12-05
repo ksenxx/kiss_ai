@@ -20,8 +20,7 @@
 //   CHATS) asks for the machine's directories and repaints;
 // * reaching for the drop-down asks the machine's list again;
 // * a task's end asks for the machines again, and a `machines` reply
-//   naming a new one unfolds the Machines subpanel (and opens the
-//   task-info drawer on the phone layout).
+//   naming a new one adds it to the chat header's machine drop-down.
 
 /* global require */
 
@@ -371,18 +370,11 @@ function testReachingForTheDropDownAsksTheMachine() {
   );
 }
 
-function testANewMachineUnfoldsTheMachinesSubpanel() {
+function testATasksEndAsksForTheMachinesAgain() {
   const {win, posted} = boot();
-  const section = byId(win, 'meta-machines');
-  const toggle = section.querySelector('.meta-section-toggle');
-  if (!section.classList.contains('collapsed'))
-    toggle.dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
-  assert.ok(section.classList.contains('collapsed'), 'folded');
-  const metaPanel = byId(win, 'meta-panel');
-  metaPanel.classList.remove('open');
-  // The same machines again: nothing moves.
-  send(win, {type: 'machines', machines: MACHINES, checkedAt: 2});
-  assert.ok(section.classList.contains('collapsed'));
+  const machineOptions = () =>
+    Array.from(byId(win, 'chat-machine').options).map(o => o.value);
+  assert.deepStrictEqual(machineOptions(), ['', 'gpu-box']);
   // A task ended: the daemon is asked for the machines (a `/machine
   // add` task may have registered one).
   posted.length = 0;
@@ -391,7 +383,7 @@ function testANewMachineUnfoldsTheMachinesSubpanel() {
     tabId: win._testApi.getActiveTabId(),
     success: true,
   });
-  assert.deepStrictEqual(msgs(posted, 'getMachines').length, 1);
+  assertJsonEqual(msgs(posted, 'getMachines'), [{type: 'getMachines'}]);
   send(win, {
     type: 'machines',
     machines: MACHINES.concat([
@@ -399,24 +391,11 @@ function testANewMachineUnfoldsTheMachinesSubpanel() {
     ]),
     checkedAt: 3,
   });
-  assert.ok(
-    !section.classList.contains('collapsed'),
-    'unfolded for the new machine',
+  assert.deepStrictEqual(
+    machineOptions(),
+    ['', 'gpu-box', 'office'],
+    'the drop-down offers the new machine',
   );
-  assert.ok(section.querySelector('.machine-row[data-machine="office"]'));
-  // The phone layout (not desktop) shows the task-info panel as a
-  // drawer: it opens.
-  assert.strictEqual(metaPanel.classList.contains('open'), true);
-  // Folded again by the user, a reply without news leaves it folded.
-  toggle.dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
-  send(win, {
-    type: 'machines',
-    machines: MACHINES.concat([
-      {name: 'office', status: 'reachable', address: 'https://o:8787'},
-    ]),
-    checkedAt: 4,
-  });
-  assert.ok(section.classList.contains('collapsed'));
 }
 
 function testAMachineDirectoryNobodySelectedIsNotListed() {
@@ -457,7 +436,10 @@ function testAMachineDirectoryNobodySelectedIsNotListed() {
   assert.strictEqual(currentDir(win), '/work/boot');
 }
 
-/** Put the new chat on screen, a chat of this machine, in project *id*. */
+/**
+ * Put the new chat on screen, a chat of this machine, in project *id*;
+ * '' takes it out of its project.
+ */
 function pickProject(win, id) {
   const select = byId(win, 'chat-project');
   select.value = id;
@@ -520,13 +502,20 @@ function testAFolderCheckInFlightIsItsMachinesOwn() {
   listed(win, box, '/srv/other');
   assert.deepStrictEqual(adopted(), [['gpu-box', '/srv/other']]);
 
-  // A folder picked for the chat here asks this daemon, beside the
-  // machine's check: each answer is taken, the machine's first here.
+  // In its project the chat still picks on the machine, whose folders
+  // are not the project's.  Here it runs in the project's folder
+  // whatever is picked, so it leaves the project first: a folder
+  // picked for it then asks this daemon, beside the machine's check,
+  // and each answer is taken, the machine's first here.
   box = pickOnTheBox(win, posted);
   pickMachine(win, '');
+  pickProject(win, '');
   pick(win, '/home/u/older');
   let here = msgs(posted, 'listDir').pop();
-  assert.deepStrictEqual([here.machine, here.path], [undefined, '/home/u/older']);
+  assert.deepStrictEqual(
+    [here.machine, here.path],
+    [undefined, '/home/u/older'],
+  );
   listed(win, box, '/srv/other');
   listed(win, here, '/home/u/older');
   assert.deepStrictEqual(adopted().slice(1), [['gpu-box', '/srv/other']]);
@@ -578,11 +567,11 @@ const tests = [
     testReachingForTheDropDownAsksTheMachine,
   ],
   [
-    'a new machine unfolds the Machines subpanel',
-    testANewMachineUnfoldsTheMachinesSubpanel,
+    "a task's end asks for the machines again; the drop-down offers a new one",
+    testATasksEndAsksForTheMachinesAgain,
   ],
   [
-    "a folder check in flight is its machine's own: a project's folder and a pick for the chat here leave the machine's pick alone, and a pick there this chat's",
+    "a folder check in flight is its machine's own: a project the chat joins, and a pick for the chat here once it has left that project, leave the machine's pick alone, and a pick there this chat's",
     testAFolderCheckInFlightIsItsMachinesOwn,
   ],
 ];

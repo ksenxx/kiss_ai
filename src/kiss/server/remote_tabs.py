@@ -65,9 +65,11 @@ A tab stays bound while it exists: a later ``submit`` or
 ``closeTab`` unbinds it
 (``closeTab`` is forwarded too, so the remote drops its tab; its task
 keeps running there as a closed local tab's would).  A machine's chat
-shows in one tab, as a local chat does: a ``resumeSession`` of it into
-another tab displaces the tab that showed it, closed on every surface
-(:meth:`RemoteTabs._displace_locked`).  Losing the socket
+shows in one tab of a user, as a local chat does: a ``resumeSession``
+of it into another tab displaces the tab of that user that showed it,
+closed on every surface of theirs (:meth:`RemoteTabs._displace_locked`);
+the machine's daemon, told whose tab each is (``tabUser``, see
+:attr:`RemoteTab.user`), keeps one for each of them too.  Losing the socket
 ends the tab's running state with an ``error`` naming the machine.
 Either way the stream's sub-agent tabs end with a ``subagentDone`` of
 this daemon's: no frame of the machine reaches them any more.
@@ -98,7 +100,8 @@ import uuid
 from typing import Any
 
 from kiss.agents.sorcar.machines import Machine, MachineError
-from kiss.agents.sorcar.persistence import _record_steer_input
+from kiss.agents.sorcar.persistence import _record_steer_input, _task_user
+from kiss.server.json_printer import named_tab
 from kiss.server.machine_stream import DROPPED_FIELDS, MachineStream
 from kiss.server.remote_views import RemoteViews, registered_machine
 from kiss.server.task_runner import _MAX_PROMPT_ID_CHARS
@@ -155,13 +158,16 @@ ROUTED_COMMANDS = FORWARDED_COMMANDS | {"closeTab", "newChat", "resumeSession"}
 ``ready`` goes to :meth:`RemoteTabs.replay_bindings` and :meth:`RemoteTabs.replay_to`.
 """
 
-_DROPPED_FIELDS = DROPPED_FIELDS + ("workDir", "tabScopeWorkDir")
+_DROPPED_FIELDS = DROPPED_FIELDS + ("workDir", "tabScopeWorkDir", "machineWorkDir")
 """Fields of a forwarded command that only mean something on this daemon.
 
 ``workDir`` is a path of this machine: without it the remote daemon
 runs the task in its own configured working directory.  A ``run``
 keeps it: its sender names the directory on the machine (empty for
-the machine's configured one).
+the machine's configured one).  A ``submit`` names that directory as
+``machineWorkDir``, the folder its page's header shows for the
+machine, which goes to the machine as the command's ``workDir``
+(:meth:`RemoteTab._frame`).
 """
 
 _DROPPED_RUN_FIELDS = tuple(f for f in _DROPPED_FIELDS if f != "workDir")
@@ -178,6 +184,13 @@ class RemoteTab(MachineStream):
 
     Attributes:
         tab_id: The bound (root) tab.
+        user: The user of the bound tab on this daemon: a guest's
+            address, ``""`` for the owner.  Every command the stream
+            forwards for a guest's tab names the guest (``tabUser``):
+            the machine's daemon, for which this daemon's connection
+            is its owner's, keeps the tab under that guest
+            (``ServerApi._record_tab``), so the owner and every guest
+            of this daemon have a tab each on one chat of the machine.
         tab_ids: The root tab plus the sub-agent tabs this daemon's
             clients opened for its tasks; their frames are relayed.
         task_ids: The ids of the sub-agent tasks the remote announced
@@ -303,14 +316,16 @@ class RemoteTab(MachineStream):
         machine: Machine,
         owner: RemoteTabs,
         subagent: bool = False,
+        user: str = "",
     ) -> None:
-        """Connect to *machine* and start relaying its frames for *tab_id*.
+        """Connect to *machine* and start relaying its frames for *tab_id*, a tab of *user*.
 
         Raises:
             MachineError: When the machine is unreachable or rejects the
                 password.
         """
         self.tab_id = tab_id
+        self.user = user
         self.tab_ids: set[str] = {tab_id}
         self.task_ids: set[str] = set()
         self.announced: dict[str, str] = {}
@@ -339,9 +354,25 @@ class RemoteTab(MachineStream):
         """
         super().__init__(machine, owner, f"remote-tab-{tab_id}")
 
-    def _dropped_fields(self, cmd: dict[str, Any]) -> tuple[str, ...]:
-        """:data:`_DROPPED_FIELDS`, except that a ``run`` keeps its ``workDir``."""
-        return _DROPPED_RUN_FIELDS if cmd.get("type") == "run" else _DROPPED_FIELDS
+    def _frame(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        """*cmd* as the machine's daemon gets it: with the folder it runs in there, if it names one.
+
+        Without :data:`_DROPPED_FIELDS`, except that a ``run`` keeps its
+        ``workDir`` and a ``submit`` gets its ``machineWorkDir`` as its
+        ``workDir``: the task then runs in the folder the page showed for
+        the machine, whatever folder was picked for the tab over there.
+        A command of a guest's tab names the guest (:attr:`user`); what
+        a client wrote there itself never got this far
+        (``ServerApi.dispatch``).
+        """
+        dropped = _DROPPED_RUN_FIELDS if cmd.get("type") == "run" else _DROPPED_FIELDS
+        frame = {k: v for k, v in cmd.items() if k not in dropped}
+        folder = cmd.get("machineWorkDir")
+        if cmd.get("type") == "submit" and folder and isinstance(folder, str):
+            frame["workDir"] = folder
+        if self.user:
+            frame["tabUser"] = self.user
+        return frame
 
     def stamp_replay(self, cmd: dict[str, Any], conn_id: str) -> None:
         """Stamp the ``resumeSession`` *cmd* with a replay id whose answer is *conn_id*'s alone.
@@ -526,14 +557,15 @@ class RemoteTab(MachineStream):
             if adopt:  # not the run's own tab: ``spawn`` tells it
                 self.children[sub_tab] = json.dumps(_without_replay_id(msg))
             if spawn:
-                self._owner.deliver("", spawn)
+                self._owner.deliver("", spawn, named_tab(json.loads(spawn)))
             if to:
                 self._owner.deliver_to(to[0], text)
             else:
                 # A frame without a tab (``new_tab``, ``subagentDone``)
                 # is global, as the daemon's own broadcast of it is: a
-                # peer that only addressed other tabs still gets it.
-                self._owner.deliver(addressed, text)
+                # peer that only addressed other tabs still gets it,
+                # and the browsers of the user whose tab it names.
+                self._owner.deliver(addressed, text, named_tab(msg))
         if learnt:
             # After the frame: closing the chat's other tab can wait on
             # its socket's close handshake, the run's output must not.
@@ -673,6 +705,19 @@ class RemoteTabs:
             picked = self._backend._agent_server.tab_registry.picks(tab_id, machine_name)[1]
             if picked and not cmd.get("model"):
                 cmd["model"] = picked
+            # A sub-task runs for its parent's user, not for the
+            # dispatching agent's connection (the machine's own).  The
+            # parent's row is here: the machine's daemon, which does not
+            # have it, records the user this daemon names.  A parent
+            # without a user on a machine that has an owner is nobody's
+            # task, and this daemon says so (``noUser``): a command
+            # that names neither would be that machine's owner's.
+            parent_task_id = cmd.get("parentTaskId")
+            if isinstance(parent_task_id, str) and parent_task_id.strip():
+                stamped = str(cmd.get("user", "") or "")
+                cmd["user"] = _task_user(parent_task_id.strip(), stamped)
+                if stamped and not cmd["user"]:
+                    cmd["noUser"] = True
             tab = self._bind(tab_id, machine_name, cmd, str(cmd.get("prompt", "") or ""))
             if tab is None:
                 return True
@@ -826,6 +871,7 @@ class RemoteTabs:
                         machine,
                         self,
                         subagent=bool(cmd.get("parentTaskId")),
+                        user=self._backend._agent_server.tab_registry.user_of(tab_id),
                     )
                 except MachineError as exc:
                     with self._lock:
@@ -1073,7 +1119,7 @@ class RemoteTabs:
                         "type": "subagentDone", "tab_id": tid, "task_id": "", "tabId": "",
                     })
                     self._keep_closed(tid, done)
-                    self.deliver("", done)
+                    self.deliver("", done, tid)
         self._announce(tab.tab_id, None)
         self._views.release(tab.machine.name)
 
@@ -1098,16 +1144,19 @@ class RemoteTabs:
             self._announce(tab_id, None)
 
     def _displace_locked(self, tab: RemoteTab) -> list[tuple[RemoteTab, list[str], int]]:
-        """Take the other tabs showing *tab*'s machine's chat off their streams (under the lock).
+        """Under the lock: take the user's other tabs showing *tab*'s chat off their streams.
 
-        One tab per chat, as the registry keeps for a local chat
+        One tab per chat for each user, as the registry keeps for a
+        local chat
         (:meth:`~kiss.server.tab_registry.TabRegistry.update_tab`
-        displaces the tab bound to the chat before): a machine's chat
-        resumed into a second tab (another surface's CHATS-panel click,
-        landing before the first tab's replay told that surface the
-        chat is on screen) displaces the tab that showed it, as the
-        machine's daemon did on its side when it replayed the chat
-        into the new tab.  A stream carrying a sub-agent run of a local
+        displaces the user's tab bound to the chat before): a machine's
+        chat resumed into a second tab (another surface's CHATS-panel
+        click, landing before the first tab's replay told that surface
+        the chat is on screen) displaces the tab of the same user that
+        showed it, as the machine's daemon did on its side when it
+        replayed the chat into the new tab.  Another user's tab on the
+        chat stays, here and there (:attr:`RemoteTab.user`).  A stream
+        carrying a sub-agent run of a local
         task has no chat tab: it neither displaces (the machine
         publishes no tab for the run either) nor is displaced (the
         run's relay would end), and a stream that lost its tab
@@ -1128,7 +1177,8 @@ class RemoteTabs:
         registry = self._backend._agent_server.tab_registry
         displaced: list[tuple[RemoteTab, list[str], int]] = []
         for other in list({id(t): t for t in self._tabs.values()}.values()):
-            if other is tab or other.subagent or other.machine.name != tab.machine.name:
+            if (other is tab or other.subagent or other.machine.name != tab.machine.name
+                    or other.user != tab.user):
                 continue
             with other.lock:
                 same_chat = other.chat_id == chat_id
@@ -1351,7 +1401,7 @@ class RemoteTabs:
                 self._tabs[sub_tab_id] = tab
                 tab.tab_ids.add(sub_tab_id)
                 tab.announced.pop(_sub_task_id(sub_tab_id), None)
-                self.deliver("", _tab_machine_frame(sub_tab_id, tab.machine.name))
+                self._tell_machine(sub_tab_id, tab.machine.name)
             return True
 
     def end_sub_tab(self, tab: RemoteTab, done: dict[str, Any]) -> None:
@@ -1393,7 +1443,7 @@ class RemoteTabs:
             ]
             for tid in dict.fromkeys([sub_tab_id, *shown]):
                 frame = json.dumps({**done, "tab_id": tid})
-                self.deliver("", frame)
+                self.deliver("", frame, tid)
                 tab.closed_tabs[tid] = frame
                 tab.revoked.add(tid)
                 tab.tab_ids.discard(tid)
@@ -1402,7 +1452,7 @@ class RemoteTabs:
                 tab.announced.pop(_sub_task_id(tid), None)
                 if self._tabs.get(tid) is tab:
                     del self._tabs[tid]
-                    self.deliver("", _tab_machine_frame(tid, ""))
+                    self._tell_machine(tid, "")
 
     def displace(self, tab: RemoteTab) -> None:
         """Displace the other tabs showing the chat *tab*'s stream just learnt it carries.
@@ -1577,8 +1627,9 @@ class RemoteTabs:
                     # relayed under that lock too, so it follows the
                     # binding instead of landing in the gap before an
                     # announcement made after the locks were released.
-                    # To every client, as :meth:`_announce` sends it.
-                    self.deliver("", _tab_machine_frame(tab_id, tab.machine.name))
+                    # To every client of the tab's user, as
+                    # :meth:`_announce` sends it.
+                    self._tell_machine(tab_id, tab.machine.name)
         if own_fetch and tab is not None:
             self._fetch(tab, tab_id, conn_id, cmd)
             return True
@@ -1621,10 +1672,15 @@ class RemoteTabs:
                 tab.stamp_replay(cmd, conn_id)
             self._forward(tab, tab_id, cmd)
 
-    def replay_bindings(self, conn_id: str) -> None:
+    def _is_tab_of(self, tab_id: str, user: str) -> bool:
+        """Whether the chat tab *tab_id* is *user*'s (``""``: the owner of this machine)."""
+        return bool(self._backend._agent_server.tab_registry.user_of(tab_id) == user)
+
+    def replay_bindings(self, conn_id: str, user: str = "") -> None:
         """Tell *conn_id*, whose ``ready`` is being answered, which machine every tab is on.
 
-        One ``tabMachines`` frame names every binding there is: a
+        One ``tabMachines`` frame names every binding of a tab of the
+        connection's user: a
         bound tab's and the sub-agent tabs' on its stream
         (:attr:`RemoteTab.tab_ids`).  A page keeps its bindings through
         an outage, so one it holds that is not named ended while the
@@ -1654,6 +1710,8 @@ class RemoteTabs:
 
         Args:
             conn_id: The connection that sent the ``ready``.
+            user: The connection's user: a guest's address, ``""`` for
+                the owner of this machine.
         """
         server = self._backend._agent_server
         with self._lock:
@@ -1662,16 +1720,21 @@ class RemoteTabs:
                 for tab_id, tab in self._tabs.items()
                 # A stream carrying a local task's sub-agent run has no
                 # tab of its own, only the sub-agent tabs that joined it.
-                if tab_id != tab.tab_id or not tab.subagent
+                if (tab_id != tab.tab_id or not tab.subagent) and self._is_tab_of(tab_id, user)
             }
             self.deliver_to(conn_id, json.dumps({"type": "tabMachines", "machines": machines}))
             with server._state_lock:
-                for entry in server.tab_registry.snapshot():
+                for entry in server.tab_registry.snapshot(user):
                     if not entry["chatId"] and entry["tabId"] not in self._tabs:
                         server._broadcast_replay_status(entry["tabId"], {"connId": conn_id})
 
-    def replay_to(self, conn_id: str, shown_tab_id: str = "", lazy: bool = False) -> None:
-        """Replay the bound tab *conn_id* shows to it; offer every other bound tab.
+    def replay_to(
+        self, conn_id: str, shown_tab_id: str = "", lazy: bool = False, user: str = "",
+    ) -> None:
+        """Replay the bound tab *conn_id* shows to it; offer every other bound tab of its user.
+
+        A tab of another user is neither replayed, offered nor ended
+        here: the connection was told none of that user's tabs.
 
         Called after a client's ``ready`` was handled, so the client has
         the tabs (the ``tabs_state`` snapshot) and their bindings
@@ -1709,6 +1772,8 @@ class RemoteTabs:
             shown_tab_id: The tab it shows (``""`` for none).
             lazy: The page loads transcripts in pieces (the ``ready``'s
                 ``lazy``): the machine is asked for a lazy replay.
+            user: The connection's user: a guest's address, ``""`` for
+                the owner of this machine.
         """
         with self._lock:
             tabs = {tab.tab_id: tab for tab in self._tabs.values()}
@@ -1719,17 +1784,21 @@ class RemoteTabs:
                 # The run's tab that left the stream (closed, or showing
                 # something else since) is not announced again.
                 if (tab.subagent and tab.spawn
-                        and _sub_tab_id(json.loads(tab.spawn)) not in tab.revoked):
+                        and _sub_tab_id(json.loads(tab.spawn)) not in tab.revoked
+                        and self._is_tab_of(_sub_tab_id(json.loads(tab.spawn)), user)):
                     self.deliver_to(conn_id, tab.spawn)
                 if tab_id != shown_tab_id:
                     for child, announcement in tab.children.items():
+                        if not self._is_tab_of(child, user):
+                            continue
                         self.deliver_to(conn_id, announcement)
                         status = tab.last_status.get(child)
                         if status:
                             self.deliver_to(conn_id, status)
-                for closing in tab.closed_tabs.values():
-                    self.deliver_to(conn_id, closing)
-            if tab.subagent:
+                for closed, closing in tab.closed_tabs.items():
+                    if self._is_tab_of(closed, user):
+                        self.deliver_to(conn_id, closing)
+            if tab.subagent or not self._is_tab_of(tab_id, user):
                 continue
             if tab_id != shown_tab_id:
                 with tab.lock:
@@ -1759,11 +1828,12 @@ class RemoteTabs:
                 except MachineError:
                     pass
         with self._lock:
-            for closing in self._closed_tabs.values():
-                self.deliver_to(conn_id, closing)
+            for closed, closing in self._closed_tabs.items():
+                if self._is_tab_of(closed, user):
+                    self.deliver_to(conn_id, closing)
 
     def _announce(self, tab_id: str, tab: RemoteTab | None) -> None:
-        """Tell every client that *tab_id* is bound to *tab*'s machine (None: to none).
+        """Tell the clients of *tab_id*'s user that it is bound to *tab*'s machine (None: to none).
 
         Under the lock, and only while the registry still says so: the
         announcement of a binding that changed again meanwhile (an
@@ -1775,20 +1845,35 @@ class RemoteTabs:
         by another must find its stream wanted already.
 
         A binding is a registry event, as ``new_tab`` and
-        ``subagentDone`` are: every client gets it, whatever tabs it
-        addressed so far (a surface shows the machine of every tab,
-        and a peer that addresses the tab later must already hold the
-        binding when the tab's frames start reaching it).
+        ``subagentDone`` are: every local peer and every browser of
+        the tab's user gets it, whatever tabs it addressed so far (a
+        surface shows the machine of every tab of its user, and a peer
+        that addresses the tab later must already hold the binding
+        when the tab's frames start reaching it).
         """
         with self._lock:
             if self._tabs.get(tab_id) is not tab:
                 return
-            machine_name = tab.machine.name if tab is not None else ""
-            self.deliver("", _tab_machine_frame(tab_id, machine_name))
+            self._tell_machine(tab_id, tab.machine.name if tab is not None else "")
 
-    def deliver(self, tab_id: str, text: str) -> None:
-        """Send one frame of the remote daemon, stamped with *tab_id*, to every client."""
-        self._backend._printer._send_to_ws_clients(text, tab_id)
+    def _tell_machine(self, tab_id: str, machine_name: str) -> None:
+        """Tell the clients of *tab_id*'s user that the tab is on *machine_name* (``""``: none)."""
+        self.deliver("", _tab_machine_frame(tab_id, machine_name), tab_id)
+
+    def deliver(self, tab_id: str, text: str, about: str = "") -> None:
+        """Send one frame of the remote daemon, stamped with *tab_id*, to every client.
+
+        Of the browsers, those of the user whose tab the frame is for
+        get it (``WebPrinter._send_to_ws_clients``).
+
+        Args:
+            tab_id: The tab the frame is stamped with, ``""`` for a
+                global frame.
+            text: The frame.
+            about: The tab a global frame names in a field of its own
+                (``""``: none, the frame goes to every browser).
+        """
+        self._backend._printer._send_to_ws_clients(text, tab_id, about)
 
     def deliver_to(self, conn_id: str, text: str) -> None:
         """Send one frame of the remote daemon to the connection *conn_id* only."""

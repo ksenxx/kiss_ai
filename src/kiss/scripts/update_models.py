@@ -1032,7 +1032,10 @@ def get_current_model_info() -> dict[str, dict]:
     entries with provider defaults, and comparing those derived values
     with OpenRouter's listing would make ``compute_changes`` re-emit (or
     wrongly remove) cache prices on every run.  Only explicitly stored
-    fields count as "current".
+    fields count as "current".  The ``comment`` of an entry priced as a
+    sibling (:func:`_is_price_estimate`) is carried, so that
+    ``compute_changes`` replaces the estimate once the model's OpenRouter
+    twin has a price.
     """
     from kiss.core.models.model_info import _build_model_info_entry
 
@@ -1055,6 +1058,8 @@ def get_current_model_info() -> dict[str, dict]:
         for field in _REMOVABLE_PRICE_FIELDS:
             if field in raw:
                 entry[field] = raw[field]
+        if _is_price_estimate(raw):
+            entry["comment"] = raw["comment"]
         current[name] = entry
     return current
 
@@ -2453,7 +2458,40 @@ def _bedrock_twin_entry(
     if key in new_by_name:
         return new_by_name[key]
     pending = update_by_name.get(key)
-    return {**current[key], **pending["changes"]} if pending else current[key]
+    if not pending:
+        return current[key]
+    entry = {**current[key], **pending["changes"]}
+    if pending["changes"].get("input_price_per_1M", 0) > 0:
+        # The update brings the model's own price: what was a sibling's
+        # estimate (see _is_price_estimate) is none once it is applied.
+        entry.pop("comment", None)
+    return entry
+
+
+def _mirror_comment(sibling: str, mirrored: dict[str, Any], cur: dict[str, Any]) -> str | None:
+    """Return the comment an existing ``bedrock/`` mirror must carry after this run.
+
+    The mirror's prices are its twin's: an estimate while the twin is
+    priced as a sibling, and never one afterwards.
+
+    Args:
+        sibling: The entry the twin is priced as (:func:`_priced_as`), ``""``
+            when the twin's prices are its own or it has none.
+        mirrored: The fields the mirror takes from its twin in this run.
+        cur: The mirror's catalog entry.
+
+    Returns:
+        The twin's marker (:func:`_estimate_comment`) for the mirror of an
+        estimate; for a mirror still marked as one although its twin no
+        longer is, ``"NEW"``, or the plain needs-pricing comment when the
+        twin has no price at all; None when the comment is not this
+        function's to decide (:func:`apply_updates_to_file`'s rules apply).
+    """
+    if sibling:
+        return _estimate_comment(sibling)
+    if _is_price_estimate(cur):
+        return "NEW" if mirrored["input_price_per_1M"] > 0 else _NEEDS_PRICING_COMMENT
+    return None
 
 
 def _add_bedrock_candidates(
@@ -2488,7 +2526,13 @@ def _add_bedrock_candidates(
     listing is added with its vendor's default context and
     ``needs_pricing`` set, like any other unpriced vendor model.  An
     existing ``bedrock/`` entry whose mirrored fields drifted from its
-    twin (a price change upstream) gets an update.
+    twin (a price change upstream) gets an update.  The mirror of a twin
+    that is priced as a sibling (:func:`_sibling_price_estimate`) carries
+    the twin's marker (:func:`_estimate_comment`), a new one through
+    ``needs_pricing`` and ``priced_as``, an existing one through a
+    ``comment`` change (:func:`_mirror_comment`) that goes with every
+    update of it, and that also clears the marker (``"NEW"``) once the
+    twin has a price of its own, whether or not the figures moved.
 
     Args:
         bedrock: :func:`fetch_bedrock`'s result.
@@ -2524,10 +2568,20 @@ def _add_bedrock_candidates(
                 "emb": twin.get("emb", False),
                 "gen": twin.get("gen", True),
             }
+        # The mirror of a twin priced as a sibling is an estimate as well,
+        # marked like its twin until the twin has a price of its own.
+        sibling = _priced_as(twin) if twin is not None else ""
         cur = current.get(name)
         if cur is not None:
             if twin is not None:
                 changed = {f: v for f, v in mirrored.items() if cur.get(f) != v}
+                # Stated with every change of an estimate, not only when it
+                # differs: an update that moves the figures (another
+                # region's factor) would otherwise read as the model's
+                # own price and clear the marker.
+                comment = _mirror_comment(sibling, mirrored, cur)
+                if comment is not None and (changed or cur.get("comment") != comment):
+                    changed["comment"] = comment
                 if changed:
                     updates.append({"name": name, "changes": changed, "source": "bedrock"})
             continue
@@ -2536,7 +2590,8 @@ def _add_bedrock_candidates(
                 "name": name,
                 **mirrored,
                 **fetched,
-                "needs_pricing": mirrored["input_price_per_1M"] == 0,
+                "needs_pricing": mirrored["input_price_per_1M"] == 0 or bool(sibling),
+                **({"priced_as": sibling} if sibling else {}),
                 "thinking": None,
             }
         )
@@ -2858,6 +2913,108 @@ def _lookup_openrouter_pricing(
     return None
 
 
+_NEEDS_PRICING_COMMENT = "NEW: needs pricing"
+"""Comment of an entry added without a price ($0 / $0 until one is found)."""
+
+
+def _is_price_estimate(entry: dict[str, Any]) -> bool:
+    """Whether ``entry`` holds the prices of a sibling instead of its own.
+
+    Such an entry was added by :func:`compute_changes` for a vendor model
+    without a priced OpenRouter twin (:func:`_sibling_price_estimate`) and
+    carries the comment ``"NEW: needs pricing (priced as <sibling>)"``
+    until the twin publishes a price.
+
+    Args:
+        entry: A catalog entry, as stored or as :func:`get_current_model_info` returns it.
+
+    Returns:
+        True while the entry's prices are an unverified estimate.
+    """
+    return str(entry.get("comment") or "").startswith(f"{_NEEDS_PRICING_COMMENT} (")
+
+
+def _estimate_comment(sibling: str) -> str:
+    """Return the comment of an entry that holds the prices of ``sibling``.
+
+    Args:
+        sibling: The catalog name whose prices the entry was given.
+
+    Returns:
+        ``"NEW: needs pricing (priced as <sibling>)"``, which
+        :func:`_is_price_estimate` recognizes and :func:`_priced_as` reads back.
+    """
+    return f"{_NEEDS_PRICING_COMMENT} (priced as {sibling})"
+
+
+def _priced_as(entry: dict[str, Any]) -> str:
+    """Return the sibling whose prices ``entry`` holds instead of its own.
+
+    Args:
+        entry: A new-model candidate of :func:`compute_changes`
+            (``needs_pricing`` with ``priced_as``) or a catalog entry (the
+            comment of :func:`_estimate_comment`).
+
+    Returns:
+        The sibling's name; ``""`` when the entry's prices are its own
+        or it has none.
+    """
+    if entry.get("needs_pricing") and entry.get("priced_as"):
+        return str(entry["priced_as"])
+    comment = str(entry.get("comment") or "")
+    opening = _estimate_comment("")[:-1]
+    if comment.startswith(opening) and comment.endswith(")"):
+        return comment[len(opening) : -1]
+    return ""
+
+
+def _sibling_price_estimate(
+    name: str, is_embedding: bool, current: dict[str, dict]
+) -> dict[str, Any]:
+    """Return the prices of the nearest priced catalog entry that ``name`` extends.
+
+    A vendor lists a new model without a price, and OpenRouter may list it
+    late or never (``gpt-6.2-astra-healthcare``): at $0 every call on it
+    would be shown and budgeted as free.  The model is instead priced as
+    its sibling: ``name`` without its date suffix, then with one trailing
+    ``-segment`` dropped at a time (``gpt-6.2-astra-healthcare`` ->
+    ``gpt-6.2-astra`` -> ``gpt-6.2`` -> ``gpt``), the first of these that
+    is a catalog entry with an input price, of the same kind (embedding
+    or not).  A generated thinking alias is passed over, its base comes
+    next with the same prices; so is a mirror entry
+    (:data:`_MIRROR_PREFIXES`), whose price is not the vendor's.
+
+    Args:
+        name: The id of a model new in a Gemini, Anthropic or OpenAI listing.
+        is_embedding: Whether the listing marks the model as an embedder.
+        current: The current catalog (:func:`get_current_model_info`).
+
+    Returns:
+        ``input_price_per_1M``, ``output_price_per_1M``, every optional
+        price field the sibling stores (:data:`_REMOVABLE_PRICE_FIELDS`)
+        and ``priced_as`` (the sibling's name); ``{}`` without a sibling.
+    """
+    candidate = _strip_date_suffix(name)
+    while True:
+        entry = current.get(candidate)
+        if (
+            entry is not None
+            and entry["input_price_per_1M"] > 0
+            and bool(entry.get("emb")) == is_embedding
+            and _alias_base_name(candidate, entry) is None
+            and not candidate.startswith(_MIRROR_PREFIXES)
+        ):
+            estimate = {
+                field: copy.deepcopy(entry[field])
+                for field in _OPENROUTER_PRICE_FIELDS
+                if field in entry
+            }
+            return {**estimate, "priced_as": candidate}
+        candidate, dash, _dropped = candidate.rpartition("-")
+        if not dash:
+            return {}
+
+
 def _cache_price_changes(cur: dict[str, Any], fetched: dict[str, Any]) -> dict[str, float | None]:
     """Return the cache/image-price fields of ``fetched`` that differ from ``cur``.
 
@@ -2990,6 +3147,13 @@ def compute_changes(
     listed id, see :func:`_add_bedrock_candidates`.  No ``openrouter/``
     entry leaves with a cache-read price above the input price in force
     with it (:func:`_cap_cache_reads_at_input`).
+
+    A model new in the Gemini, Anthropic or OpenAI listing takes its price
+    from its OpenRouter twin.  Without a priced twin it is flagged
+    ``needs_pricing`` and takes the prices of its nearest priced sibling
+    (:func:`_sibling_price_estimate`, named in ``priced_as``) rather than
+    $0; a later run replaces that estimate (:func:`_is_price_estimate`)
+    with the twin's price once there is one.
     """
     updates: list[dict] = []
     new_models: list[dict] = []
@@ -3077,6 +3241,9 @@ def compute_changes(
             # input price.
             if "image_output_price_per_1M" in or_info:
                 new_model["image_output_price_per_1M"] = or_info["image_output_price_per_1M"]
+            if inp == 0:
+                # No price of its own yet: a sibling's, marked as an estimate.
+                new_model.update(_sibling_price_estimate(name, new_model["is_embedding"], current))
             new_models.append(new_model)
 
     # Listings of ids only: price and context come from the OpenRouter twin.
@@ -3086,18 +3253,23 @@ def compute_changes(
                 continue
             or_info = _lookup_openrouter_pricing(name, vendor, openrouter) or {}
             inp = or_info.get("input_price_per_1M", 0.0)
-            new_models.append(
-                {
-                    "name": name,
-                    "context_length": or_info.get("context_length")
-                    or _DEFAULT_CONTEXT_LENGTH_BY_SOURCE[vendor],
-                    "input_price_per_1M": inp,
-                    "output_price_per_1M": or_info.get("output_price_per_1M", 0.0),
-                    "source": vendor,
-                    "needs_pricing": inp == 0,
-                    "is_embedding": fetched.get("is_embedding", False),
-                }
-            )
+            new_model = {
+                "name": name,
+                "context_length": or_info.get("context_length")
+                or _DEFAULT_CONTEXT_LENGTH_BY_SOURCE[vendor],
+                "input_price_per_1M": inp,
+                "output_price_per_1M": or_info.get("output_price_per_1M", 0.0),
+                "source": vendor,
+                "needs_pricing": inp == 0,
+                "is_embedding": fetched.get("is_embedding", False),
+            }
+            # As for a new Gemini model: the twin's rate for generated
+            # images, without which they are priced as text output.
+            if "image_output_price_per_1M" in or_info:
+                new_model["image_output_price_per_1M"] = or_info["image_output_price_per_1M"]
+            if inp == 0:
+                new_model.update(_sibling_price_estimate(name, new_model["is_embedding"], current))
+            new_models.append(new_model)
 
     if codex_slugs:  # pragma: no branch
         _add_codex_candidates(codex_slugs, current, openrouter, new_models)
@@ -3125,7 +3297,9 @@ def compute_changes(
             # repaired under its own name: OpenRouter lists no twin of the
             # alias, and an update of its own would replace that copy.
             continue
-        has_pricing = cur["input_price_per_1M"] > 0
+        # A sibling's prices (see _sibling_price_estimate) are no price yet.
+        estimated = _is_price_estimate(cur)
+        has_pricing = cur["input_price_per_1M"] > 0 and not estimated
         has_context = cur["context_length"] > 0
         if has_pricing and has_context:  # pragma: no branch
             continue
@@ -3149,6 +3323,12 @@ def compute_changes(
             # output (see the new-Gemini-model branch above).
             if "image_output_price_per_1M" in or_info:
                 changed["image_output_price_per_1M"] = or_info["image_output_price_per_1M"]
+            if estimated:
+                # The sibling's other rates leave with its prices, so the
+                # entry ends as a model added with this twin would.
+                for field in _REMOVABLE_PRICE_FIELDS:
+                    if field in cur and field not in changed:
+                        changed[field] = None
         if not has_context and "context_length" not in pending_changes:
             # Repair entries written with context 0: prefer the OpenRouter
             # twin's real window, else the vendor default.  A context the
@@ -3677,8 +3857,15 @@ def apply_updates_to_file(
             ``context_length``, ``input_price_per_1M``, ``output_price_per_1M``.
             Optional flags: ``fc`` (default True), ``emb`` (False),
             ``gen`` (True), ``dec`` (False), ``thinking``, ``needs_pricing``,
-            ``cache_read_price_per_1M``, ``cache_write_price_per_1M``,
-            ``image_output_price_per_1M``, ``prompt_tiers``.  A candidate
+            ``priced_as``, the optional price fields
+            (:data:`_REMOVABLE_PRICE_FIELDS`).  A ``needs_pricing`` entry
+            is written with the comment ``"NEW: needs pricing"``, followed
+            by ``" (priced as <priced_as>)"`` when its prices are that
+            sibling's (:func:`_is_price_estimate`); an update clears the
+            first once the entry has a price, the second only when the
+            update itself sets ``input_price_per_1M``, and neither when
+            it sets the ``comment`` itself (the mirror of an estimate,
+            see :func:`_add_bedrock_candidates`).  A candidate
             whose name is in the catalog read under the lock was published
             by another updater meanwhile and is skipped.
         deprecated: ``[{"name": str, "reason": str}]``; removed by name.
@@ -3732,7 +3919,13 @@ def apply_updates_to_file(
                     entry.pop(field, None)
                 else:
                     entry[field] = value
-            if entry.get("comment") == "NEW: needs pricing" and entry["input_price_per_1M"] > 0:
+            if "comment" not in changes and (
+                (entry.get("comment") == _NEEDS_PRICING_COMMENT and entry["input_price_per_1M"] > 0)
+                or (_is_price_estimate(entry) and changes.get("input_price_per_1M", 0) > 0)
+            ):
+                # The price is known now.  An estimate (a sibling's prices)
+                # stays marked until an update brings the model's own; an
+                # update that words the comment itself has the last word.
                 entry["comment"] = "NEW"
             _write_entry_with_thinking_split(
                 data,
@@ -3748,7 +3941,11 @@ def apply_updates_to_file(
                 # Another updater added the model while this run probed it:
                 # its entry and aliases are newer than this candidate.
                 continue
-            comment = "NEW: needs pricing" if nm.get("needs_pricing") else "NEW"
+            comment = "NEW"
+            if nm.get("needs_pricing"):
+                comment = _NEEDS_PRICING_COMMENT
+                if nm.get("priced_as"):
+                    comment = _estimate_comment(nm["priced_as"])
             entry = _build_entry(
                 ctx=nm["context_length"],
                 inp=nm["input_price_per_1M"],
@@ -4027,6 +4224,25 @@ instead of being live-probed: the Codex and Claude Code CLIs, and Bedrock
 ids mirrored from their ``claude-*`` or ``gpt-*`` entry."""
 
 
+def _candidate_pricing_note(candidate: dict) -> str:
+    """Return the price part of a new model's line in the updater's report.
+
+    Args:
+        candidate: One new-model dict of :func:`compute_changes`.
+
+    Returns:
+        `` $<input>/<output>`` for a priced model, the same followed by
+        the sibling it is priced as for an estimate
+        (:func:`_sibling_price_estimate`), ``""`` for a model left at $0.
+    """
+    prices = f" ${candidate['input_price_per_1M']}/{candidate['output_price_per_1M']}"
+    if not candidate.get("needs_pricing"):
+        return prices
+    if candidate.get("priced_as"):
+        return f"{prices} as {candidate['priced_as']}, needs pricing"
+    return ""
+
+
 def _capable(new_models: list[dict]) -> list[dict]:
     """Return the mirror candidates and those with a capability (``gen``, ``emb`` or ``dec``)."""
     return [
@@ -4200,9 +4416,7 @@ def main() -> None:
     if new_models:  # pragma: no branch
         print(f"\n  New models discovered ({len(new_models)}):")
         for nm in new_models[:50]:  # pragma: no branch
-            pricing = ""
-            if not nm.get("needs_pricing"):  # pragma: no branch
-                pricing = f" ${nm['input_price_per_1M']}/{nm['output_price_per_1M']}"
+            pricing = _candidate_pricing_note(nm)
             print(f"    {nm['name']} (ctx={nm['context_length']}{pricing}) [{nm['source']}]")
         if len(new_models) > 50:  # pragma: no branch
             print(f"    ... and {len(new_models) - 50} more")

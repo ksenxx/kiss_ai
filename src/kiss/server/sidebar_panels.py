@@ -4,20 +4,23 @@
 # add your name here
 """Data behind the right sidebar's global subpanels.
 
-The chat page's task-info panel stacks five global subpanels under
-the per-task ones:
+The chat page's task-info panel stacks global subpanels under the
+per-task ones.  This module answers for:
 
 * **Schedule** lists the scheduled cron jobs
   (:mod:`kiss.agents.sorcar.cron_agent`), answered by
   :func:`cron_jobs_report` for the ``getCronJobs`` command;
-* **Machines** lists the local machine and every registered remote
-  machine (:mod:`kiss.agents.sorcar.machines`) with its reachability,
+* the **machines** the chat header's drop-down offers: the local
+  machine and every registered remote machine
+  (:mod:`kiss.agents.sorcar.machines`) with its reachability,
   answered by :func:`machines_report` for the ``getMachines`` command;
-  its add / delete buttons send ``machineAction``, see
-  :func:`machine_action`;
+  a ``machineAction`` adds or deletes one, see :func:`machine_action`;
 * **Apps** lists every third-party channel agent with its
-  authentication state, answered by :func:`apps_status` for the
-  ``getAppsStatus`` command;
+  authentication state and its task channel (an always-on gateway on
+  one of its chats), answered by :func:`apps_reply` for the
+  ``getAppsStatus`` command; the popup of a connected app sends
+  ``appAction`` to stop that channel or to disconnect the app, see
+  :func:`app_action`;
 * **Spend** draws a daily cost heatmap and cost-by-model bars from the
   task history, answered by :func:`spend_report` for the
   ``getSpendReport`` command;
@@ -45,8 +48,10 @@ result is cached for :data:`MACHINES_STATUS_TTL_SECONDS` (for
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
+import secrets
 import socket
 import threading
 import time
@@ -60,6 +65,7 @@ from kiss.agents.sorcar import cron_agent, machines, package_registry
 from kiss.agents.sorcar.persistence import _spend_by_day_and_model
 from kiss.agents.third_party_agents.auth_status import (
     PROBE_PROCESS_TIMEOUT_SECONDS,
+    disconnect,
     probe_statuses,
 )
 
@@ -78,6 +84,11 @@ DNS_TIMEOUT_SECONDS = 2.0
 # (:func:`kiss.core.models.codex_model.codex_device_login`'s default
 # *timeout*): a forwarded ``startCodexLogin`` is waited for that long.
 _CODEX_LOGIN_TIMEOUT_SECONDS = 60.0
+# Seconds a tunnel server's client may take to print its sign-in code:
+# a minute for the server's answer, after a download of the client in
+# two requests of half a minute each.  A forwarded ``startTunnelLogin``
+# is waited for that long.
+_TUNNEL_LOGIN_TIMEOUT_SECONDS = 120.0
 # Seconds ``codex login status`` may take
 # (:func:`kiss.core.models.codex_model.codex_auth_status`'s default
 # *timeout*; ``claude auth status`` gets 20, and so does the ``claude``
@@ -85,6 +96,24 @@ _CODEX_LOGIN_TIMEOUT_SECONDS = 60.0
 # forwarded ``getCodexStatus`` / ``getClaudeCodeStatus`` /
 # ``getClaudeCodeUsage`` is waited for that long.
 _CLI_STATUS_TIMEOUT_SECONDS = 30.0
+# Seconds a machine may take, beyond a request's usual budget, before
+# its ``configData`` reply to a ``saveConfig``.  A save that names a
+# SEA as the default model first asks that SEA whether it is a model
+# (``_cmd_save_config``) and waits that long for it
+# (``sea_commands.MODEL_CHECK_TIMEOUT_SECONDS``); no other save waits
+# for a SEA, and none for a listing of the models, which comes after
+# the reply.  A machine whose daemon is older lists its models before
+# it answers: these seconds cover one slow SEA there.  A forwarded
+# ``saveConfig`` is waited for that long.
+_SAVE_CONFIG_REPLY_SECONDS = 15.0
+# Seconds a machine may take, beyond a request's usual budget, before
+# its ``models`` reply to a ``getModels``.  A listing asks every SEA
+# whether it is a model: the first one of a daemon imports each script
+# for it (a second or two in all, many more on a busy machine), and a
+# SEA that is slow to say is waited for
+# (``sea_commands.MODEL_CHECK_TIMEOUT_SECONDS``).  A forwarded
+# ``getModels`` is waited for that long, on a link lane of its own.
+_MODELS_REPLY_SECONDS = 15.0
 # Seconds a machine may take, beyond a request's usual budget, before
 # its ``machines`` reply: it pings the machines it registered (an SSH
 # one opens its port-forward first, every host name is looked up) and
@@ -105,7 +134,16 @@ _SKILL_REPLY_SECONDS = {
     "packageSearch": package_registry.SEARCH_SECONDS + 15.0, "packageInstall": 900.0,
 }
 
-_apps_lock = threading.Lock()
+# Held while the apps are probed and while a reply's apps are read, and
+# by a popup's action from its start to the reading of its reply
+# (reentrant: the action reads the apps itself): no probe overlaps a
+# disconnect, and every reply tells of the time before an action or of
+# the time after it.
+_apps_lock = threading.RLock()
+# What a page orders the ``appsStatus`` replies by (:func:`apps_reply`):
+# this process, and the count of its replies in the order they were read.
+_APPS_RUN = secrets.token_hex(8)
+_apps_serials = itertools.count(1)
 _apps_cache: list[dict[str, Any]] = []
 # When the last probe (which may have failed) finished: a failed
 # probe also counts as fresh for the TTL, so callers queued behind it
@@ -219,22 +257,80 @@ def spend_report() -> dict[str, Any]:
     }
 
 
-def apps_status(refresh: bool = False) -> list[dict[str, Any]]:
-    """Return every channel agent's authentication status.
+def _channel_jobs() -> dict[str, list[dict[str, Any]]]:
+    """Return the stored gateway jobs of each app, each with the ``chat`` it serves.
+
+    An app's task channel is an always-on gateway: a cron command job
+    that ticks the app's channel CLI on one chat
+    (:func:`kiss.agents.sorcar.cron_agent.gateway_command`), running a
+    task per message sent there and answering in the chat.
+
+    Returns:
+        ``{"slack": [job, ...]}``: the jobs of the cron store by the
+        app whose gateway they tick.
+    """
+    found: dict[str, list[dict[str, Any]]] = {}
+    for job in cron_agent.load_jobs():
+        target = cron_agent.gateway_target(str(job.get("command") or ""))
+        if target:
+            found.setdefault(target[0], []).append({**job, "chat": target[1]})
+    return found
+
+
+def _channel_view(jobs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return an app's task channel as its Connectors tile shows it.
+
+    Args:
+        jobs: The app's gateway jobs (see :func:`_channel_jobs`).
+
+    Returns:
+        ``{"chats": [...], "error": "..."}`` for the jobs that are
+        scheduled (not paused): the chats they serve and, when the last
+        tick of one failed, what it said ("" otherwise); ``None`` when
+        no job is scheduled.
+    """
+    live = [job for job in jobs if job.get("enabled", True)]
+    if not live:
+        return None
+    errors = [
+        str(job.get("last_summary") or "the last check failed")[:300]
+        for job in live
+        if job.get("last_status") == "error"
+    ]
+    return {"chats": [job["chat"] for job in live], "error": errors[0] if errors else ""}
+
+
+def apps_reply(refresh: bool = False) -> dict[str, Any]:
+    """Return the ``appsStatus`` reply: the apps, and how new this reading of them is.
 
     Serves the cached probe result while the last probe (successful or
     not) is younger than :data:`APPS_STATUS_TTL_SECONDS`; otherwise (or
-    with *refresh*) runs a new probe.  Concurrent callers wait for the
-    same probe.  Blocks for the probe's duration, so async callers run
-    it in a thread.
+    with *refresh*) runs a new probe.  Callers that ask while a probe
+    runs wait for it and share its outcome, a refresh too: its request
+    is timed before the wait, and a probe that finished after it
+    answers it.  Blocks for the probe's duration, so async callers run
+    it in a thread.  The task channels are read from the cron store on
+    every call: one set up or stopped shows on the next reply.
+
+    Replies may reach a page in another order than their apps were read
+    in: a poll and a popup's action are answered by two background
+    tasks, and travel on two lanes to a remote machine.  A poll read
+    before an action and shown after it would put back the channel the
+    action stopped.  So ``run`` names this process and ``serial`` counts
+    its replies in the order their apps were read (the probe's result,
+    the channels and the number are taken under one hold of the lock),
+    and a page paints no reply of the run it shows with a lower serial
+    than the one shown.
 
     Args:
         refresh: Probe again even when the cache is fresh.
 
     Returns:
-        The status dicts (see
+        ``{"type": "appsStatus", "apps": [...], "run": "...", "serial": n}``:
+        ``apps`` are the status dicts (see
         :func:`kiss.agents.third_party_agents.auth_status.channel_status`)
-        of the last successful probe (none before the first one).
+        of the last successful probe (none before the first one), each
+        with its ``channel`` (see :func:`_channel_view`).
     """
     global _apps_cache, _apps_attempted_at
     requested_at = time.monotonic()
@@ -247,7 +343,93 @@ def apps_status(refresh: bool = False) -> list[dict[str, Any]]:
             _apps_attempted_at = time.monotonic()
             if apps:
                 _apps_cache = apps
-        return list(_apps_cache)
+        channels = _channel_jobs()
+        return {
+            "type": "appsStatus",
+            "apps": [
+                {**app, "channel": _channel_view(channels.get(app["name"], []))}
+                for app in _apps_cache
+            ],
+            "run": _APPS_RUN, "serial": next(_apps_serials),
+        }
+
+
+def apps_status(refresh: bool = False) -> list[dict[str, Any]]:
+    """Return every channel agent's authentication status and task channel.
+
+    Args:
+        refresh: Probe again even when the cache is fresh.
+
+    Returns:
+        The ``apps`` of :func:`apps_reply`.
+    """
+    apps: list[dict[str, Any]] = apps_reply(refresh)["apps"]
+    return apps
+
+
+def _apply_app_action(action: str, name: str) -> str:
+    """Stop app *name*'s task channel and, for ``disconnect``, forget its sign-in.
+
+    Returns:
+        ``""`` on success, else the error text for the user.
+    """
+    if action not in ("stopChannel", "disconnect"):
+        return f"unknown action {action!r}"
+    # Each id once: a removal takes every job of that id.
+    for job_id in dict.fromkeys(str(job["id"]) for job in _channel_jobs().get(name, [])):
+        error = cron_agent.apply_job_action("remove", job_id)
+        if error:
+            return error
+    return disconnect(name) if action == "disconnect" else ""
+
+
+def app_action(action: str, name: str) -> dict[str, Any]:
+    """Apply a button of a connected app's popup in the Connectors subpanel.
+
+    ``stopChannel`` removes the app's gateway jobs (its task channel,
+    see :func:`_channel_jobs`), paused ones too: its chat is polled no
+    more.  ``disconnect`` does the same, then forgets the app's sign-in
+    on this machine
+    (:func:`kiss.agents.third_party_agents.auth_status.disconnect`) and
+    probes again; when the probe still finds the app connected (its
+    sign-in came back, or the probe did not run and the last answer is
+    shown), the error says so.  A probe under way is waited for first:
+    it may have read the sign-in that the disconnect removes, and would
+    pass for the probe after it.  The lock is held from before the
+    action to the end of its reading: no other reply is read in
+    between, and the reading asks for its probe after the disconnect.
+
+    The page shows the action as under way until its reply, so one is
+    returned also when the action raised (the cron store cannot be
+    written, say).
+
+    Args:
+        action: ``stopChannel`` or ``disconnect``.
+        name: The app's name, e.g. ``"slack"``.
+
+    Returns:
+        The ``appsStatus`` reply (see :func:`apps_reply`) with the
+        ``action`` and the ``app`` it named, and ``error`` ("" when the
+        action went through).  After an action that raised: the
+        ``type``, the ``action``, the ``app`` and what was raised as
+        the ``error``, without ``apps``, ``run`` and ``serial``, as
+        nothing was read.
+    """
+    try:
+        with _apps_lock:
+            error = _apply_app_action(action, name)
+            reply = apps_reply(refresh=action == "disconnect")
+    except Exception as exc:  # noqa: BLE001 - the page awaits the action's outcome
+        logger.warning("app action %s on %s failed", action, name, exc_info=True)
+        return {
+            "type": "appsStatus", "action": action, "app": name,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if action == "disconnect" and not error:
+        kept = [app for app in reply["apps"] if app["name"] == name and app["authenticated"]]
+        if kept:
+            error = f"{kept[0]['label']} still shows as connected after the disconnect."
+    return {**reply, "action": action, "app": name, "error": error}
 
 
 _machines_lock = threading.Lock()
@@ -266,7 +448,7 @@ def _resolve_ip(host: str) -> str:
     ``gethostbyname`` has no timeout of its own: a resolver that drops
     packets holds it for libc's retry schedule (tens of seconds), and
     :func:`_machine_row` runs under ``_machines_lock``, so every
-    Machines subpanel would wait on that one name.  The lookup runs on
+    ``machines`` reply would wait on that one name.  The lookup runs on
     a daemon thread this call waits for at most
     :data:`DNS_TIMEOUT_SECONDS`; one that overruns is abandoned and the
     host name shown instead.
@@ -381,7 +563,7 @@ def machines_report(
 
 
 def machine_action(action: str, name: str, address: str = "", password: str = "") -> str:
-    """Apply a MACHINES subpanel button: ``add`` or ``remove`` a machine.
+    """Apply a ``machineAction``: ``add`` or ``remove`` a registered machine.
 
     Either action drops the cached report so the next
     :func:`machines_report` pings the new registry.
@@ -525,6 +707,11 @@ MACHINE_SETTINGS_REPLIES: dict[str, str] = {
     "getClaudeCodeUsage": "claudeCodeUsage",
     "getCodexStatus": "codexStatus",
     "startCodexLogin": "codexLogin",
+    "getTunnelStatus": "tunnelStatus",
+    "setTunnelMode": "tunnelStatus",
+    "startTunnelLogin": "tunnelLogin",
+    "tunnelLogout": "tunnelStatus",
+    "setAllowedUsers": "tunnelStatus",
     "saveMyModel": "myModelsData",
     "deleteMyModel": "myModelsData",
 }
@@ -533,8 +720,9 @@ MACHINE_SETTINGS_REPLIES: dict[str, str] = {
 The remote webapp's settings sheet opens for the machine the chat
 header shows: each of these commands, when it carries ``machine``, is
 forwarded to that machine's daemon (:func:`machine_settings_reply`),
-so the form shows and saves that machine's config, API keys and custom
-models instead of this daemon's.  ``getClaudeCodeUsage`` is the model
+so the form shows and saves that machine's config, API keys, custom
+models and tunnel (its "Access my machine from the Internet" subpanel)
+instead of this daemon's.  ``getClaudeCodeUsage`` is the model
 picker's: the Claude plan a ``cc/`` model bills is the one its machine's
 ``claude`` is logged in to.
 """
@@ -553,23 +741,76 @@ def machine_settings_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         The machine's reply, or one of the expected type carrying the
         ``error`` when the machine is not registered, unreachable, or
         rejected a save (its daemon then answers with an ``error``
-        frame instead, which the link does not wait for).
+        frame instead, which the link does not wait for).  A
+        ``saveConfig`` reply says in ``notice`` which of the command's
+        defaults the machine did not adopt (:func:`_refused_defaults`).
     """
     reply_type = MACHINE_SETTINGS_REPLIES[str(cmd["type"])]
     # The machine's device login answers once its CLI printed the code,
-    # up to _CODEX_LOGIN_TIMEOUT_SECONDS later, and its CLI status probes
-    # once the CLI answered, up to _CLI_STATUS_TIMEOUT_SECONDS later:
+    # up to _CODEX_LOGIN_TIMEOUT_SECONDS later, its tunnel server sign-in
+    # likewise, up to _TUNNEL_LOGIN_TIMEOUT_SECONDS later, and its CLI
+    # status probes once the CLI answered, up to
+    # _CLI_STATUS_TIMEOUT_SECONDS later:
     # their replies are waited for that long, each kind on a link lane of
     # its own so the sheet's other requests (and a submit to the machine)
-    # do not queue behind them.
+    # do not queue behind them.  A save that names a default model is
+    # answered once the machine has asked the SEA of that name whether it
+    # is a model, up to _SAVE_CONFIG_REPLY_SECONDS later (a machine with
+    # an older daemon: once it has listed its models): given up on
+    # before, a save the machine had applied was reported as unanswered
+    # and a remote password it changed was not adopted
+    # (:func:`_adopt_machine_password`), so the machine rejected every
+    # request from then on.
     timeout, lane = machines.REQUEST_TIMEOUT, ""
     if reply_type == "codexLogin":
         timeout, lane = timeout + _CODEX_LOGIN_TIMEOUT_SECONDS, "login"
+    elif reply_type == "tunnelLogin":
+        timeout, lane = timeout + _TUNNEL_LOGIN_TIMEOUT_SECONDS, "login"
     elif reply_type in ("claudeCodeStatus", "claudeCodeUsage", "codexStatus"):
         timeout, lane = timeout + _CLI_STATUS_TIMEOUT_SECONDS, "status"
-    return _machine_reply(
+    elif cmd["type"] == "saveConfig":
+        timeout += _SAVE_CONFIG_REPLY_SECONDS
+    reply = _machine_reply(
         name, cmd, reply_type, {}, errors=True, timeout=timeout, lane=lane, forwarded=True,
     )
+    if cmd["type"] == "saveConfig":
+        notice = _refused_defaults(cmd.get("config"), reply.get("config"))
+        if notice:
+            reply["notice"] = notice
+    return reply
+
+
+def _refused_defaults(asked: Any, stored: Any) -> str:
+    """Return what a machine did not adopt of the defaults a ``saveConfig`` asked it for.
+
+    A daemon refuses a ``work_dir`` that is no folder it can run tasks
+    in and a ``default_model`` it does not offer, saves the rest and
+    tells the saving connection with a ``notice`` frame
+    (``_cmd_save_config``).  A link waits for the ``configData`` and
+    skips that frame, so the refusal is read off the reply, whose
+    ``config`` names the folder and the model the machine kept.
+
+    Args:
+        asked: The ``config`` of the forwarded ``saveConfig``.
+        stored: The ``config`` of the machine's reply; none when the
+            machine did not answer.
+
+    Returns:
+        The refusals as one text for the user, ``""`` when the machine
+        adopted what it was asked for.
+    """
+    if not isinstance(asked, dict) or not isinstance(stored, dict):
+        return ""
+    refused = []
+    work_dir, model = asked.get("work_dir"), asked.get("default_model")
+    if work_dir and stored.get("work_dir") != work_dir:
+        refused.append(
+            f"{work_dir} cannot be used as the working directory;"
+            f" keeping {stored.get('work_dir')}."
+        )
+    if model and stored.get("default_model") != model:
+        refused.append(f'No model is available under the name "{model}".')
+    return " ".join(refused)
 
 
 MACHINE_PANEL_REPLIES: dict[str, str] = {
@@ -578,6 +819,7 @@ MACHINE_PANEL_REPLIES: dict[str, str] = {
     "getMachines": "machines",
     "machineAction": "machines",
     "getAppsStatus": "appsStatus",
+    "appAction": "appsStatus",
     "getSkills": "skills",
     "searchSkills": "skillSearch",
     "installSkill": "skillInstall",
@@ -588,17 +830,22 @@ MACHINE_PANEL_REPLIES: dict[str, str] = {
     "deletePackage": "packageDelete",
     "getSpendReport": "spendReport",
     "getRecommendations": "recommendations",
+    "getUsers": "users",
+    "addAllowedUser": "users",
 }
 """The sidebar subpanel commands a registered machine answers, by reply type.
 
-The remote webapp's Schedule, Machines, Apps, Skills, Spend and
+The remote webapp's Schedule, Apps, Skills, Spend and
 Recommendations subpanels show the machine the chat header's
 drop-down has picked: each of these commands, when it carries
 ``machine``, is forwarded to that machine's daemon
 (:func:`machine_panel_reply`), so the subpanels list (and the Schedule,
-Machines and Skills ones edit) that machine's cron jobs, registered
-machines, app sign-ins, skills, extensions, plugins, spend and
-recommendations instead of this daemon's.
+Apps and Skills ones edit) that machine's cron jobs, app sign-ins,
+skills, extensions, plugins, spend and recommendations instead of this
+daemon's, and ``getMachines`` and ``machineAction`` list and edit the
+machines registered there.  The Users subpanel lists the users of every
+machine: ``getUsers`` asks a machine for its own, and ``addAllowedUser``
+lets one more person sign in to it.
 """
 
 _PANEL_EMPTY_FIELDS: dict[str, dict[str, Any]] = {
@@ -615,6 +862,7 @@ _PANEL_EMPTY_FIELDS: dict[str, dict[str, Any]] = {
     "packageDelete": {"ok": False, "message": ""},
     "spendReport": {},
     "recommendations": {"generatedAt": 0, "tasks": []},
+    "users": {"me": "", "isOwner": False, "chat": False, "users": []},
 }
 # What a reply of the Skills panel (its Skills, Extensions and Plugins
 # tabs) names of its command, so that the page can tell which request,
@@ -667,14 +915,17 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         the machine is not registered, unreachable, or refused the
         command with an ``error`` frame.  Either names a
         ``cronAction``'s ``action`` and ``jobId``, a
-        ``machineAction``'s ``action`` and ``name`` or a
+        ``machineAction``'s ``action`` and ``name``, an
+        ``appAction``'s ``action`` and ``app``, an
+        ``addAllowedUser``'s ``email`` or a
         ``searchSkills``'s ``query``, and echoes the command's
         ``generation`` (0 when it had none or one that is no number),
         as this daemon's own replies do.  A reply of the Skills panel
         names what :data:`_SKILL_PANEL_ECHOES` lists for its command (a
         ``skills`` the ``workDir`` of its ``getSkills``, "" for none; a
         ``packages`` the ``kind``; an install the ``id``) and has every
-        field the page reads; a ``skillDelete`` also names the
+        field the page reads, as a ``users`` has (nobody, for a machine
+        that refused); a ``skillDelete`` also names the
         ``workDir`` of its ``deleteSkill``, and none when that had none
         (:func:`named_work_dir`); an install or a delete that failed
         here has the status ``error`` (``ok`` false) and repeats the
@@ -686,6 +937,11 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         echo = {"action": str(cmd.get("action") or ""), "jobId": str(cmd.get("jobId") or "")}
     elif cmd["type"] == "machineAction":
         echo = {"action": str(cmd.get("action") or ""), "name": str(cmd.get("name") or "")}
+    elif cmd["type"] == "appAction":
+        echo = {"action": str(cmd.get("action") or ""), "app": str(cmd.get("app") or "")}
+    elif cmd["type"] == "addAllowedUser":
+        email = cmd.get("email")
+        echo = {"email": email if isinstance(email, str) else ""}
     elif cmd["type"] in _SKILL_PANEL_ECHOES:
         named = ((field, cmd.get(field)) for field in _SKILL_PANEL_ECHOES[cmd["type"]])
         echo = {field: value if isinstance(value, str) else "" for field, value in named}
@@ -701,7 +957,12 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     # submit, settings or Explorer request.
     timeout = machines.REQUEST_TIMEOUT
     lane = "panels"
-    if reply_type == "appsStatus":
+    if cmd["type"] == "appAction":
+        # A disconnect runs a subprocess of the same bound before the
+        # probe: on a lane of its own, so that no poll waits for it.
+        timeout += 2 * PROBE_PROCESS_TIMEOUT_SECONDS
+        lane = "appAction"
+    elif reply_type == "appsStatus":
         timeout += PROBE_PROCESS_TIMEOUT_SECONDS
     elif reply_type == "machines":
         timeout += _MACHINES_REPLY_SECONDS
@@ -733,12 +994,12 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         from kiss.server.commands import request_generation
 
         reply["generation"] = request_generation(cmd)
-    if cmd["type"] in _SKILL_PANEL_ECHOES:
+    if cmd["type"] in _SKILL_PANEL_ECHOES or reply_type == "users":
         # A machine that refused the command (a daemon from before the
-        # Skills subpanel, or before its Extensions and Plugins tabs)
-        # answered with an ``error`` alone: the reply still has every
-        # field the page reads, and the failure of an install or of a
-        # delete is its ``message``.
+        # Skills subpanel, before its Extensions and Plugins tabs, or
+        # before machines told their users) answered with an ``error``
+        # alone: the reply still has every field the page reads, and
+        # the failure of an install or of a delete is its ``message``.
         reply = {**refused, **reply}
         if "message" in refused and "error" in reply:
             reply["message"] = reply["error"]
@@ -795,6 +1056,56 @@ def machine_task_tags_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     refused = {"taskId": str(cmd.get("taskId") or "")}
     reply = _machine_reply(name, cmd, "taskTags", refused, errors=True, lane="panels")
     return {**refused, **reply}
+
+
+def machine_active_tasks_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
+    """Forward the Baby TV's ``activeTasksQuery`` *cmd* to registered machine *name*.
+
+    The TV shows the tasks running on every machine; the tab each runs
+    in is known to its own machine's daemon only.
+
+    Returns:
+        The machine's ``activeTasksResponse`` stamped ``machine``, or one
+        listing no ``tabs`` and carrying the ``error`` when the machine is
+        not registered or unreachable.
+    """
+    refused: dict[str, Any] = {"tabs": [], "count": 0}
+    return _machine_reply(name, cmd, "activeTasksResponse", refused, lane="panels")
+
+
+def machine_task_result_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
+    """Forward the Baby TV's ``getTaskResult`` *cmd* to registered machine *name*.
+
+    A task that ran on a machine has its result in that machine's
+    history database.
+
+    Returns:
+        The machine's ``taskResult`` stamped ``machine``, or one of the
+        command's ``taskId`` with no ``result`` and the ``error`` when the
+        machine is not registered, unreachable or answered with an error.
+    """
+    refused = {"taskId": str(cmd.get("taskId") or ""), "result": "", "suggested": ""}
+    reply = _machine_reply(name, cmd, "taskResult", refused, errors=True, lane="panels")
+    return {**refused, **reply}
+
+
+def machine_stop_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
+    """Forward the Baby TV's ``stop`` *cmd* of a task running on machine *name* to it.
+
+    The machine sends its ``stop_ack`` to the connections that show the
+    tab only, which the link's is not; the TV asked the machine which
+    tab runs the task just before (``activeTasksQuery``), as it does
+    this daemon before a stop of its own task.
+
+    Returns:
+        An ``accepted`` ``stop_ack`` of the command's ``tabId`` stamped
+        ``machine`` once the command is sent, or a not ``accepted`` one
+        carrying the ``error`` when the machine is not registered or
+        unreachable.
+    """
+    refused = {"tabId": str(cmd.get("tabId") or ""), "accepted": False}
+    reply = _machine_reply(name, cmd, "", refused)
+    return {**refused, "accepted": "error" not in reply, **reply, "type": "stop_ack"}
 
 
 def machine_replay_image_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -981,7 +1292,9 @@ def machine_models_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any] | Non
     machine's daemon count the pick (the pick itself is the tab's, kept
     in this daemon's tab registry: ``_cmd_select_model``); no daemon's
     default changes.  The command is sent minus ``machine`` and this
-    daemon's ``connId``.
+    daemon's ``connId``; a ``getModels`` on the ``models`` link lane,
+    its reply waited for :data:`_MODELS_REPLY_SECONDS` longer than a
+    request's usual budget.
 
     Returns:
         The machine's ``models`` reply for ``getModels``, ``None`` for
@@ -991,8 +1304,17 @@ def machine_models_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any] | Non
         and echoes the command's ``generation`` (0 when it had none).
     """
     reply_type = "models" if cmd["type"] == "getModels" else ""
+    # A listing may outlast a request's usual budget
+    # (_MODELS_REPLY_SECONDS): given up on then, a machine that was
+    # only slow to list was reported as not answering and backed off
+    # for every request.  On a lane of its own, so the settings sheet
+    # and a submit to the machine do not queue behind the listing.
+    timeout, lane = machines.REQUEST_TIMEOUT, ""
+    if reply_type:
+        timeout, lane = timeout + _MODELS_REPLY_SECONDS, "models"
     reply = _machine_reply(
-        name, cmd, reply_type, {"models": [], "selected": ""}, errors=True, forwarded=True,
+        name, cmd, reply_type, {"models": [], "selected": ""},
+        errors=True, timeout=timeout, lane=lane, forwarded=True,
     )
     if not reply_type and "error" not in reply:
         return None
@@ -1008,6 +1330,9 @@ MACHINE_FORWARDERS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any] | N
     **dict.fromkeys(MACHINE_SETTINGS_REPLIES, machine_settings_reply),
     **dict.fromkeys(MACHINE_PANEL_REPLIES, machine_panel_reply),
     "getTaskUpdate": machine_task_update_reply,
+    "activeTasksQuery": machine_active_tasks_reply,
+    "getTaskResult": machine_task_result_reply,
+    "stop": machine_stop_reply,
     "getTaskTags": machine_task_tags_reply,
     "setTaskTags": machine_task_tags_reply,
     "getReplayImage": machine_replay_image_reply,
@@ -1130,7 +1455,11 @@ def _machine_reply(
     *timeout* are passed to
     :meth:`~kiss.agents.sorcar.machines.MachineLink.request`.  A
     ``saveConfig`` reply re-registers the machine with the remote
-    password it reports (:func:`_adopt_machine_password`).
+    password it reports (:func:`_adopt_machine_password`), and the
+    link's socket is closed with it: the machine lists its models
+    next, on the connection the save came in on
+    (``_cmd_save_config``), and reads that connection's next frame
+    only when the listing has ended.
 
     Returns:
         The machine's reply, or *refused* completed with the
@@ -1143,8 +1472,15 @@ def _machine_reply(
     try:
         if machine is None:
             raise machines.MachineError(f"no machine named {name!r}")
+        # Closed after a save: the link's next request (the Machines
+        # panel's ping, the sheet's next ``getConfig``) opens a
+        # connection of its own.  Sent on the save's, it waited behind
+        # the machine's listing of its models, which a freshly started
+        # daemon or a slow SEA makes longer than a request is waited
+        # for: the machine was reported as not answering and backed off.
         reply = machines.link_for(machine, lane).request(
             payload, reply_type, timeout, errors=errors,
+            close_after=cmd["type"] == "saveConfig",
         )
         # The link stamped the command with a generation of its own,
         # which the machine echoes on some replies (``myModelsData``,

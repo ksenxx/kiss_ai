@@ -796,7 +796,7 @@ class _WireCapturingWebPrinter(WebPrinter):
         self.wire: list[tuple[str, dict[str, Any]]] = []
         self._wire_lock = threading.Lock()
 
-    def _send_to_ws_clients(self, data: Payload, tab_id: str = "") -> None:
+    def _send_to_ws_clients(self, data: Payload, tab_id: str = "", about: str = "") -> None:
         if isinstance(data, str):  # else a replay's reserved transcript slot
             with self._wire_lock:
                 self.wire.append((tab_id, json.loads(data)))

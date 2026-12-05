@@ -637,38 +637,6 @@ function testScheduleDeleteConfirmationSurvivesAPoll() {
   );
 }
 
-function machineRow(win, name) {
-  return byId(win, 'meta-machines-list').querySelector(
-    '.machine-row[data-machine="' + name + '"]',
-  );
-}
-
-function testMachinesDeleteConfirmationSurvivesAPoll() {
-  const {win, posted} = boot();
-  showSection(win, 'meta-machines');
-  openDeleteConfirmation(win, machineRow(win, 'gpu-box'));
-  send(win, {type: 'machines', machines: MACHINES, checkedAt: 2});
-  assertConfirmationOpen(machineRow(win, 'gpu-box'), 'the poll');
-  assert.strictEqual(
-    win.document.activeElement,
-    machineRow(win, 'gpu-box').querySelector('.sidebar-confirm-no'),
-    'Cancel kept the keyboard',
-  );
-  assert.strictEqual(
-    machineRow(win, 'laptop').querySelector('.sidebar-item-confirm').style
-      .display,
-    'none',
-    "the local row's confirmation stays closed",
-  );
-  // Confirming in the rebuilt row sends the removal.
-  posted.length = 0;
-  click(win, machineRow(win, 'gpu-box').querySelector('.sidebar-confirm-yes'));
-  const sent = ofType(posted, 'machineAction');
-  assert.strictEqual(sent.length, 1, 'one removal sent');
-  assert.strictEqual(sent[0].action, 'remove');
-  assert.strictEqual(sent[0].name, 'gpu-box');
-}
-
 const tests = [
   [
     'Schedule: the editor keeps the keyboard across a poll',
@@ -677,10 +645,6 @@ const tests = [
   [
     'Schedule: an open Delete confirmation survives a poll',
     testScheduleDeleteConfirmationSurvivesAPoll,
-  ],
-  [
-    'Machines: an open Delete confirmation survives a poll',
-    testMachinesDeleteConfirmationSurvivesAPoll,
   ],
   [
     'Compare with Selected reads the selection when clicked',

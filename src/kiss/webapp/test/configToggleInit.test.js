@@ -4,9 +4,10 @@
 // add your name here
 
 // End-to-end (JSDOM) tests for the "Use web tools", "Use persistent
-// memory" and "Compaction" settings toggles: they must be INITIALIZED
+// memory", "Compaction" and "Show/hide summaries" settings toggles:
+// they must be INITIALIZED
 // from the server's ``configData`` (keys ``use_web_browser`` /
-// ``use_memory`` / ``compaction``) instead of the hardcoded ``checked``
+// ``use_memory`` / ``compaction`` / ``summaries``) instead of the hardcoded ``checked``
 // state shipped in chat.html, and their state must be PERSISTED back
 // through ``saveConfig`` when the settings panel closes.  The "Classify tasks before running" and "Use Jev" boxes were
 // removed from the Settings UI: the form must neither show nor save
@@ -38,6 +39,7 @@ function testTogglesInitializedFalseFromConfigData() {
       use_web_browser: false,
       use_memory: false,
       compaction: false,
+      summaries: false,
       chrome_bridge: false,
     },
     apiKeys: {},
@@ -47,6 +49,11 @@ function testTogglesInitializedFalseFromConfigData() {
     win.document.getElementById('cfg-chrome-bridge').checked,
     false,
     'configData {chrome_bridge:false} must uncheck #cfg-chrome-bridge',
+  );
+  assert.strictEqual(
+    win.document.getElementById('cfg-summaries').checked,
+    false,
+    'configData {summaries:false} must uncheck #cfg-summaries',
   );
   const web = win.document.getElementById('cfg-use-web-tools');
   const mem = win.document.getElementById('cfg-use-memory');
@@ -84,6 +91,8 @@ function testTogglesInitializedFalseFromConfigData() {
   // The global Compaction setting is the daemon's: every agent reads
   // the persisted value, so a submit carries no per-run flag for it.
   assert.ok(!('compaction' in run), 'submit must not carry compaction');
+  // So is "Show/hide summaries": a run reads it when it starts.
+  assert.ok(!('summaries' in run), 'submit must not carry summaries');
   win.close();
   console.log(
     '  ok - configData false values initialize toggles and submit flags',
@@ -96,13 +105,24 @@ function testTogglesInitializedTrueFromConfigData() {
   win.document.getElementById('cfg-use-web-tools').checked = false;
   win.document.getElementById('cfg-use-memory').checked = false;
   win.document.getElementById('cfg-compaction').checked = false;
+  win.document.getElementById('cfg-summaries').checked = false;
 
   send(win, {
     type: 'configData',
-    config: {use_web_browser: true, use_memory: true, compaction: true},
+    config: {
+      use_web_browser: true,
+      use_memory: true,
+      compaction: true,
+      summaries: true,
+    },
     apiKeys: {},
   });
 
+  assert.strictEqual(
+    win.document.getElementById('cfg-summaries').checked,
+    true,
+    'configData {summaries:true} must check #cfg-summaries',
+  );
   assert.strictEqual(
     win.document.getElementById('cfg-use-web-tools').checked,
     true,
@@ -127,12 +147,18 @@ function testMissingKeysDefaultToChecked() {
   win.document.getElementById('cfg-use-web-tools').checked = false;
   win.document.getElementById('cfg-use-memory').checked = false;
   win.document.getElementById('cfg-compaction').checked = false;
+  win.document.getElementById('cfg-summaries').checked = false;
   win.document.getElementById('cfg-chrome-bridge').checked = false;
 
   // Older servers / partial configs omit the keys: default is true,
   // matching user_config.DEFAULTS.
   send(win, {type: 'configData', config: {}, apiKeys: {}});
 
+  assert.strictEqual(
+    win.document.getElementById('cfg-summaries').checked,
+    true,
+    'missing summaries must default #cfg-summaries to checked',
+  );
   assert.strictEqual(
     win.document.getElementById('cfg-use-web-tools').checked,
     true,
@@ -201,6 +227,7 @@ function testToggleStatePersistedOnSettingsClose() {
       use_web_browser: true,
       use_memory: true,
       compaction: true,
+      summaries: true,
       memory_dir: '~/notes/memories',
       classify_tasks: true,
       classify_with_decisions: true,
@@ -218,6 +245,9 @@ function testToggleStatePersistedOnSettingsClose() {
   mem.dispatchEvent(new win.Event('change', {bubbles: true}));
   compaction.checked = false;
   compaction.dispatchEvent(new win.Event('change', {bubbles: true}));
+  const summaries = win.document.getElementById('cfg-summaries');
+  summaries.checked = false;
+  summaries.dispatchEvent(new win.Event('change', {bubbles: true}));
 
   closeSettings(win);
 
@@ -227,8 +257,13 @@ function testToggleStatePersistedOnSettingsClose() {
   // Object.prototype deepStrictEqual would reject)
   assert.deepStrictEqual(
     {...save.config},
-    {use_web_browser: false, use_memory: false, compaction: false},
-    'saveConfig carries exactly the three edited toggles: the daemon merges ' +
+    {
+      use_web_browser: false,
+      use_memory: false,
+      compaction: false,
+      summaries: false,
+    },
+    'saveConfig carries exactly the four edited toggles: the daemon merges ' +
       'the payload, so the stored memory_dir / classify_* values (no ' +
       'Settings field) and the retired auto_commit_mode / is_worktree stay ' +
       'out of it',
@@ -239,16 +274,19 @@ function testToggleStatePersistedOnSettingsClose() {
   web.checked = true;
   mem.checked = true;
   compaction.checked = true;
+  summaries.checked = true;
   send(win, {
     type: 'configData',
     config: {
       use_web_browser: false,
       use_memory: false,
       compaction: false,
+      summaries: false,
       memory_dir: '~/notes/memories',
     },
     apiKeys: {},
   });
+  assert.strictEqual(summaries.checked, false, 'echoed configData must re-apply');
   assert.strictEqual(web.checked, false, 'echoed configData must re-apply');
   assert.strictEqual(mem.checked, false, 'echoed configData must re-apply');
   assert.strictEqual(compaction.checked, false, 'echoed configData must re-apply');

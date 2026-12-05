@@ -52,6 +52,7 @@ CONFIG_KEYS: tuple[str, ...] = (
     "use_web_browser",
     "use_memory",
     "compaction",
+    "summaries",
     "chrome_bridge",
     "claude_code_use_subscription",
     "codex_use_subscription",
@@ -67,6 +68,7 @@ the product's default working directory.
 
 _OVERLAY_FIELDS = {
     "compaction": "tool_output_compaction",
+    "summaries": "summaries",
     "claude_code_use_subscription": "claude_code_use_subscription",
     "codex_use_subscription": "codex_use_subscription",
 }
@@ -158,8 +160,8 @@ def settings_overrides(
     return kept
 
 
-def run_settings(chat_id: str, named: object = None) -> dict[str, Any]:
-    """Return what the project of a run overrides.
+def run_project(chat_id: str, named: object = None) -> dict[str, Any] | None:
+    """Return the project a run is in.
 
     The project is the one the run's command names (its ``projectId``:
     the run puts its chat there when it starts, see
@@ -172,21 +174,47 @@ def run_settings(chat_id: str, named: object = None) -> dict[str, Any]:
             else, or a project that is gone, leaves the chat where it is.
 
     Returns:
-        The project's stored settings, ``{}`` for a run in no project.
-        Typed again on the way out (the stored JSON may have been
-        edited by hand): a value of the wrong type is left out.
+        The project as stored, ``None`` for a run in no project.
     """
     project = persistence._get_project(named) if isinstance(named, str) and named else None
     if project is None and named != "":
         project = persistence._get_project(persistence._chat_project(chat_id))
+    return project
+
+
+def stored_settings(project: dict[str, Any] | None) -> dict[str, Any]:
+    """Return what *project* overrides.
+
+    Args:
+        project: A project as stored (:func:`run_project`), or ``None``.
+
+    Returns:
+        The project's stored settings, ``{}`` for no project.  Typed
+        again on the way out (the stored JSON may have been edited by
+        hand): a value of the wrong type is left out.
+    """
     return settings_overrides(project["settings"], {}, {}) if project else {}
+
+
+def run_settings(chat_id: str, named: object = None) -> dict[str, Any]:
+    """Return what the project of a run overrides.
+
+    Args:
+        chat_id: The run's chat.
+        named: The command's ``projectId``, as for :func:`run_project`.
+
+    Returns:
+        :func:`stored_settings` of the run's project
+        (:func:`run_project`): ``{}`` for a run in no project.
+    """
+    return stored_settings(run_project(chat_id, named))
 
 
 def config_with(config: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
     """Return *config* with the config keys project *settings* override.
 
-    A chat of the project starts in ``["work_dir"]`` of the result and on
-    its ``["default_model"]``, unless the chat picked its own.
+    A chat of the project runs in ``["work_dir"]`` of the result, and on
+    its ``["default_model"]`` unless the chat picked a model of its own.
 
     Args:
         config: The configuration (``load_config()``).

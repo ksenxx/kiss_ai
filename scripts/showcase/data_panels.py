@@ -4,11 +4,12 @@
 # add your name here
 """Made-up data of the showcase's ``panels`` area: the global sections of the right sidebar.
 
-Schedule, Machines, Skills · Extensions · Plugins, Connectors, Spend and
-Recommendations.  Every row has the shape of the daemon reply that
-carries it (``src/kiss/server/sidebar_panels.py`` and the skill and
-package installers under ``src/kiss/agents/sorcar``);
-``daemon_panels.js`` adds what a reply repeats of its command.
+Schedule, Skills · Extensions · Plugins, Connectors, Spend and
+Recommendations, and the machines that the chat header's drop-down
+lists.  Every row has the shape of the daemon reply that carries it
+(``src/kiss/server/sidebar_panels.py`` and the skill and package
+installers under ``src/kiss/agents/sorcar``); ``daemon_panels.js`` adds
+what a reply repeats of its command.
 
 The sections show the machine the chat header names, and in the
 showcase that is always Maya's laptop, which serves the page: the rows
@@ -566,9 +567,10 @@ def build() -> dict[str, Any]:
     Returns:
         ``registry``: the parts of the extensions and those of the plugins
         (``extension`` and ``plugin``: see :func:`_package_registry`).  The
-        other keys are what the sections show of Maya's laptop, which
-        serves the page: ``jobs``, ``machines`` and ``apps`` are the rows of
-        the ``cronJobs``, ``machines`` and ``appsStatus`` replies, ``skills``,
+        other keys are what the sections and the chat header's machine
+        drop-down show of Maya's laptop, which serves the page: ``jobs``,
+        ``machines`` and ``apps`` are the rows of the ``cronJobs``,
+        ``machines`` and ``appsStatus`` replies, ``skills``,
         ``extension`` and ``plugin`` the rows the three tabs list,
         ``projectSkills`` the skills of a repository by its folder,
         ``spend`` and ``recommendations`` the fields of those two replies.

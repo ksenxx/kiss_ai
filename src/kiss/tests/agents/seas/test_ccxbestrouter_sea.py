@@ -72,7 +72,7 @@ def test_sea_methods_follow_the_contract_and_name_the_models_literally() -> None
         "Use 'cc/claude-opus-5-5-medium' for simple questions and queries.",
         "Use 'cc/claude-opus-5-5-max' for writing any documents, papers, reports, results "
         "which will be read by a human.",
-        "Use 'cc/claude-fable-5-2-max' model for all other tasks, including "
+        "Use 'cc/claude-fable-5-2-max' model for all other complex tasks, including "
         "software development and analysis.",
         "Call `set_model(\"cc/claude-opus-5-5-max\")` before you write the final summary.",
         "Use codex/gpt-6-astra-xhigh through "

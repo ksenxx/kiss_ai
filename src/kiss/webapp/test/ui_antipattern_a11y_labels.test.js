@@ -31,7 +31,8 @@ function label(id) {
 test('icon-only buttons have an accessible name', () => {
   const expected = {
     'input-clear-btn': 'Clear input',
-    'input-save-btn': 'Save input',
+    'input-save-btn': 'Save prompt to a file',
+    'input-autocomplete-btn': 'Turn off autocomplete',
     'sidebar-close': 'Close sidebar',
     'model-search-clear': 'Clear search',
     'history-search-clear': 'Clear search',
@@ -42,6 +43,9 @@ test('icon-only buttons have an accessible name', () => {
   for (const id of ['tricks-panel-close', 'settings-panel-close']) {
     assert.ok(/^Close /.test(label(id)), `#${id} must be named "Close ..."`);
   }
+  // The autocomplete button is named for what a press of it does next.
+  doc.getElementById('input-autocomplete-btn').click();
+  assert.strictEqual(label('input-autocomplete-btn'), 'Turn on autocomplete');
 });
 
 test('#menu-btn has both a tooltip and an accessible name that say what it does', () => {
@@ -106,8 +110,13 @@ test('restart-server confirm names the outcome and keeps Cancel first', () => {
 
 const css = fs.readFileSync(path.join(MEDIA, 'main.css'), 'utf8');
 
-test('clear buttons are at least 24x24 px hit targets', () => {
-  for (const sel of ['#input-clear-btn', '#input-save-btn', '.search-clear-btn']) {
+test('clear, save and autocomplete buttons are at least 24x24 px hit targets', () => {
+  for (const sel of [
+    '#input-clear-btn',
+    '#input-save-btn',
+    '#input-autocomplete-btn',
+    '.search-clear-btn',
+  ]) {
     const style = win.getComputedStyle(doc.querySelector(sel));
     assert.ok(parseFloat(style.width) >= 24, `${sel} width >= 24, got ${style.width}`);
     assert.ok(parseFloat(style.height) >= 24, `${sel} height >= 24, got ${style.height}`);

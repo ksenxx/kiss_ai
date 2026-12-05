@@ -35,6 +35,7 @@ No mocks: real SQLite files, real threads, real ``os.unlink``.
 
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import sqlite3
@@ -45,6 +46,7 @@ import threading
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
+from kiss.tests.agents.sorcar.test_persistence_db_deleted_file import get_db_at
 from kiss.tests.conftest import posix_only
 from kiss.tests.persistence_helpers import close_db
 
@@ -229,6 +231,25 @@ class TestWalSidecarOrphanRecovery:
         _task_id, exc = self._add_in_thread("new thread, IOERR path")
         assert exc is None, f"new connection failed: {exc!r}"
         assert _external_count(db_path) == 2
+
+    def test_sidecars_unlinked_while_a_connection_is_set_up_are_noticed(self):
+        """An unlink that lands before the setup recorded the ``-shm`` is recovered from too.
+
+        The setup of a connection reads which ``-shm`` the process is
+        mapped to once the schema is in place.  One unlinked before that
+        read left nothing recorded: no ``_get_db()`` looked for it again,
+        every new connection failed with ``disk I/O error`` and the
+        commits stayed in the deleted WAL.
+        """
+        db_path = th._DB_PATH
+        # The setup prunes the registry right before it reads the identity.
+        get_db_at(th._prune_dead_thread_conns.__code__, "start", 1,
+                  functools.partial(_unlink_sidecars, db_path))
+        th._add_task("after the unlink, same thread")
+        _task_id, exc = self._add_in_thread("after the unlink, new thread")
+        assert exc is None, f"new connection failed: {exc!r}"
+        assert _external_count(db_path) == 2
+        assert os.path.exists(str(db_path) + "-shm")
 
     def test_event_writer_thread_recovers(self):
         """The background event writer (a long-lived thread) recovers too."""

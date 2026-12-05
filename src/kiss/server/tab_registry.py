@@ -5,17 +5,29 @@
 """The server-canonical shared tab registry.
 
 Every connected client (every browser tab of the web app) mirrors
-the same set of chat tabs.  The daemon owns the canonical,
+the chat tabs of its user.  The daemon owns the canonical,
 ordered tab list; clients never persist a tab set of their own — they
-reconcile against the full ``tabs_state`` snapshot the daemon
-broadcasts after every mutation.
+reconcile against the full ``tabs_state`` snapshot of their user's
+tabs that the daemon sends after every mutation.
 
-INVARIANT: a chat id is bound to AT MOST ONE tab.  Binding a chat to
-a tab atomically displaces (removes) any other tab bound to the same
-chat — the newest bind wins — and loading / merging skips duplicate
-chat bindings.  Because every client mirrors this registry verbatim,
-the invariant guarantees that no client ever shows two open tabs for
-the same chat.
+A tab belongs to one user: the owner of the machine (``""``) or a
+guest, a user the owner lets sign in, whose address the entry holds
+as ``user``.  An entry of the owner has no such key, so a machine
+nobody else signs in to keeps the file it always had.  A tab is the
+user's who made it, which the registry learns from the commands that
+name it (:meth:`TabRegistry.note_user`, :meth:`TabRegistry.user_of`).
+A daemon that has this machine registered makes tabs here for its own
+users, over the owner's connection: those of its owner are the
+owner's here, those of a guest of its own are kept under a user of
+that guest alone (:func:`peer_user`), so each of them has a tab on a
+chat of this machine, as each has on a chat of that one.
+
+INVARIANT: a chat id is bound to AT MOST ONE tab of a user.  Binding
+a chat to a tab atomically displaces (removes) any other tab of the
+same user bound to the same chat — the newest bind wins — and loading
+/ merging skips a user's duplicate chat bindings.  Because every
+client mirrors its user's tabs verbatim, the invariant guarantees
+that no client ever shows two open tabs for the same chat.
 
 Only top-level chat tabs live here.  Sub-agent tabs are derived state
 (recreated on every client from ``openSubagentTab`` broadcasts and
@@ -87,8 +99,14 @@ _MAX_TITLE_CHARS = 200
 """Cap stored titles: clients clip for display, the wire stays small."""
 
 _MAX_TABS = 512
-"""Hard cap on registered tabs so a buggy client cannot grow the
-registry (and every ``tabs_state`` broadcast) without bound."""
+"""Hard cap on the registered tabs of one user so a buggy client cannot
+grow the registry (and its user's ``tabs_state`` snapshots) without
+bound.  Per user: one user's tabs never keep another from opening one."""
+
+_MAX_NOTED = 4096
+"""How many tabs without an entry :meth:`TabRegistry.note_user`
+remembers the guest of (oldest forgotten first): the tabs guests' pages
+made and never announced, and the ones they closed."""
 
 _MAX_DECIDED_ACKS = 4096
 """How many ``openTab`` ``ack`` tokens :meth:`TabRegistry.open_tab`
@@ -102,7 +120,7 @@ _PICK_KEYS = ("pickedWorkDir", "pickedModel", "pickedModelMachine")
 of this machine picked in the chat's header, the model picked in its
 composer, and the registered machine that model was picked for (none:
 this machine).  An entry without picks is the six keys of
-:func:`_entry`."""
+:func:`_entry`, and ``user`` when the tab is a guest's."""
 
 
 def _clean_str(value: Any, max_len: int = 0) -> str:
@@ -120,9 +138,13 @@ def _entry(
     work_dir: str = "",
     scope_work_dir: str = "",
     task_id: str = "",
+    user: str = "",
 ) -> dict[str, str]:
-    """Return a registry entry (every field already cleaned; a blank title reads ``new chat``)."""
-    return {
+    """Return a registry entry (every field already cleaned; a blank title reads ``new chat``).
+
+    The entry of a guest's tab names that guest (*user*); the owner's has no ``user``.
+    """
+    entry = {
         "tabId": tab_id,
         "chatId": chat_id,
         "title": title or "new chat",
@@ -130,6 +152,46 @@ def _entry(
         "scopeWorkDir": scope_work_dir,
         "taskId": task_id,
     }
+    if user:
+        entry["user"] = user
+    return entry
+
+
+def _user(entry: dict[str, str]) -> str:
+    """Return the user the tab of *entry* belongs to: a guest's address, ``""`` for the owner."""
+    return entry.get("user", "")
+
+
+_PEER = "peer "
+"""What the user of a tab starts with when the user is a guest of another daemon.
+
+With its space the name is no address, so no guest of this machine has it.
+"""
+
+
+def peer_user(address: str) -> str:
+    """Return the user a tab is kept under for *address*, a guest of another daemon.
+
+    Such a user gets in to this machine through that daemon, which has
+    this machine registered, and has no page here: no connection is
+    told of the tab, and who may sign in to this machine does not
+    close it (:meth:`TabRegistry.tabs_of_others`).
+
+    Args:
+        address: The guest's address there; ``""`` for that daemon's owner.
+
+    Returns:
+        The user; ``""``, the owner of this machine, for that daemon's owner.
+    """
+    return f"{_PEER}{address}" if address else ""
+
+
+def _root(tab_id: str) -> str:
+    """Return the chat tab that *tab_id* hangs under: itself, or the root of a sub-agent's tab.
+
+    Every surface names a sub-agent's tab ``{parent tab}__sub_{task}``.
+    """
+    return tab_id.split("__sub_", 1)[0]
 
 
 def _clean_work_dir(value: Any) -> str:
@@ -159,50 +221,55 @@ def _stored_picks(entry: dict[str, Any]) -> dict[str, str]:
 
 
 def _sanitize_entries(
-    entries: list[Any], *, persisted: bool,
+    entries: list[Any], *, persisted: bool, user: str = "",
 ) -> list[dict[str, str]]:
     """Return the registry entries worth adopting from raw *entries*.
 
     The ONE sanitising pass behind both :meth:`TabRegistry._load` (the
     on-disk ``tabs.json``) and :meth:`TabRegistry.merge_if_empty` (a
     legacy client's ``restoredTabs``): non-dict items, blank or
-    repeated tab ids and later duplicates of an already-bound chat are
-    dropped, every field is stripped, the title is capped and — like
-    every other creation path — defaults to ``"new chat"``, and at
-    most :data:`_MAX_TABS` entries survive.
+    repeated tab ids and a user's later duplicates of an already-bound
+    chat are dropped, every field is stripped, the title is capped and
+    — like every other creation path — defaults to ``"new chat"``, and
+    at most :data:`_MAX_TABS` entries of a user survive.
 
     Args:
         entries: Raw entry dicts (anything else is skipped).
         persisted: The entries are the persisted registry's: each
-            entry's ``taskId`` pin and picks are adopted.  False for
-            the tabs a client names, whose pin and picks are not its
-            to give.
+            entry's ``user``, ``taskId`` pin and picks are adopted.
+            False for the tabs a client names, whose pin and picks are
+            not its to give.
+        user: The user the tabs a client names are adopted for.
 
     Returns:
         The sanitised entries, in input order.
     """
     out: list[dict[str, str]] = []
     seen: set[str] = set()
-    seen_chats: set[str] = set()
-    for entry in entries[:_MAX_TABS]:
+    seen_chats: set[tuple[str, str]] = set()
+    counts: dict[str, int] = {}
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
         tab_id = _clean_str(entry.get("tabId"))
-        if not tab_id or tab_id in seen:
+        whose = _clean_str(entry.get("user")) if persisted else user
+        if not tab_id or tab_id in seen or counts.get(whose, 0) >= _MAX_TABS:
             continue
         chat_id = _clean_str(entry.get("chatId"))
         if chat_id:
-            # One tab per chat: drop later duplicates.
-            if chat_id in seen_chats:
+            # One tab per chat for each user: drop later duplicates.
+            if (whose, chat_id) in seen_chats:
                 continue
-            seen_chats.add(chat_id)
+            seen_chats.add((whose, chat_id))
         seen.add(tab_id)
+        counts[whose] = counts.get(whose, 0) + 1
         row = _entry(
             tab_id,
             chat_id,
             _clean_str(entry.get("title"), _MAX_TITLE_CHARS),
             _clean_work_dir(entry.get("workDir")),
             _clean_work_dir(entry.get("scopeWorkDir")),
+            user=whose,
         )
         if persisted:
             row["taskId"] = _clean_str(entry.get("taskId"))
@@ -217,8 +284,8 @@ class TabRegistry:
     Every mutator reports whether it changed the registry (the caller
     then broadcasts a fresh ``tabs_state`` snapshot) and persists the
     new state before returning.  :meth:`update_tab` additionally
-    reports the tabs it displaced to enforce the one-tab-per-chat
-    invariant.
+    reports the tabs it displaced to enforce the invariant of one tab
+    per chat for each user.
     """
 
     def __init__(self, path: Path) -> None:
@@ -252,13 +319,20 @@ class TabRegistry:
         # the one that took it (before it reloads for the new daemon),
         # when another surface may have closed the tab meanwhile.
         self._decided_acks: dict[str, None] = {}
-        # Whether a client's legacy ``restoredTabs`` may seed the registry
-        # (:meth:`merge_if_empty`): only while no tab list was ever read
-        # from ``path`` (none there, or unreadable) and none written.  A
-        # registry emptied by closes, or loaded from an empty file, is
-        # canonical: a client's list is what it showed before it lost
-        # the daemon, and the tabs closed meanwhile must not come back.
+        # Whether a client's legacy ``restoredTabs`` may seed the tabs of
+        # its user (:meth:`merge_if_empty`): only while no tab list was
+        # ever read from ``path`` (none there, or unreadable) and that
+        # user never had a tab here (``_had_tabs``, the users this
+        # instance made or seeded a tab for).  A user's tabs emptied by
+        # closes, or loaded from an empty file, are canonical: a client's
+        # list is what it showed before it lost the daemon, and the tabs
+        # closed meanwhile must not come back.
         self._seedable = True
+        self._had_tabs: set[str] = set()
+        # The guest of each tab WITHOUT an entry that is a guest's
+        # (insertion ordered, so the oldest is forgotten first; never
+        # persisted): see :meth:`note_user`.
+        self._noted: dict[str, str] = {}
         # The file's text as this instance last wrote it, or as it loaded
         # it: :meth:`flush` writes when the state no longer matches, be it
         # after a write that failed or one a task's Stop cut short.
@@ -312,7 +386,6 @@ class TabRegistry:
         state, the next successful mutation (or :meth:`flush`) heals
         the file.
         """
-        self._seedable = False  # mutated: canonical from now on, written or not
         text = self._text()
         try:
             # The shared unique-temp writer: a fixed ``tabs.json.tmp``
@@ -378,9 +451,112 @@ class TabRegistry:
                 return entry
         return None
 
-    def snapshot(self) -> list[dict[str, str]]:
-        """Return a deep copy of the ordered tab entries."""
-        return locked_call(self._lock, self._snapshot_locked)
+    def snapshot(self, user: str | None = None) -> list[dict[str, str]]:
+        """Return a deep copy of the ordered tab entries.
+
+        Args:
+            user: The user whose tabs are wanted (``""`` for the
+                owner's); ``None`` for the tabs of every user.
+        """
+        return locked_call(self._lock, self._snapshot_locked, user)
+
+    def user_of(self, tab_id: str) -> str:
+        """Return the user *tab_id* belongs to: a guest's address, ``""`` for the owner.
+
+        A sub-agent's tab is its root tab's (:func:`_root`).  The entry
+        of the tab says whose it is; a tab without an entry is the
+        guest's noted for it (:meth:`note_user`), else the owner's.
+
+        Args:
+            tab_id: A chat tab or a sub-agent's tab.
+        """
+        return locked_call(self._lock, self._user_of_locked, _clean_str(tab_id))
+
+    def _user_of_locked(self, tab_id: str) -> str:
+        """Under ``_lock``: the body of :meth:`user_of`."""
+        root = _root(tab_id)
+        entry = self._find_locked(root)
+        if entry is not None:
+            return _user(entry)
+        return self._noted.get(tab_id) or self._noted.get(root, "")
+
+    def note_user(self, tab_id: str, user: str) -> None:
+        """Note that a command of the guest *user* named *tab_id*.
+
+        A tab is the user's who made it, and a page names a tab in a
+        command before the registry has an entry for it: a tab whose
+        root has no entry is from now on that guest's
+        (:meth:`user_of`), and the entry it gets takes the note
+        (:meth:`open_tab`, :meth:`update_tab`).  A tab whose root has
+        an entry stays that entry's user's, whoever names it.  A
+        command of the owner (*user* empty) notes nothing: a tab
+        nobody noted is the owner's.
+
+        Args:
+            tab_id: The tab the command names.
+            user: The guest whose connection sent the command, ``""``
+                for a connection of the owner.
+        """
+        tab_id = _clean_str(tab_id)
+        if tab_id and user:
+            locked_call(self._lock, self._note_user_locked, tab_id, user)
+
+    def _note_user_locked(self, tab_id: str, user: str) -> None:
+        """Under ``_lock``: the body of :meth:`note_user`."""
+        if self._find_locked(_root(tab_id)) is None:
+            self._note_locked(tab_id, user)
+
+    def _note_locked(self, tab_id: str, user: str) -> None:
+        """Under ``_lock``: remember *tab_id*, which has no entry, as *user*'s.
+
+        The owner's (*user* empty) is forgotten: a tab nobody noted is
+        the owner's.
+        """
+        self._noted.pop(tab_id, None)
+        if user:
+            self._noted[tab_id] = user
+            if len(self._noted) > _MAX_NOTED:
+                del self._noted[next(iter(self._noted))]
+
+    def _add_locked(self, entry: dict[str, str]) -> None:
+        """Under ``_lock``: list *entry*, a tab made or seeded here, which takes the tab's note.
+
+        Its user's tabs are canonical from now on, written or not:
+        nothing a client shows seeds them any more
+        (:meth:`merge_if_empty`).
+        """
+        self._tabs.append(entry)
+        self._noted.pop(entry["tabId"], None)
+        self._had_tabs.add(_user(entry))
+
+    def _remove_locked(self, entry: dict[str, str]) -> None:
+        """Under ``_lock``: take *entry* out of the list; its tab stays its user's.
+
+        A task started in the tab may still run and send events stamped
+        with it, and whatever registers the tab again registers it for
+        the same user.
+        """
+        self._tabs.remove(entry)
+        self._generations.pop(entry["tabId"], None)
+        self._note_locked(entry["tabId"], _user(entry))
+
+    def _full_locked(self, user: str) -> bool:
+        """Under ``_lock``: whether *user* has as many tabs as a user may (:data:`_MAX_TABS`)."""
+        return sum(_user(entry) == user for entry in self._tabs) >= _MAX_TABS
+
+    def tabs_of_others(self, users: set[str]) -> list[str]:
+        """Return the tabs of the users of this machine that are none of *users*, in order.
+
+        A guest of another daemon (:func:`peer_user`) is no user of this
+        machine: their tabs are not among them.
+
+        Args:
+            users: The users that may have tabs (``""`` is the owner).
+        """
+        return [
+            entry["tabId"] for entry in self.snapshot()
+            if _user(entry) not in users and not _user(entry).startswith(_PEER)
+        ]
 
     def work_dir_of(self, tab_id: str) -> str:
         """Return the work directory pinned to *tab_id*.
@@ -477,33 +653,33 @@ class TabRegistry:
         self._save_locked()
         return True
 
-    def _snapshot_locked(self) -> list[dict[str, str]]:
+    def _snapshot_locked(self, user: str | None) -> list[dict[str, str]]:
         """Under ``_lock``: the body of :meth:`snapshot`."""
-        return [dict(entry) for entry in self._tabs]
+        return [dict(entry) for entry in self._tabs if user is None or _user(entry) == user]
 
     def bindings(self) -> dict[str, str]:
         """Return ``{tabId: chatId}`` for every chat-bound tab (:meth:`bound_tabs` as a map)."""
         return {tab_id: chat_id for tab_id, chat_id, _ in self.bound_tabs()}
 
-    def bound_tabs(self) -> list[tuple[str, str, str]]:
+    def bound_tabs(self, user: str | None = None) -> list[tuple[str, str, str]]:
         """Return ``(tabId, chatId, taskId)`` for every chat-bound tab.
 
         ``taskId`` is the specific historical task the tab was resumed
         to (``""`` when the tab tracks the chat's latest task) — the
         ready replay path passes it through so a reconnect never
         silently switches a tab to a different task.
-        """
-        return locked_call(self._lock, self._bound_tabs_locked)
 
-    def _bound_tabs_locked(self) -> list[tuple[str, str, str]]:
-        """Under ``_lock``: the body of :meth:`bound_tabs`."""
+        Args:
+            user: The user whose tabs are wanted (``""`` for the
+                owner's); ``None`` for the tabs of every user.
+        """
         return [
             (
                 entry["tabId"],
                 entry["chatId"],
                 entry["taskId"],
             )
-            for entry in self._tabs
+            for entry in self.snapshot(user)
             if entry["chatId"]
         ]
 
@@ -632,6 +808,9 @@ class TabRegistry:
     ) -> OpenTabOutcome:
         """Register a new tab (no-op when it already exists).
 
+        The tab is the guest's noted for it (:meth:`note_user`), else
+        the owner's.
+
         Args:
             tab_id: The shared tab identifier.
             title: Initial tab title.
@@ -649,9 +828,10 @@ class TabRegistry:
             tab was appended, :attr:`~OpenTabOutcome.EXISTS`
             when the id is already registered (also returned for a
             blank id — nothing to open, nothing to reject),
-            :attr:`~OpenTabOutcome.FULL` when the hard cap refused it,
-            and :attr:`~OpenTabOutcome.REPLAYED` when *ack* was already
-            decided (the registry is left as it is).
+            :attr:`~OpenTabOutcome.FULL` when the tab's user has as many
+            tabs as a user may, and :attr:`~OpenTabOutcome.REPLAYED`
+            when *ack* was already decided (the registry is left as it
+            is).
         """
         tab_id = _clean_str(tab_id)
         if not tab_id:
@@ -668,19 +848,22 @@ class TabRegistry:
             self._decided_acks[ack] = None
             if len(self._decided_acks) > _MAX_DECIDED_ACKS:
                 del self._decided_acks[next(iter(self._decided_acks))]
-        if self._find_locked(tab_id) is not None:
+        entry = self._find_locked(tab_id)
+        user = _user(entry) if entry is not None else self._noted.get(tab_id, "")
+        if entry is not None:
             outcome = OpenTabOutcome.EXISTS
-        elif len(self._tabs) >= _MAX_TABS:
+        elif self._full_locked(user):
             logger.warning(
-                "Tab registry full (%d); refusing to open %r",
-                _MAX_TABS, tab_id,
+                "Tab registry full (%d tabs of %r); refusing to open %r",
+                _MAX_TABS, user, tab_id,
             )
             outcome = OpenTabOutcome.FULL
         else:
-            self._tabs.append(_entry(
+            self._add_locked(_entry(
                 tab_id,
                 title=_clean_str(title, _MAX_TITLE_CHARS),
                 work_dir=_clean_work_dir(work_dir),
+                user=user,
             ))
             self._bump_generation_locked(tab_id)
             outcome = OpenTabOutcome.OPENED
@@ -823,8 +1006,7 @@ class TabRegistry:
         entry = self._find_locked(tab_id)
         if entry is None:
             return 0
-        self._tabs.remove(entry)
-        self._generations.pop(tab_id, None)
+        self._remove_locked(entry)
         token = self._removal_token_locked()
         self._save_locked()
         return token
@@ -889,8 +1071,7 @@ class TabRegistry:
         entry = self._find_locked(tab_id)
         if entry is None or self._generations.get(tab_id, 0) != generation:
             return False
-        self._tabs.remove(entry)
-        self._generations.pop(tab_id, None)
+        self._remove_locked(entry)
         self._save_locked()
         return True
 
@@ -977,8 +1158,9 @@ class TabRegistry:
         """Update (or create) a tab's binding, title, work dir or task.
 
         Binding a non-empty *chat_id* atomically DISPLACES (removes)
-        any other tab bound to the same chat — the one-tab-per-chat
-        invariant — and reports the displaced tabs so the caller can
+        any other tab of the same user bound to the same chat — the
+        invariant of one tab per chat for each user — and reports the
+        displaced tabs so the caller can
         release their server-side per-tab state.  Each displaced tab
         is paired with a removal token, and the caller's own
         publication generation is returned from the SAME critical
@@ -1007,7 +1189,10 @@ class TabRegistry:
             task_id: The specific historical task the tab shows.
                 ``None`` keeps the current value; ``""`` clears it (the
                 tab tracks the chat's latest task again).
-            create: Register the tab first when it is unknown.
+            create: Register the tab first when it is unknown, for the
+                guest noted for it (:meth:`note_user`), else for the
+                owner; not when that user has as many tabs as a user
+                may.
             by_run: The binding is that of a task started in the tab
                 (``_cmd_run``), not of a chat opened in it.
 
@@ -1042,10 +1227,11 @@ class TabRegistry:
         changed = False
         displaced: list[tuple[str, int]] = []
         if entry is None:
-            if not create or len(self._tabs) >= _MAX_TABS:
+            user = self._noted.get(tab_id, "")
+            if not create or self._full_locked(user):
                 return False, [], 0
-            entry = _entry(tab_id)
-            self._tabs.append(entry)
+            entry = _entry(tab_id, user=user)
+            self._add_locked(entry)
             changed = True
         # Every publication — even one that changes no field —
         # re-stamps the tab: a reopen (``resumeSession``) may
@@ -1058,10 +1244,9 @@ class TabRegistry:
             if chat_id:
                 for other in [
                     t for t in self._tabs
-                    if t is not entry and t["chatId"] == chat_id
+                    if t is not entry and t["chatId"] == chat_id and _user(t) == _user(entry)
                 ]:
-                    self._tabs.remove(other)
-                    self._generations.pop(other["tabId"], None)
+                    self._remove_locked(other)
                     displaced.append(
                         (other["tabId"], self._removal_token_locked())
                     )
@@ -1093,35 +1278,44 @@ class TabRegistry:
             self._save_locked()
         return changed, displaced, generation
 
-    def merge_if_empty(self, entries: list[dict[str, str]]) -> bool:
-        """Adopt a legacy client's persisted tabs into an EMPTY registry.
+    def merge_if_empty(self, entries: list[dict[str, str]], user: str = "") -> bool:
+        """Adopt a legacy client's persisted tabs as the tabs of *user*, who has none.
 
         One-time migration path: clients that predate the shared
         registry persisted their tab set locally and announce it via
         ``ready.restoredTabs`` (the current client announces its chat
         tabs the same way, which recovers a lost ``tabs.json``).  The
-        first such client seeds a registry that never had a tab list
-        on disk; once the registry has been written or read from disk
-        it is canonical, empty or not, and later announcements are
+        first such client of a user seeds that user's tabs in a
+        registry that never had a tab list on disk; once the registry
+        has been read from disk, or the user has had a tab here, their
+        tabs are canonical, empty or not, and later announcements are
         ignored.
 
         Args:
             entries: Sanitized ``restoredTabs`` entries
                 (``tabId``/``chatId`` plus optional ``title`` /
                 ``workDir``).
+            user: The user of the client that announced them (``""``
+                for the owner).
 
         Returns:
             ``True`` when the registry adopted the entries.
         """
-        return locked_call(self._lock, self._merge_if_empty_locked, entries)
+        return locked_call(self._lock, self._merge_if_empty_locked, entries, user)
 
-    def _merge_if_empty_locked(self, entries: list[dict[str, str]]) -> bool:
+    def _merge_if_empty_locked(self, entries: list[dict[str, str]], user: str) -> bool:
         """Under ``_lock``: the body of :meth:`merge_if_empty`."""
-        if self._tabs or not self._seedable:
+        if not self._seedable or user in self._had_tabs:
             return False
-        adopted = _sanitize_entries(entries, persisted=False)
+        # A tab id is one tab: the id of another user's tab is not adopted.
+        taken = {entry["tabId"] for entry in self._tabs}
+        adopted = [
+            entry for entry in _sanitize_entries(entries, persisted=False, user=user)
+            if entry["tabId"] not in taken
+        ]
         if not adopted:
             return False
-        self._tabs = adopted
+        for entry in adopted:
+            self._add_locked(entry)
         self._save_locked()
         return True

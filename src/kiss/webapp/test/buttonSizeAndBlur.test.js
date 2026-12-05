@@ -149,11 +149,13 @@ function testCloseButtonsAreBigger() {
   assertAtLeast(tabClose.height, 20, '.chat-tab-close height');
   assertAtLeast(tabClose.fontSize, 16, '.chat-tab-close font-size');
 
-  const inputClear = cssRule(win, '#input-clear-btn');
-  assert.ok(inputClear, 'main.css must style #input-clear-btn');
-  assertAtLeast(inputClear.width, 16, '#input-clear-btn width');
-  assertAtLeast(inputClear.height, 16, '#input-clear-btn height');
-  assertAtLeast(inputClear.fontSize, 16, '#input-clear-btn font-size');
+  for (const sel of ['#input-clear-btn', '#input-autocomplete-btn']) {
+    const rule = cssRule(win, sel);
+    assert.ok(rule, 'main.css must style ' + sel);
+    assertAtLeast(rule.width, 16, sel + ' width');
+    assertAtLeast(rule.height, 16, sel + ' height');
+    assertAtLeast(rule.fontSize, 16, sel + ' font-size');
+  }
 
   const searchClear = cssRule(win, '.search-clear-btn');
   assert.ok(searchClear, 'main.css must style .search-clear-btn');
@@ -210,6 +212,7 @@ function testButtonsLoseFocusAfterClick() {
     'voice-btn',
     'input-clear-btn',
     'input-save-btn',
+    'input-autocomplete-btn',
     'model-search-clear',
     'history-search-clear',
   ]) {

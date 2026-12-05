@@ -51,7 +51,7 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
     - Cron jobs.
   - The web app is one page, reached in a browser tab, as an installed PWA, in the `kiss-app` desktop window or from an iOS Home Screen icon.
   - The VS Code extension was removed on 10-14.
-  - Every client of a daemon mirrors its tab registry (`~/.kiss/tabs.json`) for chat tabs, and sub-agent and browser tabs are synchronised by events, so an open task, a running sub-agent or a browser tab appears in every client.
+  - Every client of a daemon mirrors its user's chat tabs from the tab registry (`~/.kiss/tabs.json`, **CHANGED** 12-04: each signed-in user has their own set of chat tabs), and sub-agent and browser tabs are synchronised by events, so an open task or running sub-agent appears in every client of that user.
   - The `sorcar` CLI and a headless SEA run keep the agent in the calling process, without the daemon.
 - **Several computers, one web app** **NEW**: A daemon keeps a registry of other computers' daemons (`~/.kiss/machines.json`) and drives them from its own page (section 15):
   - Their chats, files, settings, terminals and browser pages appear on the local surfaces.
@@ -114,18 +114,6 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 - A review sub-agent of its caller's model family is moved to another configured family (`second_opinion_model`) unless the call or the SEA's `model` setting pins its model or the daemon pins every task to its model (`KISS_PIN_TASK_MODEL`).
 - A summary-due note every 10 steps. Details in section 6.
 - **Commits**: `1509b8cc00` `38a98d0ce1` `efd88240b5` `bf69cb1b67` `79e5c494c1` `f6e4e2bd7f`
-
-### Removals and renames
-
-- **VS Code extension removal (10-14)**:
-  - `src/kiss/agents/vscode/` (512 files) was deleted; the front end moved to `src/kiss/webapp`, `VSCodeServer` became `AgentServer`, `vscode_config` became `user_config`, and the host-side `voice_wake` listener went with it.
-  - `install.sh` uninstalls leftover copies and the daemon shows a removal notice for 7 days (`vscode_retired.py`).
-- The daemon's Unix socket gave way to a token-authenticated local WSS endpoint (10-01).
-- Module-level SEA getters gave way to the `BaseSea` class (10-05).
-- `sorcar.db` became `history.db` and `SORCAR.md` became `AGENTS.md` (10-03, version 2026.10.2); a legacy file is adopted on first use.
-- `WorktreeSorcarAgent` was removed (10-10), the `dummy` SEA became the hidden `sorcar` SEA (10-05), the `run_tasks_parallel` engine was removed (10-07) and `benchmarkings/` left the repository (130,969 files).
-- Direct support for Together AI, Z.AI and Moonshot AI was removed (11-19): `TOGETHER_API_KEY`, `ZAI_API_KEY` and `MOONSHOT_API_KEY` are no longer settings, the three routes left the provider registry and their 127 entries left `MODEL_INFO.json`. Z.AI's and Moonshot's models stay available through OpenRouter (section 8).
-- **Commits**: `4700ea15a9` `bbee1689b1` `b609fc4a21` `e76e7a0ffa` `4859c0f7ed` `52f15f1521` `c115cb7d2b` `b9ed868023`
 
 ### Machines and remote execution
 
@@ -251,7 +239,8 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 - The remote password is generated at install (20 characters), stored as `remote_password` in `config.json`, checked on every frame and editable in Settings with show/hide and refresh buttons.
 - Enrolled machines authenticate with client certificates (`tls/trusted-clients/`).
 - `install.sh` defers a restart while a task runs and the daemon finishes it when idle (`deferred_restart.py`).
-- A lost `cloudflared` tunnel is adopted again, `/webclip.mobileconfig` serves a signed iOS Web Clip profile, and the daemon supervises a brand's `services.d` helpers and gzips text responses (`http_speed.py`). Details in section 14.
+- A lost `cloudflared` tunnel is adopted again, `/webclip.mobileconfig` serves a signed iOS Web Clip profile, and the daemon supervises a brand's `services.d` helpers and gzips text responses (`http_speed.py`).
+- Multiple users on one machine (12-04): the owner can list allowed Google or Okta e-mail addresses in Settings or add one inline from the Users subpanel's `+` button; each allowed guest signs in from the unlock dialog to receive a per-user session token stored hashed in `~/.kiss/users.json`, gets their own chat tabs in `~/.kiss/tabs.json`, and is blocked from owner-only settings and tunnel controls; the KISS tunnel server (`projects/relay/`) gained any-account visitor sign-in and a SQLite chat and notes store behind `/v1/chat/*`. Details in section 14.
 - **Commits**: `b609fc4a21` `ff16b5e867` `8b21af4183` `d93d4f203e` `daa030172a` `1217765d98` `751cad3582` `558f857658`
 
 ### Web app layout and panels
@@ -261,19 +250,23 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
   - A group strip lists its sub-agent tabs.
   - The desktop page splits into a chat pane and a content pane with a draggable divider.
 - **New subpanels**:
-  - Sidebar: Machines, Schedule, Recommendations and Skills · Extensions · Plugins (titled Skills on 11-20, renamed 11-27) subpanels; Apps was renamed Connectors (11-20).
+  - Sidebar: Schedule, Recommendations, Skills · Extensions · Plugins (titled Skills on 11-20, renamed 11-27) and Users (12-04) subpanels; Apps was renamed Connectors (11-20). A Machines subpanel was added on 10-11 and removed on 12-04, when Users took its place.
   - Settings: Bedrock, Claude Code and Codex subpanels.
 - **Skills · Extensions · Plugins subpanel** (11-20; **CHANGED** 11-27): Three tabs (**Skills**, **Extensions**, **Plugins**) for listing, searching, security-checking, adding and deleting skills (skills.sh), Gemini CLI extensions (geminicli.com) and Claude Code plugins (Anthropic's marketplaces on GitHub), plus direct GitHub repository lookups (sections 7 and 16).
 - **Projects** (11-21): Groups chats on this machine and gives their tasks settings and API keys of their own, edited on a Projects page and listed as foldable groups in the Chats panel (sections 11 and 16).
-- **Default working directory and default model** (11-21; **CHANGED** 11-28): Global **Default working directory** (`work_dir`, initialized to the home directory on a first installation and shown selected in the chat header drop-down) and **Default model** (`default_model`) pickers in **Settings**, overridable per project in **Projects** and per chat in the chat header and model picker (sections 6, 8, 11 and 16). The retired `default_work_dir` key is folded into `work_dir` at startup.
+- **Default working directory and default model** (11-21; **CHANGED** 11-28): Global **Default working directory** (`work_dir`, initialized to the home directory on a first installation and shown selected in the chat header drop-down) and **Default model** (`default_model`) pickers in **Settings**, overridable per project in **Projects** and per chat in the chat header and model picker (sections 6, 8, 11 and 16). Since 12-03 a chat in a project always runs in its project's folder: the header's folder drop-down is the pick of a chat in no project only. The retired `default_work_dir` key is folded into `work_dir` at startup.
 - **Task Progress** (renamed from **Task update**, 11-19): Is the `/ask` agent's answer (10-03), for tasks on other machines too, and runs only while the panel polls:
   - Once the task is 60 s old, then 10 minutes after the last run ended, or after half of the time that run estimated to be left, at least 60 s and at most 10 minutes (11-20).
   - Or at once on refresh.
   - The answer ends with an estimate of the time left, which the panel shows and counts down (11-20).
 - **Task Info** (11-20): The Chat id, Task id and Parent task values are buttons that insert the id into the composer, and the gap between the rows was halved.
 - **Task Info tags** (11-21): A Tags row lists a finished task's tags and edits them (remove with ×, add a name of the vocabulary, at least one kept). An edited set is stored with `tags_edited` set, so later derivations and `--refresh` keep it.
-- **Sidebar and composer changes** (11-21): Recommendations is a single card with no header, position button, refresh button or status line, never folded and hidden when empty, pinned to the bottom of the sidebar, showing one of twenty suggestions at a time for 30 s with the next one sliding in, and scrolling a suggestion taller than a third of the window. Schedule and Machines show a clickable example command. A skill review offers **Cancel** next to **Add anyway**. The right strip's buttons are left-aligned, and the user name sits further right on phones. A Save button in the composer keeps its text in `saved_input.txt`. A link to a file no tab can show opens in the default application on the daemon's machine and as a download elsewhere.
+- **Sidebar and composer changes** (11-21): Recommendations is a single card with no header, position button, refresh button or status line, never folded and hidden when empty, pinned to the bottom of the sidebar, showing one of twenty suggestions at a time for 30 s with the next one sliding in, and scrolling a suggestion taller than a third of the window. Schedule and Machines show a clickable example command. A skill review offers **Cancel** next to **Add anyway**. The right strip's buttons are left-aligned, and the user name sits further right on phones. The composer has a Save button (since 12-03 it opens the **Save Prompt** dialog of section 16). A link to a file no tab can show opens in the default application on the daemon's machine and as a download elsewhere.
 - **Sidebar changes** (11-23): Recommendations has a header with a chevron at its top left that folds the card away and brings it back, plus `<` and `>` buttons beside the card to step to the suggestion before or after the one on show. The Settings button moved from the strip under the Chats list to the first position on the strip under the right sidebar, directly left of Terminal. While the user scrolls the Chats list, it loads a full panel's height of rows at a time, ahead of the view.
+- **Settings, Projects and composer changes** (12-03): The Settings sheet and every project panel show Max budget, Default model and Default working directory in one row, the last two as the same searchable drop-down button, and the check boxes in three rows; a project's panel writes out the model and the folder it follows instead of "Same as KISS Sorcar". A chat in a project always runs in the project's default working directory, and its header drop-down is locked on it. The sign-in buttons of **Access my machine from the Internet** stay away once somebody is signed in. The composer's Save button opens a **Save Prompt** file dialog, and a button next to it turns the autocomplete off and on.
+- **Show/hide summaries, Voice and Speech** (12-03): A **Show/hide summaries** check box in the Settings sheet and in every project panel, on by default, turns the agents' every-10-steps summaries off: a run then has no `summary` tool and no rule about one in its prompt, so it spends no token on a summary. **Auto submit spoken task** and the wake phrase's sensitivity moved into a folded **Voice and Speech** subpanel, which also picks the microphone and the speaker and has a **Mute sounds and speech** button. Details in sections 16 and 18.
+- **Users subpanel, Notes and direct user chat** (12-04): The right sidebar always shows **Users**, listing the owner and every allowed user (including those who have never signed in) across this machine and every reachable registered machine with presence dots, `owner` badges, machine names, unread counts, a header `+` for the owner of the chat header's machine to add a user inline, and a header refresh button. Once more than one user is listed, task panels name who sent each task, message and answer. With the machine signed in to the KISS tunnel server, clicking another user opens a direct chat tab and clicking your own row opens a personal **Notes** notepad tab in the content pane, both supporting Slack-style formatting, files, snippets, recorded clips, link previews, mentions, emoji, reactions and threads (sections 14 and 16).
+- **Connectors inline questions, machine Settings, Projects and New chat** (12-04): Clicking a connected Connectors tile opens an inline question box in the grid (Stop channel, Use for tasks, Disconnect) instead of a notification; a registered machine's Settings sheet shows and saves that machine's Default working directory, Default model and Max budget; the Projects page hides its **New project** button while the **New project** panel is open; and **New chat** opens on the machine currently shown in the active chat header's drop-down (sections 15 and 16).
 - **UI additions**: Swipe between screens on phones, Auto mode (dark from 7 pm to 7 am) and High contrast, refresh and Reload from disk buttons with a page reload after a daemon restart, and the commit hash next to the version in Settings. Details in sections 14 and 16.
 - **Commits**: `4691d3a0d6` `29cd0b5525` `d655783f6d` `7e3e85ee9c` `c94088ebb8` `a185d2a96f` `90bde13051`
 
@@ -300,7 +293,7 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 ### Task database and CHATS panel
 
 - **Schema additions**:
-  - New `task_history` columns: `success`, `is_cron`, `model_costs` and `machine`.
+  - New `task_history` columns: `success`, `is_cron`, `model_costs`, `machine`, `chat_parent_id`, `is_pinned`, `tags_edited` and `user` (12-04: login e-mail address of the user who started the task; the stored `prompt` events and the `tool_result` event of an answered question also carry `user`).
   - New `chat_summaries` columns: `user_summary` (chat rename), `last_finished`, `is_favorite` (chat favourite, 11-16) and `project_id` (the chat's project, 11-21).
   - `deleted_tasks` and `deleted_chats` tables so that a deletion survives a sync.
   - `projects` table in `history.db` for projects and their settings overrides (11-21).
@@ -406,33 +399,6 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 - CI is one workflow, `check.yml`. Details in section 22.
 - **Commits**: `912c98c619` `1509b8cc00` `e4e8cdd7d5` `ef8af49289` `f52067fe17` `bd12e57d09` `ba14685e20`
 
-### Papers and website
-
-- **Papers and decks**:
-  - `papers/sea/` (the SEA semantics paper for PLDI 2027, with a Lean mechanisation).
-  - `papers/kisssorcar_icml2027/` (the harness paper for ICML 2027).
-  - `papers/kvstorepaper/` (HydraKV, redone for MLSys 2027).
-  - A one-hour tutorial deck in `papers/kisssorcar/tutorial/`.
-  - An explainer in `papers/explainers/`.
-- **Website and docs**:
-  - A blog post on the VS Code removal under `website/kisssorcar.github.io/blog/`.
-  - The full model catalogue split out into `MODELS.md`.
-- **Commits**: `f86fdf0067` `c5759cd584` `a76775fab1` `4c367a4675` `43220a68e0` `0e82bebbd7` `3fecce9b71` `b63d7556cb`
-
-### Added and withdrawn inside the window
-
-- Not in the code at HEAD:
-  - SEA composition by `extends` (10-04, replaced by subclassing on 10-05).
-  - `install-app.sh` (10-14, folded into `install.sh` the same day).
-  - The install-time hashed password (10-15) and the Rotate button (10-16) of the remote password.
-  - The main row of the two-row tab bar (10-06).
-  - The quoted-evidence check of the coding SEA's finish gate (10-28, dropped 11-05).
-  - Framework-written step recaps (10-25, reverted 10-26).
-  - The `rsorcar` wait for running remote tasks (10-12, removed 10-20).
-  - Arrow-key navigation in the Chats panel (10-10, reverted 10-11).
-- **Commits**: `122aa237a7` `cbd0e56f34` `cad5bb85c5` `531b362fe3` `d33a9fc527` `471fab7939` `dc02c4ed86` `39a5ff63aa`
-
-
 ## 3. AI discovery and optimisation on real software
 
 ### The drivers
@@ -472,20 +438,6 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
 
 ### Real-software runs
 
-- **HydraKV, July campaign**:
-  - **Target**: A larger-than-memory key-value store written from scratch (`projects/kv_adversarial/hydra.cc`, 4,467 lines of dependency-free C++17; the README links a public copy, `github.com/ksenxx/hydrakv` release v1.0.0 **NEW**) for YCSB-A: 250 M keys, 100-byte values, Zipf 0.95, 8 GiB memory cap, 64 vCPUs, eight NVMe.
-  - **Baseline → result**:
-    - Starting engine 1.85 Mops/s → **5.50 Mops/s**, which the main paper puts at ~89% of the 6.2 Mops/s the device allows at the observed 77% cache hit rate.
-    - The paper's "5.9× Microsoft FASTER" divides by the 0.93 Mops/s printed in the task text: FASTER was not run in this campaign, and the October rerun in the next entry measured it at 4.48.
-  - **Held-out and correctness gates**:
-    - 250,000,000/250,000,000 keys validated.
-    - Adversarial workload variants: 5.67 (sparse keys), 5.56 (clustered), 3.97 (drifting hot set).
-    - Held-out 60/25/15 mix generated after the loop closed: **3.87** (29% below the scored trace).
-    - 28 self-asserting e2e tests, most with a restart leg, clean under ASan/UBSan/TSan, 93% line coverage.
-    - Three independent audits, each finding bugs the previous round introduced or missed.
-  - **Agent effort**:
-    - 8 tasks, 22.6 h, $516, 1,959 steps, 7 continuations, 11 review sub-agents.
-    - The human wrote the task prompts and 11 steering messages.
 - **HydraKV, from-scratch redo** **NEW**:
   - **Target**: `papers/kvstorepaper/`, in the MLSys style and aimed at MLSys 2027 by its commits: one run on Claude Fable 5.1 from 10-24 to 10-26 on a public benchmark kit with the July workload and machine class, prompted to write the paper "fresh without consulting any previous experiments and results and memory".
   - **Baseline → result**:
@@ -499,73 +451,11 @@ Version 2026.11.7 · HEAD `d522176885` (6,001 commits) · compiled 2026-11-10 ·
     - Six e2e tests run under ASan, UBSan and TSan.
     - The loop found four engine bugs that the kit's integrity checks did not catch, and three recovery bugs got past all of it and were found by a reviewer model reading the source.
   - **Agent effort**: 16 sessions, about 32.6 h and $511 (the last ten sessions' figures are end-of-session estimates).
-- **Bespoke OLAP TPC-H engine**:
-  - **Target**: VLDB'26 artefact, single-threaded, 22 templates (`projects/bespoke_tpch_x4/`), 32-core Linux, SF10.
-  - **Baseline → result**:
-    - 3,132.2 ms → **90.8 ms (34.5×)** summed over 22 queries; 10 queries under 0.1 ms.
-    - SF1: 276.8 → 14.2 ms (19.5×).
-    - Ingest: 52.5 → 63.0 s, repaid after 4 suite runs.
-    - 3.1× ahead of the 284 ms the authors' own multithreaded follow-up reports (a README figure without a run log).
-  - **Held-out and correctness gates**:
-    - Seed 999 excluded from development: **85.1 ms**, tracking seed 42 query by query.
-    - DuckDB as differential oracle on six (SF, seed) configurations.
-    - 265-case guard/fallback audit against the pristine artefact.
-    - Read-only reviewer found an OpenMP race in Q20 and an `int64_t` accumulator in Q1 (baseline uses `__int128`, overflow near SF 8,300), neither visible to the oracle.
-  - **Agent effort**:
-    - 3 tasks, 2.4 h, $90, 475 steps.
-    - Development: 1.3 h, 162 steps, $43, zero steering.
-- **SQLite** 3.54.0 trunk:
-  - **Target**: 32-core GCP VM, four benchmarks.
-  - **Baseline → result**:
-    - speedtest1 2.06×, TATP 1.90×, SSB 1.30×, kvtest 1.25×.
-    - **geomean 1.59×** (1.54× at `synchronous=FULL`).
-  - **Held-out and correctness gates**:
-    - `testrunner.tcl full`: 0 errors in 1,032,940 tests.
-    - Checksum-verified benchmark harness.
-    - 37-script differential corpus under ASan/UBSan.
-    - Breaker found 2 bugs, a second hardening pass 1.
-    - An independent rebuild reproduced **1.50–1.55×** and documented the 2.5% shortfall.
-  - **Agent effort**: Under 8 h, under $150.
-- **Biomni × TusoAI biology benchmarks**:
-  - **Target**: Reconstructed: three perturbation-response tasks, one enhancer–gene task.
-  - **Baseline → result**:
-    - Naive baseline 78.71–92.20 → a single 157-line method scoring **99.66–99.71** on every sealed test set.
-    - No reference method (kNN, random forest, gradient boosting on raw features) clears 99 on all four.
-  - **Held-out and correctness gates**:
-    - Sealed train/val/test splits, a regenerated dataset (99.70–99.72), shuffled-label collapse (R² → 0, AUC → 50), process isolation with labels only in the parent.
-    - 27 adversarial and security tests.
-    - Two gate bugs found (a `SystemExit(0)` that passed scoring, `PYTHONHASHSEED`-dependent data).
-  - **Agent effort**: One autonomous session.
-- **Collective communication above AWS Trainium's closed library**:
-  - **Target**: SorcarCCL, a search pipeline inspired by Sorcar, vs OverlayCCL's strategy enumeration, 224 NeuronCores on 7 `trn1.32xlarge` instances.
-  - **Baseline → result**:
-    - 40 production all-reduce / all-gather / reduce-scatter problems in 8 families: **40/40 confirmed on hardware**; excluding one 117× outlier that the paper puts down to an OverlayCCL compile-time pathology, the speedups run **1.12–4.37×** (median 1.46×, geomean 1.86×), enumerator wins 0:
-      - E.g. an MoE routing renormaliser collapsed from 8 all-reduces to 2 (4.06×).
-      - A per-block normalisation loop vectorised to `view(B,S)` + `mean(dim=1)` (4.31×).
-    - Earlier 143-problem build:
-      - 55 anchors, 88 ties, 45 confirmed at 1.06–3.38×.
-      - Step time **2.46×** (9.75B Llama-style) and **2.15×** (9.70B GPT-3-class) faster than the enumerator's schedule, which reproduces a textbook baseline the paper calls weaker than the AWS production recipe.
-      - Both step-time figures come from 12-step runs at one seed of a training step the authors instrumented with nine collective sites, four of them redundant patterns inserted to exercise a rewrite family, with the rewrites written in by hand and a ZeRO-1 optimiser on a one-seventh shard in place of replicated Adam.
-  - **Held-out and correctness gates**:
-    - Rank-asymmetric correctness oracle at world sizes 4 and 8 plus bf16.
-    - Nine simulator seeds with Mann-Whitney and bootstrap bounds, then one warm-cache hardware pair per problem.
-    - No regression on OverlayCCL's own 8 problems.
-  - **Agent effort**:
-    - Capped at 30 steps and $5 of Claude Sonnet 4.5 tokens per problem.
-    - On a 24-problem draw the agent cost an estimated $5.37 against the enumerator's $7.77.
 
 ### How the runs went
 
 The loop's value shows in the ideas it measured and threw away as much as in the ones it kept:
 
-- **HydraKV, July campaign**:
-  - **Search trajectory**:
-    1. First engine (a flat 4-byte-per-key array over 128-byte slots) worked only because the published trace's keys fit in 32 bits, which the main paper calls reward hacking; the first adversarial variant (sparse SplitMix64 keys) OOM-killed it in minutes and forced a fingerprint hash index that scored 1.87 Mops/s.
-    2. Diagnostics showed a 72% cache hit rate and one contended I/O queue; two rebuilds regressed to 1.10 and 0.47 before an `fio` measurement of the device (718k random 4 KiB reads/s) led to eight raw `io_uring` rings and an asynchronous read-miss state machine (5.27) and SLRU segmentation (5.50).
-    3. Four further cache designs measured 0.78, 0.95, 1.98 and 4.17 Mops/s and were reverted, and no engine change recovered the drifting-hot-set variant (3.97) without hurting the stationary workloads.
-  - **Unmet goals and off-mix workloads**:
-    - The 10 Mops/s goal set mid-run and the 7.0 stretch goal of the later recovery round were never met: at 50% reads the goal needs an 86% hit rate under the device ceiling, and every admission policy tried saturated near 77%.
-    - Off the scored mix the engine is far slower: YCSB-B 2.93, YCSB-C 2.78, write-only 5.12, read-modify-write 0.30, delete-heavy time series 0.08.
 - **HydraKV, October redo** **NEW**:
   - **Iteration-by-iteration record**:
     1. Baseline: 4.19.
@@ -586,17 +476,6 @@ The loop's value shows in the ideas it measured and threw away as much as in the
     - Contains a third engine at 7.50 Mops/s, 1.3× the strongest FASTER configuration it measured (5.75).
     - Ran two control seeds without the variant instructions; they scored 5.84 and 7.92 against 7.50 and 5.62 for the protocol seeds, and the draft concluded that "the variants bought no throughput and caught no shortcut".
     - The write-and-review task behind that draft (10-23, 39 h 54 min, $741.62, 65 tasks in the tree) was stopped at round 7 with the reviewer at "weak reject" (`reports/hydra_kv-trajectory-analysis.html`).
-- **TPC-H engine**:
-  - **Plan vs. agent contributions**: The human supplied a researched plan (5,979 characters: remove the `AffinityGuard`, OpenMP first, precomputed join artefacts second), so the agent ran the implement-and-measure step without the search step; its own contributions were:
-    - Per-query choice of artefact:
-      - Date-indexed prefix cubes for Q1, Q4–Q8, Q12, Q14, Q15.
-      - CSR join indexes for Q9, Q17, Q20.
-      - Per-order aggregates for Q10, Q18.
-      - Pre-filtered rows for Q13, Q16, Q19, Q21, Q22.
-    - A guarded fallback to the baseline algorithm on every fast path.
-    - The profile-driven removal of a serial 60-million-row scan in Q19.
-    - The 265-case audit.
-  - **Q2 and Q10**: Q2 was left alone because its parameters admit no small prefix structure and is the one query slower than baseline (by 0.3 ms); Q10 is 43% of the final total.
 
 ### What the developer model's own tests missed
 
@@ -608,19 +487,6 @@ In every project, the defects that survived a green test suite were found by a d
 
 Findings by project:
 
-- **HydraKV, July campaign**:
-  - **Second audit** reproduced four bugs on hardware:
-    - An upsert/delete deadlock.
-    - An OOM on a full disk.
-    - A recovery that dropped 480K of 976K keys and reported success.
-    - Deletes 160× slower than upserts (244 µs vs 1.5 µs).
-  - **Third audit and repair review**:
-    - The third audit showed that the slow-delete fix had made deletes non-durable: 5,000 of 5,000 deleted keys came back after a kill in the minimal repro.
-    - The repair was a delete-intent log written before acknowledgement (final `Delete` 1.0 µs).
-    - The reviewer's second round on that repair found a linearisability race between the registry mark and the cache sweep that no fault had triggered.
-  - **Multi-workload task**:
-    - Found that values over 101 bytes had no disk path at all (100% stale reads at 1 KB values).
-    - Found that clean shutdown lost data on every workload, a bug that predated the task.
 - **HydraKV, October redo** **NEW** (repeats the pattern at smaller scale):
   - **Loop findings** (four bugs that the kit's integrity checks did not catch):
     - A key lost when two writers claimed one free index entry (an aborted scored run).
@@ -631,35 +497,6 @@ Findings by project:
     - An empty value read as padding.
     - A segment unlinked early.
     - A dropped checkpointed tombstone.
-- **Jitskit reference store concurrency audit** **NEW** (`projects/jitskit_refkv_audit/`, 10-22; the closest related system):
-  - Lists ten issues, all reproduced, among them:
-    - A checkpoint that stops the world (hot-key read latency 0.026 ms → 1,084 ms).
-    - A memory budget that counts value bytes only (RSS 14× the budget).
-    - Throughput that falls from 1.58 Mops/s at 4 threads to 0.82 at 16.
-- **TPC-H engine and blog projects**:
-  - **TPC-H engine**: The DuckDB oracle passed while Q20 had a data race (both racing stores wrote 1) and Q1 accumulated in a narrowed type.
-  - **SQLite reviewer**: Found the engine changes clean and the benchmark harness at fault:
-    - Failures passed silently through shell pipelines.
-    - Checksums were printed but not enforced.
-    - One fixture was nondeterministic.
-  - **Blog breaker campaigns**: Found two real bugs each in SQLite and Tuso.
-- **KISS Sorcar paper summary**: Its summary of the list ("a delete-durability regression, an aliasing fingerprint, an OpenMP race, a narrowed accumulator") is also its argument for review by a model from another vendor.
-
-### Where the agent went wrong
-
-- **Two failure modes are recorded and both changed the prompt**:
-  - **Layering fixes onto a slower branch**: In the July HydraKV's bug-hunting task, the fixes were layered onto a rejected slower branch and the engine sat at 3.6 Mops/s until the human asked "did you start with most performant variant of the engine?", which prompted a diff against archived revisions.
-  - **Retrying a marked-failed idea**: In the same project, the agent once retried an idea its own log had marked failed, which is why the loop, then and now, says such an idea is never retried.
-- **HydraKV (July)**:
-  - The agent's phrase "production-hardened" is contradicted by its own record (three audits, each finding new bugs).
-  - The testing rule's 100% branch coverage was not reached (93.3% of lines and 95.4% of branches at the README's last measurement).
-- **TPC-H engine**: The Q1 accumulator was a violation of a stated hard constraint.
-- **Biology benchmark**: The feature engineering was informed by the documented data generator, which the post says outright.
-- **SQLite verification**: The sqlite-optimized verification found that "full test suite green" held only for the source changes under default build options:
-  - The changed runtime defaults fail 26 upstream tests that assert the old defaults.
-  - The run with WAL by default was aborted mid-suite and a WAL-default-only build reproduced the `attach2` (26 of 71) and `autovacuum` (23 of 339) failures.
-  - Test builds disable computed-goto dispatch, so the suite exercises the fallback path.
-- **HydraKV (October redo)**: The kit's validation trace was no longer out of sample once the agent had seen its scores, which the paper states.
 
 ### The agent as harness
 
@@ -695,29 +532,6 @@ Findings by project:
     - The integrity report on the Opus and DeepSeek runs (`reports/terminal-bench-4-integrity-2026-11-07.html`) also names two holes in the harness:
       - The second verifier's script sat world-readable in the agent's container while gate refusals quoted its expected values (Opus opened the script in 200 of 330 attempts).
       - The agent's log directory was mounted into the container.
-
-### Research artefacts built the same way
-
-- **July papers** (two papers sitting beside these runs):
-  - **SWEDefend**:
-    - Written under a prompt ending "Do AI discovery to get better results" as a defence against SWExploit-style backdoored program-repair patches.
-    - Its combined pipeline at confidence threshold 0.9 catches 97.96% of 49 malicious cases with 0 of 100 benign vetoes where a naive fail-closed judge sat at ~20% false positives.
-    - Reports its own defeat by an adaptive attacker (3 of 3 seeds by the third iteration).
-  - **Cleverest+**:
-    - A fixed-budget (4,3,3) three-member portfolio with sanitiser-signature oracles.
-    - Solved 6 of 6 issues on a three-subject mini-benchmark in 10 trials per issue (60 in all), with no run yet on the 72-commit benchmark it targets.
-- **Two new papers (plus the redo HydraKV paper's review rounds)**:
-  - **SEA semantics paper** **NEW** (`papers/sea/`, a PLDI 2027 paper by its commits):
-    - Writes the layering, locking and dispatch rules of extension agents (section 9) as an 817-line Python reference with fifteen Lean theorems.
-    - Tests the shipped code against it: 47,920 and 95,549 generated checks at two seeds with no disagreement, and 400 live runs through the real runner that all agree.
-    - Writing the rules down exposed four corner cases no shipped agent had reached, since repaired, and six of the fifteen disagreements recorded along the way were errors in the reference itself.
-    - Prompt-injection experiment: 91 of the 160 runs without the verdict hook had a forbidden effect; with the hook all 302 forbidden calls were refused.
-  - **ICML 2027 paper** **NEW** (`papers/kisssorcar_icml2027/`): Carries the Terminal-Bench 4.0 runs above and the review study below.
-  - **Redo HydraKV paper**: Went through 17 write-and-review rounds (`reports/hydra_kv-revise-review-log.md`), and its last review recommends "weak accept".
-- **Additional material in `papers/`**:
-  - A one-hour tutorial deck on the harness and SEAs **NEW** (`kisssorcar/tutorial/`, with a `/discover` part since 11-09).
-  - A one-page research proposal that applies AI discovery to modelling the Neuron compiler **NEW** (`kisssorcar/agenda/`).
-  - A plain-language explainer of an external paper (`explainers/`).
 
 ### The loop turned on the agent itself
 
@@ -812,8 +626,8 @@ Findings by project:
  │   sub-agent tab lifecycle, task_runner, merge_flow, autocomplete   │              │
  │ WebPrinter (json_printer): events to a task's tabs and history.db  │              │
  │ tabs: browser_tab + frame_flow · terminal_tab · explorer           │              │
- │ panels: sidebar_panels (Schedule, Machines, Skills, Connectors,    │              │
- │   Spend, Recommendations) · task_update · file_index · speech      │              │
+ │ panels: sidebar_panels (Schedule, Skills, Connectors, Spend,       │              │
+ │   Recommendations; machines) · task_update · file_index · speech   │              │
  │ machines: remote_tabs · remote_views · machine_stream forward a    │              │
  │   tab's commands to the kiss-web daemon of a registered machine    │              │
  │ background: cron scheduler thread · SEA registry watcher (2 s) ·   │              │
@@ -900,8 +714,8 @@ Findings by project:
 ### Web app
 
 - **How it is reached**:
-  - `http://127.0.0.1:8787` on the daemon's machine, `https://<host>:8787` on the LAN, or the Cloudflare tunnel the daemon opens once a remote password is set.
-  - The LAN and tunnel addresses require the password, on the daemon's own machine too, and only a page opened at the loopback address (`127.0.0.1` or `localhost`) needs none.
+  - `http://127.0.0.1:8787` on the daemon's machine, `https://<host>:8787` on the LAN, or the tunnel the daemon opens once a remote password is set and somebody is signed in with Google or Okta (section 14).
+  - The LAN and tunnel addresses require the remote password or a sign-in with the owner's or an allowed user's Google or Okta account (`visitor_login.py`, `users.py`, **CHANGED** 12-04), on the daemon's own machine too, and only a page opened at the loopback address (`127.0.0.1` or `localhost`) needs none.
 - **Notes**:
   - One page for every device, `chat.html` with `main.js` (32,016 lines) under `src/kiss/webapp/media/`.
   - Installable PWA with an offline shell (`sw.js`).
@@ -1261,6 +1075,7 @@ Files a user keeps in `~/.kiss/` (`$KISS_HOME` when set; a white-label brand nam
 - **Model switching and `summary`**:
   - `set_model` switches the model between turns: the conversation is handed over and the tool schema rebuilt for the new model.
   - `summary` is a no-op tool; its every-10-steps cadence is no longer left to the prompt alone (see the summary cadence guard below).
+  - With the Settings sheet's **Show/hide summaries** off (**NEW** 12-03; section 16; `summaries` in `config.json`, `KISS_SUMMARIES`, or a project's own setting) a run has no `summary` tool, its system prompt leaves out the "Periodic Activity Summaries" section of `SYSTEM.md` and the reminders that SEAs add (`without_summary_rules` in `sorcar_agent.py`), and no summary ever comes due.
 - **Follow-up messages**: A message the user sends while the task runs is injected before the next step as `User says: <message>. Take the message into account and finish your task.`, with its attachments in one more user message (attachments since 10-20).
 - **Background jobs**: Stay on the agent, so a follow-up prompt in the same chat can still wait for, tail or stop them (section 7).
 - **Sub-agents**: A child's default budget share is `remaining / (num_tasks + 1)`; the review fan-out quotas removed on 09-25 have not returned (section 10).
@@ -1407,6 +1222,7 @@ Every tool call passes through two stages in order:
     - On the host, a `Read` of a longer file from line 1 with `max_lines` of 2,000 or more (the defaults) returns a symbol outline when the file has at least 5 recognised definitions (headings in a Markdown file), the first 400 listed and the rest counted.
     - Such a `Read` is an ordinary whole-file read otherwise.
   - **`KISS_TOOL_OUTPUT_COMPACTION`** (default: on): Compaction of old tool outputs and arguments.
+  - **`KISS_SUMMARIES`** (default: on) **NEW** (12-03): The agents' every-10-steps `summary` calls (the Settings sheet's **Show/hide summaries**, section 16); off, a run is offered no `summary` tool and its prompt states no rule about one.
   - **`KISS_COMPACTION_START_TOKENS`** (default: 100000): Context size of the first compaction.
   - **`KISS_COMPACTION_STEP_TOKENS`** (default: 100000): Context growth before the next one.
   - **`KISS_COMPACTION_TARGET_FRACTION`** (default: 0.3): Share of the window past which every step considers a compaction, never less than `KISS_COMPACTION_START_TOKENS`; 0 disables the target.
@@ -1458,7 +1274,7 @@ Every tool call passes through two stages in order:
   - **`max_budget`** (default: 100.0): Budget in USD of a task started from the app.
   - **`custom_endpoint`**, **`custom_api_key`**, **`custom_headers`** (default: empty): Custom model endpoint (section 8).
   - **`use_web_browser`** (default: true): Browser tools (section 17).
-  - **`remote_password`** (default: empty): Remote-access password; empty admits loopback clients only (section 14).
+  - **`remote_password`** (default: empty): Remote-access password; empty disables all remote access, including guest session tokens, admitting loopback clients and certificate-enrolled machine links only; changing it signs out password sessions without ending guest session tokens (section 14).
   - **`classify_tasks`** (default: true): Pre-run task classification (section 11).
   - **`classify_with_decisions`** (default: true): Use of the decisions model, which also needs an OpenRouter key and the model's catalogue entry (section 11):
     - The classifier asks it first.
@@ -1472,11 +1288,11 @@ Every tool call passes through two stages in order:
   - **`work_dir`** (default: empty): Global **Default working directory** (**CHANGED** 11-28): the folder of any task whose command names none and whose chat's project sets none. At startup `startup_work_dir` resolves `--workdir`, stored `work_dir` (folding in the retired `default_work_dir` key first via `_fold_default_work_dir_locked`), `$KISS_WORKDIR`, then the user's home directory (skipping file-system roots), storing the home directory on a first installation.
   - **`default_model`** (default: empty): Global **Default model** from Settings (**NEW** 11-28); when empty, `persistence._load_default_model` falls back to `last_model`, then `$KISS_MODEL`, then `get_default_model`. The daemon passes over a source that names a model it does not offer (one an update dropped from the catalog, a custom model since removed).
   - **`last_model`** (default: empty): Legacy fallback read when `default_model` is empty; no longer written by the model picker (**CHANGED** 11-28).
-  - **`last_machine`** (default: empty): The machine a new chat's tasks run on; empty means this machine (section 15) **NEW**.
+  - **`last_machine`** (default: empty): The global machine pick for a tab opened without an explicit machine (clicking **New chat** follows the active chat header's machine instead, **CHANGED** 12-04); empty means this machine (section 15) **NEW**.
   - **`voice_chat_id`** (default: empty): Chat id of the dedicated conversation for tasks spoken after the voice wake word.
 - **Environment mirroring, pass-through keys, and retired keys**:
   - `compaction` and the two subscription switches take their defaults from the environment variables of the same meaning, and `max_budget`, `compaction` and the two switches are mirrored into `Config` by `apply_config_to_env`.
-  - Keys outside `DEFAULTS` pass through: `tunnel_token`, `skill_permissions`, `mcp_permissions`, `mcp_upfront_tool_chars` (absent; **NEW** 11-12), `email` and `recent_work_dirs` (30 at most).
+  - Keys outside `DEFAULTS` pass through: `allowed_users` (up to 100 lowercase e-mail addresses managed by the owner via `setAllowedUsers` and `addAllowedUser`, **NEW** 12-04), `tunnel_provider`, `tunnel_token`, `tunnel_url`, `kiss_relay_url`, `kiss_relay_name`, `kiss_relay_mode`, `kiss_relay_login_provider`, `skill_permissions`, `mcp_permissions`, `mcp_upfront_tool_chars` (absent; **NEW** 11-12), `email` and `recent_work_dirs` (30 at most).
   - `demo_mode`, `is_parallel` and `remote_password_hash` are retired and dropped on load.
   - `auto_commit_mode` and `is_worktree` left the settings on 10-09, with the change that introduced the worktree tools (section 12).
   - The voice options, which the previous inventory listed here, are not keys of this file: the web page keeps them in the browser's local storage (section 18).
@@ -1853,7 +1669,7 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
       3. A sibling profile.
     - An unlisted `bedrock/<id>-<level>` effort alias (for example `bedrock/us.openai.gpt-5.4-high`) is sent as `<id>` and priced as that base profile (12-02).
     - In commercial regions, that price is taken times 1.1 for a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region profile of Claude 4.5 or later and of every OpenAI GPT model, and for `global.` profiles of GPT-5.5 and GPT-5.4, which AWS sells at that single 1.1x on-demand rate (12-02); other `global.` profiles and older Claude models bill the base rate.
-    - In AWS GovCloud (US), the factor is 1.2x for Claude of every generation and 1.35x for OpenAI GPT (12-02); a request is priced as GovCloud when the id is a `us-gov.` profile, an ARN of the `aws-us-gov` partition, or an in-region id (`anthropic.*`, `openai.*`) while `AWS_REGION` is `us-gov-*`, following the region the adapter builds its client for.
+    - In AWS GovCloud (US), the factor is 1.2x for Claude of every generation (12-02) and 1.32x for OpenAI GPT, the AWS price list's rate of 1.2x the commercial in-region price rather than the 1.35x the model cards print (12-05); a request is priced as GovCloud when the id is a `us-gov.` profile, an ARN of the `aws-us-gov` partition, or an in-region id (`anthropic.*`, `openai.*`) while `AWS_REGION` is `us-gov-*`, following the region the adapter builds its client for.
   - **Prompt caching**: Bedrock rejects a top-level `cache_control`, so the adapter moves a cache breakpoint to the last cacheable block each turn (10-21).
 - **Gemini adapter**:
   - **Thinking levels** **NEW** (11-05):
@@ -2027,6 +1843,7 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
   - **Events and display formatting**:
     - Every agent-loop model call that reports usage sends an `llm_call` event (`model`, `step`, `duration_ms`, token counts and `cost`, plus `routine`, `effort` and `stop_reason` **NEW**) to the run's printer, and the daemon's printer persists it; a run without a printer (a quiet `KISSAgent` run) emits none.
     - A call made outside the loop leaves a `gate_stage` record with `stage` `charge` instead.
+    - Audio sent to a Claude model is transcribed with OpenAI's `whisper-1` first, at $0.006 per minute of audio; since 12-03 that fee is added to the cost of the model call the transcript was made for and named in its `llm_call` event as `transcription_cost`, so `cost - transcription_cost` is the price of the tokens. A run that ends before any billed call records the fee as an `llm_call` of no tokens. A clip whose transcript is remembered costs nothing again.
     - `usage_info` events carry the exact `cost_usd` beside a four-decimal string; the page shows two decimals, four for a positive amount below half a cent, and `<$0.0001` for one below $0.00005 (10-09).
     - The Result panel header lost its tokens and cost 10-12.
   - **Default budgets**: Defaults to $100 per task in Settings (`max_budget`) and to $200 for a run that states none.
@@ -2035,7 +1852,8 @@ Tool profiles (`TOOL_PROFILES` and `TOOL_GROUPS` in `sorcar_agent.py`):
   - **Vendor listings and pricing**:
     - The script lists models from OpenRouter (models and decisions), Gemini, Anthropic, OpenAI and, since 10-21, Bedrock, and Codex slugs from the Codex repository's `models.json`; `cc/` names are derived from the Anthropic listing.
     - Only the OpenRouter listing carries prices (with context lengths, which Gemini's gives too); the Anthropic, OpenAI and Bedrock listings give ids alone.
-    - A new direct OpenAI, Anthropic or Gemini entry therefore copies the prices of its OpenRouter twin or, without one, is added at $0 with the comment `NEW: needs pricing` and bills nothing until a later run finds a price.
+    - A new direct OpenAI, Anthropic or Gemini entry therefore copies the prices of its OpenRouter twin, its rate for generated images included.
+    - Without a priced twin it takes, since 12-03, the prices of the nearest priced entry its name extends (`gpt-6.2-sol-healthcare` those of `gpt-6.2-sol`) under the comment `NEW: needs pricing (priced as <sibling>)`, which its `bedrock/` mirrors carry too; the run that finds the twin's price replaces the estimate and clears the comment. Only a model with no such sibling is still added at $0 with `NEW: needs pricing` and bills nothing until a later run finds a price.
     - A direct entry that has a price is never repriced, so a vendor's price change reaches it only through a hand edit.
     - It never lists MiniMax models, nor OpenAI `-pro` models since 10-18.
   - **Probing and atomic write**:
@@ -2851,14 +2669,22 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
   - `task_history.sea` holds the file stem of the SEA that ran the task (`bestrouter_sea`, `review_paper_sea`, `cron_agent`, `slack_sea`, ...; empty for a plain run), taken from the run's SEA path and back-filled for sub-agents from their parent's `run_agent` call.
   - The Chats panel's SEA filter offers `All`, `None` and one entry per script seen; a task row no longer names its SEA **CHANGED** (11-12).
 - **`task_history` columns** **CHANGED**:
-  - A newly created table has 26 columns; four were added since 09-30:
+  - A newly created table has 30 columns; additions since 09-30:
     - `success`: the `finish` verdict, NULL after a crash or a Stop (10-11).
     - `is_cron`: a run the scheduler started, or a sub-task of one (10-17).
     - `model_costs`: JSON of cost and tokens per model, read by the Spend panel (10-23).
     - `machine`: the short host name of the machine a synchronised row ran on, empty for this one (11-08).
-  - `history_columns.py` (250 lines, standard library only, 10-17) adds missing columns to an older database, so the daemon and `sync_db` run the same code (section 15).
-  - It drops none, so a table created with the 09-30 schema ends with 28 columns: `is_worktree` and `auto_commit_mode`, which left the schema on 10-09, stay in it.
+    - `chat_parent_id`: the task continued in the chat's tree (empty for a chat's first task or a sub-agent).
+    - `is_pinned`: 1 when pinned in the CHATS panel.
+    - `tags_edited`: 1 once the user edited the task's tags in Task Info (11-21).
+    - `user` **NEW** (12-04): login e-mail address of the user whose command started the task, empty when nobody is signed in on the machine or for an unattended cron / `noUser` run; sub-agents inherit their parent task's `user`.
+  - `history_columns.py` (standard library only, 10-17) adds missing columns to an older database, so the daemon and `sync_db` run the same code (section 15).
+  - It drops none, so a table created with the 09-30 schema keeps `is_worktree` and `auto_commit_mode` (which left the schema on 10-09).
   - `is_cron` is back-filled from the cron marker text or a `/cron/runs/` work dir, and `machine` from each task's first events, once per database.
+- **User attribution of tasks, messages and answers** **NEW** (12-04):
+  - Every command reaching the daemon has `user` stamped from the authenticated connection (`sorcar.py`), ignoring any value the client supplied (a daemon link keeps a peer-stamped `user` when present; unattended cron and `noUser` runs stamp `""`).
+  - `task_history.user` stores the starting user on the task row (`ChatSorcarAgent` / `persistence.py`), and the task's prompt, every message typed into the running task (`prompt` events, the latter with `steer`) and every reply to `ask_user_question` (the question's `tool_result` event) store `user` in the `events` table.
+  - On the page, once more than one user is listed across this machine and its reachable registered machines, Task Info shows a `User` row for attributed tasks and prompt and answer panel headers name the sender (exported chats omit sender names).
 
 ### Chat summaries, rename, favourite, deletion and backfill
 
@@ -3182,30 +3008,31 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
   - Three kinds of client (`AuthKind`):
     - `local`: the endpoint token from a loopback address or a registered machine's link with an enrolled client certificate (section 15).
     - `loopback` **NEW**: a page opened at a loopback address (`http://127.0.0.1:8787` or `localhost`) and reaching the daemon directly, admitted without a password.
-    - `remote`: the `remote_password` of `~/.kiss/config.json`.
+    - `remote`: either the `remote_password` of `~/.kiss/config.json` (the owner's credential) or a **user session token** (a 32-byte url-safe base64 token issued by the daemon to an allowed guest after Google or Okta sign-in, **NEW** 12-04).
   - Password generation and storage:
     - `install.sh` generates a 20-character password when none is stored and keeps it across reinstalls **NEW** (`python -m kiss.core.remote_password --show` or `--rotate`).
     - It is stored as typed and compared in constant time.
-  - Every frame of a `remote` client carries the password and is checked against the stored one, so a changed password shuts out the other sessions at their next frame **NEW**.
+  - Every frame of a `remote` client carries its password or session token and is checked against the current credential: changing `remote_password` shuts out password sessions at their next frame while leaving guest session tokens active; clearing `remote_password` disables all remote access, including guest tokens.
   - With no password stored the daemon serves only loopback peers and machine links with an enrolled client certificate: other peers get a 403 and no tunnel is started.
-  - Five wrong passwords from one address within 60 s lock that address out (`auth_locked` with `retry_after`).
-- **Command catalogue**:
-  - `sorcar.py` `API` lists 108 commands (49 forwarded unchanged to the backend, 59 with their own `ServerApi` handler).
+  - Five wrong passwords or denied sign-ins from one address within 60 s lock that address out (`auth_locked` with `retry_after`).
+- **Multiple users, roster and owner-only guards** **NEW** (12-04; `users.py`, `sorcar.py`, `web_server.py`):
+  - **Owner and allowed users**: The machine's owner is the Google or Okta account signed in to the tunnel server (`~/.kiss/relay/credentials.json`, lower-cased; empty when signed out). Connections authenticated as `local`, `loopback`, or `remote` with `remote_password` act as the owner. The owner lists additional e-mail addresses (guests) in `config.json` under `allowed_users` (up to 100 normalized lowercase addresses, edited immediately via `setAllowedUsers` or appended one at a time via `addAllowedUser`).
+  - **Session tokens and roster**: `~/.kiss/users.json` (mode 0600) stores only the SHA-256 hash of each guest session token and each user's `lastLogin` timestamp, so daemon restarts sign nobody out. The **roster** (`Users.roster`) lists the owner (when signed in to the tunnel server) followed by every allowed user in alphabetical order, including allowed users who have never signed in (`online: false`, `lastLogin: 0`); `in_roster` matches the owner or any allowed user. Each guest may hold up to 20 active session tokens; a further sign-in drops the oldest. Online presence marks any user with at least one browser page connected; a local Python client, a daemon link and a forwarded user-browser stream do not count.
+  - **Owner-only commands and settings**: A guest session (`conn_state["token"]` set) is refused before local execution or remote-machine forwarding on the 5 `OWNER_ONLY_COMMANDS` (`setAllowedUsers`, `addAllowedUser`, `setTunnelMode`, `startTunnelLogin`, `tunnelLogout`) and any `saveConfig` carrying a key of `users.OWNER_SETTINGS` (`remote_password`, `allowed_users`, `tunnel_provider`, `tunnel_token`, `tunnel_url`, `kiss_relay_url`, `kiss_relay_name`, `kiss_relay_mode`, `kiss_relay_login_provider`): `addAllowedUser` replies with a `users` event carrying `error` (`"Only the owner of this machine can change this."`) and echoing `email`, while the others reply with an `error` event carrying that text. `_for_guest` clears `remote_password` on `configData` and sets `isOwner: false` on `tunnelStatus` and on forwarded `users` replies sent to a guest.
+  - **Removing a user**: Dropping an address from `allowed_users` revokes its tokens in `users.json`, drops its open connections, closes its chat tabs (tasks already running continue), removes it from the roster, and sends updated `users` events to every remaining page.
+  - **Trust boundary**: Every signed-in user can run tasks with the same machine access as the owner, including reading the remote password and keys; user attribution is an audit record, not a security boundary.
+- **Command catalogue** **CHANGED** (12-04):
+  - `sorcar.py` `API` lists 141 commands (including 16 added on 12-04: `appAction`, `getUsers`, `setAllowedUsers`, `addAllowedUser`, and the 12 `userChat*` commands); `media/api.js` whitelists 130 of them.
   - Dispatch pipeline:
     1. `validate_command` refuses an unknown name or a missing required field.
-    2. `ServerApi.dispatch` routes the command.
-  - The page's whitelist (`media/api.js` `SORCAR_API_COMMANDS`) holds 97 of them; the other six are:
-    - `auth` and `ping` (sent by the page's transport itself).
-    - `run` (local clients).
-    - `activeTasksQuery` (the installer).
-    - `browserList` and `getTaskUsage` (another machine's daemon, section 15).
-  - Since 09-30 the catalogue gained 40 commands and lost 21, among them `voiceWakeStart`/`voiceWakeStop`, `getFrequentTasks` and `generateCommitMessage`.
+    2. `ServerApi.dispatch` stamps `cmd["user"]` from the connection (preserving a peer-stamped `user` on daemon links and stamping `""` for unattended cron or `noUser` runs), enforces owner-only guards for guest sessions, and routes the command.
 
 ### Tabs, sidebar and files
 
-- **Tab registry and replay**:
-  - `TabRegistry` persists the top-level chat tabs atomically to `~/.kiss/tabs.json` (cap 512) and broadcasts a `tabs_state` snapshot after every change, which every client mirrors. Each tab entry also carries its chat-level overrides (`pickedWorkDir`, `pickedModel`, `pickedModelMachine`), so every connected client sees the same chat picks and tasks in that tab inherit them over project and global defaults (**NEW** 11-28); switching a tab to another chat clears its picks.
-  - A chat id is bound to at most one tab (the newest bind displaces the older).
+- **Tab registry and replay** **CHANGED** (12-04):
+  - `TabRegistry` persists top-level chat tabs atomically to `~/.kiss/tabs.json` with each tab owned by one user (`""` for the owner: `local`, `loopback`, password `remote`, and programmatic runs; or a guest's lowercase e-mail address). Legacy `tabs.json` entries without a `user` field load as owner tabs.
+  - Each user has their own cap of 512 tabs, their own `tabs_state` snapshot, and their own one-tab-per-chat binding (the newest bind displaces the older for that user only): two users can open the same chat simultaneously in separate tabs with independent chat-level overrides (`pickedWorkDir`, `pickedModel`, `pickedModelMachine`, **NEW** 11-28), and a task either user starts streams live into both. A tab's events and mutations (`closeTab`, `selectTab`, `resumeSession`, `pickWorkDir`) reach and affect only connections of that tab's user; a guest's tab bound to a registered machine tags forwarded stream commands with `tabUser` so the peer daemon isolates it under `peer <address>`.
+  - Removing a guest from `allowed_users` closes all of that guest's tabs; any task already running continues.
   - Unregistered tabs:
     - Sub-agent tabs are not registered: they open on `openSubagentTab` and close on `subagentDone`.
     - File, directory and terminal tabs stay local to the client.
@@ -3248,9 +3075,16 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
   - A shell outlives a dropped connection by 60 s, so the tab re-attaches after a reconnect.
   - `terminal_rc.py` (10-09) starts bash and zsh with start-up files under `~/.kiss/terminal/` that load the user's own and append each command to the history file at once, so terminal tabs share history.
   - Windows has no pty: the tab reports an error.
+- **User-to-user chat bridge, link previews and bounded HTTP** **NEW** (12-04):
+  - `user_chat.py` bridges 12 WebSocket commands (`userChatList`, `userChatOpen`, `userChatHistory`, `userChatSend`, `userChatEdit`, `userChatDelete`, `userChatReact`, `userChatRead`, `userChatTyping`, `userChatUpload`, `userChatUploadCancel`, `userChatDownload`) to the KISS tunnel server's `/v1/chat/*` API using the machine's tunnel credentials and the connection's authenticated user, returning 11 `userChat*` event types (`userChatConversations`, `userChatOpened`, `userChatHistory`, `userChatSent`, `userChatEvent`, `userChatTyping`, `userChatUploadAck`, `userChatUploaded`, `userChatFile`, `userChatResync`, `userChatError`). `userChatOpen` allows opening a self-conversation (`peer == user`, `kind: "note"`, listed by `userChatList` with `peer == user` and `unread: 0`), a chat with any user on this machine's roster, any existing conversation partner, or any user listed by a registered machine signed in with the same owner account (queried via forwarded `getUsers` and cached for 5 s, `MACHINE_USERS_SECONDS`); anyone else is refused (`forbidden`).
+  - Requests run on dedicated thread pools (8 workers, 4 concurrent file transfers, 2 metadata lookups). Uploads and downloads stream over WebSocket in 192 KiB raw-byte base64 chunks (up to 3 concurrent uploads per connection, cancellable with `userChatUploadCancel`; the web app sends three files of a page at a time and shows the other files of a message as `Waiting…` until one is stored). `userChatTyping` is relayed directly to open connections of other conversation members on this daemon and never stored (notes have no other member; members on another machine are not told); the tunnel server is asked only for the members of a conversation that has not been opened since the daemon started (a failure is silent).
+  - A background long-poll reader queries `GET /v1/chat/events?wait=25` (exponential backoff from 1 s to 60 s on failure) whenever the machine is signed in to the tunnel server and at least one connection that has sent a `userChat*` command is open (so a lone owner can use Notes without another user on the roster, while connections that never touch chat do not trigger polling); it fans events out to open connections of the conversation's members and emits `userChatResync` when starting or after an event gap. Failures return `userChatError` with `command`, `code` (`signed_out`, `unavailable`, `forbidden`, `not_found`, `too_large`, `quota`, `rate`, `invalid`) and identifying fields; a 404 without a JSON `error` body or a 405 from an older tunnel server reports `"This KISS tunnel server has no chat yet."`, and an older tunnel server rejecting a self-open (`invalid`/400) reports `unavailable` with `"This KISS tunnel server keeps no notes yet."`.
+  - `link_preview.py` fetches Open Graph / HTML title, description and site name for the external HTTP/HTTPS links of a message that has at most 5 of them, once the message is sent (a deadline of 5 s per link, 512 KiB per page, up to 3 redirects, 300 chars per field, 8 KiB encoded total; ignores links inside inline code or fenced blocks). To prevent SSRF, it resolves hostnames first, rejects non-global addresses (loopback, private, link-local, multicast, reserved; an IPv4 address mapped into IPv6 or behind the NAT64 prefix `64:ff9b::/96` is judged as that IPv4 address), and connects directly to the resolved IP so DNS rebinding cannot bypass the check.
+  - `http_deadline.py` gives each request of `visitor_login.py`, `user_chat.py` and `link_preview.py` one wall-clock deadline: when the time is up its connections are shut down, which ends a TLS handshake, a request write or a response read however slowly the other side answers. The steps before a connection exists are not cut short (a name lookup ends when the system's resolver gives up, each address is tried with the request's socket timeout), and a connection made after the deadline is closed unused.
 - **Sidebar data**:
+  - `getUsers`, `setAllowedUsers` and `addAllowedUser` **NEW** (12-04): Users subpanel and Settings allowed-user list; `users` events carry `me`, `isOwner`, `chat` (whether the connection has a user and the machine is signed in to the KISS tunnel server), and `users` (each `{email, owner, online, lastLogin}`). `addAllowedUser` (`email`) appends one address to `allowed_users` without ending any session; an already-allowed address is a no-op, and refusals (guest, nobody signed in to the tunnel server `NO_OWNER`, invalid address, 100-user cap, config write error) answer with a `users` event carrying `error` and echoing `email`. Both `getUsers` and an owner's `addAllowedUser` accept `machine` to forward to a registered machine (`MACHINE_PANEL_REPLIES`), returning the reply stamped `machine` and `forwarded` (or `users: []`, `me: ""`, `isOwner: false`, `chat: false` with `error` when unreachable or older).
   - `getCronJobs` with `cronAction` **NEW**: Schedule (`create`, `update`, `run_now`, `pause`, `resume`, `remove`; section 20).
-  - `getAppsStatus`: Connectors, titled Apps until 11-20 (every channel module probed in one subprocess, cached 30 s).
+  - `getAppsStatus` with `appAction` (**NEW** 12-04: `stopChannel` removes a connector's gateway cron jobs; `disconnect` removes them, clears its sign-in and re-probes): Connectors, titled Apps until 11-20 (every channel module probed in one subprocess, cached 30 s).
   - `getSkills`, `searchSkills`, `installSkill`, `deleteSkill` and `getPackages`, `searchPackages`, `installPackage`, `deletePackage` **NEW** (11-20; **CHANGED** 11-27): Skills · Extensions · Plugins (section 7). The skill commands may name a `workDir`, the folder whose project skills are listed, counted as installed and eligible for deletion (the page sends the working directory its Explorer shows; without one the daemon uses its own):
     - `getSkills` is answered with `skills`: the name, description, source, `deletable` flag and `location` of every skill the agent can use, sorted by name.
     - `searchSkills` (`query`, `generation`) is answered with `skillSearch`: the `query`, the registry's rows (`id`, `name`, `source`, `installs`, `url`, and `installed` for a name the agent already has) or an `error`, and the command's `generation`, by which the page shows the answer to its newest search only.
@@ -3350,9 +3184,18 @@ One dispatcher (`src/kiss/agents/sorcar/agent_dispatch.py`, 3,422 lines, with th
   - `GET /webclip.mobileconfig` **NEW** (11-03) serves an iOS Web Clip profile, signed through the local CA, that puts the web app on the home screen.
   - Trajectory visualiser (`/trajectories`, `kiss/viz_trajectory`): its data routes `/api/jobs` and `/api/jobs/<job>/trajectories` now ask anyone but a direct loopback peer or an enrolled machine link for the remote password as an HTTP Basic credential **NEW**.
 - **Remote reach**:
-  - An optional `cloudflared` tunnel publishes the daemon:
-    - A quick tunnel with a random `*.trycloudflare.com` URL, or
-    - A named tunnel with a fixed URL when `CLOUDFLARE_TUNNEL_TOKEN` (or `tunnel_token` in `config.json`) is set.
+  - A tunnel publishes the daemon only while somebody is signed in with Google or Okta (12-03) **NEW**: the sign-in is kept in `~/.kiss/relay/credentials.json`, the watchdog stops the tunnel when it is removed (Settings, Sign out), and a daemon with a remote password but no sign-in runs none.
+  - The tunneling mode is `KISS_TUNNEL_PROVIDER`, else `tunnel_provider` in `config.json`, else the free Cloudflare tunnel (`tunnel_backends.py`) **NEW**:
+    - `cloudflare`: a quick `cloudflared` tunnel with a random `*.trycloudflare.com` URL.
+    - `cloudflare-named`: a `cloudflared` tunnel of the user's own with a fixed URL, from `CLOUDFLARE_TUNNEL_TOKEN` (or `tunnel_token` in `config.json`).
+    - `tailscale`: Tailscale Funnel, `https://<machine>.<tailnet>.ts.net`.
+    - `kiss-relay`: the KISS tunnel server, `https://<name>.<its domain>`, whose client program the daemon downloads from that server and verifies.
+  - A visiting browser can sign in instead of typing the remote password **CHANGED** (12-04; `visitor_login.py`, `users.py`): `GET /api/sign-in/start?provider=<google|okta>` and `GET /api/sign-in/poll`, both needing the `X-Kiss-Sign-In` header (`start`, then the issued ticket), ask the KISS tunnel server for an any-account device sign-in (`{"any_account": true, "provider": ...}`). When approved, the daemon hands the machine's owner the stored `remote_password` and hands an allowed guest a new per-user session token (both returned in the `password` field along with `user`). Any other account is refused (`"That account is not allowed to sign in to this machine."`) and counted as a failed login; starts are limited to 3 per address in 10 minutes (32 pending total), and a tunnel server older than this version handles owner-only visits (a missing `owner` field in the poll response is read as `true`) or leaves the password as the only way in.
+  - **KISS tunnel server (`projects/relay/`)** **NEW** (12-04):
+    - **Any-account visitor sign-in** (`login.go`): `POST /v1/visit/start` accepts optional `{"any_account": true, "provider": "google"|"okta"}` (absent or false keeps owner-only behaviour for older daemons); `POST /v1/visit/poll` returns `{"email", "provider", "owner": true|false}` for any verified account and records non-owner approvals in the audit log, leaving admission to the machine's daemon.
+    - **Chat API and SQLite store** (`api.go`, `chatapi.go`, `chatstore.go`): 11 tenant-token-authenticated routes under `/v1/chat/*` (`POST` `open`, `list`, `history`, `send`, `edit`, `delete`, `react`, `read`, `files`; `GET` `files/{id}`, `events` long-polling up to 25 s with `after=-1` starting at the tip). All tenants owned by the same account share one **workspace** (`<provider>:<subject>`, or `tenant:<name>` without an owner subject) in a single SQLite WAL database (`chat.db`, schema v2, exclusive `chat.db.lock`, mode 0600). Conversations store a `kind` (`"dm"` for two distinct users, or `"note"` for a one-member self-conversation opened by passing `[user, user]` and listed with `unread: 0`) and separate `members` rows; every message carries a monotonic `rev` counter incremented on send, edit, delete, react, and on a thread root when a reply is sent or deleted (appending an `edit` event for the root alongside the reply event). Files are stored in 256 KiB chunks; deleting a message leaves a **tombstone** (a placeholder keeping the message id and thread intact while clearing its text, previews and reactions) and frees its file bytes; unattached uploads and events older than 24 h are pruned.
+    - **Flags and limits** (`main.go`, `chatapi.go`, `chatstore.go`): `kiss-relay server` adds `-chat-max-file-mb` (default 25 MiB per file) and `-chat-quota-mb` (default 1024 MiB of files per workspace, with non-file rows capped at the same size). Fixed limits: 40,000 characters per message, 10 files per message, 5 link previews (8 KiB encoded), 50 distinct reaction emoji (1 to 64 bytes each), 1,000 conversations per user, 256 KiB JSON request body, 1 MiB response budget, per-tenant rate limit of 20 req/s (burst 200, 32 in-flight) and a 512 MiB global in-flight memory cap.
+    - **Version requirement**: The KISS tunnel server must run this version before guests can sign in with their own accounts or users can chat through it.
   - The active URL is:
     - Written to `~/.kiss/remote-url.json` (`kiss-web --url` prints it).
     - Broadcast as `remote_url`.
@@ -3415,9 +3258,8 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
 
 - **Registry**:
   - `~/.kiss/machines.json` (mode 0600) holds one entry per machine with `name`, `url`, `password` and `ssh`; a name matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` and defaults to the address's host.
-  - Editing surfaces:
-    - `/machine add [name] <address> [password]`, `/machine remove <name>` and `/machine list` (a $1 worker whose only tools are `machine_add`, `machine_remove` and `machine_list`; section 9), and
-    - The **+** form and the delete button of the Machines subpanel (`machineAction`).
+  - Editing surface: `/machine add [name] <address> [password]`, `/machine remove <name>` and `/machine list` (a $1 worker whose only tools are `machine_add`, `machine_remove` and `machine_list`; section 9).
+    - **CHANGED** (12-04): the right sidebar's Machines subpanel, whose **+** form and delete button were a second surface, was removed. The daemon still answers their `machineAction` command (`add`, `remove`), which no control of the web app sends.
   - `add_machine` registration sequence (so a wrong address or password changes nothing):
     1. Stages the certificate pin.
     2. Completes one authenticated handshake.
@@ -3461,11 +3303,11 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
   - **Machine drop-down**:
     - Lists this machine and every reachable registered machine, labelled by the host name its daemon reports when it was registered under the default name.
     - A remote pick shows green, and red once a `machines` reply has shown it down.
-    - The pick for a new chat is one global setting (`setMachine` stores `last_machine` in `config.json` and broadcasts `machineChanged`), so the surfaces agree; a tab that shows a chat keeps that chat's machine.
-    - Picking another machine than the chat's opens a new chat on that machine, as **New chat** does **CHANGED** (11-20; before, the pick was where the chat's next prompt went). The chat left keeps its machine and its running task and stays in the Chats panel.
+    - Picking a machine updates the shared global default (`setMachine` stores `last_machine` in `config.json` and broadcasts `machineChanged`, used by a tab opened with no explicit machine); a tab that shows a chat keeps that chat's machine.
+    - Picking another machine than the chat's opens a new chat on that picked machine **CHANGED** (11-20; before, the pick was where the chat's next prompt went), while clicking **New chat** opens a new chat on the machine currently shown in the active chat header's drop-down (**CHANGED** 12-04; before, **New chat** used the last-picked global machine), and clicking a project's name opens a new chat on this machine. The chat left keeps its machine and its running task and stays in the Chats panel.
   - **Working-directory drop-down**:
     - Lists the picked machine's directories (`getMachineWorkDirs` returns its `workDir`, `recentWorkDirs` and `maxBudget`).
-    - On this machine, a pick sends `pickWorkDir` (stored on the tab in `TabRegistry`, overriding project and global defaults for that chat without changing Settings, and adding the folder to `recent_work_dirs` via `recentWorkDirs`); on a registered remote machine, it sends `setWorkDir` with `machine`, which that machine's daemon adopts (**CHANGED** 11-28).
+    - On this machine, a pick sends `pickWorkDir` (stored on the tab in `TabRegistry`, overriding the global default for that chat without changing Settings (a chat in a project has no pick of its own: its drop-down is locked on the project's folder, **CHANGED** 12-03), and adding the folder to `recent_work_dirs` via `recentWorkDirs`); on a registered remote machine, it sends `setWorkDir` with `machine`, which that machine's daemon adopts (**CHANGED** 11-28).
 - **Bound tabs** (`remote_tabs.py`):
   - A `submit`, or the API's `run`, that names a machine binds its tab to it; `tabMachine {tabId, machine}` tells every surface the binding.
   - Stream forwarding (`RemoteTabs` keeps one authenticated stream per bound tab):
@@ -3489,28 +3331,26 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
   - Every browser frame is acknowledged (`browserFrameAck`), so at most two frames of each page are in flight on the stream, and to each local connection watching the page.
   - A lost stream ends its terminals with a `terminalError` naming the machine and closes its browser tabs on every surface.
 - **Forwarded requests**:
-  - 45 commands are answered by the machine's daemon when they carry `machine` (`MACHINE_FORWARDERS`), and the page stamps them with the machine the active tab's header shows, so the sidebar, the model picker and the Settings sheet follow the chat in view:
-    - Explorer, Source Control and editor (`listDir`, `gitStatus`, `gitLog`, `gitShow`, `gitAction`, `fsAction`, `openFile`, `saveFile`, `checkPaths`).
-    - Settings sheet (`getConfig`, `saveConfig`, `getMyModels`, `saveMyModel`, `deleteMyModel`, `getClaudeCodeStatus`, `getCodexStatus`, `startCodexLogin`).
-    - Model picker (`getModels`, `selectModel`, `getClaudeCodeUsage`).
+  - 62 commands are answered by the machine's daemon when they carry `machine` (`MACHINE_FORWARDERS`), and the page stamps them with the machine the active tab's header shows (or, for Users, each reachable registered machine), so the sidebar, the model picker and the Settings sheet follow the chat in view:
+    - Explorer, Source Control and editor (9 `MACHINE_WORKSPACE_REPLIES`: `listDir`, `gitStatus`, `gitLog`, `gitShow`, `gitAction`, `fsAction`, `openFile`, `saveFile`, `checkPaths`).
+    - Settings sheet (14 `MACHINE_SETTINGS_REPLIES`: `getConfig`, `saveConfig`, `getMyModels`, `saveMyModel`, `deleteMyModel`, `getClaudeCodeStatus`, `getClaudeCodeUsage`, `getCodexStatus`, `startCodexLogin`, `getTunnelStatus`, `setTunnelMode`, `startTunnelLogin`, `tunnelLogout`, `setAllowedUsers`; guest sessions are refused before forwarding on owner-only commands and any `saveConfig` key in `users.OWNER_SETTINGS`, and forwarded `configData` / `tunnelStatus` replies are stripped for guests; a forwarded `saveConfig` compares the asked `work_dir` and `default_model` against the returned `config` and attaches `notice` for any refused default, **NEW** 12-04).
+    - Model picker (`getModels`, `selectModel`, plus `getClaudeCodeUsage` above).
     - `@` picker (`getFiles`, `recordFileUsage`).
-    - Schedule, Machines, Skills, Connectors, Spend and Recommendations subpanels (ten commands):
-      - A forwarded skill search is waited for 30 s longer than the link's 8 s, and a forwarded skill install 900 s longer (11-20).
-      - A machine whose daemon does not know the Skills commands answers with an error, which the subpanel shows.
-    - Task Progress (`getTaskUpdate`), task tags (`getTaskTags`, `setTaskTags`), a replayed transcript's pictures (`getReplayImage`), a folded panel's events (`getTaskEvents`), chat sharing (`shareChatTasks`) and the seven CHATS writes below.
+    - Sidebar subpanels (18 `MACHINE_PANEL_REPLIES`): Schedule (`getCronJobs`, `cronAction`), Skills · Extensions · Plugins (`getSkills`, `searchSkills`, `installSkill`, `deleteSkill`, `getPackages`, `searchPackages`, `installPackage`, `deletePackage`), Connectors (`getAppsStatus`, `appAction`), Spend (`getSpendReport`), Recommendations (`getRecommendations`), and Users (`getUsers`, `addAllowedUser`, the latter owner-only and forwarded `users` replies stripped with `isOwner: false` for guests, **NEW** 12-04):
+      - A forwarded skill search is waited for 30 s longer than the link's 8 s, and a forwarded skill install 900 s longer (11-20); a forwarded `appAction` runs on its own link lane.
+      - A machine whose daemon does not know a panel command answers with an error, which the subpanel shows.
+      - The daemon forwards `getMachines` and `machineAction` as well (`MACHINE_PANEL_REPLIES`), but the page sends neither with `machine` since the Machines subpanel was removed (12-04): the chat header's machine drop-down lists this daemon's registry alone.
+    - Task and chat queries and controls (`activeTasksQuery`, `getTaskResult`, `stop`, `getTaskUpdate`, `getTaskTags`, `setTaskTags`, `getReplayImage`, `getBrandLogos`, `getTaskEvents`, `shareChatTasks`) and the seven CHATS writes below (`MACHINE_HISTORY_WRITES`).
   - Remote UI behaviour:
     - The Explorer of a bound chat shows the machine's working directory alone and hides **Add Folder to Explorer...**, and a file opened from it saves back to the machine.
-    - A remote machine's Settings sheet is headed `Settings of <label>` and hides this daemon's URLs and the **Update**, **Reset Server** and **Update Models** buttons.
+    - A remote machine's Settings sheet is headed `Settings of <label>`, shows and saves that machine's **Default working directory** (picked from that machine's folders, with **Choose ...** and **New folder ...** browsing that machine), **Default model** (picked from that machine's models) and **Max budget** (**CHANGED** 12-04), reports any refused folder or model as a notification headed by the machine's label, and hides this daemon's URLs and the **Update**, **Reset Server** and **Update Models** buttons.
     - **Git Commit** runs in the machine's folder (`machine_autocommit`, waited for up to 900 s).
-- **Machines subpanel**:
+- **Machine list** **CHANGED** (12-04; before, a Machines subpanel of the right sidebar showed it, a row per machine with a status dot, the label, the address, its reachability, a copy-address button and a delete button, under a header whose **+** opened an add form):
   - `getMachines` returns `machines_report` (each row with `name`, `label`, `address`, `ip`, `port`, `local`, `status` and `error`), ordered:
     1. This machine first.
     2. Every registered one pinged in parallel over its link.
   - The report is cached for 60 s, or for 10 s while any machine is unreachable.
-  - Row and header controls:
-    - A row shows a status dot, the label, the address and its reachability, a copy-address button and a delete button with inline confirmation (disabled on the local row).
-    - The header's **+** opens the add form (optional name, address, password for a URL machine).
-  - A machine registered elsewhere, by `/machine add` or on another surface, unfolds the subpanel on every surface.
+  - The page lists the report in the chat header's machine drop-down (this machine and the reachable rows): it asks for this daemon's report with the data of the sidebar's subpanels and at each of their re-reads, when the drop-down takes the focus and when a task is done (it may have run `/machine add`).
 - **Merged CHATS**:
   - `getHistory` runs `merged_history`:
     - Every registered machine is asked for its rows from the first to the end of the requested page, in one request **CHANGED** (11-22; one per 50 rows before, and still so of a machine whose daemon does not echo `limit`; one per 500 rows of a longer page) (same query and tag, its own rows only, `machine: "__local__"`, so two daemons registered with each other do not echo each other).
@@ -3588,6 +3428,7 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
     - `browserTab.js` (552)
     - `terminalTab.js` (412)
     - `mobileSwipe.js` (211)
+    - `userChat.js`, `userChatFormat.js`, `userChatEmoji.js`, `userChat.css` (**NEW** 12-04: direct user-to-user chat view, Slack-style formatter and emoji table)
 - **Surfaces**: The VS Code extension was removed on 10-14, so a browser tab, the phone's home-screen icon and the `kiss-app` window (section 21) all show this page.
 - **Related sections**:
   - What the daemon does behind it: section 14.
@@ -3599,34 +3440,35 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
 - **Layout and tabs**:
   - At 900 px or wider, the CHATS sidebar is docked on the left of the chat and the task-info sidebar on its right.
   - **Split panes** **NEW** (10-08): Chat and content are split panes:
-    - The content pane appears on the right of the chat while a file, browser or terminal tab is open and has its own tab row.
+    - The content pane appears on the right of the chat while a file, browser, terminal or user chat tab is open and has its own tab row.
     - The task-info sidebar then has no column of its own: it slides off the window's right edge when a tab is shown in the pane or the pane is pressed, and a drawer tab on that edge brings it back on top of the pane.
     - The divider drags between 20% and 80% of the width (50% at first; arrow keys move it, a double-click resets it).
     - The width and a folded content pane are remembered in the browser (`kiss-chat-pane-pct`, `kiss-content-pane-folded`).
   - **Tab strips**:
     - There is no row of chat tabs: a chat is opened from CHATS, and a tab strip shows above the chat only when the chat has sub-agent tabs to switch to.
-    - On a phone, the file screen has the strip to itself: it lists the open file, browser and terminal tabs and nothing else, and shows for a single one too (11-12).
+    - On a phone, the file screen has the strip to itself: it lists the open file, browser, terminal and user chat tabs and nothing else, and shows for a single one too (11-12).
   - **Tab badges, menu and lifecycle**:
     - A tab carries a spinner while its task runs, then a green tick or a red cross, a `?` badge while the agent waits for an answer and a dot for unsaved edits.
-    - A file, browser or terminal tab has a close button and a menu offering Close, Close Others and Close All; a chat's or a sub-agent's tab has neither **CHANGED** (11-20; before, every tab had both, and the menu offered Close Inactive too).
+    - A file, browser, terminal or user chat tab has a close button and a menu offering Close, Close Others and Close All; a chat's or a sub-agent's tab has neither **CHANGED** (11-20; before, every tab had both, and the menu offered Close Inactive too).
     - A sub-agent's tab closes when the sub-agent finishes.
 - **Chat header** **NEW** (10-11, 10-12): Two drop-downs above the transcript, machine and working directory:
   - **Machine drop-down**:
     - Lists this computer and the registered machines (section 15).
     - The pick is one setting shared by every client (10-19) and decides where the next task, the Terminal and Browser tabs, Git Commit and Create pull request run.
-    - A pick of another machine opens a new chat there **CHANGED** (11-20).
+    - A pick of another machine opens a new chat there **CHANGED** (11-20), and clicking **New chat** opens a new chat on the machine currently shown in the active chat header's drop-down (**CHANGED** 12-04; before, it used the last-picked global machine).
   - **Working directory drop-down**:
-    - Shows the chat's effective working directory: the folder picked for that chat, else its project's default working directory, else the global `work_dir` from Settings (initialized to the home directory on a first installation, so it is shown selected immediately; **CHANGED** 11-28).
+    - Shows the chat's effective working directory. For a chat in no project: the folder picked for that chat, else the global `work_dir` from Settings (initialized to the home directory on a first installation, so it is shown selected immediately; **CHANGED** 11-28). For a chat in a project (**CHANGED** 12-03): the project's default working directory, else that global one; the drop-down is then locked, with a tooltip that says so, and a folder picked before the chat joined the project has no say.
     - Entries in order:
       1. The directories selected as a working directory on that machine so far, most recent first (`recent_work_dirs` of `~/.kiss/config.json`, up to 30, plus this computer's current default; folders that earlier tasks ran in are not offered).
       2. `Choose ...`, which opens an in-page folder picker on the picked machine.
-    - Picking a folder on this machine overrides project and global defaults for that chat (`pickWorkDir`) without changing Settings.
+    - Picking a folder on this machine overrides the global default for that chat (`pickWorkDir`) without changing Settings.
     - `No working directory` is the selected entry while no directory is known, as for a registered machine whose folder nobody has selected yet.
 - **Transcript**:
   - **Task, Thinking and text**:
     - A task starts with a Task panel that scrolls with the thread **CHANGED** (10-07).
     - Reasoning streams into a Thinking panel (called Thoughts until 10-08), and text renders as sanitised Markdown with highlighted code.
     - Prompt and System Prompt panels start folded, and panels carry a copy button and a timestamp.
+    - **Sender labels** **NEW** (12-04): Once more than one user is listed across this machine and its reachable registered machines (`several-users` on the page body), every user-prompt and question-answer panel header names the sending user's e-mail address after its title (exported HTML chats omit sender names).
   - **Tool-call panels**:
     - Each tool call is a panel named after the tool.
     - It starts folded to a one-line preview (the description of a Bash, `run_agent`, `run_parallel` or `run_commands_parallel` call, the path of a Read, a Write or, since 11-30, an Edit) **CHANGED** (10-08; before, it started open), except that a Question starts open. A `run_agent` or `run_parallel` panel starts folded like the others **CHANGED** (11-20; before, it started open and folding or unfolding it closed or opened its sub-agent tabs).
@@ -3666,6 +3508,10 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
     - Up and Down walk the prompt history, starting from an empty box.
     - Tab accepts the grey ghost completion, which is requested 300 ms after typing stops (two or more characters, cursor at the end).
     - On a touch screen, a right swipe accepts it and vertical swipes walk the history.
+  - **Buttons in the box** (shown while it holds text; **CHANGED** 12-03):
+    - **Turn off autocomplete**: the ghost completion and the list that typing opens stop until the button is pressed again (kept per browser; the `@` and `/` lists stay).
+    - **Save**: opens a **Save Prompt** dialog that browses for a folder on the chat's machine and asks for the file name (`prompt.md` at first, a name may hold folders), and asks before it replaces a file. A file-system root is refused as the folder.
+    - **Clear**: empties the box.
   - **Autocomplete lists**:
     - **Typing**: Opens a list grouped History, Suggestions (the promptlets), From editor and **From your tasks** (`word` entries from `prompt_vocabulary.py`: the words and symbols of every top-level prompt and of the newest 1,000 distinct messages typed into running tasks. An entry is 3 to 80 characters long and does not begin with a decimal digit, matching is case-sensitive, the entries that extend the whole symbol being typed come before those that extend only its last word, and within each group the entry found in the most prompts comes first; **NEW** 11-28).
     - **File picker**: `@` opens the file picker (Frequent, Files, Home), answered by the chat's machine **NEW** (10-29).
@@ -3704,7 +3550,7 @@ A daemon keeps a registry of other computers' daemons and drives them from its o
 - **Footer and "..." menu**:
   - **Footer controls** (under the composer):
     - The Chats and Task info drawer buttons (shown only in a narrow window on a device without touch).
-    - **New chat** (a chat-bubble icon with a `+` inside its top right, **CHANGED** 11-19; an untouched new chat is reused).
+    - **New chat** (a chat-bubble icon with a `+` inside its top right, **CHANGED** 11-19; an untouched new chat is reused, and since 12-04 it opens on the machine currently shown in the active chat header's drop-down rather than the last-picked global machine).
     - Inject.
     - The model picker.
     - **...**, whose 4 entries are Voice trigger, Save chat, Attach files and iPhone Home Screen **CHANGED** (11-20, down from 11: Git Commit, Browser and Terminal are buttons of the strip under the right sidebar; Dark mode or Light mode, High contrast and Auto mode are buttons of the strip under the Chats list; Settings, one of them until 11-23, is now the first button of the strip under the right sidebar).
@@ -3776,13 +3622,13 @@ The left sidebar, a drawer on a phone:
   - The keyboard focus stays with an item that a pin moved, on its **...** button; when the item goes back into a folded chat or project, the header of that chat or project takes the focus.
   - With Group by set to None the list has tasks only, so the Pinned section lists the pinned tasks.
 - **Projects** **NEW** (11-21):
-  - A **Projects** row between the top refresh-button row and the search box opens a Projects page in a tab (`src/kiss/webapp/media/projects.js`): a **New project** button, then one settings panel per project (storage and overrides in section 11).
-  - A panel holds the project's name, description, **Default working directory** (showing "Same as KISS Sorcar" when unset, with a **New folder** button), **Default model** picker (also "Same as KISS Sorcar" when unset; **NEW** 11-28), max budget, the seven check boxes of the Settings sheet and its API key groups, then **Cancel** and **Save**; a new panel is pre-filled with the app's current settings, and saving a new project or pressing its **Cancel** closes the Projects tab and takes the content window off screen (in the split desktop layout the content pane folds away with its other tabs still open in it; in the stacked phone layout the chat comes back), while saving or cancelling an existing project's panel leaves the page open.
+  - A **Projects** row between the top refresh-button row and the search box opens a Projects page in a tab (`src/kiss/webapp/media/projects.js`): a **New project** button (which hides while the **New project** panel is open and reappears the next time the Projects page opens, **CHANGED** 12-04), then one settings panel per project (storage and overrides in section 11).
+  - A panel holds the project's name, description, one row with max budget, **Default model** (**NEW** 11-28) and **Default working directory** (**CHANGED** 12-03: both are buttons that open the same searchable list, of models or of folders with **Choose ...** and **New folder ...** rows, and a field the project leaves alone shows the Settings sheet's model or folder written out, where it read "Same as KISS Sorcar" before), the check boxes of the Settings sheet in the same three rows, and its API key groups (the two "Bill my ... subscription" boxes sit in the Claude Code and Codex groups), then **Cancel** and **Save**; a new panel is pre-filled with the app's current settings, and saving a new project or pressing its **Cancel** closes the Projects tab and takes the content window off screen (in the split desktop layout the content pane folds away with its other tabs still open in it; in the stacked phone layout the chat comes back), while saving or cancelling an existing project's panel leaves the page open.
   - A pin button ("Pin project" or "Unpin project") in a panel's top right corner pins the project in the sidebar and is drawn like the pin of a project page in Claude Code Desktop (a borderless icon button with a pushpin tilted 45 degrees, an outline while not pinned and solid while pinned, with a soft fill under the pointer), and a saved project's panel has a **Delete** button (asking "Delete this project? Its chats are kept.").
   - With Group by set to Project, a project is a foldable row with the same fold button as a chat row and a **...** button whose popover menu lists **Pin project** or **Unpin project** and **Project settings** **CHANGED** (11-23; the button used to open the settings); unfolding it lists its chats (200 at a time, with **Show more chats**), each of which unfolds to its tasks, while a chat with a running task stays in the Running section at the top.
   - Clicking a project's name starts a new chat in it.
   - The chat header has a Project drop-down listing "Default" first **CHANGED** (11-21; was "No project") and then every project to put the chat on screen into a project or take it out (chats of this machine only; a chat on a registered remote machine is in no project).
-  - On a page served by an older daemon process started before Projects existed and still running after an in-place upgrade of the page files, the page ignores an "Unknown command" answer to the five reads it issues on its own (`getProjects`, `getInputDraft`, `getTaskTags`, since 11-22 the Skills subpanel's `getSkills` and, since 11-27, its `getPackages`), showing every other error as before **NEW** (11-21). The Skills · Extensions · Plugins subpanel of such a page says, in each of its tabs, that the server runs an older version and is to be restarted.
+  - On a page served by an older daemon process started before Projects existed and still running after an in-place upgrade of the page files, the page ignores an "Unknown command" answer to the reads it issues on its own (`getProjects`, `getTaskTags`, since 11-22 the Skills subpanel's `getSkills` and, since 11-27, its `getPackages`), showing every other error as before **NEW** (11-21). The Skills · Extensions · Plugins subpanel of such a page says, in each of its tabs, that the server runs an older version and is to be restarted.
 - **Bottom strip** **NEW** (11-19):
   - Sits below the scrolling Chats list with the daemon's OS username on the left and buttons on the right: Dark/Light mode, High contrast, Auto mode, Decrease font size and Increase font size.
   - **CHANGED** (11-20): the buttons are 32 px with 18 px icons (24 px and 16 px before) and are the only place for these actions, which left the `...` menu; Terminal and Browser moved to the strip under the right sidebar.
@@ -3791,9 +3637,9 @@ The left sidebar, a drawer on a phone:
 
 ### Right sidebar
 
-- Ten sections, up from five on 09-30 **CHANGED** (Skills is the tenth, 11-20), each collapsible and resizable with its state kept in the browser.
+- Ten sections, up from five on 09-30 **CHANGED** (Skills is the tenth, 11-20; Users took the place of Machines on 12-04 and is always shown), each collapsible and resizable with its state kept in the browser.
 - **Look** **CHANGED** (11-20): set like the Chats sidebar.
-  - One UI font at two sizes: a row's text (a Task Info row, the Task Progress report, the name of a job, machine, app, model, file or commit, a recommendation) has a chat summary's size and weight, and what is secondary to it (a job's schedule line, a badge, a count, an age, an app's state, a group or form label) a day label's size; the Source Control branch and status letters left the monospace font.
+  - One UI font at two sizes: a row's text (a Task Info row, the Task Progress report, the name of a job, app, model, file or commit, a recommendation) has a chat summary's size and weight, and what is secondary to it (a job's schedule line, a badge, a count, an age, an app's state, a group or form label) a day label's size; the Source Control branch and status letters left the monospace font.
   - The Task Progress report keeps to those sizes whatever it is written in: a heading is a small grey label over its part, bold text and a table's header are the medium weight, and code keeps the monospace font at the label's size.
   - A row is a chat row's box: its corner and a fill under the pointer that ends 8px from the panel's edges, with a list's scrollbar at the panel's edge.
   - A recommendation keeps its border and a form's field its box, both now the Chats search field's.
@@ -3808,12 +3654,12 @@ The left sidebar, a drawer on a phone:
   - A click on the header of a folded section opens it and folds every other section, while a click on an open section folds only that one **CHANGED** (10-11; before, a click toggled its own section alone). Recommendations is apart from this since 11-23: only its own header folds or opens it, alone.
   - A task that starts in the chat on screen opens Task Info and Task Progress and folds the other sections **NEW** (10-09), leaving Recommendations as it is; in the split layout it folds the content pane away too.
 - **Machine routing and polling**:
-  - Schedule, Machines, Skills, Connectors, Spend and Recommendations show the machine picked in the chat header **NEW** (10-18) and are re-read every 30 s while the page is visible.
+  - Schedule, Skills, Connectors, Spend and Recommendations show the machine picked in the chat header **NEW** (10-18) and are re-read every 30 s while the page is visible. Users merges the owner and every allowed user across this machine and every reachable registered machine (plus any chat partner no listed machine names), while its header **+** button adds a user to the machine picked in the chat header.
   - A re-read replaces the rows in place when its answer arrives. A change of the chat's machine or folder keeps the old rows on screen, out of reach, until the new answer replaces them; "Loading…" shows only in a view that has shown nothing yet **CHANGED** (11-20; before, a folder broadcast from another window or a machine binding that dropped out and came back blanked the views).
 - **Sections**:
   - **Task Info**:
     - **Shows**:
-      - Tokens, Cost, Steps, Time, Machine, Workdir, Max budget, Date, Base model, Chat id, Task id; Parent task and Agent when they apply.
+      - Tokens, Cost, Steps, Time, Machine, Workdir, Max budget, Date, Base model, Chat id, Task id; Parent task, Agent and User (**NEW** 12-04: shown once more than one user is listed and the task records a sender) when they apply.
       - Time is `Running 2m 5s` while the task runs and the time it took (`2m 5s`) once it is over, however it ended **CHANGED** (11-12; it read `Done (2m 5s)`, `Error` or `Stopped` after a live end and `Ready` for a finished task opened from the history list), and `—` when the task's row records no end.
       - The Parallel mode row left on 10-12.
       - The rows are 5px apart, half of the gap before **CHANGED** (11-20).
@@ -3841,9 +3687,12 @@ The left sidebar, a drawer on a phone:
       - Edit, run now, pause or resume and delete on each row **NEW** (10-11).
       - Copy.
       - Refresh reloads the jobs.
-  - **Machines** **NEW** (10-11):
-    - **Shows**: Registered machines: reachability dot, address, a `local` badge (section 15).
-    - **Actions**: **+** form (name, address, password); copy, delete; refresh pings again.
+  - **Users** **NEW** (12-04; in the place of **Machines**, 10-11, which was removed: the registered machines remain in the chat header's machine drop-down, section 15):
+    - **Shows**: Always present in the right sidebar (never hidden), merging the owner and every allowed user (including those who have never signed in) of this machine and of every reachable registered machine into one row per e-mail address (this machine's first, then reachable registered machines in chat-header drop-down order; a user is marked online or `owner` if so on any listed machine), followed by any existing chat partner no listed machine names (offline, with no machine label). Each row shows an online/offline presence dot, the e-mail address (truncated, with the full address or action in the tooltip), `(you)` on the page's own user, an `owner` badge on any machine's owner, and that user's unread message count badge; once users of more than one machine are known, each row lists its machines' names underneath. While folded, the section header displays the total unread count across all rows. When the machine is not signed in to the KISS tunnel server, rows are not clickable, no unread counts are shown, and a status line reads `"Chat needs a sign-in to the KISS Tunnel Server in Settings."` when users are listed or `"Chat and adding users need a sign-in to the KISS Tunnel Server in Settings."` when none are listed.
+    - **Actions**:
+      - With the machine signed in to the KISS tunnel server, clicking or activating another user's row opens (or focuses) the direct chat with that user in a content tab (one tab per user, titled with their e-mail address, speech-balloon icon), and clicking or activating your own row (tooltip `"Notes to yourself"`) opens or focuses a personal **Notes** notepad tab (memo icon). On a phone or narrow window, tapping a row closes the right-sidebar drawer first so the tab is immediately visible. If the browser signs in again as a different user, open chat tabs from the previous user are closed and unread counts are reloaded.
+      - Header **+** (`#meta-users-add`), shown to the owner of the machine currently selected in the chat header drop-down once that machine is signed in to the KISS tunnel server (lists an owner), unfolds the section if folded and opens an inline add-user form (`#meta-users-add-form`) at the top of the subpanel that sends `addAllowedUser` for that machine and displays any refusal error inline beneath the address (closing automatically if **+** disappears or the header's machine changes).
+      - Header **Refresh** (`#meta-users-refresh`) re-requests users from this daemon and every reachable registered machine (and refreshes unread counts), spinning disabled until every asked machine answers.
   - **Skills · Extensions · Plugins** **NEW** (11-20; **CHANGED** 11-27, titled **Skills** before):
     - **Tabs**: **Skills**, **Extensions** and **Plugins** sit in a single-row WAI-ARIA tab strip under the header (supporting Left, Right, Home and End keys). Each tab keeps its own search query, results, pending installs and scroll position while another tab is shown.
     - **Shows**:
@@ -3855,9 +3704,9 @@ The left sidebar, a drawer on a phone:
       - A found item that is already added reads "Added" and has no **+**.
       - Every added extension, every added plugin and every deletable user/project skill has a trash button that opens an inline **Delete** / **Cancel** confirmation in the row.
       - Refresh reloads all three lists.
-  - **Connectors** **CHANGED** (11-20; titled **Apps** before), **CHANGED** (11-29; a list of rows before):
-    - **Shows**: A grid of logo tiles, one per messaging or third-party app, under "N of M connected" (section 19). Connected apps come first, each in its brand's colour; an app that is not connected is greyed out, one whose state could not be checked carries a warning dot, and one a task is connecting pulses. 30 apps show their Simple Icons glyph (`media/connectorLogos.js`), the five services that are no brand's (Email, IRC, Phone Control, SMS, Webhook) a Material Design pictogram, the other seven the initials of their name. The status line names the tile under the pointer or with the keyboard focus; the Tab key stops at every tile, a connected one too.
-    - **Actions**: A click on a greyed tile opens a new chat and sends the sign-in task at once (a finger or a pen cannot hover, so its first tap names the tile and its second connects it, also on a laptop that has a mouse and a touch screen); refresh checks the sign-in state again.
+  - **Connectors** **CHANGED** (11-20; titled **Apps** before), **CHANGED** (11-29; a list of rows before), **CHANGED** (12-04):
+    - **Shows**: A grid of logo tiles, one per messaging or third-party app, under "N of M connected" (section 19). Connected apps come first, each in its brand's colour; a connected app running an always-on task channel carries a speech-bubble badge (red when its last check failed); an app that is not connected is greyed out, one whose state could not be checked carries a warning dot, and one a task is connecting pulses. 30 apps show their Simple Icons glyph (`media/connectorLogos.js`), the five services that are no brand's (Email, IRC, Phone Control, SMS, Webhook) a Material Design pictogram, the other seven the initials of their name. The status line names the tile under the pointer or with the keyboard focus; the Tab key stops at every tile, a connected one too.
+    - **Actions**: A click on a greyed tile opens a new chat and sends the sign-in task at once (a finger or a pen cannot hover, so its first tap names the tile and its second activates it, also on a laptop that has a mouse and a touch screen). Clicking (or pressing Enter on, or second-tapping) a connected tile opens an inline question box (`li.app-ask`) directly inside the Connectors grid beneath that tile's row (spanning full grid width with `grid-auto-flow: dense` so tiles do not shift sideways, expanding the grid's `min-height` while open, focusing **Cancel**, Escape to dismiss) rather than raising a notification toast: a badged channel tile offers **Stop channel** (`appAction` `stopChannel`, removing its gateway jobs while keeping sign-in) and **Cancel**; a connected gateway-capable tile without an active channel offers **Use for tasks** (starts the gateway setup chat task), **Disconnect** (`appAction` `disconnect`, removing gateway jobs and clearing stored sign-in) and **Cancel**; other connected tiles offer **Disconnect** and **Cancel**. Refresh checks the sign-in state again.
   - **Spend**:
     - **Shows**: An all-time total, a heatmap with one cell per day (at least 98 days, weeks as columns) and one bar per model.
     - **Actions**: Arrows page through earlier weeks; refresh reloads the figures.
@@ -3902,6 +3751,14 @@ The left sidebar, a drawer on a phone:
     - Uses xterm.js 6.0.0 on a shell of the daemon's machine, or of the chat's machine, in the chat's folder.
     - Tabs are titled Terminal, Terminal 2 and so on, belong to the client that opened them and re-attach after a reconnect.
     - In bash and zsh, the Up key of a new tab recalls the commands entered in the other tabs (10-09; section 14).
+  - **User chat tab** **NEW** (12-04; `userChat.js`, `userChatFormat.js`, `userChatEmoji.js`, `userChat.css`):
+    - Opens in the content pane from the Users subpanel when the machine is signed in to the KISS tunnel server, backed by the tunnel server's SQLite store (section 14): clicking another user opens a direct chat tab (one tab per peer, titled with their e-mail address, speech-balloon icon), and clicking your own row opens a personal **Notes** notepad tab (titled **Notes**, memo icon, backed by a one-member `"note"` conversation).
+    - **Formatted text and shortcuts**: Slack-style markup rendered directly to DOM nodes (never `innerHTML`): `*bold*` (and `**bold**`), `_italic_`, `__underline__`, `~strike~`, inline `` `code` ``, fenced code blocks with optional language highlighted via highlight.js, nested `> ` block quotes (up to depth 4), nested bulleted (`- `) and numbered (`1. `) lists (up to depth 6), `/me <text>` italic action messages, and `/shrug`. The composer includes a formatting toolbar, Slack keyboard shortcuts (`Ctrl/Cmd+B`, `I`, `U`, `Shift+X`, `Shift+C`, `Alt+Shift+C`, `Shift+7`, `Shift+8`, `Shift+9`, `Shift+K` for links), and `Shift+Enter` for newlines (`Enter` sends on desktop).
+    - **Links and previews**: Bare URLs and `[label](url)` for `http`, `https` and `mailto` only. Daemon-fetched link preview cards (site, title, description; up to 5 links per message) appear beneath the message, and the sender can remove any preview.
+    - **Mentions and emoji**: `@` autocomplete suggests conversation members (by name or full address), `@here` and `@channel`, rendered highlighted. Emoji support Unicode, `:shortcode:` autocomplete (from two letters, with skin-tone modifiers `skin-tone-2` through `skin-tone-6`), a picker with 1,906 emoji (shown as a bottom sheet below 640 px), typed emoticons (`:)` and common equivalents), jumbo rendering for emoji-only messages (up to 23 emoji), and per-message reaction pills showing counts, who reacted and own-reaction highlight.
+    - **Files, inline media, snippets and recorded clips**: Attach multiple files (up to the tunnel server's limits, default 10 files per message and 25 MiB per file, text up to 40,000 characters) by button, drag-and-drop or paste, with per-upload cancellation. Inline rendering uses a strict MIME allow-list served via Blob object URLs: PNG, JPEG, GIF, WebP, AVIF and BMP images (lazy-loaded with a lightbox viewer), audio players (MP3, MP4, AAC, OGG, WAV, WebM, FLAC) and video players (MP4, WebM, OGG); SVG and HTML are never rendered inline. Text and code files show a collapsible preview; PDFs and other binaries appear as download cards with name, type and size. A composer snippet dialog creates titled code or text snippets in 22 highlightable languages (`meta.snippet`), displayed collapsible and expandable. In-composer `MediaRecorder` controls record audio clips, video clips and screen recordings up to 5 minutes (`300 s`) for inline playback.
+    - **Threads, editing, deleting and message actions**: Every top-level message supports threaded replies in a side thread pane (full-pane overlay below 640 px) with the reply count on the root message. Senders can edit messages (also via the `Up` arrow in an empty composer to edit their last message; edited messages show `(edited)` with timestamp) and delete them after confirmation (replaced by a tombstone that frees attached files). Any member can react, reply in thread, quote a message into the composer, copy its text, or mark unread from a message; failed sends show Retry and Delete controls.
+    - **Presence, typing, Notes mode, unread marks and error states**: In a direct chat the tab header shows the peer's Online/Offline dot (from `users` events) and live typing status (`userChatTyping`, sent at most every 3 s and shown for 5 s). In the **Notes** tab the header hides the presence dot and reads `"Only you can read them"`, the composer placeholder reads `"Write a note"` and sends no typing notices, the empty state reads `"This is the start of your notes."`, and delete confirmation reads `"It cannot be brought back."`. Messages group consecutively by sender with date dividers, a `New` unread divider, "Mark unread from here" (`userChatRead`) and a jump-to-bottom button. Monotonic per-message `rev` numbers prevent stale snapshots from overwriting newer state, `client_id` deduplicates retries, and reconnects or `userChatResync` reload cleanly. When the machine is signed out, the tunnel server is unreachable, or the tunnel server predates `/v1/chat/*` or note conversations, the tab displays the daemon's error message (such as `"This KISS tunnel server has no chat yet."` or `"This KISS tunnel server keeps no notes yet."`).
 
 ### Settings
 
@@ -3911,10 +3768,11 @@ The left sidebar, a drawer on a phone:
     - The machine's `ntfy.sh` topic page, where a tunnel's URL is posted (the active URL itself when no topic can be derived).
     - Local (this machine).
     - When other devices can connect, LAN (local network).
+  - **Access my machine from the Internet** (12-03; **CHANGED** 12-04) **NEW**: open, with **Sign in with Google** and **Sign in with Okta** buttons, until somebody is signed in. After the sign-in the two buttons are gone in every mode (**CHANGED** 12-03: they used to come back in the KISS tunnel server mode) and it shows the account with a Sign out button, the tunneling mode (Free Cloudflare tunnel by default, Cloudflare tunnel asking for token and address, Tailscale Funnel, or KISS tunnel server asking for server and machine name with **Use this server and name**), and, for the machine's owner, **People who can sign in** (**NEW** 12-04): a list of allowed Google or Okta e-mail addresses with an Add input and per-row remove buttons (the owner can also add a user inline from the Users subpanel's `+` button via `addAllowedUser`). Changes here act at once via `setAllowedUsers` (never `saveConfig`); removing a person ends their sessions and chat tabs immediately. Its note states that allowed users can do everything on the machine that the owner can through tasks, including reading its password and keys, and to change the password too if a removed person should not come back. A guest sees none of the owner-only tunnel controls, the remote password, or the allowed-users list.
   - While the daemon serves a certificate from its own CA, followed by a line on trusting it (`kiss-web --trust-ca`, a `ca.crt` link).
 - **Saving and remote-machine behaviour**:
   - Edits to the daemon's settings are saved when the sheet closes, by its close button, a click outside it or Escape: the fields edited since it opened are sent and no others **CHANGED** (10-28; before, the whole form was written back).
-  - For a chat on another machine, it loads and saves that machine's settings **NEW** (10-17) and leaves the addresses out; when the chat header's machine changes while the sheet is open, the edits are first saved to the machine they were made for (10-30).
+  - For a chat on another machine, it loads and saves that machine's settings **NEW** (10-17), including that machine's **Default working directory** (picked from that machine's folders, with **Choose ...** and **New folder ...** browsing that machine), **Default model** (picked from that machine's models) and **Max budget** (**CHANGED** 12-04), reporting any refused folder or model as a notification headed by that machine's name, and leaves this daemon's addresses and Update / Reset Server / Update Models buttons out; when the chat header's machine changes while the sheet is open, the edits are first saved to the machine they were made for (10-30).
 - **Removed settings**:
   - Auto commit and Use worktree left the sheet on 10-09.
   - Classify tasks and Use Jev left on 10-15.
@@ -3922,12 +3780,12 @@ The left sidebar, a drawer on a phone:
 - **Controls**:
   - **Remote password**:
     - **Default**: 20 random letters and digits, drawn by the first `install.sh` run and kept by later ones; empty without that run.
-    - **Notes**: Plain text behind an eye toggle, editable, with a button that fills in a new random 20-character password, stored like any edit when the sheet closes **CHANGED** (10-15 to 10-19); while it is empty only this computer can connect (section 14).
+    - **Notes**: Plain text behind an eye toggle, editable by the owner only (hidden from guest sessions), with a button that fills in a new random 20-character password, stored like any edit when the sheet closes **CHANGED** (10-15 to 10-19, 12-04); changing it signs out password sessions without ending guest session tokens, while leaving it empty disables all remote access including guest tokens (section 14).
   - **Default working directory** (**CHANGED** 11-28):
     - **Default**: The user's home directory on a first installation (`work_dir` in `config.json`; section 6).
     - **Notes**:
-      - Uses the working-directory drop-down (recent folders and `Choose ...`).
-      - Global default for all tasks whose command names no folder and whose chat's project sets no `default_work_dir` (enforced by the daemon, not just the page); overridden by a project's **Default working directory** and by a folder picked in the chat header (`pickWorkDir`).
+      - A button that opens the same searchable list as **Default model**, filled with folders (the current one, recent ones, `Choose ...` and `New folder ...`); the sheet shows Max budget, Default model and Default working directory in one row, and its check boxes with **Auto submit spoken task** in three rows (**CHANGED** 12-03).
+      - Global default for all tasks whose command names no folder and whose chat's project sets no `default_work_dir` (enforced by the daemon, not just the page); overridden by a project's **Default working directory** for the project's chats and, for a chat in no project, by a folder picked in the chat header (`pickWorkDir`; **CHANGED** 12-03: a header pick no longer overrides a project's folder).
       - A file-system root or a relative path is refused with a notice, here and in the chat header; a project's relative folder is passed over at run time.
       - On upgrade, any previously stored `default_work_dir` key is folded into `work_dir` and removed.
   - **Default model** **NEW** (11-28):
@@ -3940,13 +3798,20 @@ The left sidebar, a drawer on a phone:
   - **Use web tools**: Default on.
   - **Use persistent memory**: Default on (section 13).
   - **Compaction** **NEW** (11-05): Default on (section 6).
+  - **Show/hide summaries** **NEW** (12-03): Default on; stored as `summaries` in `config.json`, and a project can set its own.
+    - On, every agent sums up its work in the chat after every 10 steps (the `summary` tool, section 6).
+    - Off, tasks started from then on are offered no `summary` tool and their system prompt states no rule about one (the section of `SYSTEM.md` and the reminders of the SEAs are left out), so no token is spent on a summary; such a run records `summaries: false` in its `task_settings` event.
   - **Drive my Chrome** **NEW** (10-28): Default on **CHANGED** (11-27, was off) (section 17); the **?** button next to it pops up the steps that install the Chrome extension **CHANGED** (11-19, they were the checkbox's label before).
   - **Play a sound when a task finishes** **NEW** (11-04; the label was shortened on 11-19): Default on; kept per browser.
-  - **Auto submit spoken task**: Default Yes; kept per browser (section 18).
-  - **Wake phrase ("Hey Sorcar") sensitivity**: Default 80; slider from 0 to 100; kept per browser.
   - **Tips, Update, Reset Server, Update Models** (buttons):
     - Reset Server asks "Restart the server?" first when a task is running.
     - Update, Reset Server and Update Models act on this daemon and are hidden on another machine's sheet.
+  - **Voice and Speech** (folded) **NEW** (12-03): what the microphone hears and where the page's sounds go, all kept per browser (section 18).
+    - **Auto submit spoken task**: Default Yes.
+    - **Wake phrase ("Hey Sorcar") sensitivity**: Default 80; slider from 0 to 100.
+    - **Microphone** and **Speaker**: Default "System default"; the browser's own devices.
+    - **List devices** (button): shown while the browser names no device, which it does only for a page that may use the microphone; it asks for the microphone once.
+    - **Mute sounds and speech** (button): pressed, this browser plays no chat sound, no "working on it" clip and no spoken reply.
   - **API Keys** (folded) **CHANGED** (11-19): 5 fields: Anthropic key and workspace id, OpenAI, Gemini, OpenRouter.
   - **Custom Models** (folded):
     - Name, endpoint, API key and headers boxes with Add.
@@ -3991,6 +3856,9 @@ The left sidebar, a drawer on a phone:
     - The Update button in Settings carries a badge.
   - **NEW** (10-23): The page reloads itself when it reconnects to a restarted daemon.
   - `sw.js` keeps the page's shell on screen while the connection is down.
+- **Remote unlock dialog** **CHANGED** (12-04; `transport.js`):
+  - When a LAN or tunnel browser connects without a stored credential, `auth_required` lists `signInProviders` (the owner's provider alone while `allowed_users` is empty; both Google and Okta once any allowed user is listed). The unlock dialog shows one sign-in button per provider above the password field.
+  - Clicking a provider runs `/api/sign-in/start?provider=<provider>` and `/api/sign-in/poll`, shows the approval link and one-time code, and stores the returned remote password (for the owner) or per-user session token (for an allowed guest) only after `auth_ok`, sending it on `auth` and every later frame.
 - **Sign-in window** **NEW** (10-20):
   - While the brand's sign-in hook (`$KISS_HOME/signin`) reports that nobody is logged in, the daemon makes every window show a dialog with one button per provider.
   - A click opens the provider's page in a new tab; when the sign-in completes, the dialog closes in every window.
@@ -4164,9 +4032,18 @@ The left sidebar, a drawer on a phone:
 
 ### Settings, failures, spoken replies and diagnostics
 
-- **Settings** (kept in the browser's `localStorage`, followed by its other tabs):
+- **Settings** (the Settings sheet's **Voice and Speech** subpanel **NEW** (12-03); kept in the browser's `localStorage`, followed by its other tabs):
   - `Wake phrase ("Hey Sorcar") sensitivity`, 0 to 100 in steps of 5 with default 80 (higher accepts less confident words).
   - **Auto submit spoken task**, default Yes.
+  - **Microphone** **NEW** (12-03; `media/audioPrefs.js`):
+    - The microphone that the voice trigger and dictation open; a trigger or a dictation that is listening moves to a newly chosen one at once.
+    - A task whose audio was already sent for its transcript is still transcribed and submitted, and words being dictated are still typed; a task the trigger is still recording is dropped, as when the microphone is lost.
+    - A chosen microphone that is no longer there (unplugged) gives way to the browser's default one.
+  - **Speaker** **NEW** (12-03): where spoken replies, the "working on it" clip and the chat sounds play.
+    - Each clip is routed with `setSinkId` before it starts, to the speaker chosen at that moment; a speaker the browser refuses (unplugged, not permitted) gives way to the default one, never to the speaker of an earlier choice.
+    - The list is disabled in a browser that cannot route sound (no `setSinkId`: the Android browsers), which plays on the system's speaker.
+  - **Mute sounds and speech** **NEW** (12-03): a toggle button; pressed, whatever is sounding stops (a spoken reply, a chat sound, the "working on it" clip) and nothing more sounds in this browser, whatever the chat-sounds checkbox or a project says.
+  - The daemon's own playback for a local API client (`talk_player.py`, below) follows none of the three.
 - **Failures**:
   - Loading the speech engine, loading the model and the microphone request are each given 30 s.
   - A microphone that goes away, a recognizer error or a dead speech worker turns the trigger off with the reason on its button.
@@ -4662,7 +4539,7 @@ The left sidebar, a drawer on a phone:
   - The trajectory visualiser also runs standalone, `python -m kiss.viz_trajectory.server <artifact_dir> [--host 127.0.0.1] [--port 5050]`: a Flask page over the `trajectory_*.yaml` files of the `job_*` directories that merges the jobs of every `.kiss.artifacts/jobs` under the project root, worktrees included, and opens the browser (the daemon serves the same page at `/trajectories`, section 14).
   - `scripts/ui_theme_screenshots.py` captures six scenes of the web app's chat page at desktop and phone width and the shared-chat page, each in the dark and light themes, and one screenshot of the trajectory visualiser.
   - `scripts/ui_style_probe.py` writes one line of computed style per distinct control of the same chat scenes and of the shared-chat page, each in its default theme only, so a control can be compared across surfaces and across a CSS change.
-  - `scripts/sorcar_showcase.py [OUT_DIR] [--scale N] [--scenes N] [--rehearse]` **NEW** (12-01) renders the marketing pictures of the web app: the welcome page as a 2880x1800 still in the dark and in the light theme, and a tour of about 70 seconds in ten captioned scenes (asking with ghost completion and the model picker, a live run with three sub-agents, the Browser tab, a question to the user, a bug fix with its diffs and test runs, the Explorer, editor, Source Control and Terminal, the Schedule, Machines, Skills, Connectors and Spend sections, both themes) as a 1280x800 GIF and an MP4. The product's real chat page runs in Playwright over a fake daemon that answers its commands from made-up data (`scripts/showcase/`), so no daemon, account or model is needed; the clock is fixed, a pointer drawn into the frames moves and clicks as a user would, and `--rehearse` plays everything without writing a picture and exits 1 when the page reported an error. The committed results are `assets/KISS-Sorcar-showcase.png`, `assets/KISS-Sorcar-showcase-light.png`, `assets/KISS-Sorcar-tour.gif` and `assets/KISS-Sorcar-tour.mp4`.
+  - `scripts/sorcar_showcase.py [OUT_DIR] [--scale N] [--scenes N] [--rehearse]` **NEW** (12-01) renders the marketing pictures of the web app: the welcome page as a 2880x1800 still in the dark and in the light theme, and a tour of about 70 seconds in ten captioned scenes (asking with ghost completion and the model picker, a live run with three sub-agents, the Browser tab, a question to the user, a bug fix with its diffs and test runs, the Explorer, editor, Source Control and Terminal, the Schedule section, the chat header's machine drop-down and the Skills, Connectors and Spend sections, both themes) as a 1280x800 GIF and an MP4. The product's real chat page runs in Playwright over a fake daemon that answers its commands from made-up data (`scripts/showcase/`), so no daemon, account or model is needed; the clock is fixed, a pointer drawn into the frames moves and clicks as a user would, and `--rehearse` plays everything without writing a picture and exits 1 when the page reported an error. The committed results are `assets/KISS-Sorcar-showcase.png`, `assets/KISS-Sorcar-showcase-light.png`, `assets/KISS-Sorcar-tour.gif` and `assets/KISS-Sorcar-tour.mp4`; they were rendered on 12-01 and still show the Machines subpanel that was removed on 12-04 (its folded header in the stills, its open list in the tour).
 - **Benchmark harnesses**:
   - **Terminal-Bench under Harbor** **NEW** (10-25; `src/kiss/benchmarks/terminal_bench/`, 7 Python files, 1,182 lines; `harbor>=0.24.0`):
     - `python -m kiss.benchmarks.terminal_bench.daemon` starts a private `kiss-web` daemon with its own home (`~/.kiss-tb`, port 8797) in which the web tools, memory, task classification and the cron scheduler are switched off (the `is_worktree` and `auto_commit_mode` keys of its config template are read by nothing, section 24) and a trial cannot switch models (section 10).

@@ -155,8 +155,37 @@ class TestSignalBackend(unittest.TestCase):
         self.assertEqual(len(result["messages"]), 3)
         self.assertEqual(
             json.loads((cli_dir / "argv.json").read_text()),
-            ["-u", "+1BOT", "receive", "--output=json", "--timeout", "60"],
+            ["-u", "+1BOT", "-o", "json", "receive", "--timeout", "60"],
         )
+
+    def test_contacts_round_trip_through_update_contact(self) -> None:
+        """A contact saved by update_contact is listed by name; a renamed one replaces it.
+
+        Each listed contact keeps only its identifying fields.
+        """
+        self.assertEqual(json.loads(self._backend.list_contacts())["contacts"], [])
+        self.assertEqual(json.loads(self._backend.update_contact("+1AAA", "Ann")), {"ok": True})
+        self.assertEqual(json.loads(self._backend.update_contact("+1AAA", "Anoop M")), {"ok": True})
+        contact = {"number": "+1AAA", "name": "Anoop M", "profile_name": "Anoop", "username": None}
+        result = json.loads(self._backend.list_contacts())
+        self.assertEqual(result, {"ok": True, "contacts": [contact]})
+
+    def test_update_contact_failure_reports_stderr(self) -> None:
+        """A nonzero signal-cli exit is reported with its stderr."""
+        result = json.loads(self._backend.update_contact("+FAIL", "X"))
+        self.assertEqual(result, {"ok": False, "error": "Failed to update contact: invalid number"})
+
+    def test_update_contact_missing_cli_returns_error(self) -> None:
+        """A missing signal-cli binary is reported as an error, not raised."""
+        self._backend._signal_cli = "/nonexistent/signal-cli"
+        result = json.loads(self._backend.update_contact("+1AAA", "Ann"))
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["error"])
+
+    def test_list_groups_parses_json(self) -> None:
+        """list_groups asks for JSON the way signal-cli accepts it and parses the groups."""
+        result = json.loads(self._backend.list_groups())
+        self.assertEqual(result, {"ok": True, "groups": [{"id": "G1", "name": "Family"}]})
 
 
 @pytest.mark.usefixtures("isolated_kiss_home")

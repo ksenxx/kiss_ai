@@ -19,7 +19,9 @@
 // * a reconnect asks the picked machine's list again (the daemon's `ready`
 //   fan-out brings this daemon's only);
 // * the open settings sheet saves its edits and reloads for the machine the
-//   drop-down moves to;
+//   drop-down moves to; its "Default model" is that machine's default, picked
+//   among that machine's models and saved there (`saveConfig` stamped
+//   `machine`), like its budget;
 // * a task for a registered machine runs with that machine's own web-tools
 //   setting, not this daemon's toggle.
 //
@@ -603,6 +605,74 @@ test("saving a machine's settings asks for its models again", () => {
   from = posted.length;
   pickMachine(win, '');
   assert.deepStrictEqual(saveAndAsk(from), ['getModels:', 'saveConfig:gpu-box']);
+  win.close();
+});
+
+test("a machine's sheet shows and saves that machine's default model, among its models", () => {
+  const {win, posted} = pickerPage();
+  const field = byId(win, 'cfg-default-model');
+  /** The models the open list of the sheet's "Default model" offers. */
+  const listed = () =>
+    Array.from(
+      win.document.querySelectorAll('#model-list .model-item-name'),
+      el => el.textContent.replace(/\u200e/g, ''),
+    );
+  pickMachine(win, 'gpu-box');
+  click(win, byId(win, 'settings-btn'));
+  // gpu-box has yet to tell its models: the button names none and its
+  // list is empty.  The list that comes fills both.
+  assert.strictEqual(field.dataset.value, '');
+  click(win, field);
+  assert.deepStrictEqual(listed(), []);
+  gpuModels(win, 'gpu-a');
+  assert.deepStrictEqual(listed(), ['gpu-a', 'gpu-b', 'gpu-c']);
+  assert.strictEqual(field.dataset.value, 'gpu-a');
+  // This daemon's list is not this sheet's.
+  send(win, {type: 'models', models: LAPTOP_MODELS, selected: 'laptop-b'});
+  assert.deepStrictEqual(listed(), ['gpu-a', 'gpu-b', 'gpu-c']);
+  assert.strictEqual(field.dataset.value, 'gpu-a');
+
+  // A pick is saved on gpu-box when the sheet closes, with the budget
+  // typed there, and gpu-box's list is asked again.
+  click(win, win.document.querySelectorAll('#model-list .model-item')[1]);
+  assert.strictEqual(field.dataset.value, 'gpu-b');
+  edit(win, 'cfg-max-budget', '9');
+  const from = posted.length;
+  click(win, byId(win, 'settings-panel-close'));
+  assert.deepStrictEqual(
+    ofType(posted.slice(from), 'saveConfig').map(m => [
+      m.machine,
+      JSON.stringify(m.config),
+    ]),
+    [['gpu-box', '{"default_model":"gpu-b","max_budget":9}']],
+  );
+  assert.deepStrictEqual(machinesOf(posted, from, 'getModels'), ['gpu-box']);
+  // Closed, the sheet is this daemon's again.  gpu-box's new default
+  // is the model of its chat, which has none of its own.
+  assert.strictEqual(field.dataset.value, 'laptop-b');
+  gpuModels(win, 'gpu-b');
+  assert.strictEqual(label(win), 'gpu-b');
+  assert.strictEqual(field.dataset.value, 'laptop-b');
+  // A default gpu-box did not adopt is told, the sheet closed or not.
+  const refusal = () =>
+    win.document.querySelector(
+      '.kiss-notification[data-notification-id="settings-machine-error"]',
+    );
+  assert.strictEqual(refusal(), null);
+  send(win, {
+    type: 'configData',
+    forwarded: true,
+    machine: 'gpu-box',
+    config: {max_budget: 9},
+    apiKeys: {},
+    notice: 'No model is available under the name "gpu-z".',
+  });
+  assert.ok(
+    refusal().textContent.includes(
+      'gpu-box: No model is available under the name "gpu-z".',
+    ),
+    refusal().textContent,
+  );
   win.close();
 });
 

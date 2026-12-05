@@ -103,6 +103,36 @@ def _click_root_remove(page, root: str) -> None:
     button.click()
 
 
+# transport.js hands every daemon frame to the app as a window ``message``
+# event.  This listener is registered before the app's (an init script
+# runs before the page's own), so once it has counted a tab snapshot the
+# app has handled that snapshot too: both run in the one dispatch.
+_COUNT_TAB_SNAPSHOTS_JS = """
+window.addEventListener('message', event => {
+  if (event.data && event.data.type === 'tabs_state') {
+    window.__tabSnapshots = (window.__tabSnapshots || 0) + 1;
+  }
+});
+"""
+
+
+def _load_page(page, harness) -> None:
+    """Load the webapp into *page* and wait until its composer is shown
+    and it has taken in the daemon's first tab snapshot.
+
+    A page boots with a placeholder chat of its own.  The snapshot that
+    answers its ``ready`` replaces the placeholder with the registry's
+    chat when an earlier test of the module left one there (a folder
+    pick registers its tab), and that repaints the transcript: a file
+    link a test put into ``#output`` before the snapshot is wiped with
+    the placeholder, and the click on it then waits for nothing.
+    """
+    page.add_init_script(_COUNT_TAB_SNAPSHOTS_JS)
+    goto_retrying_network_change(page, harness.base_url + "/")
+    page.wait_for_selector("#task-input", state="visible", timeout=30000)
+    page.wait_for_function("() => window.__tabSnapshots > 0", timeout=30000)
+
+
 def _open_page(browser, harness, width: int = 1400, received_frames: list[dict] | None = None):
     """Open the remote page in desktop mode with clipboard access and
     record the WS frames the client sends (and, into *received_frames*
@@ -128,8 +158,7 @@ def _open_page(browser, harness, width: int = 1400, received_frames: list[dict] 
             ws.on("framereceived", lambda payload: _record(received, payload))
 
     page.on("websocket", _on_ws)
-    goto_retrying_network_change(page, harness.base_url + "/")
-    page.wait_for_selector("#task-input", state="visible", timeout=30000)
+    _load_page(page, harness)
     page.wait_for_selector("body.remote-desktop", state="attached")
     page.wait_for_function(
         "document.getElementById('meta-workdir').textContent.length > 1",
@@ -2068,12 +2097,7 @@ def test_pdf_scrolls_and_pinch_zooms_on_a_phone(browser, harness, worktree):
     )
     page = context.new_page()
     try:
-        goto_retrying_network_change(page, harness.base_url + "/")
-        page.wait_for_selector("#task-input", state="visible", timeout=30000)
-        page.wait_for_function(
-            "() => window._testApi && window._testApi.getActiveTabId()",
-            timeout=30000,
-        )
+        _load_page(page, harness)
         assert page.locator("body.remote-desktop").count() == 0
         _pdfjs_through_playwright(context)
         _inject_file_link(page, str(harness.work_dir / "report.pdf"), "lnk-pdf")

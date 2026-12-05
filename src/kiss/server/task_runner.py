@@ -50,6 +50,7 @@ from kiss.agents.sorcar.persistence import (
     _save_task_extra,
     _save_task_result,
     _set_chat_project,
+    _task_user,
 )
 from kiss.agents.sorcar.run_config import inherited_keys
 from kiss.agents.sorcar.sea_apply import (
@@ -104,7 +105,9 @@ from kiss.server.json_printer import (
     continued_task_of,
     name_prompts,
     prompt_ids_of,
+    sent_by,
     stamp_event_ts,
+    user_of,
 )
 from kiss.server.tab_registry import TabRegistry
 
@@ -361,11 +364,15 @@ def _retagged(task: str) -> str:
     """Return queued follow-up *task* as the ``<task>`` message that re-runs it.
 
     The message is sent to continue the task the follow-up was
-    (:func:`continued_task_of`: the one its sender had loaded).
+    (:func:`continued_task_of`: the one its sender had loaded), by the
+    user who sent the follow-up (:func:`user_of`).
     """
     message = f"<task>{task}</task>"
     continued = continued_task_of(task)
-    return IdentifiedPrompt(message, continued_task_id=continued) if continued else message
+    return sent_by(
+        IdentifiedPrompt(message, continued_task_id=continued) if continued else message,
+        user_of(task),
+    )
 
 
 def _drain_followup_subtasks(
@@ -403,24 +410,27 @@ def _drain_followup_subtasks(
 def _pending_message_reruns(state: AgentState) -> list[tuple[str, list[Attachment]]]:
     """Under ``STATE_LOCK``: *state*'s undrained steering messages as ``(prompt, files)`` re-runs.
 
-    Consecutive plain messages make one prompt, joined by blank lines
-    in the order they were typed, with their files combined and under
-    the ids of them all (:class:`IdentifiedPrompt`); a
+    Consecutive plain messages of one user make one prompt of that
+    user's, joined by blank lines in the order they were typed, with
+    their files combined and under the ids of them all
+    (:class:`IdentifiedPrompt`); a message of another user starts a
+    re-run of its own, so each is recorded with its sender; a
     ``<task>`` message is a re-run of its own with its own files —
     never joined with a plain one, which ``parse_task_tags`` would then
     drop, and never given another message's files.  The two lists are
     index-aligned by their one writer, ``_route_prompt_to_owner``.
     """
     reruns: list[tuple[str, list[Attachment]]] = []
-    joinable = False  # the last re-run is a plain prompt the next plain message joins
+    joinable = False  # the last re-run is a plain prompt, which a plain message of its user joins
     for text, files in zip(
         state.pending_user_messages, state.pending_user_attachments, strict=True
     ):
         tagged = contains_task_tags(text)
-        if joinable and not tagged:
+        if joinable and not tagged and user_of(text) == user_of(reruns[-1][0]):
             prompt, pooled = reruns[-1]
             joined = IdentifiedPrompt(
                 f"{prompt}\n\n{text}", (*prompt_ids_of(prompt), *prompt_ids_of(text)),
+                user=user_of(prompt),
             )
             reruns[-1] = (joined, pooled + list(files))
         else:
@@ -722,7 +732,9 @@ def _prompt_of(cmd: dict[str, Any]) -> Any:
     sent under ids comes back as an :class:`IdentifiedPrompt`, so every
     answer about it can name them (``name_prompts``); anything else
     comes back as it was sent.  An id is a UUID the page minted: a
-    value that is no short string is not one, and is not echoed.
+    value that is no short string is not one, and is not echoed.  A
+    text also remembers its sender (``user``, the stamp of
+    ``ServerApi.dispatch``; :func:`~kiss.server.json_printer.sent_by`).
 
     Args:
         cmd: The command dict.
@@ -737,7 +749,11 @@ def _prompt_of(cmd: dict[str, Any]) -> Any:
         for i in (raw if isinstance(raw, list) else [])
         if isinstance(i, str) and 0 < len(i) <= _MAX_PROMPT_ID_CHARS
     )
-    return IdentifiedPrompt(prompt, ids) if ids and isinstance(prompt, str) else prompt
+    user = cmd.get("user")
+    return sent_by(
+        IdentifiedPrompt(prompt, ids) if ids and isinstance(prompt, str) else prompt,
+        user if isinstance(user, str) else "",
+    )
 
 
 def _continued_task_named(cmd: dict[str, Any]) -> str:
@@ -1710,7 +1726,9 @@ class _TaskRunnerMixin:
         belong to the submission that has just ended, and the routing
         key (``_state_key``) to the state that has just been torn down.
         Each re-run goes out under the ids of the messages it stands
-        for (``promptIds``), and a ``<task>`` message sent to continue
+        for (``promptIds``) and as a command of the user who sent them
+        (``user``: another user may have typed into the run), and a
+        ``<task>`` message sent to continue
         a task its sender had loaded as the continuation of that one
         (its own ``continueTaskId``, :func:`continued_task_of`).
 
@@ -1731,6 +1749,7 @@ class _TaskRunnerMixin:
             followup = dict(base)
             followup["prompt"] = str(prompt)
             followup["promptIds"] = prompt_ids_of(prompt)
+            followup["user"] = user_of(prompt)
             followup["_leftover"] = True
             continued = continued_task_of(prompt)
             if continued:
@@ -2047,6 +2066,7 @@ class _TaskRunnerMixin:
         system_prompt_override: str = "",
         append_to_system_prompt: str = "",
         append_to_prompt: str = "",
+        user: str = "",
     ) -> None:
         """Broadcast optimistic ``system_prompt``/``prompt`` panels at submit.
 
@@ -2077,6 +2097,9 @@ class _TaskRunnerMixin:
             append_to_prompt: The run's caller-supplied prompt suffix
                 (the wire ``appendToPrompt`` field); appended to the
                 shown prompt, mirroring the executed prompt.
+            user: The user whose command this is (``""``: not known);
+                the ``prompt`` event names them, as the authoritative
+                one will.
         """
         from kiss.core.base import SYSTEM_PROMPT
 
@@ -2089,15 +2112,16 @@ class _TaskRunnerMixin:
             ("system_prompt", system_text),
             ("prompt", prompt + append_to_prompt),
         ):
-            self.printer.broadcast(
+            self.printer.broadcast(name_prompts(
                 {
                     "type": etype,
                     "text": text,
                     "tabId": tab_id,
                     "taskId": "",
                     "early": True,
-                }
-            )
+                },
+                sent_by(text, user),
+            ))
 
     def _resolve_run_state(self, cmd: dict[str, Any]) -> AgentState:
         """Return (or create) the agent state owning this ``run`` command.
@@ -2201,6 +2225,7 @@ class _TaskRunnerMixin:
         is_subagent: bool = False,
         previous_task_id: str | None = None,
         work_dir: str = "",
+        task_text: str = "",
     ) -> None:
         """Wire a freshly allocated task id to its launching UI tab.
 
@@ -2229,6 +2254,7 @@ class _TaskRunnerMixin:
                 ``parentTaskId`` (a ``run_agent`` child).
             previous_task_id: See :meth:`_subscribe_chat_viewers`.
             work_dir: See :meth:`_subscribe_chat_viewers`.
+            task_text: See :meth:`_subscribe_chat_viewers`.
         """
         locked_call(
             self._state_lock,
@@ -2247,6 +2273,7 @@ class _TaskRunnerMixin:
             client_task_id=client_task_id,
             previous_task_id=previous_task_id,
             work_dir=work_dir,
+            task_text=task_text,
         )
 
     def _take_opened_task_pin_locked(self, tab_id: str, chat_id: str) -> str:
@@ -2285,13 +2312,21 @@ class _TaskRunnerMixin:
     def _apply_project_defaults(self, cmd: dict[str, Any], chat_id: str) -> None:
         """Settle the folder of the run *cmd* starts, and its model when its tab or project has one.
 
-        The folder a task runs in and the model it runs on are the
-        command's own (``workDir``, ``model``), else the ones picked in
-        its tab (:meth:`TabRegistry.picks`: the picks every page shows
-        for the tab, whichever page sent the command), else the default
-        of the run's project
-        (:func:`~kiss.agents.sorcar.projects.run_settings`), else the
-        daemon's.  ``_cmd_run`` calls this once the run's chat is known
+        The model a task runs on is the command's own (``model``), else
+        the one picked in its tab (:meth:`TabRegistry.picks`: the picks
+        every page shows for the tab, whichever page sent the command),
+        else the default of the run's project
+        (:func:`~kiss.agents.sorcar.projects.run_project`), else the
+        daemon's.  The folder of a task in no project is settled alike:
+        the command's own (``workDir``), else the one picked in its tab,
+        else the daemon's.  A task in a project runs in the project's
+        default folder, its own or else the daemon's, whatever folder
+        its command names or its tab picked: the folder shown at the
+        top of a chat has no say in a project.  Only a sub-agent
+        dispatch (``parentTaskId``) keeps the folder its command names,
+        the one its calling task sends it to.
+
+        ``_cmd_run`` calls this once the run's chat is known
         and before the run is announced: ``cmd["workDir"]`` holds the
         folder from here on, so the tab's registry row, the ``clear``
         event and the run name one folder, and a picked model or a
@@ -2308,13 +2343,16 @@ class _TaskRunnerMixin:
             chat_id: The chat the run was admitted on.
         """
         picked_folder, picked_model = self.tab_registry.picks(cmd.get("tabId", ""))
-        if not cmd.get("workDir") and picked_folder:
+        project = projects.run_project(chat_id, cmd.get("projectId"))
+        if project is not None and not cmd.get("parentTaskId"):
+            cmd["workDir"] = ""
+        elif not cmd.get("workDir") and picked_folder:
             cmd["workDir"] = picked_folder
         if not cmd.get("model") and picked_model:
             cmd["model"] = picked_model
         if cmd.get("workDir") and cmd.get("model"):
             return
-        settings = projects.run_settings(chat_id, cmd.get("projectId"))
+        settings = projects.stored_settings(project)
         if not cmd.get("workDir"):
             folder = settings.get("default_work_dir", "")
             if folder and not (
@@ -2580,6 +2618,19 @@ class _TaskRunnerMixin:
         # ``_run_task``.  Set unconditionally: a reused agent must not
         # keep a previous run's marking.
         agent.is_cron_job = bool(cmd.get("cronJob"))
+        # Recorded in the row's ``user`` column (see ChatSorcarAgent.user):
+        # whose command this is, as ``ServerApi.dispatch`` stamped it.  A
+        # sub-task runs for its parent's user, as its row will say
+        # (``persistence._add_task``), and for nobody when the parent
+        # has none: its own command came over the dispatching agent's
+        # connection, the machine's.  The stamp stands when the parent's
+        # row is on another machine, whose daemon named that user
+        # (``RemoteTabs.route``).
+        _raw_user = cmd.get("user")
+        _stamped_user = _raw_user if isinstance(_raw_user, str) else ""
+        agent.user = (
+            _task_user(parent_task_id, _stamped_user) if parent_task_id else _stamped_user
+        )
         # The verdict ``cron_agent.is_unattended`` reads (``_unattended``
         # was decided on the submitted text in ``_run_task``, before a
         # SEA's ``prompt()`` could drop the preamble).
@@ -2743,6 +2794,7 @@ class _TaskRunnerMixin:
             system_prompt_override,
             append_to_system_prompt,
             append_to_prompt,
+            agent.user,
         )
 
         # Pre-run task classification (kiss.agents.sorcar.task_classifier),
@@ -2853,6 +2905,10 @@ class _TaskRunnerMixin:
             # loaded a task (the run's own load is its first subtask's,
             # taken above).
             subtask_parents: list[str] = [""] * len(subtasks)
+            # The user each subtask runs for: the submission's sender for
+            # its own ``<task>`` blocks, a queued follow-up's own, who
+            # may be another user.
+            subtask_users: list[str] = [agent.user] * len(subtasks)
             # ``load_config()`` fills every key from ``DEFAULTS``, so a
             # literal fallback here would be unreachable code that can
             # only drift away from the one authoritative default.
@@ -2964,6 +3020,7 @@ class _TaskRunnerMixin:
                 task_prompt = subtasks[subtask_index]
                 if subtask_parents[subtask_index]:
                     agent.resume_from_task_id(subtask_parents[subtask_index])
+                agent.user = subtask_users[subtask_index]
                 # Each subtask's row and failure banner carry that
                 # subtask's OWN usage: ``agent.run`` zeroes the
                 # counters in its ``_reset`` anyway, and zeroing here
@@ -3032,6 +3089,7 @@ class _TaskRunnerMixin:
                         _on_task_id_allocated=partial(
                             on_task_id_allocated,
                             previous_task_id=state.task_id if subtask_index else None,
+                            task_text=str(state.last_user_prompt),
                         ),
                         # Persist the raw ``/xxx text`` (not the SEA's
                         # task text) in the task-history row and the
@@ -3193,6 +3251,7 @@ class _TaskRunnerMixin:
                 if queued_followups:
                     subtask_files.extend(files or None for files in queued_files)
                     subtask_parents.extend(continued_task_of(t) for t in queued_followups)
+                    subtask_users.extend(user_of(t) for t in queued_followups)
                     if append_to_prompt:
                         # Same executed-prompt suffix contract as the
                         # pre-loop application to the submitted
@@ -3731,6 +3790,9 @@ class _TaskRunnerMixin:
         if sub_info:
             extra["subagent"] = sub_info
         extra["chat_parent_id"] = continued_task_id
+        # Whose command this is; the row of a sub-agent takes its
+        # parent's user instead (``_add_task``).
+        extra["user"] = getattr(agent, "user", "")
         task_id, state.chat_id = _add_task(
             prompt, chat_id=state.chat_id, extra=extra,
             # The run's only row, found as an agent's are by a client
@@ -3739,7 +3801,12 @@ class _TaskRunnerMixin:
         )
         if agent is not None:
             agent._chat_id = state.chat_id
-        _append_chat_event({"type": "prompt", "text": prompt}, task_id=task_id)
+        _append_chat_event(
+            name_prompts(
+                {"type": "prompt", "text": prompt}, sent_by(str(prompt), _task_user(task_id)),
+            ),
+            task_id=task_id,
+        )
         result = {
             **_result_event(text, success=success),
             "taskId": str(task_id),
@@ -3883,6 +3950,7 @@ class _TaskRunnerMixin:
         client_task_id: str = "",
         previous_task_id: str | None = None,
         work_dir: str = "",
+        task_text: str = "",
     ) -> None:
         """Subscribe every tab that has *chat_id* open to a new task's stream.
 
@@ -3901,7 +3969,11 @@ class _TaskRunnerMixin:
         broadcast.  For each viewer tab (excluding the launcher,
         which :meth:`_on_run_task_id_allocated` subscribed just
         before) it mirrors the launcher's start
-        sequence: ``clear`` (resets the viewer's replayed content and
+        sequence: ``setTaskText`` (the text that heads the new
+        transcript: without it the viewer would show the new task's
+        events under the text of the task it showed before, which is
+        what a second user's tab on the chat is), ``clear`` (resets the
+        viewer's replayed content and
         per-tab stream state) followed by ``status running=True``
         (flips the viewer's spinner / stop button), after which the
         printer's per-subscriber fan-out delivers every live event.
@@ -3923,6 +3995,8 @@ class _TaskRunnerMixin:
                 viewer's ``clear`` as in the launcher's (see
                 ``commands._announce_run_locked``); ``""`` leaves the
                 field out.
+            task_text: The text of the task, as its history row has
+                it; ``""`` sends no ``setTaskText``.
         """
         if not chat_id:
             return
@@ -3958,6 +4032,7 @@ class _TaskRunnerMixin:
                 viewer_status,
                 previous_task_id,
                 work_dir,
+                task_text,
             )
 
     def _chat_viewer_tabs_locked(self, chat_id: str, source_tab_id: str) -> list[str]:
@@ -3976,6 +4051,7 @@ class _TaskRunnerMixin:
         viewer_status: dict[str, Any],
         previous_task_id: str | None,
         work_dir: str,
+        task_text: str,
     ) -> None:
         """Under ``_state_lock``: subscribe an idle *viewer_tab_id* to *task_id*'s stream.
 
@@ -4003,6 +4079,10 @@ class _TaskRunnerMixin:
         self.printer.subscribe_tab(task_id, viewer_tab_id)
         if watching_run:
             return
+        if task_text:
+            self.printer.broadcast(
+                {"type": "setTaskText", "text": task_text, "tabId": viewer_tab_id},
+            )
         start: dict[str, Any] = {"type": "clear", "chat_id": chat_id, "tabId": viewer_tab_id}
         if work_dir:
             start["workDir"] = work_dir
@@ -4511,6 +4591,12 @@ class _TaskRunnerMixin:
         thread, where an unstamped event is routed to the task's tab
         subscribers only (none, once the user closed the task's tabs)
         and a History panel with no tab on the task would miss it.
+
+        The answer is a user message, and whoever is signed in may give
+        it, not only the user the task runs for.  It remembers its
+        sender (``_deliver_user_answer``), and the printer is told, so
+        that the ``tool_result`` event of this call names that user, in
+        the live broadcast and in the stored event.
         """
         state = self._resolve_task_state()
         q = state.user_answer_queue if state is not None else None
@@ -4524,7 +4610,9 @@ class _TaskRunnerMixin:
             # client after its answer already closed it.
             locked_call(self._state_lock, self._publish_ask, q, state, question)
             self.printer.broadcast({"type": "tasks_updated", "tabId": ""})
-            return self._await_user_response(q)
+            answer = self._await_user_response(q)
+            self.printer.answer_given_by(user_of(answer))
+            return answer
         finally:
             if state is not None:
                 locked_call(self._state_lock, state.clear_pending_ask)

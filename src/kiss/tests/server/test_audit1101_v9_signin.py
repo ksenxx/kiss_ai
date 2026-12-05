@@ -413,7 +413,9 @@ def test_a_login_whose_relay_cannot_start_is_ended_and_reported(home: Path) -> N
         assert login._ending == []
         assert not _relay_threads()
         (proc,) = _hook_processes(hook)
-        assert proc.returncode == -signal.SIGTERM
+        # As after a cancel: the close of its stdin races the SIGTERM sent
+        # right after it, and a hook that sees the EOF first exits 0.
+        assert proc.returncode in (0, -signal.SIGTERM)
         assert proc.stdin is not None and proc.stdin.closed
         assert proc.stdout is not None and proc.stdout.closed
     finally:

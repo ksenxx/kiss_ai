@@ -11,7 +11,8 @@
 //   `pickedModel`, `pickedModelMachine`): the page shows them and its
 //   next submit carries them, wherever they were made, and a pick that
 //   is gone from a row is gone here.  The page keeps none of its own: a
-//   reloaded page has the picks the daemon lists.
+//   reloaded page has the picks the daemon lists.  A chat in a project
+//   runs in its project's folder, whatever folder its row names.
 // * A pick made here is shown at once and told to the daemon with the
 //   tab and a token (`pickWorkDir`, `selectModel`).  It stands until the
 //   snapshot that echoes the token, whatever older snapshots say, and
@@ -129,6 +130,13 @@ function pickModel(win, posted, name) {
   return lastMsg(posted, 'selectModel');
 }
 
+/** Pick project `id` ('' for none) in the chat header's project drop-down. */
+function pickProject(win, id) {
+  const select = byId(win, 'chat-project');
+  select.value = id;
+  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+}
+
 /** Send `text` and return the folder and the model its `submit` names. */
 function submitted(win, posted, text) {
   const before = ofType(posted, 'submit').length;
@@ -140,7 +148,7 @@ function submitted(win, posted, text) {
   return [sent[before].workDir, sent[before].model];
 }
 
-test('the picks the daemon lists for a tab are shown and run with, wherever they were made; a reloaded page has them from the daemon alone', () => {
+test('the picks the daemon lists for a tab are shown and run with, wherever they were made, but for the folder of a chat in a project; a reloaded page has them from the daemon alone', () => {
   const before = openPage();
   const {win, posted} = before;
   snapshot(win, [row('t1'), row('t2')]);
@@ -155,6 +163,19 @@ test('the picks the daemon lists for a tab are shown and run with, wherever they
     '/work/other',
     'other',
   ]);
+  // In a project that has a folder and a model of its own the chat
+  // runs in the project's folder, and on the model picked for it still.
+  const settings = {default_work_dir: '/work/paper', default_model: 'fresh'};
+  const paper = {id: 'p1', name: 'Paper', description: '', settings};
+  send(win, {type: 'projects', projects: [paper], chatProjects: {}});
+  pickProject(win, 'p1');
+  assert.deepStrictEqual(shown(win), ['/work/paper', 'other']);
+  assert.deepStrictEqual(submitted(win, posted, 'write'), [
+    '/work/paper',
+    'other',
+  ]);
+  pickProject(win, '');
+  assert.deepStrictEqual(shown(win), ['/work/other', 'other']);
   // And for a chat in the background: the chat on screen stays as it
   // is, the other one shows its picks when it comes on screen.
   const others = {pickedWorkDir: '/work/third', pickedModel: 'fresh'};

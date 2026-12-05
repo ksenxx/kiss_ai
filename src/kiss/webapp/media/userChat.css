@@ -1,0 +1,1337 @@
+/* Author: Koushik Sen (ksen@berkeley.edu)
+   Contributors:
+   Koushik Sen (ksen@berkeley.edu)
+   add your name here */
+
+/* The user chat (userChat.js): a direct-message conversation in an
+   editor tab.  Every colour, size, radius and layer is a token of
+   main.css, so the chat follows the page's dark and light looks.  The
+   view is a container: under 640px of its own width (a phone, a narrow
+   split) the thread takes the place of the conversation, the emoji
+   picker becomes a sheet at the bottom and the bar of a message
+   leaves most of its buttons to a menu. */
+
+.uc-view {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  overflow: hidden;
+  container: uc / inline-size;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: var(--fs-base);
+}
+
+/* The layers of a pane are its own: what is raised in it (the bar of
+   a message, "2 new messages") stays under what lies over the pane,
+   the thread of a narrow view. */
+.uc-pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  isolation: isolate;
+}
+
+/* A pane takes the focus of a press on what is no control of it (its
+   header), so that the keys stay with the view.  It is no stop of the
+   Tab key and shows no ring. */
+.uc-pane:focus-visible { outline: none; }
+
+.uc-main { flex: 1 1 auto; }
+
+.uc-thread {
+  flex: 0 0 min(420px, 45%);
+  border-left: 1px solid var(--border);
+}
+
+/* Flex and grid boxes, which the `hidden` attribute alone would not hide. */
+.uc-pane[hidden],
+.uc-blank[hidden],
+.uc-jump[hidden],
+.uc-edit-bar[hidden],
+.uc-chips[hidden],
+.uc-rec[hidden],
+.uc-suggest[hidden] { display: none; }
+
+/* ---- The header: who, online or not, typing or not ---- */
+
+.uc-header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-2-5);
+  min-height: 52px;
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.uc-face { position: relative; flex: 0 0 auto; }
+
+.uc-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-lg);
+  background: var(--selected);
+  color: var(--fg);
+  font-size: var(--fs-base);
+  font-weight: 600;
+  user-select: none;
+}
+
+.uc-dot {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--bg);
+  border-radius: var(--radius-round);
+  background: var(--faint);
+}
+
+.uc-dot.uc-online { background: var(--green); }
+
+.uc-who { flex: 1 1 auto; min-width: 0; }
+
+.uc-peer {
+  flex: 1 1 auto;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uc-status {
+  min-height: 1.4em;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: var(--fs-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uc-status.uc-typing { color: var(--fg); font-style: italic; }
+
+/* ---- In place of the list: loading, or why the chat is not there ---- */
+
+.uc-blank {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-6);
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.uc-blank-title { font-size: var(--fs-lg); font-weight: 600; }
+
+.uc-blank-text { max-width: 440px; margin-bottom: var(--space-2); color: var(--dim); }
+
+.uc-blanked > .uc-scroll,
+.uc-blanked > .uc-jump { display: none; }
+
+/* ---- The list ---- */
+
+/* The view moves the list itself when an earlier page comes in. */
+.uc-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overflow-anchor: none;
+}
+
+/* A short conversation sits at the bottom, next to the text box. */
+.uc-list {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: 100%;
+  padding: var(--space-3) 0 var(--space-2);
+}
+
+.uc-top {
+  padding: var(--space-4);
+  color: var(--dim);
+  font-size: var(--fs-md);
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.uc-top:empty { display: none; }
+
+/* What it says before its "Try again". */
+.uc-top-text { margin-right: var(--space-3); }
+
+.uc-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  color: var(--dim);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.uc-divider::before,
+.uc-divider::after { flex: 1 1 0; height: 1px; background: var(--border); content: ''; }
+
+.uc-divider.uc-new { color: var(--error); }
+
+.uc-divider.uc-new::before,
+.uc-divider.uc-new::after { background: color-mix(in srgb, var(--error) 55%, transparent); }
+
+/* "2 new messages", over the end of the list and over the bar of a
+   message there, the raised one too (.uc-rail). */
+.uc-jump {
+  position: relative;
+  z-index: var(--z-float-top);
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  align-self: center;
+  gap: var(--space-1-5);
+  height: 30px;
+  margin: -38px 0 var(--space-2);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-md);
+  color: var(--fg);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.uc-jump:hover { border-color: var(--border-hover); }
+
+/* ---- A message ---- */
+
+.uc-row {
+  /* The height of the bar of what can be done with the message (.uc-bar). */
+  --uc-bar: calc(28px + 2 * var(--space-0-5) + 2px);
+
+  position: relative;
+  display: flex;
+  gap: var(--space-2-5);
+  padding: var(--space-1-5) var(--space-4) var(--space-1);
+}
+
+.uc-row:hover,
+.uc-row:focus-within { background: var(--hover); }
+
+.uc-row:focus-visible { outline-offset: -1px; }
+
+.uc-row.uc-editing { background: color-mix(in srgb, var(--yellow) 14%, transparent); }
+
+.uc-gutter { position: relative; flex: 0 0 36px; }
+
+/* The time of a message under another's name, while the pointer or
+   the focus is on it: where the avatar would be, and a step into the
+   gap beside it, so that "12:44 PM" has its room before the view's
+   edge. */
+.uc-gutter-time {
+  position: absolute;
+  top: var(--space-0-5);
+  right: calc(-1 * var(--space-1));
+  display: none;
+  color: var(--dim);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+
+.uc-row.uc-grouped { padding-top: var(--space-0-5); }
+
+.uc-grouped .uc-avatar,
+.uc-grouped .uc-meta { display: none; }
+
+.uc-grouped:hover .uc-gutter-time,
+.uc-grouped:focus-within .uc-gutter-time { display: block; }
+
+.uc-content { flex: 1 1 auto; min-width: 0; }
+
+.uc-meta { display: flex; align-items: baseline; gap: var(--space-2); }
+
+/* A long name is cut; the time stays whole beside it. */
+.uc-sender {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uc-time { flex: 0 0 auto; color: var(--dim); font-size: var(--fs-sm); }
+
+.uc-files:empty,
+.uc-previews:empty,
+.uc-reactions:empty,
+.uc-summary:empty,
+.uc-state:empty { display: none; }
+
+.uc-edited { color: var(--dim); font-size: var(--fs-sm); }
+
+.uc-tombstone { color: var(--faint); font-style: italic; }
+
+.uc-unsent .uc-body,
+.uc-unsent .uc-files { opacity: 0.6; }
+
+.uc-failed .uc-body,
+.uc-failed .uc-files { opacity: 1; }
+
+.uc-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+  font-size: var(--fs-sm);
+}
+
+.uc-sending { color: var(--faint); }
+
+.uc-send-error { color: var(--error); }
+
+/* What can be done with a message: over its top right corner while
+   the pointer or the focus is on the row.  It stays in the tab order
+   when it is not shown, so the Tab key reaches it from the row.  It
+   lies over the free end of the line of the name and the time, clear
+   of the message's text and of the message before it.
+
+   The list cuts off what is above its upper edge, and the bar of the
+   row at that edge would be there.  So the bar stands in a rail, from
+   where it belongs to the end of the row, and sticks to that edge: it
+   moves down the rail as far as it must to stay in the list.  Its
+   lower margin lets all of it but a strip leave the rail, so the bar
+   of a row lower than itself stays whole too, over the row after it,
+   until its own row has left the list. */
+.uc-rail {
+  position: absolute;
+  z-index: var(--z-raised);
+  top: calc(-1 * var(--space-1-5));
+  right: var(--space-4);
+  bottom: 0;
+  pointer-events: none;
+}
+
+.uc-bar {
+  position: sticky;
+  top: var(--space-0-5);
+  display: flex;
+  gap: var(--space-0-5);
+  margin-bottom: calc(var(--space-1) - var(--uc-bar));
+  padding: var(--space-0-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-md);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.uc-bar:empty { display: none; }
+
+.uc-row:hover .uc-bar,
+.uc-row:focus-within .uc-bar { opacity: 1; pointer-events: auto; }
+
+/* Two bars are on show when the pointer is on one row and the focus
+   in another, and they can share their place: at the list's upper
+   edge, and over a row lower than a bar.  The one on top, which
+   takes the press, is the bar of the row the user is at.  That is
+   the pointer's row; where nothing can point (a touch screen with
+   no mouse: a row keeps the pointer's state from the last tap on it)
+   it is the focus's row.  (`not`, for Chromium holds `any-hover:
+   none` true as well when only some of the inputs cannot hover.) */
+@media (any-hover: hover) {
+  .uc-row:hover .uc-rail { z-index: var(--z-float); }
+}
+
+@media not all and (any-hover: hover) {
+  .uc-row:focus-within .uc-rail { z-index: var(--z-float); }
+}
+
+/* A row without that line (a message under another's name) and a bar
+   too tall for it (a finger's buttons) have no free place in the row:
+   the bar stands on the row, where it covers the end of the message
+   before it and never the text of its own.  (--uc-bar is the height
+   of the bar: a button, and twice its padding and its border.) */
+.uc-grouped .uc-rail,
+body.remote-mobile .uc-rail { top: calc(var(--space-1) - var(--uc-bar)); }
+
+body.remote-mobile .uc-row { --uc-bar: calc(36px + 2 * var(--space-0-5) + 2px); }
+
+/* A wide bar shows all its buttons but the last one, More.  A
+   finger's bar and the bar of a narrow view (at the end of this file)
+   show the first ones and More, which opens a menu of the rest
+   (.uc-menu): three buttons cover little of the message before. */
+.uc-bar .uc-bar-more { display: none; }
+
+body.remote-mobile .uc-bar-rest { display: none; }
+
+body.remote-mobile .uc-bar-more { display: inline-flex; }
+
+/* While that menu is open the focus is in it: its button looks
+   pressed, the bar stays and the row looks as it does under the
+   pointer.  The rules with :has() stand alone, so that a browser
+   that does not know it loses nothing else; :where() leaves a row
+   that is being edited its colour, as the pointer does. */
+.uc-bar-more[aria-expanded="true"] { background: var(--hover-strong); color: var(--fg); }
+
+.uc-bar:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
+
+.uc-row:where(:has(.uc-bar [aria-expanded="true"])) { background: var(--hover); }
+
+/* ---- The text of a message (userChatFormat.js) ---- */
+
+.uc-text { line-height: 1.5; overflow-wrap: anywhere; }
+
+.uc-text > * + * { margin-top: var(--space-1-5); }
+
+.uc-text ul,
+.uc-text ol { padding-left: var(--space-6); }
+
+.uc-text blockquote {
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--border-hover);
+}
+
+.uc-text blockquote > * + * { margin-top: var(--space-1-5); }
+
+.uc-link { color: var(--accent); text-decoration: none; }
+
+.uc-link:hover { text-decoration: underline; }
+
+.uc-code-inline {
+  padding: 1px var(--space-1);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--code-bg);
+  color: var(--code-inline-fg);
+  font-family: var(--font-mono);
+  font-size: var(--fs-inline-code);
+}
+
+.uc-code,
+.uc-snippet {
+  overflow: auto;
+  padding: var(--space-2) var(--space-3);
+  background: var(--code-bg);
+  font-family: var(--font-mono);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  white-space: pre;
+  tab-size: 4;
+}
+
+.uc-code { border: 1px solid var(--border-soft); border-radius: var(--radius-md); }
+
+/* The page's highlight.js theme colours the tokens.  main.css paints a
+   highlighted block as a surface of its own (with !important, for the
+   reason it gives there); in a message the <pre> above is that
+   surface, as in the Markdown of the task chat. */
+.uc-view pre .hljs {
+  display: block;
+  overflow: visible;
+  padding: 0 !important;
+  border: none;
+  border-radius: 0;
+  background: none !important;
+  font-family: inherit;
+  font-size: inherit;
+}
+
+/* The accent, a step toward the text's colour: on its own tint the
+   plain accent is too faint to read in the light look. */
+.uc-mention {
+  padding: 0 var(--space-0-5);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: color-mix(in srgb, var(--accent) 75%, var(--fg));
+}
+
+.uc-mention-own {
+  background: color-mix(in srgb, var(--yellow) 30%, transparent);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.uc-action { color: var(--dim); font-style: italic; }
+
+.uc-jumbo { font-size: calc(var(--fs-2xl) * 1.5); line-height: 1.25; }
+
+/* The emoji of such a message are one text, line breaks included. */
+.uc-jumbo p { white-space: pre-wrap; }
+
+/* An emoji is drawn by the system's colour font, also where a text
+   font that comes before it has a black and white glyph for it.  The
+   font is taken for the emoji alone: a space between two of them
+   keeps the width it has in the text's font. */
+@font-face {
+  font-family: uc-emoji;
+  src: local('Apple Color Emoji'), local('Segoe UI Emoji'), local('Noto Color Emoji');
+  unicode-range: U+23, U+2A, U+30-39, U+A9, U+AE, U+200D, U+203C-2BFF, U+3030, U+303D, U+3297, U+3299, U+FE0F, U+1F000-1FFFF, U+E0020-E007F;
+}
+
+.uc-emoji,
+.uc-jumbo,
+.uc-reaction-emoji,
+.uc-option-glyph,
+.uc-picker-tab,
+.uc-picker-cell { font-family: uc-emoji, var(--font-ui); }
+
+/* ---- Files ---- */
+
+.uc-files {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin-top: var(--space-1-5);
+}
+
+.uc-file { position: relative; max-width: 100%; }
+
+.uc-file-audio,
+.uc-file-video { display: flex; align-items: center; gap: var(--space-1); }
+
+.uc-file-text,
+.uc-file-file {
+  width: min(560px, 100%);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.uc-file-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-1-5) var(--space-1-5) var(--space-2-5);
+}
+
+.uc-file-name {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uc-file-info {
+  flex: 1 1 auto;
+  color: var(--dim);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+
+/* In a card the name comes first: its kind and size have the room
+   the name leaves.  Where that is too little for all of them, they
+   wrap as one word under the empty first line, out of the box: half
+   a size says nothing. */
+.uc-file-head .uc-file-info {
+  display: flex;
+  flex-basis: 0;
+  flex-wrap: wrap;
+  min-width: 0;
+  height: 1.5em;
+  overflow: hidden;
+}
+
+.uc-file-head .uc-file-info::before { content: '\200b'; }
+
+/* The eight lines a preview holds at most (PREVIEW_LINES) show whole,
+   also over the scrollbar of a long line. */
+.uc-snippet { max-height: 13.5em; border-top: 1px solid var(--border-soft); }
+
+.uc-expanded .uc-snippet { max-height: 480px; }
+
+/* A picture: a box that is there before the picture is, at most as
+   wide as 360px and the list, with a small picture in its middle.
+   One whose size the sender named (`uc-sized`) has the picture's
+   shape and room at once: as wide as a height of 320px gives, and no
+   larger than the picture in its frame (its width `--uc-w`, its
+   height that width by its shape, each with the two lines of the
+   border), so that a small picture has no empty room around it.
+   (The width is no percentage: one would count for nothing in a box
+   that takes its width from this one, and the box would grow when the
+   picture comes.)  A picture smaller than its room is not blown up. */
+.uc-image {
+  display: grid;
+  place-items: center;
+  min-width: 48px;
+  max-width: min(360px, 100%);
+  min-height: 48px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  cursor: zoom-in;
+}
+
+.uc-image img { display: block; max-width: 100%; max-height: 320px; }
+
+.uc-image.uc-sized {
+  width: min(320px * var(--uc-ratio), var(--uc-w) + 2px);
+  max-height: min(320px, var(--uc-w) / var(--uc-ratio) + 2px);
+  aspect-ratio: var(--uc-ratio);
+}
+
+.uc-image.uc-sized img { width: 100%; height: 100%; max-height: none; object-fit: scale-down; }
+
+.uc-file-image .uc-file-save {
+  position: absolute;
+  top: var(--space-1-5);
+  right: var(--space-1-5);
+  border: 1px solid var(--border);
+  background: var(--menu-bg);
+  opacity: 0;
+}
+
+.uc-file-image:hover .uc-file-save,
+.uc-file-image .uc-file-save:focus-visible { opacity: 1; }
+
+/* A player is no wider than a file's card; it gives way to the
+   button beside it, and its name is cut. */
+.uc-player {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 560px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--fs-base);
+  cursor: pointer;
+}
+
+.uc-player:hover { border-color: var(--border-hover); }
+
+.uc-media { display: block; min-width: 0; max-width: min(440px, 100%); }
+
+.uc-media:focus-visible { outline: 1px solid var(--ring-focus); outline-offset: 1px; }
+
+video.uc-media { max-height: 320px; border-radius: var(--radius-lg); background: var(--ink); }
+
+/* A file that is on its way, and one that did not come. */
+.uc-loading { animation: uc-wait 1.2s ease-in-out infinite; cursor: progress; }
+
+.uc-load-failed { border-color: var(--error); color: var(--error); }
+
+.uc-image.uc-load-failed::after {
+  display: block;
+  padding: var(--space-3);
+  content: 'Not loaded. Press to try again.';
+  font-size: var(--fs-sm);
+}
+
+/* The line needs room in the box of a small picture too: that box is
+   as wide again as a height of 320px gives, and as high as it was, so
+   that nothing under it moves. */
+.uc-image.uc-sized.uc-load-failed { width: calc(320px * var(--uc-ratio)); }
+
+@keyframes uc-wait {
+  50% { opacity: 0.45; }
+}
+
+/* ---- Link previews, reactions, the thread's count ---- */
+
+.uc-previews {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  margin-top: var(--space-1-5);
+}
+
+.uc-preview {
+  position: relative;
+  max-width: 560px;
+  padding: var(--space-0-5) var(--space-8) var(--space-0-5) var(--space-3);
+  border-left: 3px solid var(--border-hover);
+  overflow-wrap: anywhere;
+}
+
+.uc-preview-site { color: var(--dim); font-size: var(--fs-sm); }
+
+.uc-preview-title { display: block; color: var(--accent); font-weight: 600; text-decoration: none; }
+
+a.uc-preview-title:hover { text-decoration: underline; }
+
+/* Three lines of the description, the cut marked as in the app's
+   other cut texts. */
+.uc-preview-text {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: var(--fs-md);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.uc-preview-remove { position: absolute; top: 0; right: 0; opacity: 0; }
+
+.uc-preview:hover .uc-preview-remove,
+.uc-preview-remove:focus-visible { opacity: 1; }
+
+.uc-reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-top: var(--space-1-5);
+}
+
+.uc-reaction {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 26px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface2);
+  color: var(--fg);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.uc-reaction:hover { border-color: var(--border-hover); }
+
+.uc-reaction[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.uc-reaction-emoji { font-size: var(--fs-base); line-height: 1; }
+
+.uc-reaction-count { font-variant-numeric: tabular-nums; }
+
+.uc-reaction-add { color: var(--dim); }
+
+.uc-summary { margin-top: var(--space-1); }
+
+.uc-thread-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin-left: calc(-1 * var(--space-1-5));
+  padding: var(--space-0-5) var(--space-1-5);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--accent);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.uc-thread-link:hover { border-color: var(--border); background: var(--bg); }
+
+.uc-thread-last { color: var(--dim); font-size: var(--fs-sm); font-weight: 400; }
+
+/* ---- Buttons ---- */
+
+.uc-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-lg);
+  background: var(--surface2);
+  color: var(--fg);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-base), border-color var(--dur-base);
+}
+
+.uc-btn:hover { border-color: var(--border-hover); background: var(--hover); }
+
+.uc-btn-primary,
+.uc-btn-primary:hover { border-color: transparent; background: var(--primary-bg); color: var(--primary-fg); }
+
+.uc-btn-primary:hover { background: var(--primary-hover-bg); }
+
+/* The choice that destroys, as the app's other ones: the error colour
+   as its text and hairline, a wash of it under the pointer. */
+.uc-btn-danger { border-color: color-mix(in srgb, var(--error) 45%, transparent); color: var(--error); }
+
+.uc-btn-danger:hover {
+  border-color: var(--error);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+}
+
+.uc-icon-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--icon);
+  cursor: pointer;
+}
+
+.uc-icon-btn:hover { background: var(--hover-strong); color: var(--fg); }
+
+.uc-icon-btn:disabled { background: transparent; color: var(--icon); opacity: 0.35; cursor: default; }
+
+.uc-icon { display: inline-flex; flex: 0 0 auto; }
+
+.uc-icon svg { display: block; }
+
+/* B, I, U and S of the formatting bar, each drawn the way it formats. */
+.uc-letter { font-size: var(--fs-base); font-weight: 700; }
+
+.uc-letter-italic { font-family: Georgia, 'Times New Roman', serif; font-style: italic; font-weight: 500; }
+
+.uc-letter-underline { font-weight: 500; text-decoration: underline; }
+
+.uc-letter-strike { font-weight: 500; text-decoration: line-through; }
+
+/* A finger gets the 36px target of the app's other icon buttons. */
+body.remote-mobile .uc-icon-btn { width: 36px; height: 36px; }
+
+/* ---- The composer ---- */
+
+.uc-composer {
+  position: relative;
+  flex: 0 0 auto;
+  padding: 0 var(--space-4) var(--space-3);
+}
+
+/* The raised box of the app's own composer. */
+.uc-box {
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-xl);
+  background: var(--surface2);
+  box-shadow: var(--shadow-sm);
+  transition: border-color var(--dur-base);
+}
+
+.uc-box:focus-within { border-color: var(--border-hover); }
+
+.uc-edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  background: color-mix(in srgb, var(--yellow) 14%, transparent);
+  color: var(--fg);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.uc-toolbar {
+  display: flex;
+  gap: var(--space-0-5);
+  overflow-x: auto;
+  padding: var(--space-1) var(--space-1-5);
+  border-bottom: 1px solid var(--border-soft);
+  scrollbar-width: none;
+}
+
+/* Ten buttons are narrower before the last one is out of sight. */
+.uc-toolbar .uc-icon-btn { flex-shrink: 1; min-width: 24px; }
+
+.uc-input {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3);
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-base);
+  line-height: 1.5;
+  resize: none;
+}
+
+.uc-input::placeholder { color: var(--faint); }
+
+.uc-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  padding: var(--space-1) var(--space-1-5);
+}
+
+.uc-send,
+.uc-send:hover { margin-left: auto; background: var(--primary-bg); color: var(--primary-fg); }
+
+.uc-send:hover { background: var(--primary-hover-bg); }
+
+.uc-send:disabled { background: transparent; color: var(--icon); }
+
+.uc-file-input { display: none; }
+
+.uc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-3) var(--space-1-5);
+}
+
+.uc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  max-width: 100%;
+  padding: var(--space-0-5) var(--space-0-5) var(--space-0-5) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+  font-size: var(--fs-sm);
+}
+
+/* The name keeps its width (a long one is cut at 180px); what is said
+   about the file wraps in the room beside it. */
+.uc-chip-name {
+  flex: 0 0 auto;
+  max-width: 180px;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uc-chip-info { min-width: 0; color: var(--dim); overflow-wrap: anywhere; }
+
+.uc-chip-bar { width: 56px; height: 6px; accent-color: var(--accent); }
+
+.uc-chip-failed { border-color: var(--error); }
+
+.uc-chip-failed .uc-chip-info { color: var(--error); }
+
+.uc-rec {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-3);
+  border-top: 1px solid var(--border-soft);
+  font-size: var(--fs-md);
+}
+
+.uc-rec[data-state="recording"] .uc-rec-label::before {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: var(--space-1-5);
+  border-radius: var(--radius-round);
+  background: var(--red);
+  content: '';
+  animation: uc-wait 1.2s ease-in-out infinite;
+}
+
+.uc-rec-time { margin-right: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
+
+.uc-rec-preview {
+  width: 96px;
+  height: 54px;
+  border-radius: var(--radius-md);
+  background: var(--ink);
+  object-fit: cover;
+}
+
+.uc-notice {
+  margin-top: var(--space-1);
+  color: var(--error);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+/* The list that finishes `:ta` and `@k`: over the text box. */
+.uc-suggest {
+  position: absolute;
+  bottom: 100%;
+  left: var(--space-4);
+  z-index: var(--z-popup);
+  min-width: 240px;
+  max-width: calc(100% - 2 * var(--space-4));
+  max-height: 300px;
+  margin-bottom: var(--space-1);
+  overflow-y: auto;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.uc-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.uc-option:hover,
+.uc-option[aria-selected="true"] { background: var(--hover-strong); }
+
+.uc-option-glyph:empty,
+.uc-option-about:empty { display: none; }
+
+.uc-option-label { font-weight: 600; }
+
+.uc-option-about {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: var(--fs-sm);
+  text-overflow: ellipsis;
+}
+
+/* ---- Pop-ups: the emoji picker, a menu, a dialog, a picture in full ---- */
+
+.uc-picker {
+  position: absolute;
+  top: var(--uc-top);
+  left: var(--uc-left);
+  z-index: var(--z-popup);
+  display: flex;
+  flex-direction: column;
+  width: 336px;
+  max-width: calc(100% - 2 * var(--space-2));
+  height: 380px;
+  max-height: calc(100% - 2 * var(--space-2));
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.uc-picker-search,
+.uc-field-input {
+  display: block;
+  padding: var(--space-1-5) var(--space-2-5);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-lg);
+  background: var(--surface2);
+  color: var(--fg);
+  font-size: var(--fs-base);
+}
+
+.uc-picker-search:focus,
+.uc-field-input:focus { border-color: var(--accent); outline: 1px solid var(--accent); }
+
+.uc-picker-search { flex: 0 0 auto; margin: var(--space-2); }
+
+/* The browser's cross that empties the field: grey as the app's
+   icons, not the browser's blue. */
+.uc-picker-search::-webkit-search-cancel-button { opacity: 0.6; cursor: pointer; filter: grayscale(1); }
+
+.uc-picker-tabs {
+  display: flex;
+  flex: 0 0 auto;
+  padding: 0 var(--space-1-5) var(--space-1);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.uc-picker-tab,
+.uc-picker-cell {
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--fg);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.uc-picker-tab { flex: 1 1 0; height: 30px; font-size: var(--fs-base); }
+
+.uc-picker-cell { aspect-ratio: 1; font-size: var(--fs-xl); }
+
+.uc-picker-tab:hover,
+.uc-picker-cell:hover,
+.uc-picker-cell:focus-visible { background: var(--hover-strong); }
+
+/* The tab of the category that the grid shows at its top. */
+.uc-picker-tab[aria-pressed="true"] { background: var(--selected); }
+
+/* The category buttons scroll this box to a title's offsetTop. */
+.uc-picker-grid {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 var(--space-2) var(--space-2);
+}
+
+.uc-picker-title {
+  padding: var(--space-2) var(--space-1) var(--space-1);
+  color: var(--dim);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.uc-picker-cells { display: grid; grid-template-columns: repeat(8, 1fr); }
+
+.uc-picker-none { padding: var(--space-6) var(--space-3); color: var(--dim); text-align: center; }
+
+/* The menu of the buttons that a narrow bar leaves out, by the More
+   button of the bar: the card of the app's own menus. */
+.uc-menu {
+  position: absolute;
+  top: var(--uc-top);
+  left: var(--uc-left);
+  z-index: var(--z-popup);
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  max-width: calc(100% - 2 * var(--space-2));
+  max-height: calc(100% - 2 * var(--space-2));
+  overflow-y: auto;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-2xl);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.uc-menu-item {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 var(--space-2-5);
+  border: none;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.uc-menu-item:hover,
+.uc-menu-item:focus-visible { background: var(--hover); outline: none; }
+
+/* A finger gets the height of its other targets. */
+body.remote-mobile .uc-menu-item { min-height: 36px; }
+
+.uc-backdrop {
+  position: absolute;
+  z-index: var(--z-dialog);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background: var(--scrim);
+  inset: 0;
+}
+
+.uc-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: min(540px, 100%);
+  max-height: 100%;
+  overflow-y: auto;
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-2xl);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-lg);
+  overflow-wrap: anywhere;
+}
+
+.uc-dialog-title { font-size: var(--fs-lg); font-weight: 600; }
+
+.uc-dialog-text { color: var(--dim); }
+
+.uc-dialog-error { color: var(--error); font-size: var(--fs-md); }
+
+.uc-dialog-buttons { display: flex; justify-content: flex-end; gap: var(--space-2); }
+
+.uc-field { display: block; color: var(--dim); font-size: var(--fs-md); }
+
+.uc-field-name { display: block; margin-bottom: var(--space-1); }
+
+.uc-field-input { width: 100%; }
+
+.uc-field-text {
+  min-height: 140px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-md);
+  resize: vertical;
+}
+
+.uc-lightbox { background: var(--scrim-strong); }
+
+.uc-lightbox-box {
+  display: flex;
+  flex-direction: column;
+  max-width: 100%;
+  max-height: 100%;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.uc-lightbox-bar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+}
+
+.uc-lightbox-bar .uc-file-name { flex: 1 1 auto; }
+
+.uc-lightbox-image {
+  display: block;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+
+/* The box of a pop-up takes the focus of a press on what is no
+   control of it (its text, its edge), so that the keys stay with the
+   pop-up.  It is no stop of the Tab key and shows no ring. */
+.uc-picker:focus-visible,
+.uc-menu:focus-visible,
+.uc-dialog:focus-visible,
+.uc-lightbox-box:focus-visible { outline: none; }
+
+/* What files dragged over the view see. */
+.uc-drop {
+  position: absolute;
+  z-index: var(--z-dialog);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent);
+  border-radius: var(--radius-2xl);
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  pointer-events: none;
+  inset: var(--space-2);
+}
+
+.uc-dropping .uc-drop { display: flex; }
+
+/* A word in passing ("Copied the text."), in the look of the app's
+   tooltip: it shows, stays a moment and fades by itself; the next one
+   is a new element, which starts the animation again. */
+.uc-say {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  z-index: var(--z-float-top);
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.uc-toast {
+  display: inline-block;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-md);
+  color: var(--fg);
+  font-size: var(--fs-md);
+  white-space: nowrap;
+  animation: uc-toast 2.6s ease-out forwards;
+}
+
+@keyframes uc-toast {
+  0% { opacity: 0; }
+  6% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .uc-loading,
+  .uc-rec[data-state="recording"] .uc-rec-label::before { animation: none; }
+}
+
+/* ---- A narrow view: a phone, a narrow split ---- */
+
+@container uc (width < 640px) {
+  .uc-thread {
+    position: absolute;
+    z-index: var(--z-raised);
+    border-left: none;
+    background: var(--bg);
+    inset: 0;
+  }
+
+  .uc-header { padding: var(--space-2) var(--space-3); }
+
+  .uc-row { padding-right: var(--space-3); padding-left: var(--space-3); }
+
+  .uc-gutter-time { right: calc(-1 * var(--space-1-5)); }
+
+  /* All its buttons would make the bar as wide as most of the row:
+     it shows the first ones and More, as a finger's.  That narrow, it
+     stands where the bar of a wide view does. */
+  .uc-rail { right: var(--space-3); }
+
+  .uc-bar .uc-bar-rest { display: none; }
+
+  .uc-bar .uc-bar-more { display: inline-flex; }
+
+  .uc-divider { padding-right: var(--space-3); padding-left: var(--space-3); }
+
+  .uc-composer { padding: 0 var(--space-2) var(--space-2); }
+
+  .uc-suggest { left: var(--space-2); max-width: calc(100% - 2 * var(--space-2)); }
+
+  /* The recording bar: what is recorded, its time and the ways out
+     in one line, the look at a film under them. */
+  .uc-rec { display: grid; grid-template-columns: minmax(0, auto) 1fr auto auto; }
+
+  .uc-rec-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .uc-rec-time { white-space: nowrap; }
+
+  .uc-rec-preview { grid-row: 2; grid-column: 1 / -1; }
+
+  .uc-picker {
+    top: auto;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    width: auto;
+    max-width: none;
+    height: min(380px, 70%);
+    border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
+  }
+
+  .uc-backdrop { padding: var(--space-2); }
+}

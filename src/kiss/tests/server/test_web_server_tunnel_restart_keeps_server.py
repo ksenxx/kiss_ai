@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
+import pytest
+
 import kiss.server.web_server as ws_mod
 from kiss.server.web_server import (
     _TUNNEL_STARTUP_GRACE,
@@ -39,6 +41,7 @@ from kiss.tests.server._ntfy_emulator import unroutable_base_url
 from kiss.tests.server.conftest import find_free_port
 
 
+@pytest.mark.usefixtures("signed_in")
 class TestTunnelRestartKeepsServer(IsolatedAsyncioTestCase):
     """Every tunnel-restart code path must leave ``_ws_server`` serving."""
 

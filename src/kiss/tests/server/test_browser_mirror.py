@@ -102,6 +102,7 @@ _PAGES = {
 }
 # What a mirror must leave as it is: the page's size, its scale and its window's size.
 _SIZE_JS = "[innerWidth, innerHeight, devicePixelRatio, outerWidth, outerHeight].join()"
+_PAGE_SIZE_JS = "[innerWidth, innerHeight, devicePixelRatio].join()"
 
 # The browser tab's view (browserTab.js) where the page mounts it, under
 # the page's stylesheet, with a square screen of 400x400: `sent` is what
@@ -189,10 +190,21 @@ class _UserChrome:
             env["DISPLAY"] = display
         else:
             args.append("--headless=new")
-        self.proc = popen_process_group(
-            [*args, first_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env
-        )
-        _wait(self._answers, "the user's Chrome to start")
+        said = profile.with_name(profile.name + ".stderr")
+        with said.open("wb") as stderr:
+            self.proc = popen_process_group(
+                [*args, first_url], stdout=subprocess.DEVNULL, stderr=stderr, env=env
+            )
+        try:
+            _wait(self._answers, "the user's Chrome to start")
+        except AssertionError as late:
+            # Nobody has this Chrome to stop it yet: it is not left behind, and one that
+            # died is told from one that is slow.
+            status = self.proc.poll()
+            self.stop()
+            state = "still running" if status is None else f"exited with status {status}"
+            last = said.read_text(errors="replace")[-2000:]
+            raise AssertionError(f"{late} (its process was {state}); it said:\n{last}") from None
 
     def _get(self, path: str, method: str = "GET") -> str:
         request = urllib.request.Request(self.url + path, method=method)
@@ -301,8 +313,12 @@ def display() -> Iterator[str]:
         stderr=subprocess.DEVNULL,
     )
     os.close(write)
-    number = os.read(read, 16).decode().strip()  # written once the display is up
-    os.close(read)
+    # Written once the display is up: the number, and then the end of its line.  The line
+    # is read whole: an Xvfb whose pipe is closed between the two dies of it ("Cannot write
+    # display number"), and the Chrome meant for it finds no display, or that of the next
+    # Xvfb to take the number, which is gone when the test it belongs to ends.
+    with os.fdopen(read) as said:
+        number = said.readline().strip()
     assert number, "Xvfb did not start"
     yield f":{number}"
     xvfb.terminate()
@@ -793,7 +809,11 @@ def test_a_tab_in_the_background_of_its_chrome_window_is_still_streamed(
         board = user_chrome.target("Board")
         user_chrome.open_tab(site + "/next", "Next")
         assert user_chrome.evaluate(board, "document.visibilityState") == "hidden"
-        size = user_chrome.evaluate(board, _SIZE_JS)
+        # The page's own size, not the window's: of a tab in the background this Chrome
+        # reports the window's outer size, the page's or none, as its window stood when the
+        # tab was covered (a busy machine shows all three), and corrects it when the tab is
+        # drawn.  A window or a page that was resized has another inner size.
+        size = user_chrome.evaluate(board, _PAGE_SIZE_JS)
         page = (int(size.split(",")[0]), int(size.split(",")[1]))
         tab_mirror.mirror("board", _DevToolsTab(user_chrome.url, board), site + "/board", "Board")
         viewer = _Viewer(server, printer, _opened(printer)["tab_id"], "c1")
@@ -805,7 +825,7 @@ def test_a_tab_in_the_background_of_its_chrome_window_is_still_streamed(
         time.sleep(1.5)  # some five pictures drawn
         assert len(viewer.frames()) == seen
         assert user_chrome.evaluate(board, "document.visibilityState") == "hidden"
-        assert user_chrome.evaluate(board, _SIZE_JS) == size
+        assert user_chrome.evaluate(board, _PAGE_SIZE_JS) == size
     finally:
         user_chrome.stop()
 

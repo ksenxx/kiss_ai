@@ -229,7 +229,7 @@ class TestUrgentReplyLane(_SlowReaderCase):
 
     async def test_a_panel_reply_sent_direct_overtakes_the_transcript(self) -> None:
         """A ``machines`` reply written by ``RemoteAccessServer._reply_direct`` (the
-        MACHINES panel's path, not ``broadcast``) lands between the parts too."""
+        path of a ``getMachines`` answer, not ``broadcast``) lands between the parts too."""
         home = tempfile.mkdtemp(prefix="kiss-reply-direct-")
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
         server = RemoteAccessServer(

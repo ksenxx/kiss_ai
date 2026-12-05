@@ -22,6 +22,9 @@
 // * a pick of another machine than the chat's opens a new chat on the
 //   picked machine (a chat that is still new is that chat); the chat
 //   left keeps the machine its tasks ran on;
+// * "+" (#new-chat-btn) opens its chat on the machine the drop-down
+//   shows when it is pressed (the machine of the chat being left),
+//   not on the global pick, which it does not move;
 // * a chat's next task may be headed for another machine than the one
 //   the chat shows (a chat opened for a machine, a submit the daemon
 //   has not bound yet): that unsent pick is kept (persisted across a
@@ -305,7 +308,7 @@ function testTheDaemonsBindingIsTheChatsMachine() {
   console.log("  ok - the daemon's binding is the machine the chat shows");
 }
 
-// A remote pick is painted like the Machines subpanel's dot: `remote`
+// A remote pick is painted with a status dot: `remote`
 // alone (green) while its machine answers the daemon's pings, `down`
 // too (red) once a `machines` reply has shown it unreachable, and
 // never `down` before any reply (the global pick restored from the
@@ -909,8 +912,95 @@ function testAReadyAnswerNamesEveryBinding() {
   console.log("  ok - the daemon's answer to ready names every binding");
 }
 
+// "+" over a chat of gpu-box on a surface whose global pick is this
+// machine (and the other way round): the new chat is on the machine
+// the drop-down showed, whether a tab is opened for it or a new chat
+// opened earlier is brought forward.
+function testPlusOpensItsChatOnTheMachineTheDropDownShows() {
+  const {win, posted, state} = readyPage();
+  const api = win._testApi;
+  const plus = win.document.getElementById('new-chat-btn');
+  // A chat of gpu-box whose task still runs ("+" does not retire it);
+  // then another surface picks this machine.
+  pick(win, 'gpu-box');
+  const onGpu = api.getActiveTabId();
+  submit(win, 'train');
+  send(win, {type: 'status', running: true, tabId: onGpu});
+  send(win, {type: 'tabMachine', tabId: onGpu, machine: 'gpu-box'});
+  send(win, {type: 'machineChanged', machine: ''});
+  assert.strictEqual(select(win).value, 'gpu-box', 'the chat keeps its machine');
+  assert.deepStrictEqual(persistedPicks(state), {});
+  posted.length = 0;
+
+  // Pressed over a file of that chat (a stacked surface shows it in
+  // the chat's place): the chat comes back first, and its machine is
+  // the new chat's.
+  send(win, {
+    type: 'fileContent',
+    tabId: onGpu,
+    path: '/work/notes.md',
+    name: 'notes.md',
+    content: '# Notes',
+    version: 'v1',
+  });
+  const file = api.openTabs().find(t => t.id === api.getActiveTabId());
+  assert.ok(file.isContentTab, 'the file is on screen');
+  plus.click();
+  const second = api.getActiveTabId();
+  assert.ok(second !== onGpu && second !== file.id, 'a new chat is on screen');
+  assert.strictEqual(
+    select(win).value,
+    'gpu-box',
+    'on the machine the drop-down showed, not on the global pick',
+  );
+  assert.ok(select(win).classList.contains('remote'));
+  assert.deepStrictEqual(
+    persistedPicks(state),
+    {[second]: 'gpu-box'},
+    'the machine is the new chat\u2019s own pick',
+  );
+  assert.deepStrictEqual(setMachines(posted), [], 'the global pick is not moved');
+  // Pressed again, on the chat that is still new: nothing moves.
+  plus.click();
+  assert.strictEqual(api.getActiveTabId(), second);
+  assert.strictEqual(select(win).value, 'gpu-box');
+  assert.deepStrictEqual(persistedPicks(state), {[second]: 'gpu-box'});
+  submit(win, 'evaluate');
+  assert.strictEqual(lastSubmit(posted).tabId, second);
+  assert.strictEqual(lastSubmit(posted).machine, 'gpu-box');
+  win.close();
+
+  // A new chat that is open already is brought forward and moved to
+  // the machine of the chat left: here this machine, gpu-box being
+  // the global pick the new chat showed until then.
+  const other = readyPage();
+  const tabsApi = other.win._testApi;
+  const here = tabsApi.getActiveTabId();
+  submit(other.win, 'run here');
+  send(other.win, {type: 'status', running: true, tabId: here});
+  tabsApi.createNewTab();
+  const waiting = tabsApi.getActiveTabId();
+  send(other.win, {type: 'machineChanged', machine: 'gpu-box'});
+  assert.strictEqual(select(other.win).value, 'gpu-box');
+  tabsApi.switchToTab(here);
+  assert.strictEqual(select(other.win).value, '');
+  other.posted.length = 0;
+  other.win.document.getElementById('new-chat-btn').click();
+  assert.strictEqual(tabsApi.getActiveTabId(), waiting, 'brought forward');
+  assert.strictEqual(select(other.win).value, '', 'the machine of the chat left');
+  assert.ok(!select(other.win).classList.contains('remote'));
+  assert.deepStrictEqual(persistedPicks(other.state), {[waiting]: ''});
+  assert.deepStrictEqual(setMachines(other.posted), []);
+  submit(other.win, 'also here');
+  assert.strictEqual(lastSubmit(other.posted).tabId, waiting);
+  assert.strictEqual(lastSubmit(other.posted).machine, '');
+  other.win.close();
+  console.log('  ok - "+" opens its chat on the machine the drop-down shows');
+}
+
 try {
   testListsThisMachineThenTheReachableOnes();
+  testPlusOpensItsChatOnTheMachineTheDropDownShows();
   testAReadyAnswerNamesEveryBinding();
   testASubAgentTabShowsItsParentsMachine();
   testAChatThatComesToShowATaskLeavesTheGlobalPick();

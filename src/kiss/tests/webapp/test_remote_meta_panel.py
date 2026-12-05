@@ -53,7 +53,7 @@ import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
 from kiss.server.web_server import MEDIA_DIR, _build_html
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.conftest import PageServer, goto_retrying_network_change
 
 # Widths at or above the 900px desktop breakpoint.
 DESKTOP_WIDTHS = (900, 1280, 1920)
@@ -148,7 +148,7 @@ def _serve(directory: Path) -> Iterator[str]:
         http.server.SimpleHTTPRequestHandler,
         directory=str(directory),
     )
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    httpd = PageServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -237,10 +237,11 @@ def test_meta_values_render_as_a_bulleted_list(
 ) -> None:
     """The panel lists the live status values (Tokens / Cost / Steps /
     Time), the Machine row, Workdir / Max budget, then the task's own
-    settings (Date / Base model / Chat id / Task id / Parent task /
-    Agent / Tags) as real ``<ul>`` bullet items, with no Parallel mode
-    row.  The Parent-task row starts hidden until a parent id arrives;
-    the Agent row stays hidden for a plain run."""
+    settings (User / Date / Base model / Chat id / Task id / Parent
+    task / Agent / Tags) as real ``<ul>`` bullet items, with no
+    Parallel mode row.  The User row starts hidden until a task names
+    its user and the Parent-task row until a parent id arrives; the
+    Agent row stays hidden for a plain run."""
     page = _open_desktop_page(browser, remote_url, 1280)
     try:
         listing = page.evaluate(_META_LIST_JS)
@@ -249,10 +250,15 @@ def test_meta_values_render_as_a_bulleted_list(
             "the meta items must render as a bulleted list, got "
             f"list-style-type: {listing['listStyle']}"
         )
-        # Every row bar the initially-hidden Parent-task and Agent rows
-        # renders as a bullet; the hidden rows collapse to display:none.
+        # Every row bar the initially-hidden User, Parent-task and Agent
+        # rows renders as a bullet; the hidden rows collapse to
+        # display:none.
         assert listing["displays"] == (
-            ["list-item"] * 11 + ["none"] * 2 + ["list-item"]
+            ["list-item"] * 7
+            + ["none"]
+            + ["list-item"] * 4
+            + ["none"] * 2
+            + ["list-item"]
         ), listing
         assert listing["labels"] == [
             "Tokens:",
@@ -262,6 +268,7 @@ def test_meta_values_render_as_a_bulleted_list(
             "Machine:",
             "Workdir:",
             "Max budget:",
+            "User:",
             "Date:",
             "Base model:",
             "Chat id:",

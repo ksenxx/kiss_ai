@@ -101,11 +101,11 @@ class TestTaskStartWsTransportDeliversTasksUpdated(unittest.TestCase):
         printer = self.printer
         original_send = printer._send_to_ws_clients
 
-        def _capture(data: Payload, tab_id: str = "") -> None:
+        def _capture(data: Payload, tab_id: str = "", about: str = "") -> None:
             if isinstance(data, str):  # not a replay slot
                 with self.captured_lock:
                     self.captured_frames.append(data)
-            original_send(data, tab_id)
+            original_send(data, tab_id, about)
 
         printer._send_to_ws_clients = _capture  # type: ignore[method-assign]
 

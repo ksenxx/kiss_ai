@@ -13,16 +13,23 @@
 // treats `configData.config.work_dir` this way:
 //
 //   * it is adopted as-is -- no `setWorkDir` echo back to the daemon;
-//   * the sheet shows it in a drop-down of the chat header's folders
-//     (no entry for none: there always is one) and sends it as
-//     `saveConfig {config: {work_dir}}` only when the user picked
-//     another folder there; the daemon checks the folder, stores it and
-//     broadcasts `workDirChanged`, or refuses it with a `notice`;
+//   * the sheet shows it, written out, in a button that opens the
+//     chat header's folders under itself (no entry for none: there
+//     always is one) and sends it as `saveConfig {config: {work_dir}}`
+//     only when the user picked another folder there; the daemon checks
+//     the folder, stores it and broadcasts `workDirChanged`, or refuses
+//     it with a `notice`;
 //   * the chats that follow the default move when the daemon's word
 //     comes, the others stay where they are;
-//   * "Choose ..." picks through the folder dialog, and a registered
-//     machine's sheet has no such row: the default is a folder of this
-//     machine.
+//   * the list's rows "Choose ..." and "New folder ..." pick through
+//     the folder dialog;
+//   * a registered machine's sheet shows that machine's default among
+//     that machine's folders (its forwarded `configData`), browses
+//     them in the dialog and saves the pick there (`saveConfig`
+//     stamped `machine`);
+//   * the button shares one row with "Max budget" and "Default model",
+//     whose button is the same widget, and the list opens inside that
+//     row; the sheet's check boxes stand two to a row, in three rows.
 //
 // The sheet has no "Memory directory" field.
 
@@ -110,9 +117,9 @@ function testAnEditOfAnotherFieldSavesNoDirectory() {
   send(win, {type: 'configData', config: {work_dir: '/srv/project'}});
   const labels = settingsLabels(win);
   assert.strictEqual(
-    labels.filter(t => /^Default working directory:/.test(t)).length,
+    labels.filter(t => /^Default working directory/.test(t)).length,
     1,
-    'the sheet has one row for the default working directory',
+    'the sheet has one field for the default working directory',
   );
   assert.ok(
     !labels.some(t => /^(Working|Memory) directory/.test(t)),
@@ -222,29 +229,85 @@ function daemonAdopts(win, workDir) {
   sendConfig(win, workDir);
 }
 
-/** The texts of the Settings drop-down's entries, in order. */
-function defaultDirEntries(win) {
-  return Array.from(byId(win, 'cfg-default-work-dir').options, o => o.textContent);
+// The rows of the list that open the folder dialog, the second with
+// its New Folder row unfolded.
+const CHOOSE = 'Choose ...';
+const NEW_FOLDER = 'New folder ...';
+
+/** The Settings sheet's "Default working directory" button. */
+function folderField(win) {
+  return byId(win, 'cfg-default-work-dir');
 }
 
-/** What a browser fires at a drop-down the user picked an entry of. */
-function firePick(win, select) {
-  select.dispatchEvent(new win.Event('input', {bubbles: true}));
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+/**
+ * The folder the button shows: its value, written out as the button's
+ * one line and whole in that line's tooltip.
+ */
+function shownDir(win) {
+  const button = folderField(win);
+  const line = button.querySelector('.pick-field-value');
+  assert.deepStrictEqual(Array.from(button.children), [line]);
+  assert.strictEqual(line.textContent, button.dataset.value);
+  assert.strictEqual(line.title, button.dataset.value);
+  return button.dataset.value;
 }
 
-/** Pick the entry valued `value` in the Settings drop-down, as the user does. */
-function pickDefaultDir(win, value) {
-  const select = byId(win, 'cfg-default-work-dir');
-  select.value = value;
-  firePick(win, select);
+/** Whether the shared list is open. */
+function listOpen(win) {
+  return byId(win, 'model-dropdown').classList.contains('open');
 }
 
-/** Pick "Choose ..." in the Settings drop-down, as the user does. */
-function pickChoose(win) {
-  const select = byId(win, 'cfg-default-work-dir');
-  Array.from(select.options).find(o => o.dataset.choose).selected = true;
-  firePick(win, select);
+/** The rows of the open list. */
+function listRows(win) {
+  return Array.from(win.document.querySelectorAll('#model-list .model-item'));
+}
+
+/** What a row names, without the marks that pin a path's direction. */
+function rowName(row) {
+  return row.textContent.replace(/\u200e/g, '');
+}
+
+/** Press the button: its list opens under it; what the rows name, in order. */
+function openDefaultDirs(win) {
+  const button = folderField(win);
+  assert.ok(!listOpen(win));
+  click(win, button);
+  assert.ok(listOpen(win));
+  assert.strictEqual(
+    byId(win, 'model-dropdown').parentNode,
+    button.parentNode,
+    'the list is under the button',
+  );
+  assert.strictEqual(
+    byId(win, 'model-search').placeholder,
+    'Search folders...',
+  );
+  return listRows(win).map(rowName);
+}
+
+/** Pick the row that names `name` in the button's list, as the user does. */
+function pickDefaultDir(win, name) {
+  assert.ok(openDefaultDirs(win).includes(name), 'the list offers ' + name);
+  click(
+    win,
+    listRows(win).find(r => rowName(r) === name),
+  );
+  assert.ok(!listOpen(win), 'a pick closes the list');
+}
+
+/** The words the <label> around `control` says, beside the control. */
+function labelText(control) {
+  return Array.from(control.closest('label').childNodes)
+    .filter(node => node.nodeType === 3)
+    .map(node => node.textContent.trim())
+    .join('');
+}
+
+/** How many cells the grid `grid` sets side by side, by main.css. */
+function gridColumns(win, grid) {
+  const style = win.getComputedStyle(grid);
+  assert.strictEqual(style.display, 'grid');
+  return style.gridTemplateColumns.match(/[\w-]+\([^)]*\)/g).length;
 }
 
 /** The `config` of every saveConfig the page posted, as plain objects. */
@@ -264,31 +327,32 @@ function testDefaultWorkDirIsSavedWithTheSheetAndFollowedByTheChatsWithoutAFolde
   assert.strictEqual(currentDir(win), '/srv/third');
 
   openSettings(win);
-  const row = byId(win, 'cfg-default-work-dir-row');
-  const select = byId(win, 'cfg-default-work-dir');
-  assert.ok(row.textContent.trim().startsWith('Default working directory:'));
-  assert.strictEqual(select.parentNode, row, 'the label is followed by the drop-down');
-  const following = win.Node.DOCUMENT_POSITION_FOLLOWING;
-  const modelRow = byId(win, 'cfg-default-model-row');
-  assert.ok(row.compareDocumentPosition(modelRow) & following, 'ahead of Default model');
-  assert.ok(
-    modelRow.compareDocumentPosition(byId(win, 'cfg-max-budget')) & following,
-    'which is ahead of Max budget',
-  );
-  // The folders of the chat header's drop-down, with no entry for
-  // none, and the default selected -- not the folder of the chat on
-  // screen.
-  assert.deepStrictEqual(defaultDirEntries(win), [
+  // The button shows the default, written out -- not the folder of the
+  // chat on screen -- and lists the folders of the chat header's
+  // drop-down (the ones selected so far, the latest first), the
+  // default marked, with no entry for none; then the two rows that
+  // open the folder dialog.
+  assert.strictEqual(shownDir(win), '/srv/project');
+  assert.deepStrictEqual(openDefaultDirs(win), [
+    '/srv/third',
     '/srv/project',
     '/srv/other',
-    '/srv/third',
-    'Choose ...',
+    CHOOSE,
+    NEW_FOLDER,
   ]);
-  assert.strictEqual(select.value, '/srv/project');
+  assert.deepStrictEqual(
+    listRows(win)
+      .filter(r => r.classList.contains('active'))
+      .map(rowName),
+    ['/srv/project'],
+  );
+  click(win, folderField(win));
 
-  // The pick is saved with the sheet, alone, and moves nothing before
-  // the daemon has stored it.
+  // The pick shows in the button and is saved with the sheet, alone
+  // (the form reads the button's value): it moves nothing before the
+  // daemon has stored it.
   pickDefaultDir(win, '/srv/other');
+  assert.strictEqual(shownDir(win), '/srv/other');
   closeSettings(win);
   assert.deepStrictEqual(savedConfigs(posted), [{work_dir: '/srv/other'}]);
   assert.deepStrictEqual(setWorkDirs(posted), [], 'a default is a setting, not a pick');
@@ -310,11 +374,11 @@ function testDefaultWorkDirIsSavedWithTheSheetAndFollowedByTheChatsWithoutAFolde
   // The sheet shows the default, whatever the chat on screen runs in,
   // and saves nothing when it is closed untouched.
   openSettings(win);
-  assert.strictEqual(select.value, '/srv/other');
+  assert.strictEqual(shownDir(win), '/srv/other');
   // Another surface saves another default while the sheet is open: an
-  // untouched drop-down follows.
+  // untouched button follows.
   daemonAdopts(win, '/srv/project');
-  assert.strictEqual(select.value, '/srv/project');
+  assert.strictEqual(shownDir(win), '/srv/project');
   closeSettings(win);
   assert.strictEqual(savedConfigs(posted).length, 1);
   assert.deepStrictEqual(setWorkDirs(posted), []);
@@ -327,15 +391,16 @@ function testADefaultTheDaemonRefusesIsNotAdopted() {
   // list was kept, say) is listed, first.
   const {win, posted} = makeFolderPage('/srv/elsewhere');
   openSettings(win);
-  const select = byId(win, 'cfg-default-work-dir');
-  assert.deepStrictEqual(defaultDirEntries(win), [
+  assert.strictEqual(shownDir(win), '/srv/elsewhere');
+  assert.deepStrictEqual(openDefaultDirs(win), [
     '/srv/elsewhere',
     '/srv/project',
     '/srv/other',
     '/srv/third',
-    'Choose ...',
+    CHOOSE,
+    NEW_FOLDER,
   ]);
-  assert.strictEqual(select.value, '/srv/elsewhere');
+  click(win, folderField(win));
 
   // The folder picked was deleted meanwhile: the daemon says so and
   // names the folder it keeps.
@@ -354,7 +419,7 @@ function testADefaultTheDaemonRefusesIsNotAdopted() {
   // The sheet shows the folder the daemon kept: the refused pick is no
   // unsaved edit, and closing the sheet does not send it again.
   openSettings(win);
-  assert.strictEqual(select.value, '/srv/elsewhere');
+  assert.strictEqual(shownDir(win), '/srv/elsewhere');
   closeSettings(win);
   assert.strictEqual(savedConfigs(posted).length, 1);
   assert.strictEqual(submitPrompt(win, posted, 'go').workDir, '/srv/elsewhere');
@@ -362,18 +427,17 @@ function testADefaultTheDaemonRefusesIsNotAdopted() {
   console.log('  ok - a default the daemon refuses is not adopted');
 }
 
-function testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault() {
+function testChooseOpensTheFolderDialog() {
   const {win, posted} = makeFolderPage('/srv/other');
   installTokenisedCss(win, 'main.css');
   openSettings(win);
-  const row = byId(win, 'cfg-default-work-dir-row');
-  const select = byId(win, 'cfg-default-work-dir');
-  assert.notStrictEqual(win.getComputedStyle(row).display, 'none');
+  const cell = byId(win, 'cfg-default-work-dir-row');
+  assert.notStrictEqual(win.getComputedStyle(cell).display, 'none');
 
-  // "Choose ..." is not a value: the drop-down springs back, the sheet
-  // hears of no edit, and the folder dialog opens at the default.
-  pickChoose(win);
-  assert.strictEqual(select.value, '/srv/other');
+  // "Choose ..." is no folder: the button shows what it showed, the
+  // sheet hears of no edit, and the folder dialog opens at the default.
+  pickDefaultDir(win, CHOOSE);
+  assert.strictEqual(shownDir(win), '/srv/other');
   const dialog = byId(win, 'folder-picker');
   assert.ok(!dialog.hidden);
   assert.strictEqual(
@@ -392,16 +456,22 @@ function testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault() {
     dialog.querySelector('.folder-picker-note').textContent,
     'A file-system root cannot be the working directory; pick a folder.',
   );
-  assert.strictEqual(select.value, '/srv/other');
+  assert.strictEqual(shownDir(win), '/srv/other');
+  click(win, dialog.querySelector('.folder-picker-cancel'));
+  // "New folder ..." opens the same dialog, its New Folder row unfolded.
+  const newRow = dialog.querySelector('.folder-picker-new');
+  assert.ok(newRow.hidden);
+  pickDefaultDir(win, NEW_FOLDER);
+  assert.ok(!dialog.hidden && !newRow.hidden);
   click(win, dialog.querySelector('.folder-picker-cancel'));
   closeSettings(win);
   assert.strictEqual(lastMsg(posted, 'saveConfig'), null, 'nothing was edited');
 
-  // The folder picked in the dialog is selected, as an edit of the
-  // sheet: a repaint by the daemon's configData keeps it, and closing
-  // the sheet saves it.
+  // The folder picked in the dialog shows in the button and heads its
+  // list, as an edit of the sheet: a repaint by the daemon's
+  // configData keeps it, and closing the sheet saves it.
   openSettings(win);
-  pickChoose(win);
+  pickDefaultDir(win, CHOOSE);
   typed.value = '/srv/new';
   click(win, dialog.querySelector('.folder-picker-select'));
   send(win, {
@@ -411,10 +481,18 @@ function testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault() {
     entries: [],
   });
   assert.ok(dialog.hidden);
-  assert.strictEqual(select.value, '/srv/new');
-  assert.strictEqual(defaultDirEntries(win)[0], '/srv/new');
+  assert.strictEqual(shownDir(win), '/srv/new');
+  assert.deepStrictEqual(openDefaultDirs(win), [
+    '/srv/new',
+    '/srv/project',
+    '/srv/other',
+    '/srv/third',
+    CHOOSE,
+    NEW_FOLDER,
+  ]);
+  click(win, folderField(win));
   sendConfig(win, '/srv/other');
-  assert.strictEqual(select.value, '/srv/new', 'the unsaved pick is kept');
+  assert.strictEqual(shownDir(win), '/srv/new', 'the unsaved pick is kept');
   assert.strictEqual(currentDir(win), '/srv/other', 'and is no folder of any chat yet');
   closeSettings(win);
   assert.deepStrictEqual(savedConfigs(posted), [{work_dir: '/srv/new'}]);
@@ -423,20 +501,197 @@ function testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault() {
     null,
     'the daemon records its default among the folders itself',
   );
+  win.close();
+  console.log('  ok - Choose ... picks a default through the folder dialog');
+}
 
-  // The sheet of a registered machine has no such row, nor one for the
-  // default model: both are settings of this machine.
+// The folders selected so far on the registered machine gpu-box.
+const GPU_FOLDERS = [
+  {path: '/gpu/work', ts: 2},
+  {path: '/gpu/other', ts: 1},
+];
+
+/** gpu-box's configData, as this daemon forwards it: its default is `workDir`. */
+function sendGpuConfig(win, workDir) {
+  send(win, {
+    type: 'configData',
+    forwarded: true,
+    machine: 'gpu-box',
+    config: {work_dir: workDir, recent_work_dirs: GPU_FOLDERS, max_budget: 42},
+    apiKeys: {},
+  });
+}
+
+function testAMachinesSheetShowsAndSavesThatMachinesDefaultFolder() {
+  const {win, posted} = makeFolderPage('/srv/project');
+  installTokenisedCss(win, 'main.css');
   send(win, {type: 'machines', machines: MACHINES});
   pickMachine(win, 'gpu-box');
   openSettings(win);
+  // The sheet of a registered machine has the defaults too, that
+  // machine's: none is on show until gpu-box has answered.
   assert.ok(byId(win, 'settings-panel').classList.contains('for-machine'));
-  assert.strictEqual(win.getComputedStyle(row).display, 'none');
+  for (const id of ['cfg-default-work-dir-row', 'cfg-default-model-row']) {
+    assert.notStrictEqual(win.getComputedStyle(byId(win, id)).display, 'none');
+  }
+  assert.strictEqual(shownDir(win), '');
+  sendGpuConfig(win, '/gpu/work');
+  assert.strictEqual(shownDir(win), '/gpu/work');
+  assert.strictEqual(byId(win, 'cfg-max-budget').value, '42');
+  assert.strictEqual(currentDir(win), '/gpu/work', 'the chat headed there shows it too');
+  // This machine's configData (which names the drop-down's machine,
+  // the daemon's too) is not this sheet's.
+  send(win, {
+    type: 'configData',
+    config: {
+      work_dir: '/srv/other',
+      recent_work_dirs: FOLDERS,
+      last_machine: 'gpu-box',
+    },
+  });
+  assert.strictEqual(shownDir(win), '/gpu/work');
+  // The list offers gpu-box's folders, and "Choose ..." browses them.
+  pickDefaultDir(win, CHOOSE);
+  const dialog = byId(win, 'folder-picker');
   assert.strictEqual(
-    win.getComputedStyle(byId(win, 'cfg-default-model-row')).display,
-    'none',
+    byId(win, 'folder-picker-title').textContent,
+    'Choose the Default Working Directory on gpu-box',
   );
+  const listing = ofType(posted, 'listDir').pop();
+  assert.deepStrictEqual([listing.machine, listing.path], ['gpu-box', '/gpu/work']);
+  click(win, dialog.querySelector('.folder-picker-cancel'));
+  assert.deepStrictEqual(openDefaultDirs(win), [
+    '/gpu/work',
+    '/gpu/other',
+    CHOOSE,
+    NEW_FOLDER,
+  ]);
+  click(win, folderField(win));
+
+  // A pick is an edit of gpu-box's sheet, which no configData repaints
+  // and closing the sheet saves on gpu-box.
+  pickDefaultDir(win, '/gpu/other');
+  sendGpuConfig(win, '/gpu/work');
+  assert.strictEqual(shownDir(win), '/gpu/other');
+  closeSettings(win);
+  assert.strictEqual(lastMsg(posted, 'saveConfig').machine, 'gpu-box');
+  assert.deepStrictEqual(savedConfigs(posted), [{work_dir: '/gpu/other'}]);
+  // Closed, the sheet is this machine's again.  gpu-box's answer to the
+  // save moves the chats headed there and paints nothing in the sheet.
+  assert.strictEqual(shownDir(win), '/srv/other');
+  assert.strictEqual(currentDir(win), '/gpu/work');
+  sendGpuConfig(win, '/gpu/other');
+  assert.strictEqual(currentDir(win), '/gpu/other');
+  assert.strictEqual(shownDir(win), '/srv/other');
+  assert.strictEqual(byId(win, 'cfg-max-budget').value, '');
   win.close();
-  console.log('  ok - Choose ... picks a default through the folder dialog; a machine\u2019s sheet has no default');
+  console.log('  ok - a machine\u2019s sheet shows and saves that machine\u2019s default folder');
+}
+
+function testTheSheetSetsItsDefaultsInOneRowAndItsCheckBoxesInThree() {
+  const {win} = makeFolderPage('/srv/project');
+  installTokenisedCss(win, 'main.css');
+  openSettings(win);
+  const sheet = byId(win, 'settings-panel');
+  // One row: the budget, the model, the folder.
+  const row = sheet.querySelector('.config-defaults-row');
+  assert.deepStrictEqual(
+    Array.from(row.children, cell => [
+      cell.firstChild.textContent.trim(),
+      cell.querySelector('input, button').id,
+    ]),
+    [
+      ['Max budget per task ($)', 'cfg-max-budget'],
+      ['Default model', 'cfg-default-model'],
+      ['Default working directory', 'cfg-default-work-dir'],
+    ],
+  );
+  assert.strictEqual(gridColumns(win, row), 3);
+  // The model and the folder are one widget: a button, alone in the
+  // wrapper its list moves into, that says what its list holds.  Its
+  // cell is no <label>: a press on a row of the list would press the
+  // button again.
+  for (const [id, kind] of [
+    ['cfg-default-model', 'model'],
+    ['cfg-default-work-dir', 'folder'],
+  ]) {
+    const button = byId(win, id);
+    assert.strictEqual(button.className, 'pick-field-btn');
+    assert.strictEqual(button.dataset.kind, kind);
+    assert.strictEqual(button.getAttribute('aria-haspopup'), 'true');
+    assert.strictEqual(button.parentNode.className, 'pick-field');
+    assert.deepStrictEqual(Array.from(button.parentNode.children), [button]);
+    assert.strictEqual(button.parentNode.parentNode.tagName, 'DIV');
+  }
+  // The check boxes, two to a row: three rows.
+  const grid = sheet.querySelector('.config-toggles');
+  assert.deepStrictEqual(
+    Array.from(grid.children, cell => {
+      const control = cell.querySelector('input, select');
+      return [control.id, control.type, labelText(control)];
+    }),
+    [
+      ['cfg-use-web-tools', 'checkbox', 'Use web tools'],
+      ['cfg-use-memory', 'checkbox', 'Use persistent memory'],
+      ['cfg-compaction', 'checkbox', 'Compaction'],
+      ['cfg-summaries', 'checkbox', 'Show/hide summaries'],
+      ['cfg-chrome-bridge', 'checkbox', 'Drive my Chrome'],
+      ['cfg-chat-sounds', 'checkbox', 'Play chat send/receive sounds'],
+    ],
+  );
+  assert.ok(byId(win, 'cfg-summaries').checked, 'on until the user says no');
+  assert.strictEqual(gridColumns(win, grid), 2);
+  win.close();
+  console.log(
+    '  ok - the sheet sets its three defaults in one row and its check boxes in three',
+  );
+}
+
+function testTheOpenListStaysInsideTheRowOfItsButton() {
+  const {win} = makeFolderPage('/srv/project');
+  openSettings(win);
+  const field = folderField(win);
+  const modelField = byId(win, 'cfg-default-model');
+  const row = field.closest('.config-defaults-row');
+  const dropdown = byId(win, 'model-dropdown');
+  /**
+   * jsdom lays nothing out: the widths a browser would measure, of the
+   * row and of the list, and how far from the row's left edge `button`
+   * starts.
+   */
+  const layOut = (rowWidth, button, left, listWidth) => {
+    const set = (el, name, value) =>
+      Object.defineProperty(el, name, {configurable: true, value});
+    set(row, 'clientWidth', rowWidth);
+    set(button, 'offsetLeft', left);
+    set(dropdown, 'offsetWidth', listWidth);
+  };
+  assert.strictEqual(row, modelField.closest('.config-defaults-row'));
+
+  // A list that fits hangs from its button's left edge.
+  layOut(900, modelField, 300, 280);
+  click(win, modelField);
+  assert.strictEqual(dropdown.parentNode, modelField.parentNode);
+  assert.strictEqual(dropdown.style.left, '300px');
+  // The last button of the row is narrower than the list, which moves
+  // under it and is pulled left until its right edge is in the row.
+  layOut(900, field, 700, 280);
+  click(win, field);
+  assert.ok(listOpen(win));
+  assert.strictEqual(dropdown.parentNode, field.parentNode);
+  assert.strictEqual(dropdown.style.left, '620px');
+  // The window narrows to less than the list (a phone turned upright):
+  // the list starts at the row's left edge, never left of it.
+  layOut(240, field, 0, 280);
+  win.dispatchEvent(new win.Event('resize'));
+  assert.strictEqual(dropdown.style.left, '0px');
+  // Closed, the list is the composer's again, placed by its own rule.
+  click(win, field);
+  assert.ok(!listOpen(win));
+  assert.strictEqual(dropdown.style.left, '');
+  assert.strictEqual(dropdown.parentNode, byId(win, 'model-btn').parentNode);
+  win.close();
+  console.log('  ok - the open list stays inside the row of its button');
 }
 
 function main() {
@@ -445,7 +700,10 @@ function main() {
   testRemoteAdoptsGlobalWorkDirWithoutEcho();
   testDefaultWorkDirIsSavedWithTheSheetAndFollowedByTheChatsWithoutAFolderOfTheirOwn();
   testADefaultTheDaemonRefusesIsNotAdopted();
-  testChooseOpensTheFolderDialogAndAMachinesSheetHasNoDefault();
+  testChooseOpensTheFolderDialog();
+  testAMachinesSheetShowsAndSavesThatMachinesDefaultFolder();
+  testTheSheetSetsItsDefaultsInOneRowAndItsCheckBoxesInThree();
+  testTheOpenListStaysInsideTheRowOfItsButton();
   console.log('settingsWorkDirField.test.js: all tests passed');
 }
 

@@ -482,7 +482,7 @@ async function main() {
       s => s.id,
     );
     assert.strictEqual(ids[ids.indexOf('meta-skills') + 1], 'meta-apps');
-    assert.strictEqual(ids[ids.indexOf('meta-skills') - 1], 'meta-machines');
+    assert.strictEqual(ids[ids.indexOf('meta-skills') - 1], 'meta-users');
     assert.strictEqual(
       section.querySelector('.meta-section-toggle').textContent,
       'Skills · Extensions · Plugins',
@@ -2697,7 +2697,7 @@ async function main() {
       type: 'daemonStatus',
       connected: true,
       unconfirmed: [
-        {type: 'saveInputDraft', text: 'hello'},
+        {type: 'saveConfig', config: {max_budget: 5}, apiKeys: {}},
         {type: 'installPackage', kind: 'extension', id: id},
         {type: 'deletePackage', kind: 'extension', name: 'context7'},
         {type: 'deletePackage', kind: 'extension', name: 'gone'},

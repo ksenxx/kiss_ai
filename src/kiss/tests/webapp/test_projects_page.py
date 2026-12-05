@@ -18,7 +18,13 @@
   daemon's answer, the form says so and takes edits again; the create is
   not sent a second time.
 * Save stores what the user set: a setting left alone that another
-  connection changed meanwhile keeps following the product's settings.
+  connection changed meanwhile keeps following the product's settings,
+  and a project given the folder of the Settings sheet stores none.
+* A settings form (the Settings sheet, a project's panel) sets the max
+  budget, the default model and the default working directory in one row,
+  the last two one widget at one width, and its check boxes two to a row
+  in three rows; the list a button opens lies under it, inside that row,
+  on a desktop and on a phone.
 
 Real ``RemoteAccessServer`` + headless Chromium; the projects are stored
 by the daemon.  ``test/projectsPage.test.js`` covers the page's logic.
@@ -59,11 +65,16 @@ _LISTED_JS = """(name) => Array.from(
   document.querySelectorAll('.projects-list .project-name')
 ).some(input => input.value === name)"""
 # What a panel's form holds: its fields (the keys, which are secrets, left
-# out), its pin and how many of its key groups are unfolded.
+# out), the model and the folder of its two list buttons, its pin and how
+# many of its key groups are unfolded.
 _FORM_JS = """(panel) => ({
   fields: Array.from(
-    panel.querySelectorAll('input:not([data-key]), textarea, select'),
+    panel.querySelectorAll('input:not([data-key]), textarea'),
     field => (field.type === 'checkbox' ? field.checked : field.value),
+  ),
+  picks: Array.from(
+    panel.querySelectorAll('.pick-field-btn'),
+    button => [button.dataset.kind, button.dataset.value, button.textContent],
   ),
   pinned: panel.querySelector('.project-pin-btn').getAttribute('aria-pressed'),
   unfolded: panel.querySelectorAll('.config-subpanel-body:not([hidden])').length,
@@ -103,6 +114,47 @@ _PIN_LOOK_JS = """(pin) => {
       .map(p => p.getAttribute('class')),
     names: [pin.getAttribute('aria-label'), pin.title],
     clearOfName: box.left >= name.right,
+  };
+}"""
+# Where a settings form puts its defaults and its check boxes: the box of the
+# row of defaults, the boxes of that row's three controls, and how many cells
+# each line of the grid of check boxes holds.
+_FORM_LAYOUT_JS = """(form) => {
+  const box = el => {
+    const r = el.getBoundingClientRect();
+    return {left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height};
+  };
+  const row = form.querySelector('.config-defaults-row');
+  const lines = [];
+  for (const cell of form.querySelector('.config-toggles').children) {
+    const r = cell.getBoundingClientRect();
+    const last = lines[lines.length - 1];
+    if (last && r.top < last.bottom) {
+      last.cells += 1;
+      last.bottom = Math.max(last.bottom, r.bottom);
+    } else lines.push({cells: 1, bottom: r.bottom});
+  }
+  return {
+    row: box(row),
+    controls: Array.from(
+      row.querySelectorAll(':scope > .config-label'),
+      cell => box(cell.querySelector('input, button')),
+    ),
+    toggles: lines.map(line => line.cells),
+  };
+}"""
+# Where the open list lies: its box, the box of the button it is open for,
+# the box of the row of defaults that button is in and the size of the screen.
+_LIST_PLACE_JS = """(button) => {
+  const box = el => {
+    const r = el.getBoundingClientRect();
+    return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width};
+  };
+  return {
+    list: box(document.getElementById('model-dropdown')),
+    button: box(button),
+    row: box(button.closest('.config-defaults-row')),
+    screen: {right: window.innerWidth, bottom: window.innerHeight},
   };
 }"""
 # Whether a touch 3px outside the pin's top left corner lands on the pin.
@@ -190,19 +242,94 @@ def _save_new_project(page, name):
     page.wait_for_function(_NO_CONTENT_TAB_JS)
 
 
-def _pick_folder(page, select, folder):
-    """Pick *folder* in the default-folder drop-down *select* through its "Choose ..." dialog."""
-    page.select_option(select, label="Choose ...")
+def _shown(page, button):
+    """The model or the folder the list button *button* shows, written out."""
+    value, text = page.eval_on_selector(button, "el => [el.dataset.value, el.textContent]")
+    assert text == value
+    return value
+
+
+def _open_list(page, button):
+    """Press the list button *button*; its list is open under it."""
+    page.click(button)
+    page.wait_for_selector(f"{button} + #model-dropdown.open", state="visible")
+
+
+def _pick_folder(page, button, folder):
+    """Give the default-folder button *button* the folder *folder* through "Choose ...".
+
+    "Choose ..." is a row of the button's list: it opens the folder dialog.
+    """
+    _open_list(page, button)
+    page.locator("#model-list .model-item", has_text="Choose ...").click()
     page.wait_for_selector("#folder-picker:not([hidden])", timeout=15000)
     page.fill("#folder-picker .folder-picker-input", folder)
     page.click("#folder-picker .folder-picker-select")
     page.wait_for_selector("#folder-picker", state="hidden", timeout=15000)
-    assert page.eval_on_selector(select, "el => el.value") == folder
+    assert _shown(page, button) == folder
+
+
+def _open_settings(page):
+    """Open the Settings sheet and wait for the daemon's settings in it.
+
+    The sheet is what is looked at: its button, two swipes away on a
+    phone, is pressed by the page.
+    """
+    page.evaluate("() => document.getElementById('settings-btn').click()")
+    page.wait_for_selector("#settings-panel.open .config-defaults-row", state="visible")
+    page.wait_for_function("() => !!document.getElementById('cfg-default-work-dir').dataset.value")
+
+
+def _assert_form_layout(page, form, toggle_lines):
+    """The settings form *form* is laid out as every settings form is.
+
+    Its max budget, default model and default working directory stand in
+    one row, the last two one widget at one width; its check boxes stand
+    two to a row, *toggle_lines* naming how many each line holds; and the
+    list of either button opens under the button, inside that row and on
+    the screen.
+    """
+    layout = page.eval_on_selector(form, _FORM_LAYOUT_JS)
+    row = layout["row"]
+    budget, model, folder = layout["controls"]
+    bottoms = [control["bottom"] for control in layout["controls"]]
+    assert max(bottoms) - min(bottoms) <= 1, "the three boxes stand on one line"
+    assert row["left"] <= budget["left"] and budget["right"] <= model["left"]
+    assert model["right"] <= folder["left"] and folder["right"] <= row["right"] + 0.5
+    assert abs(model["width"] - folder["width"]) <= 1, "one widget at one width"
+    assert abs(model["height"] - folder["height"]) <= 1
+    assert layout["toggles"] == toggle_lines
+    for kind in ("model", "folder"):
+        button = f'{form} .pick-field-btn[data-kind="{kind}"]'
+        _open_list(page, button)
+        place = page.eval_on_selector(button, _LIST_PLACE_JS)
+        list_box, row, screen = place["list"], place["row"], place["screen"]
+        # From the button's left edge, pulled left as far as it takes to end
+        # in the row, and never left of the row.
+        room = row["right"] - list_box["width"]
+        assert abs(list_box["left"] - max(row["left"], min(place["button"]["left"], room))) <= 1
+        assert list_box["right"] <= row["right"] + 0.5, f"the {kind} list ends in the row"
+        assert list_box["top"] >= place["button"]["bottom"], "under its button"
+        assert list_box["left"] >= 0 and list_box["right"] <= screen["right"], "on the screen"
+        assert list_box["bottom"] <= screen["bottom"], "down to its last row"
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#model-dropdown:not(.open)", state="attached")
 
 
 def _stored_projects(harness):  # noqa: F811
     """Every project the daemon stores, read over a connection of its own."""
     return _request(harness, {"type": "getProjects"}, "projects")["projects"]
+
+
+def _wait_for_stored_settings(harness, name, settings):  # noqa: F811
+    """Block until the daemon stores exactly *settings* for the project named *name*."""
+    deadline = time.monotonic() + 30
+    while True:
+        stored = [p["settings"] for p in _stored_projects(harness) if p["name"] == name]
+        if stored == [settings]:
+            return
+        assert time.monotonic() < deadline, f"the daemon stores {stored}, not {settings}"
+        time.sleep(0.05)
 
 
 def _save_settings(harness, **config):  # noqa: F811
@@ -237,6 +364,10 @@ def test_new_project_saved_or_cancelled_closes_tab_and_content_window(
         _open_projects(page)
         assert page.evaluate(_PANE_OPEN_JS), "the page opens in the content window"
         page.click(".projects-new-btn")
+        # The button gives way to the panel it opened; the page opened next
+        # (_open_projects waits for the button) shows it again.
+        assert page.is_visible(f"{_NEW} .project-name")
+        assert not page.is_visible(".projects-new-btn")
         page.fill(f"{_NEW} .project-name", "Never saved")
         page.click(f"{_NEW} .project-cancel")
         page.wait_for_function(_NO_CONTENT_TAB_JS)
@@ -249,13 +380,17 @@ def test_new_project_saved_or_cancelled_closes_tab_and_content_window(
         _open_projects(page)
         page.click(".projects-new-btn")
         _pick_folder(page, f"{_NEW} .project-workdir", str(harness.plain_dir))
-        model = page.locator(f"{_NEW} .project-model")
-        model.click()
-        page.wait_for_selector("#model-dropdown.open", state="visible")
+        model = f"{_NEW} .project-model"
+        _open_list(page, model)
+        picked = page.locator("#model-list .model-item .model-item-name").last.inner_text()
         page.locator("#model-list .model-item").last.click()
         page.wait_for_selector("#model-dropdown:not(.open)", state="attached")
-        model.click()
-        page.wait_for_selector("#model-dropdown.open", state="visible")
+        assert _shown(page, model) == picked.replace("\u200e", "")
+        _open_list(page, model)
+        # The list of every model reaches down over Cancel: searched down
+        # to no row, it leaves the button free.
+        page.fill("#model-search", "no such model")
+        page.wait_for_function("() => !document.querySelector('#model-list .model-item')")
         page.click(f"{_NEW} .project-cancel")
         page.wait_for_function(_NO_CONTENT_TAB_JS)
         assert not page.evaluate(_PANE_OPEN_JS), "Cancel takes the content window away"
@@ -363,12 +498,15 @@ def test_new_project_form_takes_no_edit_while_its_create_is_on_its_way(
             for selector in (".project-name", ".project-description", ".project-max-budget"):
                 page.click(f"{_NEW} {selector}", force=True)
                 page.keyboard.type("9")
-            page.click(f"{_NEW} .project-workdir", force=True)
-            page.keyboard.press("ArrowDown")
-            page.keyboard.press("Enter")
+            # Neither button of the form opens its list, the way to the folder dialog.
+            for selector in (".project-workdir", ".project-model"):
+                page.click(f"{_NEW} {selector}", force=True)
+                page.keyboard.press("ArrowDown")
+                page.keyboard.press("Enter")
+                assert page.locator("#model-dropdown.open").count() == 0
             for selector in (
                 'input[data-setting="use_memory"]', ".project-pin-btn",
-                ".config-subpanel-toggle >> nth=0", ".project-new-folder", ".project-save",
+                ".config-subpanel-toggle >> nth=0", ".project-save",
             ):
                 page.click(f"{_NEW} {selector}", force=True)
             assert panel.evaluate(_FORM_JS) == sent, "the form is as it was sent"
@@ -448,3 +586,65 @@ def test_a_setting_left_alone_is_not_stored_when_another_connection_changed_it(
     finally:
         _save_settings(harness, max_budget=before["max_budget"], compaction=before["compaction"])
         context.close()
+
+
+def test_a_project_given_the_folder_of_the_settings_sheet_stores_none(
+    browser, harness,  # noqa: F811
+):
+    """A project's folder is stored while it is another than the Settings sheet's default."""
+    context, page = _open_page(browser, harness, viewport={"width": 1400, "height": 900})
+    try:
+        _save_new_project(page, "Own folder")
+        _open_projects(page)
+        page.wait_for_function(_LISTED_JS, arg="Own folder")
+        panel = f'.project-panel[data-project-id="{page.evaluate(_PANEL_ID_JS, "Own folder")}"]'
+        folder = f"{panel} .project-workdir"
+        # A project without a folder shows the default of the Settings sheet,
+        # written out; nothing on the page says "Same as".
+        default = _shown(page, "#cfg-default-work-dir")
+        assert default == str(harness.work_dir)
+        assert _shown(page, folder) == default
+        assert "same as" not in page.inner_text(".projects-tab-view").lower()
+
+        own = str(harness.plain_dir)
+        _pick_folder(page, folder, own)
+        page.click(f"{panel} .project-save")
+        _wait_for_stored_settings(harness, "Own folder", {"default_work_dir": own})
+
+        # The default heads no list of its own: it is a folder among the
+        # others, after the project's.  Picked and saved, it is no setting
+        # of the project, whose panel shows it as before.
+        _open_list(page, folder)
+        rows = page.locator("#model-list .model-item")
+        assert rows.evaluate_all("rows => rows.map(row => row.title)")[:2] == [own, default]
+        rows.nth(1).click()
+        page.wait_for_selector("#model-dropdown:not(.open)", state="attached")
+        page.click(f"{panel} .project-save")
+        _wait_for_stored_settings(harness, "Own folder", {})
+        assert _shown(page, folder) == default
+    finally:
+        context.close()
+
+
+def test_settings_forms_set_their_defaults_in_one_row_and_their_check_boxes_in_three(
+    browser, harness,  # noqa: F811
+):
+    """The Settings sheet and a project's panel, on a desktop and on a phone."""
+    phone = dict(
+        viewport={"width": 393, "height": 852}, device_scale_factor=3,
+        is_mobile=True, has_touch=True, user_agent=_IPHONE_UA,
+    )
+    for options in ({"viewport": {"width": 1400, "height": 900}}, phone):
+        context, page = _open_page(browser, harness, **options)
+        try:
+            # Both forms hold the same six check boxes.
+            _open_settings(page)
+            _assert_form_layout(page, "#settings-panel", [2, 2, 2])
+            page.click("#settings-panel-close")
+            page.wait_for_selector("#settings-panel .config-defaults-row", state="hidden")
+            _open_projects(page)
+            page.click(".projects-new-btn")
+            page.locator(f"{_NEW} .config-toggles").scroll_into_view_if_needed()
+            _assert_form_layout(page, _NEW, [2, 2, 2])
+        finally:
+            context.close()

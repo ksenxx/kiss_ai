@@ -520,6 +520,29 @@ class TestRemoteTabs(RemoteTabsHarness):
         self.assertIn(SUMMARY, json.dumps(frames))
         self.assertEqual(set(_FinishingModel.asked), {self.model})
 
+    async def test_a_submit_runs_in_the_folder_its_page_shows_for_the_machine(self) -> None:
+        """A task runs on the machine in the folder its ``submit`` names there.
+
+        ``machineWorkDir`` is the folder the page's header shows for the
+        machine.  Without one the task runs in the machine's own folder:
+        ``workDir`` is a path of this machine and is not forwarded, nor
+        is a ``machineWorkDir`` that is no text.
+        """
+        tab = "tab-folder"
+        shown = str(Path(self.tmpdir) / "shown")
+        Path(shown).mkdir()
+        folders: list[str] = []
+        for named in (shown, "", 7):
+            await self._send({
+                "type": "submit", "prompt": "Say hello", "tabId": tab, "machine": "box",
+                "model": self.model, "workDir": self.tmpdir, "machineWorkDir": named,
+            })
+            frames = await self._run_until_idle(tab)
+            folders += [f["workDir"] for f in frames if f["type"] == "clear"]
+        self.assertEqual(folders[0], shown)
+        self.assertEqual(folders[1], folders[2], "the machine's own folder")
+        self.assertNotIn(folders[1], (shown, self.tmpdir))
+
     async def test_a_fetch_into_a_tab_whose_first_task_is_starting_leaves_it_bound(self) -> None:
         """A page's fetch of the chat the tab showed before a submit bound it reads the tab.
 

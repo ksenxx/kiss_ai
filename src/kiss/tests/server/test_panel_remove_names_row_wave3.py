@@ -2,14 +2,16 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""E2E: the reply to a Schedule or Machines subpanel action names the row it acted on.
+"""E2E: the reply to a ``cronAction`` or a ``machineAction`` names the row it acted on.
 
-A clicked Delete stays spent (disabled) until the reply to its own
-removal comes back: the subpanel re-arms it only on a ``remove`` reply
-naming its row, ``jobId`` for a cron job and ``name`` for a machine, so
-the reply to another row's removal, sent meanwhile, does not.  The
-replies, this daemon's own and those of a registered machine relayed
-here (or made up here when the machine cannot be asked), name the row.
+A clicked Delete of the Schedule subpanel stays spent (disabled) until
+the reply to its own removal comes back: the subpanel re-arms it only
+on a ``remove`` reply naming its row, so the reply to another row's
+removal, sent meanwhile, does not.  The replies name the row, ``jobId``
+for a cron job and ``name`` for a machine (the web app lists machines
+in no subpanel any more; the command and its reply are as they were),
+this daemon's own and those of a registered machine relayed here (or
+made up here when the machine cannot be asked).
 
 Real local daemon, real local connection; the "machine" of the relayed
 replies is one that is not registered, so the relay makes up the reply;

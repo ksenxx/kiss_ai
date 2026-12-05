@@ -15,6 +15,7 @@ import logging
 import math
 import mimetypes
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -407,6 +408,43 @@ def summary(description: str) -> str:
     """
     del description
     return ""
+
+
+def _summary_rules_section() -> str:
+    """Return the section of ``SYSTEM.md`` on the ``summary`` tool, heading to next heading."""
+    start = SYSTEM_PROMPT.index("## Periodic Activity Summaries")
+    return SYSTEM_PROMPT[start : SYSTEM_PROMPT.index("\n## ", start) + 1]
+
+
+SUMMARY_RULES = _summary_rules_section()
+"""The every-10-steps ``summary`` rule as ``SYSTEM.md`` states it."""
+
+# A Markdown bullet at the left margin, with the indented lines that
+# continue it, that names both the tool-result footer and the tool.
+_SUMMARY_REMINDER = re.compile(
+    r"^- (?=(?:.*\n  )*.*`Steps:`)(?=(?:.*\n  )*.*`summary)(?:.*\n  )*.*\n?",
+    re.MULTILINE,
+)
+
+
+def without_summary_rules(prompt: str) -> str:
+    """Return system prompt *prompt* without the rules that ask for ``summary`` calls.
+
+    A run with the settings panel's "Show/hide summaries" off has no
+    ``summary`` tool, so its prompt must not ask for one.  Two things
+    are removed: the ``SYSTEM.md`` section (:data:`SUMMARY_RULES`) and
+    every bullet that names both the `` `Steps:` `` footer and the
+    `` `summary` `` tool, which is how the SEAs that restate the rule in
+    their own prompt word it (``bestrouter`` and the routers derived
+    from it, ``merge``, ``rsi7d``, ``git_extract_knowledge``).
+
+    Args:
+        prompt: The run's system prompt, the SEA's additions included.
+
+    Returns:
+        *prompt* without those rules; unchanged when it has none.
+    """
+    return _SUMMARY_REMINDER.sub("", prompt.replace(SUMMARY_RULES, ""))
 
 
 def _memory_root_for_run(
@@ -1510,6 +1548,11 @@ class SorcarAgent(RelentlessAgent):
         # the run — forwards the same override to every sub-agent.
         self._use_memory_override: bool | None = None
         self._use_web_tools: bool = True
+        # The settings panel's "Show/hide summaries" as :meth:`run` read
+        # it when the run started (``DEFAULT_CONFIG.summaries``: the
+        # daemon's setting, or the one of the run's project), so the
+        # toolset and the prompt of one run agree.
+        self._summaries: bool = True
         # The daemon's BrowserTabService (kiss.server.browser_tab) when
         # running under kiss-web: show_browser() then puts the page in
         # the Browser tab on every surface instead of a local window.
@@ -2236,8 +2279,12 @@ class SorcarAgent(RelentlessAgent):
         # call is a harmless no-op.  The every-10-steps cadence is
         # enforced by the SEA root layer (``BaseSea.tool_call_hook``,
         # ``SUMMARY_DUE_NOTE``); a run without a SEA relies on the
-        # SYSTEM.md rule alone.
-        tools.append(summary)
+        # SYSTEM.md rule alone.  Not built with the settings panel's
+        # "Show/hide summaries" off: the run's prompt then asks for no
+        # summary either (``without_summary_rules``), and the root
+        # layer, which finds no tool, owes none.
+        if self._summaries:
+            tools.append(summary)
         if self._is_parallel and (allowed is None or "run_parallel" in allowed):
             tools.append(make_run_parallel_tool(self.work_dir or "", self))
             tools.append(number_of_cores)
@@ -3003,6 +3050,7 @@ class SorcarAgent(RelentlessAgent):
         self._tool_profile_name = canonical_tool_profile(tool_profile)
         self._ask_user_question_callback = ask_user_question_callback
         self._use_web_tools = web_tools
+        self._summaries = DEFAULT_CONFIG.summaries
         self._live_browser = live_browser
         self._use_memory_override = use_memory
         self._is_parallel = is_parallel
@@ -3094,6 +3142,11 @@ class SorcarAgent(RelentlessAgent):
                     # them), so an appended rule is
                     # stated once per run without any deduplication.
                     system_instructions = system_prompt_hook(system_instructions)
+                if not self._summaries:
+                    # "Show/hide summaries" is off: :meth:`_get_tools`
+                    # builds no ``summary`` tool, so neither SYSTEM.md
+                    # nor the SEA's prompt may ask for one.
+                    system_instructions = without_summary_rules(system_instructions)
                 memory_root = _memory_root_for_run(
                     self._append_basic_tools,
                     docker_image,
@@ -3128,10 +3181,14 @@ class SorcarAgent(RelentlessAgent):
                     # the browser needs the settings panel's "Use web
                     # tools", the fan-out needs parallel mode, memory needs
                     # a memory root, ``decide`` the decisions model,
-                    # ``skill`` a configured user or project skill, the
-                    # worktree tools a host (not container) run and
-                    # ``checkpoint`` / ``rollback`` a top-level host run.
+                    # ``skill`` a configured user or project skill,
+                    # ``summary`` the settings panel's "Show/hide
+                    # summaries", the worktree tools a host (not
+                    # container) run and ``checkpoint`` / ``rollback`` a
+                    # top-level host run.
                     offered = set(allowed)
+                    if not self._summaries:
+                        offered.discard("summary")
                     if docker_image:
                         offered -= {"create_worktree", "commit_and_merge", "checkpoint", "rollback"}
                     elif self._subagent_info is not None:

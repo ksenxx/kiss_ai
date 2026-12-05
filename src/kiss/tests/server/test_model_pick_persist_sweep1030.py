@@ -185,6 +185,12 @@ class ModelPickPersistTest(TwoClientHarness):
         self.assertEqual(agent_server._tab_model(b.tab_id), FIRST)
         # Another page learns the default with its next list.
         self.assertEqual(self._models(b, 3)["selected"], usual)
+        # A SEA the picker lists is a default as well, and a command that is no
+        # model is not: the save asks the SEA of that name alone.
+        self.assertEqual(self._save(a, 6, default_model="bestrouter")["selected"], "bestrouter")
+        self.assertEqual(self._save(a, 7, default_model="sh")["selected"], "bestrouter")
+        stored = json.loads(user_config.CONFIG_PATH.read_text())["default_model"]
+        self.assertEqual(stored, "bestrouter")
         # Cleared: the model the releases before stored as picked last, when there is one.
         user_config.save_config({"last_model": legacy})
         self.assertEqual(self._save(a, 4, default_model="")["selected"], legacy)
@@ -211,6 +217,8 @@ class ModelPickPersistTest(TwoClientHarness):
         reply = self._save(a, 3, default_model="offered-by-no-daemon", max_budget=7)
         self.assertEqual(reply["selected"], "custom/v1")
         self.wait_event(a, "configData")
+        # The refusal comes after the model list, whose default it names.
+        self.wait_event(a, "notice")
         (notice,) = a.of_type("notice")
         self.assertIn('"offered-by-no-daemon"', notice["text"])
         self.assertIn("custom/v1", notice["text"])

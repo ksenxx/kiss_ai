@@ -50,7 +50,7 @@ import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
 from kiss.server.web_server import MEDIA_DIR, _build_html
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.conftest import PageServer, goto_retrying_network_change
 
 # main.js reveals #app only after the websocket handshake, which never
 # happens against a static server; an !important rule beats the veil's
@@ -171,7 +171,7 @@ def _serve(directory: Path) -> Iterator[str]:
         http.server.SimpleHTTPRequestHandler,
         directory=str(directory),
     )
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    httpd = PageServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -550,6 +550,14 @@ def _within(inner: list[int], outer: list[int]) -> bool:
     )
 
 
+# The "Voice and Speech" section of the settings unfolded, as a press on
+# its header leaves it: the settings are then long enough to scroll by
+# more than a hundred pixels in a short window.
+_UNFOLD_VOICE_AND_SPEECH_JS = """
+() => { document.getElementById('voice-speech-body').hidden = false; }
+"""
+
+
 def test_restart_confirmation_stays_over_the_settings_while_they_scroll(page: Page) -> None:
     """In a short window the settings overflow their dialog.  The
     restart confirmation (a scrim and a box inside the dialog) covers
@@ -557,6 +565,7 @@ def test_restart_confirmation_stays_over_the_settings_while_they_scroll(page: Pa
     away: the settings under it do not scroll while it is open.  Once
     it is dismissed they scroll again."""
     page.set_viewport_size({"width": 1280, "height": 480})
+    page.evaluate(_UNFOLD_VOICE_AND_SPEECH_JS)
     page.evaluate(_RESTART_CONFIRM_JS, True)
     before = page.evaluate(_RESTART_RECTS_JS)
     assert before["covered"], before
@@ -578,13 +587,14 @@ def test_restart_confirmation_stays_over_the_settings_while_they_scroll(page: Pa
     )
 
 
-# The settings dialog open, its remote-password eye toggle
-# (setupSecretInput, a positioned button in the scrolling section)
-# scrolled up under the Close button; the point where the two overlap
-# and what the browser hits there.
+# The settings dialog open with the subpanel of the remote password
+# unfolded, the password's eye toggle (setupSecretInput, a positioned
+# button in the scrolling section) scrolled up under the Close button;
+# the point where the two overlap and what the browser hits there.
 _CLOSE_OVER_PASSWORD_TOGGLE_JS = """
 () => {
   document.getElementById('settings-panel').classList.add('open');
+  document.getElementById('internet-access-toggle').click();
   const close = document.getElementById('settings-panel-close');
   const eye = document.getElementById('cfg-remote-password-toggle');
   const section = document.querySelector('#settings-panel > .sidebar-section');
@@ -623,6 +633,7 @@ def test_settings_close_button_stays_over_the_scrolled_password_toggle(
     password instead.  Close wins the hit, and clicking it closes the
     dialog with the password still masked."""
     page.set_viewport_size({"width": size[0], "height": size[1]})
+    page.evaluate(_UNFOLD_VOICE_AND_SPEECH_JS)
     got = page.evaluate(_CLOSE_OVER_PASSWORD_TOGGLE_JS)
     assert got["overlap"], got
     assert got["hitClose"] and not got["hitEye"], got
@@ -774,7 +785,9 @@ def test_focused_settings_field_takes_the_accent_border(page: Page, theme: str) 
     the frame turns the accent like its outline."""
     _themed(page, theme)
     page.evaluate(_SET_CLASS_JS, ["#settings-panel", "open", True])
-    page.click("#custom-models-toggle")  # the textarea's section starts folded
+    # The sections of the select and of the textarea start folded.
+    page.click("#voice-speech-toggle")
+    page.click("#custom-models-toggle")
     for field in ("#cfg-max-budget", "#cfg-voice-auto-submit", "#cfg-custom-headers"):
         frame = _colour(page, "var(--border-input)")
         assert page.evaluate(_BUTTON_JS, field)["border"] == frame, field

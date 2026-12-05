@@ -248,18 +248,17 @@ function startOnChat(win, tabId) {
 
 /**
  * Take the workspace (Explorer, Source Control) and global (Schedule,
- * Machines, Skills · Extensions · Plugins, Connectors, Spend) sections out
- * of the stack (the
- * `hidden` attribute, which the page watches to re-apply the layout),
- * leaving only the two per-task sections: the page itself keeps
- * Recommendations hidden while it has no task.
+ * Users, Skills · Extensions · Plugins, Connectors, Spend) sections out
+ * of the stack (the `hidden` attribute, which the page watches to
+ * re-apply the layout), leaving only the two per-task sections: the
+ * page itself keeps Recommendations hidden while it has no task.
  */
 async function hideGlobalSections(win) {
   for (const id of [
     'meta-explorer',
     'meta-scm',
     'meta-schedule',
-    'meta-machines',
+    'meta-users',
     'meta-skills',
     'meta-apps',
     'meta-spend',
@@ -277,7 +276,7 @@ async function main() {
       explorer,
       scm,
       schedule,
-      machines,
+      users,
       skills,
       apps,
       spend,
@@ -288,7 +287,7 @@ async function main() {
     assert.strictEqual(explorer.id, 'meta-explorer');
     assert.strictEqual(scm.id, 'meta-scm');
     assert.strictEqual(schedule.id, 'meta-schedule');
-    assert.strictEqual(machines.id, 'meta-machines');
+    assert.strictEqual(users.id, 'meta-users');
     assert.strictEqual(skills.id, 'meta-skills');
     assert.strictEqual(apps.id, 'meta-apps');
     assert.strictEqual(spend.id, 'meta-spend');
@@ -299,7 +298,7 @@ async function main() {
     // The header count (uncommitted files) is empty until a git status.
     assert.strictEqual(toggleOf(scm).textContent, 'Source Control');
     assert.strictEqual(toggleOf(schedule).textContent, 'Schedule');
-    assert.strictEqual(toggleOf(machines).textContent, 'Machines');
+    assert.strictEqual(toggleOf(users).textContent, 'Users');
     // The section keeps the id it had when it was headed "Skills".
     assert.strictEqual(
       toggleOf(skills).textContent,
@@ -330,6 +329,7 @@ async function main() {
         'meta-recommendations-body',
       );
     assert.strictEqual(recommendations.hidden, true, 'no task: hidden');
+    assert.strictEqual(users.hidden, false, 'Users is always there');
     assert.deepStrictEqual(foldable(win), sections(win).slice(0, -1));
     for (const section of sections(win)) assertExpanded(section, true);
     assert.ok(
@@ -342,9 +342,9 @@ async function main() {
     // Nothing is dragged: every expanded body that folds takes an
     // equal share.  The pinned body is sized by main.css alone.
     assert.strictEqual(bodyLayout(el(win, 'meta-list')), 'equal');
-    // The Schedule and Machines bodies scroll an example line with the
-    // list under it: the toggle and the separator name the body.
-    for (const section of [schedule, machines]) {
+    // The Schedule and Users bodies scroll a list (Schedule's under an
+    // example line): the toggle and the separator name the body.
+    for (const section of [schedule, users]) {
       const body = el(win, section.id + '-body');
       assert.strictEqual(body.lastElementChild.id, section.id + '-list');
       for (const control of [toggleOf(section), resizerAfter(section)])
@@ -364,7 +364,7 @@ async function main() {
     assertResizer(resizerAfter(info), 'handle');
     assertResizer(resizerAfter(update), 'hidden');
     assertResizer(resizerAfter(schedule), 'handle');
-    assertResizer(resizerAfter(machines), 'handle');
+    assertResizer(resizerAfter(users), 'handle');
     assertResizer(resizerAfter(skills), 'handle');
     assertResizer(resizerAfter(apps), 'handle');
     // Nothing shown follows Spend while Recommendations has no task.
@@ -581,12 +581,12 @@ async function main() {
     assert.strictEqual(bodyLayout(el(win, 'meta-list')), 'equal');
     assertResizer(resizerAfter(info), 'hidden');
 
-    // With the Schedule, Machines, Connectors and Spend sections
-    // back, and Recommendations with a task to show, the Task update
+    // With the Schedule, Users, Connectors and Spend sections back,
+    // and Recommendations with a task to show, the Task update
     // section (still folded) sits between Task Info and Schedule;
     // opening it folds the rest.
     el(win, 'meta-schedule').hidden = false;
-    el(win, 'meta-machines').hidden = false;
+    el(win, 'meta-users').hidden = false;
     el(win, 'meta-apps').hidden = false;
     el(win, 'meta-spend').hidden = false;
     send(win, {

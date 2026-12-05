@@ -2033,12 +2033,26 @@ _BEDROCK_OPENAI_ONE_RATE = ("gpt-5.5", "gpt-5.4")
 # cache read $0.24, writes $12.00 and $19.20; Haiku 5.5 at $0.12 / $0.60
 # and $0.60 / $3.00 over 100K prompt tokens; Sonnet 4.5 at $3.60 / $18.00;
 # Claude 3 Haiku at $0.30 / $1.50, which costs $0.25 / $1.25 on every
-# commercial profile.  OpenAI GPT costs 1.35x OpenAI's list rate there
-# (model-card-openai-gpt-56-terra.html, "AWS GovCloud (US-East and
-# US-West)": $2.70 / $16.20, cache read $0.27, cache write $3.375, and
-# $5.40 / $24.30 over 272K input tokens, against $2.00 / $12.00 list).
+# commercial profile.  OpenAI GPT costs 1.32x OpenAI's list rate there,
+# which is 1.2x the commercial in-region rate: the price list of
+# us-gov-west-1 (offer ``AmazonBedrock``, not
+# ``AmazonBedrockFoundationModels``; version 20261204184017, the same
+# figures in every version since 2026-09-30) has GPT-5.6 Terra at
+# $2.64 / $15.84, cache read $0.264, cache write $3.30, and $5.28 /
+# $23.76 / $0.528 / $6.60 over 272K input tokens, against $2.00 / $12.00
+# list; GPT-5.6 Luna at $0.264 / $1.584; GPT-5.4 at $3.30 / $19.80, cache
+# read $0.33 (usage types ``UGW1-openai.gpt-5.6-terra-mantle-input-
+# tokens-standard`` and the like:
+# https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-gov-west-1/index.json).
+# The model cards of the same day print 1.35x instead
+# (model-card-openai-gpt-56-terra.html: $2.70 / $16.20; GPT-5.4 $3.375 /
+# $20.25).  The price list is the one followed, here as for every other
+# Bedrock rate: it names the usage types of the bill, while the cards
+# are prose that has lagged before (the GPT-5.6 Sol card kept a
+# promotion that had ended).  Go back to 1.35 only on a GovCloud invoice
+# or a price list that says so.
 _BEDROCK_GOVCLOUD_CLAUDE_FACTOR = 1.2
-_BEDROCK_GOVCLOUD_OPENAI_FACTOR = 1.35
+_BEDROCK_GOVCLOUD_OPENAI_FACTOR = 1.32
 _BEDROCK_GOVCLOUD_PROFILE_PREFIX = "us-gov."
 _BEDROCK_GOVCLOUD_ARN_PREFIX = "arn:aws-us-gov:"
 _BEDROCK_GOVCLOUD_REGION_PREFIX = "us-gov-"
@@ -2092,7 +2106,7 @@ def bedrock_price_factor(model_name: str, aws_region: str | None = None) -> floa
     """Return the factor a ``bedrock/`` name's prices carry over its direct entry.
 
     In AWS GovCloud (US) (see :func:`_bedrock_in_govcloud`), 1.2 for a
-    Claude model and 1.35 for an OpenAI GPT model
+    Claude model and 1.32 for an OpenAI GPT model
     (:data:`_BEDROCK_GOVCLOUD_CLAUDE_FACTOR`,
     :data:`_BEDROCK_GOVCLOUD_OPENAI_FACTOR`).  In the commercial regions,
     1.1 for a geographic or in-region profile of a Claude 4.5-or-later
