@@ -316,12 +316,15 @@ async function main() {
     send(win, {type: 'status', running: true});
     click(win, byId(win, 'meta-drawer-btn'));
     const btn = win.document.getElementById('meta-info-refresh');
-    assert.ok(btn, 'the refresh button sits in the subpanel header');
     assert.strictEqual(
       btn.parentElement.parentElement.id,
-      'meta-info',
-      'the button belongs to the task-update subpanel',
+      'meta-section-info',
+      'the button sits in the Task Info header',
     );
+    // It comes with the task's progress: the first reply shows it.
+    assert.strictEqual(btn.hidden, true, 'no progress yet: no button');
+    replyToPoll(win, lastPoll(wv), {content: 'working\n'});
+    assert.strictEqual(btn.hidden, false, 'the reply shows the button');
     const before = pollCount(wv);
     click(win, byId(win, 'meta-info-refresh'));
     assert.strictEqual(pollCount(wv), before + 1, 'the click polls at once');

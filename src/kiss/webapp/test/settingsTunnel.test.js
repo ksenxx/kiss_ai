@@ -2,11 +2,12 @@
  * JSDOM tests for the settings sheet's "Access my machine from the
  * Internet" subpanel.
  *
- * The subpanel starts collapsed at the top of the form and holds the
- * sign-in, the tunneling mode with the fields of the mode selected,
- * the URLs and the remote password.  Opening the sheet asks the daemon
- * for `getTunnelStatus` and the `tunnelStatus` reply paints the
- * controls.  While nobody is signed in (`signInRequired`) the subpanel
+ * The subpanel starts collapsed just before the Voice and Speech
+ * subpanel and holds the sign-in, the tunneling mode with the fields
+ * of the mode selected, the URLs and the remote password.  Opening
+ * the sheet asks the daemon for `getTunnelStatus` and the
+ * `tunnelStatus` reply paints the controls.  While nobody is signed
+ * in (`signInRequired`) the subpanel
  * is held open and shows the Google and Okta sign-in buttons alone;
  * signed in, it shows the account with a Sign out button
  * (`tunnelLogout`) and the modes, and the two buttons in no mode: the
@@ -139,9 +140,16 @@ function testSubpanelHoldsThePasswordAndTheUrls() {
   const body = byId(win, 'internet-access-body');
   assert.strictEqual(toggle.textContent.trim(), 'Access my machine from the Internet');
   assert.strictEqual(toggle.getAttribute('aria-controls'), 'internet-access-body');
+  // It sits with the other subpanels, under the form's fields and
+  // buttons, right before Voice and Speech.
   assert.ok(
-    toggle.compareDocumentPosition(byId(win, 'cfg-default-work-dir-row')) & FOLLOWING,
-    'the subpanel is the top of the form',
+    byId(win, 'cfg-update-models-btn').compareDocumentPosition(toggle) & FOLLOWING,
+    "the subpanel follows the form's fields and buttons",
+  );
+  assert.strictEqual(
+    toggle.parentElement.nextElementSibling,
+    byId(win, 'voice-speech-toggle').parentElement,
+    'Voice and Speech is the subpanel right after it',
   );
 
   // Collapsed on every open; its header folds and unfolds it.

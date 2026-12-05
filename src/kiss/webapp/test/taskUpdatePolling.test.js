@@ -294,7 +294,7 @@ function testRemoteBoundTabPollsItsMachine() {
   });
   assert.ok(
     win.document.getElementById('meta-info').classList.contains('visible'),
-    'the Task update subpanel shows for a task running on a machine',
+    'the task progress shows for a task running on a machine',
   );
   assert.ok(
     win.document

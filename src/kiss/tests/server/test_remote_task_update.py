@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests: the Task update subpanel of a tab whose task runs on a machine.
+"""End-to-end tests: the task progress of a tab whose task runs on a machine.
 
 A real local daemon, a real remote daemon ("box") answering a fake
 OpenAI endpoint and a real local client (the harness of
@@ -15,13 +15,13 @@ owns the update.  Checked here:
 
 * a poll stamped with the machine answers ``exists: true`` for the
   task running there (before the fix, only the local lookup ran and the
-  subpanel stayed hidden for every remote task); the reply keeps the
+  progress stayed hidden for every remote task); the reply keeps the
   poll's ``tabId`` and ``token`` and is stamped ``machine``;
 * the full protocol round-trips: a poll naming the reply's ``sig``
   is answered ``unchanged: true``;
 * a poll without the stamp stays local and answers ``exists: false``
   (the local daemon runs no task in that tab), so the client's stamp is
-  what shows the subpanel;
+  what shows the progress;
 * a poll naming an unregistered machine is refused with an
   ``exists: false`` reply carrying ``tabId``, ``token`` and the error;
 * a ``refresh: true`` poll (the panel's button) makes the machine's

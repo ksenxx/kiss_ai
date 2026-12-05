@@ -73,9 +73,20 @@ function testBedrockSubpanel() {
       'claude-code-toggle',
       'codex-toggle',
     ],
-    'Internet access opens the form; Voice and Speech is the first subpanel under ' +
-      'the divider, Bedrock the one after Custom Models, Claude Code after it, ' +
-      'Codex last',
+    'Internet access is the first subpanel, Voice and Speech the one after it, ' +
+      'Bedrock the one after Custom Models, Claude Code after it, Codex last',
+  );
+  // The subpanels end the form: one divider under the fields and
+  // buttons, then the seven of them with nothing in between.
+  const first = byId(win, 'internet-access-toggle').parentElement;
+  assert.ok(
+    first.previousElementSibling.classList.contains('config-divider'),
+    'the divider is right over the first subpanel',
+  );
+  assert.strictEqual(
+    win.document.querySelectorAll('#settings-panel .config-divider').length,
+    1,
+    'no divider is left where the Internet access subpanel was',
   );
   const bedrockBody = byId(win, 'bedrock-body');
   const apiKeysBody = byId(win, 'api-keys-body');

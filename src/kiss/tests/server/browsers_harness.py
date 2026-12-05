@@ -6,7 +6,7 @@
 
 The daemon is a real ``RemoteAccessServer`` in a KISS home of the test's own,
 with a remote password.  Its machine is signed in as :data:`OWNER` to the
-real KISS tunnel server (``kiss-relay`` of ``projects/relay``, built from
+real KISS tunnel server (``kiss-relay`` of ``src/kiss/relay``, built from
 this tree) by the tunnel server's own client, and the tunnel server signs
 people in with the identity provider of the test
 (:mod:`kiss.tests.server.real_relay`): nothing of the tunnel server is

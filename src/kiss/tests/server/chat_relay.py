@@ -5,7 +5,7 @@
 """A stand-in for the chat routes of the KISS tunnel server, on a real socket.
 
 :class:`ChatRelay` is the scripted tunnel server of ``test_visitor_login``
-(its visitor API) with the chat routes of ``projects/relay`` beside it:
+(its visitor API) with the chat routes of ``src/kiss/relay`` beside it:
 ``/v1/chat/open``, ``list``, ``history``, ``send``, ``edit``, ``delete``,
 ``react``, ``read``, ``files`` and ``events``.  It keeps one workspace in
 memory and stores and returns what the routes of the real tunnel server

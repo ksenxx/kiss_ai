@@ -461,7 +461,9 @@ def test_an_edit_in_one_browser_shows_in_the_other_and_in_the_chats_list() -> No
                 # The chat's task sits folded under its header, the Task Info list under its own.
                 page.locator(f"{group} .history-chat-header > .history-chat-collapse").click()
                 page.locator(f"{group} .sidebar-item").click()
-                page.locator('.meta-section-toggle[aria-controls="meta-list"]').click()
+                page.locator(
+                    '.meta-section-toggle[aria-controls="meta-section-info-body"]'
+                ).click()
                 pages.append(page)
             one, two = pages
             _wait_for_tags(pages, ["work", "testing", "paper"])

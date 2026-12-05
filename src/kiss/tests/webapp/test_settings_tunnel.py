@@ -5,8 +5,9 @@
 """Pytest wrapper for the JSDOM test of the settings panel's tunnel subpanel.
 
 The assertions live in ``src/kiss/webapp/test/settingsTunnel.test.js``:
-the "Access my machine from the Internet" subpanel opens the form and
-holds the sign-in, the URLs and the remote password, opening the panel
+the "Access my machine from the Internet" subpanel sits just before
+the Voice and Speech subpanel and holds the sign-in, the URLs and the
+remote password, opening the panel
 asks for ``getTunnelStatus`` and every ``tunnelStatus`` shape is
 painted, a machine nobody is signed in to holds the subpanel open with
 the Google and Okta buttons alone, "Sign out" sends ``tunnelLogout``,

@@ -8,7 +8,7 @@
 
 The owner and a guest drive the page of one real daemon as people do
 (``browsers_harness``): they sign in through the real KISS tunnel server
-(``kiss-relay`` of ``projects/relay``, built from this tree), open Settings,
+(``kiss-relay`` of ``src/kiss/relay``, built from this tree), open Settings,
 read the Users subpanel of the right sidebar, open chats and send tasks, which
 run on a stand-in model.  What the daemon stored is read from its history
 database.

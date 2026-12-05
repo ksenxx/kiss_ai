@@ -3,7 +3,7 @@
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
 # ruff: noqa: F811  (the fixtures of real_relay are imported and re-bound as test parameters)
-"""E2E: the user chat against the real KISS tunnel server, the Go binary of ``projects/relay``.
+"""E2E: the user chat against the real KISS tunnel server, the Go binary of ``src/kiss/relay``.
 
 ``test_user_chat`` tests the daemon's bridge against a stand-in that stores
 what the contract says.  This test proves that the real tunnel server says the

@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""The real KISS tunnel server for the tests: ``kiss-relay`` of ``projects/relay`` on loopback.
+"""The real KISS tunnel server for the tests: ``kiss-relay`` of ``src/kiss/relay`` on loopback.
 
 :func:`relay_binary` builds the program from this tree and :class:`RealRelay`
 runs ``kiss-relay server`` with it.  Given the identity provider of the test
@@ -14,7 +14,7 @@ with the tunnel server's own client, which the daemon's code runs as it does
 for the Settings sheet.
 
 In production the tunnel server's API is behind a reverse proxy that speaks
-TLS for it (``projects/relay/deploy/caddy.json``), and the client signs in to
+TLS for it (``src/kiss/relay/deploy/caddy.json``), and the client signs in to
 an ``https://`` address only.  :class:`_SecureFront` is that proxy here: it
 passes the bytes of a TLS connection on to the API, with a certificate of the
 test's authority, which the client and the daemon trust through
@@ -53,7 +53,7 @@ from kiss.tests.server.identity_provider import TRUSTABLE, Authority, IdentityPr
 from kiss.tests.server.test_visitor_login import PASSWORD
 from kiss.tests.server.users_harness import EVENT_SECONDS, OWNER, UsersCase
 
-SOURCE = Path(__file__).resolve().parents[4] / "projects" / "relay"
+SOURCE = Path(__file__).resolve().parents[2] / "relay"
 """Where the tunnel server's Go module is."""
 DOWNLOADED_GO = "go/pkg/mod/golang.org/toolchain@v0.0.1-go*/bin/go"
 """Where, under the home directory, ``go`` keeps the toolchains it downloaded."""
@@ -79,7 +79,7 @@ def relay_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     downloaded = sorted(Path.home().glob(DOWNLOADED_GO))
     go = shutil.which("go") or (str(downloaded[-1]) if downloaded else "")
     if not go:
-        pytest.skip("no Go toolchain to build the tunnel server (projects/relay) with")
+        pytest.skip("no Go toolchain to build the tunnel server (src/kiss/relay) with")
     binary = tmp_path_factory.mktemp("relay") / "kiss-relay"
     built = subprocess.run(
         [go, "build", "-o", str(binary), "."], cwd=SOURCE, capture_output=True, text=True,

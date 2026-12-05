@@ -1208,7 +1208,7 @@ class ServerApi:
         # Connectors, Spend and Recommendations subpanels show
         # the machine the chat header has picked, the Users subpanel
         # lists the users of every machine, and the task-info
-        # panel's Task update subpanel and Tags row report on the task
+        # panel's task progress and Tags row report on the task
         # the tab runs there: a workspace, settings, model, subpanel,
         # task-update or task-tags command
         # stamped ``machine`` is answered by that machine's daemon.  The
@@ -2432,7 +2432,7 @@ class ServerApi:
 
         The remote webapp's task-info panel (docked on desktop, a
         drawer on mobile) polls this command while the visible tab's
-        task runs: the info subpanel shows the
+        task runs: the top of its Task Info section shows the
         :mod:`~kiss.agents.seas.ask.ask_sea` agent's short answer to
         what that task has done so far and its partial results.  The
         first poll once the task is a minute old runs the agent (as a
