@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from kiss.core.brand import PRODUCT_NAME
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 
 PROBLEMS_FILE = ".install-problems"
 """Basename, under ``$KISS_HOME``, of the file ``install.sh`` writes."""
@@ -68,7 +68,7 @@ def install_problems(since: float = 0.0) -> list[str]:
     Args:
         since: As for :func:`marker_is_fresh`.
     """
-    path = kiss_home() / PROBLEMS_FILE
+    path = machine_home() / PROBLEMS_FILE
     if not marker_is_fresh(path, since):
         return []
     try:

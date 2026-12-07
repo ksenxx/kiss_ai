@@ -16,8 +16,9 @@
 // Escape are tested in real Chromium
 // (src/kiss/tests/webapp/test_history_filter_menu.py).  The filters
 // with daemon-side parts have suites of their own (historyTagFilter,
-// historyMachineFilter, historyWorkDirFilter, historySeaFilter,
-// historyCronChip) and Group by is in historyLegacyViewToggle.
+// historyMachineFilter, historyWorkDirFilter, historySharingFilter,
+// historySeaFilter, historyCronChip) and Group by is in
+// historyLegacyViewToggle.
 
 'use strict';
 
@@ -47,6 +48,7 @@ const KEYS = [
   'tag',
   'machine',
   'workdir',
+  'sharing',
   'group',
 ];
 
@@ -97,6 +99,7 @@ test('the menu has a row and a submenu per filter, then Group by; the Filters pa
       ['tag', 'Tag'],
       ['machine', 'Machine'],
       ['workdir', 'Work dir'],
+      ['sharing', 'Sharing'],
       ['group', 'Group by'],
     ],
   );
@@ -112,8 +115,9 @@ test('the menu has a row and a submenu per filter, then Group by; the Filters pa
   assert.ok(filterRow(win, 'group').previousElementSibling.classList.contains('fg-sep'));
   assert.deepStrictEqual(
     KEYS.map(key => filterRowValue(win, key)),
-    ['All', 'All', 'Hidden', 'All', 'All', 'All', 'All', 'All', 'Project'],
+    ['All', 'All', 'Hidden', 'All', 'All', 'All', 'All', 'All', 'All', 'Project'],
   );
+  assert.deepStrictEqual(filterOptions(win, 'sharing'), ['All', 'Owner', 'Shared by others']);
   assert.deepStrictEqual(filterOptions(win, 'group'), ['Project', 'Chat', 'None']);
   assert.strictEqual(button(win).getAttribute('aria-label'), 'Filter and group');
   assert.strictEqual(button(win).dataset.tooltip, 'Filter and group');

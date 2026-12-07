@@ -63,7 +63,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read", "cache_write")
 """``llm_call`` event fields whose sum is the call's share of ``tokens``."""
@@ -333,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
         opened.
     """
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--db", default=str(kiss_home() / "history.db"))
+    parser.add_argument("--db", default=str(machine_home() / "history.db"))
     parser.add_argument(
         "--apply", action="store_true",
         help="write the repaired totals; without it the script only reports them",

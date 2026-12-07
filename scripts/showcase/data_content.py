@@ -34,7 +34,11 @@ TEST_FILE = world.CHECKOUT_TEST.partition("::")[0]
 # The Browser tab's pages: file name under web/ -> the address the tab shows.
 BROWSER_URLS = {
     "stays": world.STAYS_URL,
+    "bank": world.BANK_URL,
 }
+# The pages the tab shows as one picture (``render_browser_frames``); the bank's
+# page is a live one, whose pictures ``remote_browser.RemotePage`` streams.
+STILLS = ("stays",)
 
 
 def _file(text: str) -> str:
@@ -1724,20 +1728,26 @@ def _terminal() -> dict[str, Any]:
     return {"prompt": prompt, "chunks": chunks}
 
 
+def browser_page(name: str) -> dict[str, str]:
+    """Return the Browser tab's page ``name``: its ``html``, its ``url`` and its ``title``."""
+    html = (WEB_DIR / f"{name}.html").read_text(encoding="utf-8")
+    title = re.search(r"<title>(.*?)</title>", html)
+    return {"html": html, "url": BROWSER_URLS[name], "title": title.group(1) if title else name}
+
+
 def _browser() -> dict[str, Any]:
     """The Browser tab's pages; ``frames`` waits for ``render_browser_frames``."""
     pages = {}
-    for name, url in BROWSER_URLS.items():
-        html = (WEB_DIR / f"{name}.html").read_text(encoding="utf-8")
-        title = re.search(r"<title>(.*?)</title>", html)
-        pages[name] = {"url": url, "title": title.group(1) if title else name}
+    for name in BROWSER_URLS:
+        page = browser_page(name)
+        pages[name] = {"url": page["url"], "title": page["title"]}
     return {"name": "Chromium", "home": "stays", "pages": pages, "frames": {}}
 
 
 def render_browser_frames(
     browser: Browser, scale: float, width: int, height: int
 ) -> dict[str, str]:
-    """Photograph the Browser tab's pages as the JPEG frames the daemon streams.
+    """Photograph the Browser tab's still pages as the JPEG frames the daemon streams.
 
     Args:
         browser: A running Playwright browser.
@@ -1759,7 +1769,7 @@ def render_browser_frames(
     )
     page = context.new_page()
     frames = {}
-    for name in BROWSER_URLS:
+    for name in STILLS:
         page.goto((WEB_DIR / f"{name}.html").as_uri())
         picture = page.screenshot(type="jpeg", quality=92)
         frames[name] = base64.b64encode(picture).decode("ascii")

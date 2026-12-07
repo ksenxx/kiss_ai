@@ -16,6 +16,14 @@ Patchright's leak-free driver, a *headed* Chromium on a private Xvfb
 display where one is available (headless mode is the strongest bot
 signal), no fingerprint overrides, curved pointer paths, uneven typing
 cadence, and challenge pages that are waited out and reported plainly.
+
+The browser of a guest of the machine (:mod:`kiss.core.user_context`) is
+the guest's own: its profiles and its driver's files are in the guest's
+store, its only way to the network is the guard proxy
+(:mod:`kiss.core.guard_proxy`), it opens web addresses only
+(:func:`_guest_address`), and the tools that reach the owner's Chrome,
+the Browser tab or the machine's display are not for it
+(:data:`_OWNERS_TOOLS`).
 """
 
 from __future__ import annotations
@@ -55,7 +63,8 @@ from websockets.sync.client import connect
 from kiss.agents.sorcar import my_chrome, tab_mirror, web_stealth
 from kiss.agents.sorcar.tab_mirror import MirrorError, TabGoneError
 from kiss.agents.sorcar.useful_tools import resolve_tool_path
-from kiss.core.config import kiss_home
+from kiss.core import guard_proxy, guest, user_context
+from kiss.core.config import kiss_home, machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.processes import (
@@ -78,6 +87,116 @@ logger = logging.getLogger(__name__)
 _SINGLETON_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
 
 _ACCOUNTS_GOOGLE_URL_RE = re.compile(r"^https?://accounts\.google\.com/")
+
+# The tools that reach beyond the tool's own browser, and why a guest of
+# the machine gets none of them (``WebUseTool._owners_tool``).
+_OWNERS_TOOLS = {
+    "attach_to_chrome": "it drives a Chrome that runs on this machine",
+    "use_my_chrome": my_chrome.NOT_FOR_A_GUEST,
+    "show_browser": "the Browser tab and the machine's display are its owner's",
+}
+
+# What a guest's browser opens: pages of the web, and what a page makes
+# itself.  A file of the machine, a page of the browser itself (its
+# settings, its debugger), the source of a page and a script given as an
+# address are the owner's to open.
+_GUEST_SCHEMES = frozenset({"http", "https", "about", "data", "blob"})
+# The two ``about:`` addresses that are no page of the browser itself:
+# Chromium opens ``about:version`` as ``chrome://version``.
+_GUEST_ABOUT = frozenset({"blank", "srcdoc"})
+# What Chromium calls the page it shows for a navigation that failed.
+_ERROR_PAGE_SCHEME = "chrome-error"
+_WEB_ONLY = (
+    "a guest of this machine opens web pages only "
+    "(http:, https:, data:, blob: and about:blank)"
+)
+_SCHEME_RE = re.compile(r"[a-z][a-z0-9+.-]*")
+# What a browser drops from an address before it reads it: the tabs and
+# line ends anywhere in it, the spaces and control characters around it.
+_ADDRESS_NOISE = str.maketrans("", "", "\t\n\r")
+_ADDRESS_EDGES = "".join(map(chr, range(0x21)))
+
+
+def _scheme(url: str) -> str:
+    """Return the scheme of *url*, lower-cased; ``''`` when it names none."""
+    scheme, colon, _rest = url.partition(":")
+    scheme = scheme.lower()
+    return scheme if colon and _SCHEME_RE.fullmatch(scheme) else ""
+
+
+def _guest_address(url: str) -> str:
+    """Return *url* as a guest's browser may open it, read the way the browser reads it.
+
+    Args:
+        url: The address a navigation was asked for.
+
+    Returns:
+        *url* without what a browser drops from an address, so that the
+        address judged here is the one the browser gets.
+
+    Raises:
+        guest.Refused: *url* is no ``http:``, ``https:``, ``data:`` or
+            ``blob:`` address and neither ``about:blank`` nor
+            ``about:srcdoc``.
+    """
+    address = url.translate(_ADDRESS_NOISE).strip(_ADDRESS_EDGES)
+    scheme = _scheme(address)
+    page = re.split("[?#]", address.partition(":")[2], maxsplit=1)[0].lower()
+    if scheme in _GUEST_SCHEMES and (scheme != "about" or page in _GUEST_ABOUT):
+        return address
+    what = f"{scheme}: addresses" if scheme and scheme != "about" else repr(address[:80])
+    raise guest.Refused(f"{_WEB_ONLY}, not {what}")
+
+
+def _guard_proxy_switches() -> list[str]:
+    """Return the Chromium switches that leave a guest's browser one way out: the guard proxy.
+
+    The proxy (:mod:`kiss.core.guard_proxy`) connects to public addresses
+    only, so the browser reaches neither the daemon's own port nor any
+    other service of the machine or its network.  The switches after the
+    first close what Chromium would otherwise send around a proxy.
+
+    Raises:
+        RuntimeError, OSError: The proxy did not start: there is then
+            no browser for the guest.
+    """
+    with user_context.use(None):  # the proxy is the daemon's, whoever needs it first
+        port = guard_proxy.start()
+    return [
+        f"--proxy-server=http://127.0.0.1:{port}",
+        # Loopback and link-local addresses go around a proxy unless told so.
+        "--proxy-bypass-list=<-loopback>",
+        # WebRTC sends UDP to any address a page names (a STUN server on
+        # 127.0.0.1 got its requests).  Chromium 153 reads the first
+        # spelling and ignores the second, which older builds read.
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        # QUIC is UDP as well.
+        "--disable-quic",
+        # No name is resolved here (a prefetch, DNS over HTTPS): the proxy
+        # resolves every target, and judges the addresses it gets.
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        # The proxy an extension sets outranks the command line's.
+        "--disable-extensions",
+    ]
+
+
+def _without_show_browser(advice: str) -> str:
+    """Return *advice* for a run that has no ``show_browser()``: its other way out alone.
+
+    Args:
+        advice: A way out of :func:`web_stealth.block_advice`: "... Call
+            show_browser() so the user can ..., or use another source
+            for the same information."
+
+    Returns:
+        *advice* with the way out it gives besides ``show_browser()`` as
+        a sentence of its own ("... Use another source for the same
+        information."); *advice* itself when it does not name the tool.
+    """
+    before, _, way_out = advice.partition("Call show_browser() so the user can ")
+    other = way_out.partition(", or ")[2]
+    return before + other[:1].upper() + other[1:]
 
 
 # Upper bound for every read of page state (title, text, aria snapshot).
@@ -1713,6 +1832,18 @@ class WebUseTool:
     connector's sign-in page) is taken over by :meth:`go_to_url` of the
     same URL: the tool drives that very tab, and nothing is carried into
     it or out of it (:meth:`_take_handoff_tab`).
+
+    A tool made in a guest context (:mod:`kiss.core.user_context`) is
+    that guest's browser for good, whoever calls it later: Playwright
+    runs the driver's start and every event handler where nobody is
+    current, so the guest is remembered here, not asked for.  Its
+    profiles are in the guest's store (an explicit ``user_data_dir``
+    elsewhere is refused), it shows no window and takes no Browser tab,
+    and a call made for another user is refused.
+
+    Raises:
+        guest.Refused: *user_data_dir* names a folder outside the store
+            of the guest the tool is made for.
     """
 
     _DEFAULT_USER_DATA_DIR = "__kiss_default_browser_profile__"
@@ -1729,6 +1860,25 @@ class WebUseTool:
         live_browser: Any = None,
         scratch_dir: str | None = None,
     ) -> None:
+        # The guest this browser is for; None for the owner.
+        self._guest = user_context.current()
+        # Where a guest's driver keeps its own files (downloads, the profile
+        # of a launch that found every profile busy) and where a guest's
+        # throwaway profiles go: in the store, where the files of its
+        # profiles are.  None: the machine's temp folder, the owner's.
+        self._tmp_dir: str | None = None
+        if self._guest is not None:
+            # The Browser tab and a window on the machine's display are the owner's.
+            live_browser, headless = None, True
+            self._tmp_dir = str(kiss_home() / "browser_profile_tmp")
+            if not ephemeral and user_data_dir and user_data_dir != self._DEFAULT_USER_DATA_DIR:
+                # Inside the store, not the store itself: the numbered
+                # variants of a busy profile are its siblings.
+                store = os.path.realpath(kiss_home())
+                if not os.path.realpath(user_data_dir).startswith(store + os.sep):
+                    raise guest.Refused(
+                        f"{user_data_dir} is outside the store of the guest the browser is for"
+                    )
         self._live_browser = live_browser
         # The task's scratch dir (a sub-agent's private folder, deleted
         # when the sub-agent ends): where the files the tool names itself
@@ -2304,7 +2454,8 @@ class WebUseTool:
             True when the tool is now on that tab; False when no tab
             waits for *url* (``go_to_url`` then navigates as ever).
         """
-        if self._live_browser is None:
+        # The Browser tab is the owner's: no guest's call takes a page of it.
+        if self._live_browser is None or guest.active():
             return False
         tab = None
         try:
@@ -2694,13 +2845,22 @@ class WebUseTool:
         stale references and relaunching. This handles the common case where
         "Google Chrome for Testing quit unexpectedly" leaves the tool with a
         dead page that would otherwise fail every subsequent call.
+
+        Raises:
+            guest.Refused: The call is made for a guest this browser is
+                not for, or a guest's page was on an address a guest may
+                not open (:meth:`_leave_refused_page`).
         """
+        caller = user_context.current()
+        if caller is not None and caller != self._guest:
+            raise guest.Refused("this browser is another user's")
         if self._is_alive():
             if not self._live:
                 # What a hand-off kept for this browser, where a Stop cut
                 # short the launch that was to take it.
                 self._resume_parked_session()
                 self._resume_stranded_session()
+            self._leave_refused_page()
             return
         if _driver_is_dead(self._playwright):
             # Before anything consults the dead driver's local state
@@ -2770,7 +2930,8 @@ class WebUseTool:
             # Xvfb display when one can be started: headless mode is the
             # first thing bot-protection scripts detect.  Real headless
             # is the fallback (macOS, Windows, Linux without Xvfb).
-            display = web_stealth.virtual_display() if self._headless else None
+            with user_context.use(self._guest):  # a guest has a display of their own
+                display = web_stealth.virtual_display() if self._headless else None
             self._chromium_headless = self._headless and display is None
             self._user_agent_relearned = False
             channel = web_stealth.chrome_channel()
@@ -2801,16 +2962,21 @@ class WebUseTool:
             # Without a window anybody sees, Chrome's question before it
             # opens a desktop application's link would block the page.
             env = web_stealth.external_app_guard(
-                unattended=self._headless, shim_dir=kiss_home() / web_stealth.SHIM_DIR_NAME
+                unattended=self._headless, shim_dir=machine_home() / web_stealth.SHIM_DIR_NAME
             )
             if display is not None:
                 env["DISPLAY"] = display
             # A server's UTC clock next to its address's region is a tell:
             # Chromium reports the zone of that region instead.
-            zone = web_stealth.browser_timezone(kiss_home() / "browser_timezone.json")
+            zone = web_stealth.browser_timezone(machine_home() / "browser_timezone.json")
             if zone is not None:
                 env["TZ"] = zone
-            if env:
+            if self._guest is not None:
+                kwargs["args"] += _guard_proxy_switches()
+                # Always named: left out, it is the driver's, whose temp
+                # folder is too deep in the store for Chromium's sockets.
+                kwargs["env"] = {**self._helper_env(), **env}
+            elif env:
                 kwargs["env"] = {**os.environ, **env}
             # Real headless mode reports ``HeadlessChrome``; the headed
             # string of this build, once known, is set with Chrome's own
@@ -2832,6 +2998,12 @@ class WebUseTool:
                     # exhaustion, etc. — installing Chromium would not
                     # help and would only bury the real error.
                     raise
+                if self._guest is not None:
+                    # What is installed on the machine is its owner's matter.
+                    raise RuntimeError(
+                        "no browser is installed on this machine, and none is installed "
+                        "for a guest: the first browser use of the machine's owner installs it"
+                    ) from exc
                 logger.info("Playwright Chromium not found, installing...")
                 self._close_browser_only()
                 _install_chromium()
@@ -2956,7 +3128,10 @@ class WebUseTool:
 
     def _launch_browser(self, launcher: Any, kwargs: dict[str, Any]) -> None:
         if self._ephemeral and self._ephemeral_dir is None:
-            self._ephemeral_dir = tempfile.mkdtemp(prefix="kiss_web_profile_")
+            # A guest's is in the guest's store, like the profile of a launch
+            # that finds every profile busy (the driver makes that one in
+            # its temp folder, :meth:`_start_playwright`).
+            self._ephemeral_dir = tempfile.mkdtemp(prefix="kiss_web_profile_", dir=self._tmp_dir)
             self.user_data_dir = self._ephemeral_dir
         with self._profile_lock():
             effective_dir = self._resolve_user_data_dir()
@@ -3337,6 +3512,13 @@ class WebUseTool:
         loop (:func:`_end_start`), also when it was interrupted before
         the transport had kept the driver it spawned
         (:func:`_keep_spawned_driver`).
+
+        The driver is a helper of the daemon whoever the browser is for
+        (:func:`kiss.core.guest.helper`).  A guest's gets none of the
+        machine's API keys, and its temp folder is one of the guest's
+        store (:func:`web_stealth.start_driver`): what it makes there
+        itself (the files of downloads, the profile of a launch that
+        found every profile busy) stays with the guest's profiles.
         """
         manager = web_stealth.playwright_api().sync_playwright()
         # Until the handshake there is no Playwright object: the driver's
@@ -3347,12 +3529,23 @@ class WebUseTool:
             _kill_driver,
             args=(starting, _DRIVER_START_SECS, "Starting the Playwright driver"),
         )
+        start = partial(call_without_injection, manager.start)
+        if self._tmp_dir is not None:
+            os.makedirs(self._tmp_dir, mode=0o700, exist_ok=True)
+            env = {**self._helper_env(), **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), self._tmp_dir)}
+            start = partial(web_stealth.start_driver, start, env)
         try:
-            self._playwright = _under_timer(timer, partial(call_without_injection, manager.start))
+            with user_context.use(self._guest), guest.helper():
+                self._playwright = _under_timer(timer, start)
         except BaseException:
             _end_start(starting)
             raise
         return self._playwright
+
+    def _helper_env(self) -> dict[str, str]:
+        """The environment of a process started for this browser's user (the driver, Chromium)."""
+        with user_context.use(self._guest):
+            return guest.helper_env()
 
     def _driver_call(self, call: Callable[[], Any], timeout_ms: float, operation: str) -> Any:
         """Run *call*, a request to the driver, ended on this side if the driver stalls.
@@ -3387,9 +3580,37 @@ class WebUseTool:
         return self._driver_call(self._context.new_page, _ACTION_TIMEOUT_MS, "Opening a tab")
 
     def _goto(self, url: str, wait_until: str = "domcontentloaded") -> Any:
-        """Open *url* in the active tab within the navigation's 30 s; return its response."""
+        """Open *url* in the active tab within the navigation's 30 s; return its response.
+
+        Raises:
+            guest.Refused: The browser is a guest's and *url* is not an
+                address a guest may open (:func:`_guest_address`).
+        """
+        if self._guest is not None:
+            url = _guest_address(url)
         goto = partial(self._page.goto, url, wait_until=wait_until, timeout=30000)
         return self._driver_call(goto, 30000, "Navigation")
+
+    def _leave_refused_page(self) -> None:
+        """Take a guest's page off an address a guest may not open, wherever it came by it.
+
+        Every navigation the tool makes is judged before it is made
+        (:meth:`_goto`); this is for what the browser does by itself.
+        Called before a page is read: when a tool call begins and before
+        the page's tree is taken.
+
+        Raises:
+            guest.Refused: The page was on such an address; it shows a
+                blank page now.
+        """
+        if self._guest is None or self._page is None:
+            return
+        scheme = _scheme(str(self._page.url))
+        # A tab that has loaded nothing yet names no address at all.
+        if not self._page.url or scheme in _GUEST_SCHEMES or scheme == _ERROR_PAGE_SCHEME:
+            return
+        self._goto("about:blank")
+        raise guest.Refused(f"{_WEB_ONLY}; the page had gone to a {scheme}: address and was left")
 
     def _move_mouse_to(self, x: float, y: float) -> bool:
         """Move the pointer to (*x*, *y*) along a curved, decelerating path.
@@ -3894,7 +4115,8 @@ class WebUseTool:
         Returns:
             ``""`` when the page is content, otherwise a ``Note:`` line
             for the agent explaining what blocked the page and the way
-            out (:func:`web_stealth.block_advice`).
+            out (:func:`web_stealth.block_advice`); for a guest of the
+            machine, whose run has no ``show_browser()``, without it.
         """
         vendor = self._challenge_vendor()
         if vendor is None:
@@ -4015,13 +4237,17 @@ class WebUseTool:
                     )
             else:
                 self._wait_for_stable()
+                original = (
+                    ""
+                    if self._owners_tool("show_browser")
+                    else f" For the original page, call show_browser() and then "
+                    f"go_to_url('{puzzle_url}') so the user can complete the check."
+                )
                 return (
                     f"Note: {host} answered with a bot-protection page ({vendor}) that did not "
                     f"clear within {waited}. It rates this network's IP address, which no "
                     f"browser setting changes, so '{terms}' was looked up on Crossref "
-                    f"(api.crossref.org) instead: {shown} work(s) found. For the original "
-                    f"page, call show_browser() and then go_to_url('{puzzle_url}') so the "
-                    "user can complete the check."
+                    f"(api.crossref.org) instead: {shown} work(s) found.{original}"
                 )
         # A page no wait clears (Reddit's) is not said to have been waited on.
         stayed = (
@@ -4029,10 +4255,10 @@ class WebUseTool:
             if web_stealth.challenge_wait_secs(vendor) > 0
             else ""
         )
-        return (
-            f"Note: {host} answered with a bot-protection page ({vendor}){stayed}. "
-            f"{web_stealth.block_advice(vendor)}"
-        )
+        advice = web_stealth.block_advice(vendor)
+        if self._owners_tool("show_browser"):
+            advice = _without_show_browser(advice)
+        return f"Note: {host} answered with a bot-protection page ({vendor}){stayed}. {advice}"
 
     def _settled_tree(self, url: str | None = None) -> str:
         """The page's tree after a navigation, behind the ``Note:`` of a block that stayed.
@@ -4106,6 +4332,7 @@ class WebUseTool:
         The tree and the reference behind each of its ids are one
         snapshot of the page (:func:`_number_interactive_elements`).
         """
+        self._leave_refused_page()
         header = f"Page: {self._page_title(self._page)}\nURL: {self._page.url}\n\n"
         # The snapshot replaces the references the page holds, those of another
         # document included: a read that fails leaves no ids to be taken for its own.
@@ -4446,6 +4673,8 @@ class WebUseTool:
             # the framework already merged and removed falls back to the
             # parent repo, or mkdir() would resurrect a zombie worktree.
             path = resolve_tool_path(file_path, self.work_dir)
+            if self._guest is not None:
+                return self._save_guest_screenshot(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             self._driver_call(
                 partial(
@@ -4461,6 +4690,38 @@ class WebUseTool:
         except Exception as e:
             logger.debug("Exception caught", exc_info=True)
             return f"Error taking screenshot: {e}"
+
+    def _save_guest_screenshot(self, path: Path) -> str:
+        """:meth:`screenshot` of a guest's browser: saved where the guest may write, or not taken.
+
+        The path is judged before a folder is made or the picture taken
+        (:func:`kiss.core.guest.writable`).  This process writes the
+        file, not the driver: the driver would follow a symbolic link a
+        program of the guest put in the path after that check, which
+        :func:`kiss.core.guest.open_file` does not.
+
+        Args:
+            path: The resolved path of the PNG.
+
+        Returns:
+            What :meth:`screenshot` returns.
+
+        Raises:
+            guest.Refused: The path stopped being the guest's to write
+                between the check and the write.
+        """
+        work_dir = self.work_dir or ""
+        with user_context.use(self._guest):
+            refusal = guest.writable(str(path), work_dir)
+            if refusal:
+                return f"Error taking screenshot: {refusal}"
+            shot = partial(self._page.screenshot, full_page=False, timeout=_ACTION_TIMEOUT_MS)
+            png = self._driver_call(shot, _ACTION_TIMEOUT_MS, "Screenshot")
+            guest.make_dirs(path.parent, work_dir)
+            saved = guest.open_file(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, work_dir)
+            with os.fdopen(saved, "wb") as out:
+                out.write(png)
+        return f"Screenshot saved to {path}"
 
     def get_page_content(self, text_only: bool = False) -> str:
         """Get the current page content. Use to decide what to click or type next.
@@ -5019,6 +5280,9 @@ class WebUseTool:
         Returns:
             The accessibility tree of the adopted tab, or
             "Error attaching to Chrome at <url>: <message>" on failure."""
+        refusal = self._owners_tool("attach_to_chrome")
+        if refusal:
+            return refusal
         if self._live:
             # Live mode and an attached user browser are mutually
             # exclusive: leave the Browser tab first (its tab belongs to
@@ -5099,6 +5363,9 @@ class WebUseTool:
         # The docstring is my_chrome.use_my_chrome's (assigned below the
         # method): one tool, whichever agent holds it.  A screenshot goes
         # to the scratch dir, so that it leaves nothing in the work tree.
+        refusal = self._owners_tool("use_my_chrome")
+        if refusal:
+            return refusal
         shot_dir = self._scratch_dir or str(kiss_tmp_dir())
         return my_chrome.run_action(action, tab_id, url, script, uid, text, timeout, shot_dir)
 
@@ -5176,6 +5443,9 @@ class WebUseTool:
             headless." when no page was open or the tab you left was one
             go_to_url put you on, or
             "Error <doing something>: <message>" on failure."""
+        refusal = self._owners_tool("show_browser")
+        if refusal:
+            return refusal
         state = "visible" if visible else "headless"
         alive = self._is_alive()
         shown = self._live or not self._headless
@@ -5419,6 +5689,19 @@ class WebUseTool:
         else:
             logger.debug("localStorage not restored: %s moved to another origin", session.url)
 
+    def _owners_tool(self, name: str) -> str:
+        """Return why the tool *name* is not for a guest; ``''`` when the caller may use it.
+
+        Returns:
+            The tool's answer when *name* is one of :data:`_OWNERS_TOOLS`
+            and this is a guest's browser or the call is made for a
+            guest; ``''`` otherwise.
+        """
+        why = _OWNERS_TOOLS.get(name)
+        if why is None or (self._guest is None and not guest.active()):
+            return ""
+        return f"Error: {name} is not for a guest of this machine: {why}."
+
     def get_tools(self) -> list[Callable[..., str]]:
         """Return callable web tools for registration with an agent.
 
@@ -5426,8 +5709,10 @@ class WebUseTool:
             List of callables: go_to_url, click, type_text, press_key, scroll, screenshot,
             get_page_content, evaluate_script, list_console_messages,
             list_network_requests, wait_for, attach_to_chrome, use_my_chrome,
-            show_browser, close_browser. Does not include close."""
-        return [
+            show_browser, close_browser. Does not include close. A guest of the
+            machine gets them without attach_to_chrome, use_my_chrome and
+            show_browser (:data:`_OWNERS_TOOLS`)."""
+        tools: list[Callable[..., str]] = [
             self.go_to_url,
             self.click,
             self.type_text,
@@ -5444,3 +5729,4 @@ class WebUseTool:
             self.show_browser,
             self.close_browser,
         ]
+        return [tool for tool in tools if not self._owners_tool(tool.__name__)]

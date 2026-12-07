@@ -56,13 +56,13 @@ def _read(p: Path) -> str:
 
 
 def test_task_runner_broadcasts_start_ts_on_status_running():
-    """``_run_task`` must include ``startTs`` (agent's true start time,
+    """The run of a task (``_run_task_as_sender``, the body of
+    ``_run_task``) must include ``startTs`` (agent's true start time,
     ms since epoch) on the ``status: running=True`` broadcast so the
     frontend can anchor its timer to the agent clock."""
     src = _read(TASK_RUNNER)
-    m = re.search(r"def _run_task\(self, cmd: dict\[str, Any\]\) -> None:",
-                  src)
-    assert m, "_run_task not found"
+    m = re.search(r"def _run_task_as_sender\(", src)
+    assert m, "_run_task_as_sender not found"
     rest = src[m.end():]
     next_def = re.search(r"\n    def\s", rest)
     body = rest[: next_def.start()] if next_def else rest

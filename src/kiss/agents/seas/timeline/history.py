@@ -30,6 +30,7 @@ from kiss.agents.sorcar.task_digest import (
     child_tasks,
     load_task,
 )
+from kiss.server import access
 
 MERGE = "merge-conflict resolver"
 """The role of the agent the harness ran to resolve the conflicts of merging the task's work."""
@@ -113,7 +114,10 @@ def find_task(ref: str) -> dict[str, Any] | str:
         ref: A task id or the first six or more characters of one.
     """
     ref = ref.strip().lower()
-    rows = persistence.tasks_matching(id_prefix=ref, limit=2) if _ID_PREFIX.fullmatch(ref) else []
+    rows = (
+        persistence.tasks_matching(id_prefix=ref, limit=2, own=access.caller_rows_sql())
+        if _ID_PREFIX.fullmatch(ref) else []
+    )
     task = load_task(str(rows[0]["id"])) if len(rows) == 1 else None
     if task is None:
         return (

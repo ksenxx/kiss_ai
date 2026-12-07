@@ -170,35 +170,39 @@ def test_kiss_overrides_claude_at_same_level(isolated_homes: Path) -> None:
     assert skills["fmt"].description == "Kiss fmt"
 
 
-def test_bundled_plugin_skills_namespaced(isolated_homes: Path) -> None:
-    """Bundled ``<plugin>/skills/<name>/SKILL.md`` are namespaced plugin:name."""
-    bundled = bundled_skills_dir()
+def test_bundled_plugin_skills_namespaced(
+    isolated_homes: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bundled ``<plugin>/skills/<name>/SKILL.md`` are namespaced plugin:name.
+
+    The bundled directory is part of the package, which every test process
+    of a parallel run shares: the plugin this test once wrote there showed
+    up in the skill list another test was comparing at that moment
+    (``test_skill_install``).  So discovery is pointed at a directory of
+    this test's own, and of the real one only its place is checked.
+    """
+    package = Path(skills.__file__).resolve().parent.parent
+    assert bundled_skills_dir() == package / "claude_skills"
+    bundled = isolated_homes / "claude_skills"
+    monkeypatch.setattr(skills, "bundled_skills_dir", lambda: bundled)
     plugin_skill = bundled / "test-plugin-xyz" / "skills" / "demo-skill"
     plugin_skill.mkdir(parents=True)
-    try:
-        (plugin_skill / "SKILL.md").write_text(
-            "---\nname: demo-skill\ndescription: Bundled demo\n---\nBody.",
-            encoding="utf-8",
-        )
-        skills = discover_skills(str(isolated_homes / "project"))
-        assert "test-plugin-xyz:demo-skill" in skills
-        assert skills["test-plugin-xyz:demo-skill"].source == "bundled"
-        # The skill of an installed extension of that name is over the bundled one.
-        extension = packages_dir("extension") / "test-plugin-xyz"
-        _write_skill(extension / "skills", "demo-skill", "Installed demo")
-        (extension / "gemini-extension.json").write_text(
-            '{"name": "test-plugin-xyz"}', encoding="utf-8",
-        )
-        skills = discover_skills(str(isolated_homes / "project"))
-        assert skills["test-plugin-xyz:demo-skill"].source == "extension"
-    finally:
-        import shutil
-
-        shutil.rmtree(bundled / "test-plugin-xyz")
-        try:
-            bundled.rmdir()
-        except OSError:
-            pass
+    (plugin_skill / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Bundled demo\n---\nBody.",
+        encoding="utf-8",
+    )
+    found = discover_skills(str(isolated_homes / "project"))
+    assert "test-plugin-xyz:demo-skill" in found
+    assert found["test-plugin-xyz:demo-skill"].source == "bundled"
+    # The skill of an installed extension of that name is over the bundled one.
+    extension = packages_dir("extension") / "test-plugin-xyz"
+    _write_skill(extension / "skills", "demo-skill", "Installed demo")
+    (extension / "gemini-extension.json").write_text(
+        '{"name": "test-plugin-xyz"}', encoding="utf-8",
+    )
+    found = discover_skills(str(isolated_homes / "project"))
+    assert found["test-plugin-xyz:demo-skill"].source == "extension"
+    assert not (package / "claude_skills" / "test-plugin-xyz").exists()
 
 
 

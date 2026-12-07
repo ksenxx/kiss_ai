@@ -60,7 +60,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.core.utils import atomic_write_text, is_root_dir
 from kiss.server.helpers import SUGGESTION_LIMIT
 
@@ -1263,7 +1263,7 @@ class FileIndexRegistry:
 
     def _cache_path(self, root: str) -> Path:
         """Return the persisted-listings file of *root*."""
-        base = self._cache_dir if self._cache_dir is not None else kiss_home() / "file-index"
+        base = self._cache_dir if self._cache_dir is not None else machine_home() / "file-index"
         # ``fsencode`` round-trips surrogate-escaped (undecodable) path
         # bytes that ``str.encode("utf-8")`` would reject.
         return base / (hashlib.sha1(os.fsencode(root)).hexdigest()[:16] + ".json")

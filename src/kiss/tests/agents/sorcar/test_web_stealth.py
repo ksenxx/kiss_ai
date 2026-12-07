@@ -989,8 +989,8 @@ def _open_fds() -> set[tuple[str, str]]:
 def test_virtual_display_restarts_after_stop_and_falls_back_without_xvfb(tool, server):
     """Stopping the display kills Xvfb; without the binary the tool goes headless."""
     assert web_stealth.virtual_display() is not None
-    proc = web_stealth._XVFB_PROC
-    assert proc is not None and proc.poll() is None
+    proc = web_stealth._XVFB[""][0]  # the owner's
+    assert proc.poll() is None
     xvfb_pid = int(subprocess.run(
         ["pgrep", "-P", str(proc.pid), "-x", "Xvfb"], capture_output=True, text=True
     ).stdout.split()[0])
@@ -1000,7 +1000,7 @@ def test_virtual_display_restarts_after_stop_and_falls_back_without_xvfb(tool, s
     while time.monotonic() < deadline and os.path.exists(f"/proc/{xvfb_pid}"):
         time.sleep(0.1)
     assert not os.path.exists(f"/proc/{xvfb_pid}"), "Xvfb itself was killed"
-    assert web_stealth._XVFB_PROC is None
+    assert not web_stealth._XVFB
     web_stealth.stop_virtual_display()  # idempotent when nothing runs
     # Restart cycles neither leak descriptors nor pile up atexit callbacks.
     # A leak is a descriptor that is open afterwards and was not before;
@@ -1110,8 +1110,7 @@ def test_restart_ends_the_xvfb_of_a_wrapper_killed_from_outside(tool):
     tool.close()
     web_stealth.stop_virtual_display()
     assert web_stealth.virtual_display() is not None
-    wrapper = web_stealth._XVFB_PROC
-    assert wrapper is not None
+    wrapper = web_stealth._XVFB[""][0]
     xvfb_pid = int(subprocess.run(
         ["pgrep", "-P", str(wrapper.pid), "-x", "Xvfb"], capture_output=True, text=True
     ).stdout.split()[0])
@@ -1121,7 +1120,7 @@ def test_restart_ends_the_xvfb_of_a_wrapper_killed_from_outside(tool):
         while time.monotonic() < deadline and not exited_unreaped(wrapper):
             time.sleep(0.01)  # watched, not reaped: the restart finds it as it would
         assert web_stealth.virtual_display() is not None
-        assert web_stealth._XVFB_PROC is not wrapper
+        assert web_stealth._XVFB[""][0] is not wrapper
         assert not _runs_xvfb(xvfb_pid), "the killed wrapper's Xvfb outlived the restart"
     finally:
         if _runs_xvfb(xvfb_pid):  # on failure: no orphan
@@ -1141,7 +1140,7 @@ def test_broken_xvfb_binary_means_no_virtual_display(tool, tmp_path):
     os.environ["PATH"] = f"{fake_bin}:{saved_path}"
     try:
         assert web_stealth.virtual_display() is None
-        assert web_stealth._XVFB_PROC is None
+        assert not web_stealth._XVFB
         # Bytes that are no display number fail the call: the error reaches the
         # caller from the start-up thread, which first terminated the wrapper.
         fake.write_text('#!/bin/sh\nprintf "\\377\\n" > "/proc/self/fd/$2"\nexec sleep 300\n')
@@ -1150,7 +1149,7 @@ def test_broken_xvfb_binary_means_no_virtual_display(tool, tmp_path):
         wrappers = subprocess.run(
             ["pgrep", "-P", str(os.getpid()), "-f", "^sh -c Xvfb -displayfd "], capture_output=True
         ).stdout
-        assert not wrappers and web_stealth._XVFB_PROC is None
+        assert not wrappers and not web_stealth._XVFB
     finally:
         os.environ["PATH"] = saved_path
     assert web_stealth.virtual_display() is not None
@@ -1163,8 +1162,8 @@ def test_stop_during_xvfb_startup_leaves_no_wrapper_behind(tool, tmp_path):
     an exception injected with ``PyThreadState_SetAsyncExc`` (the
     runner's mechanism, used here directly).  Before the fix the
     interrupted call closed its pipe ends but left the wrapper shell and
-    its Xvfb running for the rest of the process, with ``_XVFB_PROC``
-    still ``None`` so nothing could ever reap them.
+    its Xvfb running for the rest of the process, with ``_XVFB``
+    still empty so nothing could ever reap them.
     """
     tool.close()
     web_stealth.stop_virtual_display()
@@ -1201,7 +1200,7 @@ def test_stop_during_xvfb_startup_leaves_no_wrapper_behind(tool, tmp_path):
         thread.join(timeout=15)
         assert not thread.is_alive()
         assert outcome == [KeyboardInterrupt]
-        assert web_stealth._XVFB_PROC is None
+        assert not web_stealth._XVFB
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and os.path.exists(f"/proc/{xvfb_pid}"):
             time.sleep(0.1)

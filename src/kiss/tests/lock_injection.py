@@ -64,8 +64,23 @@ def stop_as_it_takes_its_lock(
     the lock held, for whoever publishes to the wait (a reader its
     output, a watcher its verdict) to be waiting for that lock by then.
     """
-    chain = tuple(function.__code__ for function in under)
+    chain = tuple(_code_of(function) for function in under)
     return functools.partial(_stop_as_it_takes_its_lock, taker.__code__, chain, stop, settle)
+
+
+def _code_of(function: Any) -> CodeType:
+    """Return the code *function* runs; for a thread's start, the standard library's.
+
+    A daemon started in this process leaves ``threading.Thread.start``
+    replaced for good by a stand-in that calls the standard library's
+    (:func:`kiss.core.user_context.inherit_in_threads`): the wait that
+    ends a thread's start is still made by the latter, which is the one
+    a hook has to find on the stack.
+    """
+    if function is threading.Thread.start:
+        return _THREAD_START
+    code: CodeType = function.__code__
+    return code
 
 
 def _stop_as_it_takes_its_lock(

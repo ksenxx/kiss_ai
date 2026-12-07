@@ -46,6 +46,22 @@
     return {type: 'cronJobs', jobs: data.jobs.slice().sort(jobOrder)};
   }
 
+  // cronAction -> cronJobs, naming the action, its job and the command's
+  // generation.  src/kiss/server/sorcar.py: cron_action;
+  // src/kiss/agents/sorcar/cron_agent.py: apply_job_action.  Only a row's
+  // "Run the job now" is played: the job starts, and its row says so.
+  function cronAction(command) {
+    if (command.action === 'run_now') {
+      data.jobs.find(job => job.id === command.jobId).running = true;
+    }
+    return Object.assign(getCronJobs(), {
+      action: command.action,
+      jobId: command.jobId || '',
+      error: '',
+      generation: generationOf(command),
+    });
+  }
+
   // ---- Machines ----
 
   // getMachines -> machines.  src/kiss/server/sorcar.py: get_machines
@@ -139,6 +155,7 @@
   // The commands of the sections, each answered by the function of its name.
   const HANDLERS = {
     getCronJobs,
+    cronAction,
     getMachines,
     getAppsStatus,
     getSpendReport,

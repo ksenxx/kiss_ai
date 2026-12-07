@@ -5,15 +5,19 @@
 """How a history table grows a column, and how older rows catch up.
 
 ``CREATE TABLE IF NOT EXISTS`` cannot extend a table that already exists,
-so every column added to ``task_history`` or ``chat_summaries`` after
-the first release is listed in :data:`ADDED_TASK_COLUMNS` or
-:data:`ADDED_SUMMARY_COLUMNS` and ``ALTER TABLE``-d in by
+so every column added to ``task_history``, ``chat_summaries`` or
+``projects`` after the first release is listed in
+:data:`ADDED_TASK_COLUMNS`, :data:`ADDED_SUMMARY_COLUMNS` or
+:data:`ADDED_PROJECT_COLUMNS` and ``ALTER TABLE``-d in by
 :func:`add_missing_columns` when the daemon opens a database from
 before it.  A few of those columns mean something for the rows written
 before they existed, and :func:`complete_rows` works that meaning out
 from the traces the rows carry -- today only ``is_cron``, which
 :func:`backfill_is_cron` recovers from the cron scheduler's prompt
-preamble and run directory.
+preamble and run directory.  A whole table can owe its rows to older
+ones the same way: ``chat_owners`` says whose each chat is, and
+:func:`record_chat_owners` works that out for the chats that have no
+row in it.
 
 Two programs run this code, which is why it has no dependency outside
 the standard library:
@@ -38,6 +42,8 @@ from collections.abc import Callable, Iterable
 
 TASK_TABLE = "task_history"
 CHAT_TABLE = "chat_summaries"
+PROJECT_TABLE = "projects"
+OWNER_TABLE = "chat_owners"
 
 ADDED_TASK_COLUMNS: tuple[tuple[str, str], ...] = (
     ("owner", "TEXT DEFAULT ''"),
@@ -77,6 +83,26 @@ extends read its default until their chat's next recompute
 (``last_finished`` 0: unknown) or until the user types one
 (``user_summary``), stars the chat (``is_favorite``), pins it
 (``is_pinned``) or puts it in a project (``project_id``).
+"""
+
+ADDED_PROJECT_COLUMNS: tuple[tuple[str, str], ...] = (("user", "TEXT DEFAULT ''"),)
+"""Columns of ``projects`` added after its first release.
+
+Same shape and rules as :data:`ADDED_TASK_COLUMNS`.  ``user`` is who
+created the project; a project from before the column reads '', which
+is the owner of the machine.
+"""
+
+OWNER_DDL = (
+    f"CREATE TABLE IF NOT EXISTS {OWNER_TABLE} "
+    "(chat_id TEXT PRIMARY KEY, user TEXT NOT NULL DEFAULT '')"
+)
+"""The table that says whose each chat is: the ``user`` of its first task.
+
+'' is the owner of the machine, as in ``task_history.user``.  It is
+created together with the rows of the chats that are already there
+(:func:`record_chat_owners`), never on its own: a table found in place
+is taken to be complete.
 """
 
 CRON_TASK_MARKER = "You are running as an unattended scheduled automation (cron job)."
@@ -140,6 +166,60 @@ def add_missing_columns(
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
         added.append(name)
     return added
+
+
+def has_table(conn: sqlite3.Connection, table: str) -> bool:
+    """Report whether the database has the table *table*.
+
+    A read-only check, as :func:`missing_columns` is.
+
+    Args:
+        conn: Connection to the database.
+        table: The table's name.
+    """
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone() is not None
+
+
+def record_chat_owners(conn: sqlite3.Connection, chat_ids: Iterable[str] | None = None) -> int:
+    """Give each chat that has no ``chat_owners`` row the user of its oldest task.
+
+    A chat belongs to whoever sent its first task: the ``user`` of its
+    oldest row that is no sub-agent's (ties on ``timestamp`` break on
+    ``rowid``, the order the chat's tasks are listed in).  A chat that
+    has a row keeps it, so the answer of the chat's first task stands
+    whoever sends the later ones and whichever of them is deleted.  A
+    chat with no such task (sub-agent rows alone) and the rows that are
+    in no chat get none.
+
+    Args:
+        conn: Connection holding a write transaction on the database;
+            its ``task_history`` has the ``user`` column.
+        chat_ids: The chats to look at; ``None`` for every chat of
+            ``task_history`` that has no row yet.
+
+    Returns:
+        The number of rows added.
+    """
+    if chat_ids is None:
+        chat_ids = [
+            row[0]
+            for row in conn.execute(
+                f"SELECT DISTINCT chat_id FROM {TASK_TABLE}"
+                " WHERE chat_id IS NOT NULL AND chat_id != ''"
+                f" AND chat_id NOT IN (SELECT chat_id FROM {OWNER_TABLE})"
+            ).fetchall()
+        ]
+    added = conn.executemany(
+        f"INSERT OR IGNORE INTO {OWNER_TABLE} (chat_id, user)"
+        f" SELECT chat_id, COALESCE(user, '') FROM {TASK_TABLE}"
+        " WHERE chat_id = ? AND chat_id != ''"
+        " AND (parent_task_id IS NULL OR parent_task_id = '')"
+        " ORDER BY timestamp ASC, rowid ASC LIMIT 1",
+        [(chat_id,) for chat_id in chat_ids],
+    ).rowcount
+    return max(added, 0)
 
 
 def backfill_is_cron(conn: sqlite3.Connection) -> int:

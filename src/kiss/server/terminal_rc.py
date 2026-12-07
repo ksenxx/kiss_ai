@@ -35,11 +35,14 @@ tab opens and rewritten whenever their content here changes.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
+import stat
 from pathlib import Path
 
-from kiss.core.config import kiss_home
+from kiss.core import guest, user_context
+from kiss.core.config import machine_home
 from kiss.core.utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -259,16 +262,75 @@ _ZSH_FILES = {
 
 
 def rc_dir() -> Path:
-    """Return the directory the start-up files are written to."""
-    return kiss_home() / "terminal"
+    """Return the directory the start-up files are written to.
+
+    The machine's for the owner.  The shell of a guest of the machine
+    (:mod:`kiss.core.guest`) runs in a sandbox that reads nothing of the
+    machine home: its start-up files are in ``.kiss/terminal`` of the
+    guest's own home.
+    """
+    ctx = user_context.current()
+    if ctx is not None:
+        return Path(os.path.realpath(ctx.home), ".kiss", "terminal")
+    return machine_home() / "terminal"
+
+
+def _regular(fd: int, path: Path) -> int:
+    """Return *fd*, open on *path*, when that is a regular file; close it otherwise.
+
+    Raises:
+        OSError: *path* is something else: a FIFO a program of the guest put there.
+    """
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return fd
+    os.close(fd)
+    raise OSError(errno.EINVAL, "Not a regular file", str(path))
+
+
+def _write_for_guest(path: Path, text: str) -> None:
+    """Write *text* to *path*, a start-up file in a guest's home, unless it is there already.
+
+    The guest's programs write in that home: the folder is made and the
+    file opened so that a symbolic link put in the path leads nowhere
+    (:func:`kiss.core.guest.make_dirs`, :func:`kiss.core.guest.open_file`),
+    where a rename into place would follow a link put in the folder's
+    place to a start-up file of the owner.  Nor does a FIFO put in the
+    file's place hold the caller, which starts shells one at a time for
+    every user: that open does not wait, and only a regular file is
+    read or written.
+
+    Raises:
+        OSError: When the file cannot be written (``PermissionError``
+            for one that is not in the guest's home) or is not a
+            regular file.
+    """
+    try:
+        guest.make_dirs(path.parent, "", 0o700)
+        try:
+            fd = _regular(guest.open_file(path, os.O_RDONLY, ""), path)
+            with open(fd, encoding="utf-8") as file:
+                if file.read() == text:
+                    return
+        except (OSError, UnicodeDecodeError):
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = _regular(guest.open_file(path, flags, "", 0o600), path)
+        with open(fd, "w", encoding="utf-8") as file:
+            file.write(text)
+    except guest.Refused as e:
+        raise PermissionError(str(e)) from e
 
 
 def _write(path: Path, text: str) -> None:
     """Write *text* to *path* unless it is there already.
 
     A file that cannot be read, or is not UTF-8 (truncated, edited by
-    hand), is simply rewritten.
+    hand), is simply rewritten.  A guest's file is written by
+    :func:`_write_for_guest`.
     """
+    if guest.active():
+        _write_for_guest(path, text)
+        return
     try:
         if path.read_text(encoding="utf-8") == text:
             return
@@ -311,7 +373,8 @@ def with_persistent_history(argv: list[str]) -> tuple[list[str], dict[str, str]]
                 _write(zdotdir / filename, text)
             env = {"ZDOTDIR": str(zdotdir)}
             # An empty one is passed along too: to zsh it is not an unset one.
-            user_zdotdir = os.environ.get("ZDOTDIR")
+            # The daemon's is the owner's: a guest's shell has none.
+            user_zdotdir = None if guest.active() else os.environ.get("ZDOTDIR")
             if user_zdotdir is not None:
                 env["KISS_USER_ZDOTDIR"] = user_zdotdir
             return list(argv), env

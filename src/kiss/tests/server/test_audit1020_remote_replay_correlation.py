@@ -235,9 +235,15 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
         self.assertNotIn(replay_id, tab.replay_sinks)
 
     async def _remote(self, field: str) -> str:
-        """What the machine's own registry holds as *field* (``chatId``, ``taskId``) of the tab."""
+        """What the machine's own registry holds as *field* (``chatId``, ``taskId``) of the tab.
+
+        Asked with a minute to answer, not a request's usual 8 s: a
+        daemon's first ``ready`` loads the model backends and every SEA
+        script before it sends ``tabs_state`` (1.7 s alone, 10.3 s measured
+        on a busy machine, and over 8 s once in a full run of the suite).
+        """
         reply = await asyncio.to_thread(
-            mach.link_for(self._bound_tab().machine).request, {"type": "ready"}, "tabs_state",
+            mach.link_for(self._bound_tab().machine).request, {"type": "ready"}, "tabs_state", 60,
         )
         return next(str(t[field]) for t in reply["tabs"] if t["tabId"] == TAB)
 

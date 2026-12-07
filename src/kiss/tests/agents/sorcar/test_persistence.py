@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 import kiss.agents.sorcar.persistence as th
+from kiss.server import access
 
 
 def _redirect(tmpdir: str):
@@ -55,7 +56,7 @@ class TestTaskHistory:
         # A sub-agent whose parent ran on another machine has no parent row here.
         far_id, _ = th._add_task(
             "far child",
-            extra={"user": "bob@example.org", "subagent": {"parent_task_id": "elsewhere"}},
+            extra={"user": "bob@example.org", "subagent": {"parent_task_id": "e" * 32}},
         )
         nobodys_id, _ = th._add_task("nobody's")
         ids = (parent_id, child_id, far_id, nobodys_id, "no-such-task")
@@ -63,9 +64,7 @@ class TestTaskHistory:
             "ann@example.org", "ann@example.org", "bob@example.org", "", "",
         ]
         listed = {entry["task"]: entry["user"] for entry in th._load_history()}
-        assert listed == {
-            "parent": "ann@example.org", "far child": "bob@example.org", "nobody's": "",
-        }
+        assert listed == {"parent": "ann@example.org", "nobody's": ""}
 
     def test_a_database_from_before_users_is_given_the_column(self):
         """The tasks of an older database are nobody's; the next one is recorded with its user."""
@@ -86,6 +85,96 @@ class TestTaskHistory:
         th._add_task("new", extra={"user": "ann@example.org"})
         listed = {entry["task"]: entry["user"] for entry in th._load_history()}
         assert listed == {"old": "", "new": "ann@example.org"}
+
+    def test_a_chat_belongs_to_whoever_sent_its_first_task(self):
+        """``chat_owners`` is written with a chat's first task; the later ones leave it."""
+        ann, bob = "ann@example.org", "bob@example.org"
+        _, chat = th._add_task("first", extra={"user": ann})
+        th._add_task("reply", chat_id=chat, extra={"user": bob})
+        _, old_chat = th._add_task("nobody's")
+        # A sub-agent whose task ran on another machine makes no chat anybody's...
+        _, far_chat = th._add_task(
+            "far child", extra={"user": bob, "subagent": {"parent_task_id": "e" * 32}},
+        )
+        db = th._get_db()
+        recorded = "SELECT chat_id, user FROM chat_owners"
+        assert dict(db.execute(recorded).fetchall()) == {chat: ann, old_chat: ""}
+        # ... but is all there is to say whose that chat is.
+        chats = [chat, old_chat, far_chat, "", "no-such-chat"]
+        assert th._chat_owners(chats) == {chat: ann, old_chat: "", far_chat: bob}
+
+        # A chat whose row a program from before the table left out is read from
+        # its oldest task, and gets the row with its next one.
+        db.execute("DELETE FROM chat_owners")
+        assert th._chat_owners(chats) == {chat: ann, old_chat: "", far_chat: bob}
+        th._add_task("third", chat_id=chat, extra={"user": bob})
+        assert dict(db.execute(recorded).fetchall()) == {chat: ann}
+
+    def test_what_is_shared_of_a_task_or_a_chat_goes_when_it_is_deleted(self):
+        """Share rows are written, changed, read and removed; a deletion takes its object's."""
+        ann, bob, cat = "ann@example.org", "bob@example.org", "cat@example.org"
+        keep, chat = th._add_task("keep", extra={"user": ann})
+        gone, _ = th._add_task("gone", chat_id=chat, extra={"user": ann})
+        child, _ = th._add_task("child", chat_id=chat, extra={"subagent": {"parent_task_id": gone}})
+        other, other_chat = th._add_task("other", extra={"user": ann})
+        # Shared the way the daemon does it: by Ann, whose they are, and once by the owner of
+        # a machine that is signed in nowhere, whose every row is while it has no guests.
+        anns, owners = access.Viewer(ann, False), access.Viewer("", True)
+        shared = [(anns, "task", task_id, bob, "read") for task_id in (keep, gone, other)]
+        shared += [(anns, "chat", chat_id, bob, "read") for chat_id in (chat, other_chat)]
+        # Sharing again changes how: there is one row per object and user.
+        shared += [(owners, "chat", chat, bob, "full"), (anns, "chat", chat, cat, "read")]
+        for sharer, kind, object_id, grantee, mode in shared:
+            assert access.set_share(sharer, kind, object_id, grantee, mode, [bob, cat]) == ""
+        # ``access.set_share`` shares no sub-agent's row, so the share of ``child`` is written
+        # as a row: a deletion takes the shares of the whole tree it removes.
+        th._get_db().execute(
+            "INSERT INTO shares (kind, object_id, grantee, mode, granted_by, created_at)"
+            " VALUES ('task', ?, ?, 'read', ?, 0)", (child, bob, ann),
+        )
+        assert th._shares_of("task", [child]) == {child: {bob: "read"}}
+        assert th._shares_of("chat", [chat, other_chat, "", "nothing"]) == {
+            chat: {bob: "full", cat: "read"}, other_chat: {bob: "read"},
+        }
+        assert th._shares_to(bob, "chat", [chat, other_chat, "nothing"]) == {
+            chat: ("full", ""), other_chat: ("read", ann),
+        }
+        assert th._shares_to("", "chat", [chat]) == th._shares_to(bob, "chat", []) == {}
+        assert th._shares_of("chat", []) == {}
+        assert access.set_share(anns, "chat", chat, cat, "", []) == ""
+
+        assert th._delete_task(gone) == 2  # with its sub-agent; the chat is still there
+        assert th._shares_of("task", [keep, gone, child, other]) == {
+            keep: {bob: "read"}, other: {bob: "read"},
+        }
+        assert th._shares_of("chat", [chat]) == {chat: {bob: "full"}}
+        assert th._chat_owners([chat]) == {chat: ann}
+        assert th._delete_chat(chat) == 1
+        assert th._shares_of("task", [keep, other]) == {other: {bob: "read"}}
+        assert th._shares_of("chat", [chat, other_chat]) == {other_chat: {bob: "read"}}
+        recorded = th._get_db().execute("SELECT chat_id, user FROM chat_owners").fetchall()
+        assert [tuple(row) for row in recorded] == [(other_chat, ann)]
+
+    def test_the_top_of_a_sub_agents_tree_is_the_task_that_was_sent(self):
+        """``_top_level_task`` climbs to the row without a parent, or the last one that is here."""
+        ann = "ann@example.org"
+        top, chat = th._add_task("top", extra={"user": ann})
+        child, _ = th._add_task("child", chat_id=chat, extra={"subagent": {"parent_task_id": top}})
+        grandchild, _ = th._add_task(
+            "grandchild", chat_id=chat, extra={"subagent": {"parent_task_id": child}},
+        )
+        far, far_chat = th._add_task(
+            "far child", extra={"user": ann, "subagent": {"parent_task_id": "e" * 32}},
+        )
+        sent = {"id": top, "chat_id": chat, "user": ann}
+        assert [th._top_level_task(task_id) for task_id in (top, child, grandchild)] == [sent] * 3
+        assert th._top_level_task(far) == {"id": far, "chat_id": far_chat, "user": ann}
+        assert th._top_level_task("no-such-task") is None and th._top_level_task("") is None
+        # Rows that name each other as parent (a damaged database) end the climb.
+        th._get_db().execute(
+            "UPDATE task_history SET parent_task_id = ? WHERE id = ?", (grandchild, top),
+        )
+        assert th._top_level_task(child) == {"id": grandchild, "chat_id": chat, "user": ann}
 
 
 class TestChatEvents:

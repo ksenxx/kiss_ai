@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -73,9 +74,9 @@ BARN = "barn"
 BARN_USER = "dan@example.org"
 """Who may sign in to the barn."""
 ALLOWED_NOTE = (
-    "They sign in with their own Google or Okta account and can do everything on this machine "
-    "that you can, including reading its password and keys. Removing someone ends their "
-    "sessions; change the password too if they should not come back."
+    "They sign in with their own Google or Okta account. Each of them gets their own chats, "
+    "settings, keys and connected apps and sees nothing of yours unless you share it. The "
+    "programs they start run confined to their own folders. Removing someone ends their sessions."
 )
 """What the owner reads under "People who can sign in"."""
 GUEST_NOTE = "Only the owner can change how this machine is reached and who can sign in."
@@ -90,8 +91,9 @@ HOLD_TASK = "Paint the fence. HOLD"
 """A task whose first call the stand-in model holds back: it runs until the model lets go."""
 QUIZ_TASK = "Pick the paint. QUIZ"
 """A task whose agent asks the user :data:`QUESTIONS`, one after the other."""
-ANSWERS = ((OWNER, "Red."), (GUEST, "The wide one."), (OWNER, "Tomorrow."))
-"""Who answers each of :data:`QUESTIONS` in the test of both users, and with what."""
+ANSWERS = [(GUEST, "Red."), (GUEST, "The wide one."), (GUEST, "Tomorrow.")]
+"""Who answers each of :data:`QUESTIONS` in the test of both users, and with what: the
+agent of a task is answered by the user it runs for."""
 PROMPT = "#output .ev.prompt"
 """The panels of a transcript that hold the prompt of a task."""
 MESSAGE = "#output .ev.user-msg:not(.tc-question-answer)"
@@ -193,6 +195,33 @@ def chat_row(page: Page, task: str) -> Locator:
 def open_chat(page: Page, task: str) -> None:
     """Open the chat of *task* from the list of chats of *page*."""
     chat_row(page, task).click()
+
+
+def share_chat(page: Page, task: str, user: str, full: bool = False) -> None:
+    """Have the user of *page* share the chat of *task* with *user*, in the menu of its row.
+
+    Read-only, or to write in when *full*.  The dialog lists *user* once the machine has
+    stored the share; it is closed then, and so is the menu, which holds the list of chats
+    as it is for as long as it is open.
+    """
+    row = chat_row(page, task)
+    row.locator(":scope > .sidebar-item-more").click()
+    menu = row.locator(":scope > .sidebar-item-actions")
+    menu.locator(":scope > .sidebar-item-share").click()
+    form = menu.locator(":scope > .sidebar-share-form")
+    form.locator('input[name="grantee"]').fill(user)
+    form.locator(f'input[name="mode"][value="{"full" if full else "read"}"]').check()
+    form.get_by_role("button", name="Share", exact=True).click()
+    expect(form.locator(".sidebar-share-grantee")).to_have_text([user])
+    form.get_by_role("button", name="Close").click()
+    expect(form).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+
+
+def has_run(task: str) -> bool:
+    """Whether *task* is in the history database, and no task runs any more."""
+    return task in task_users() and no_task_runs()
 
 
 def expect_reads(page: Page, task: str) -> None:
@@ -327,6 +356,8 @@ def test_owner_only_settings(two_browsers: TwoBrowsers) -> None:
     expect(owner.locator("#allowed-users-list .allowed-user-email")).to_have_text([GUEST])
     expect(owner.locator("#allowed-users-note")).to_have_text(ALLOWED_NOTE)
     expect(owner.locator("#tunnel-guest-note")).to_be_hidden()
+    budget = owner.locator("#cfg-max-budget").input_value()
+    assert budget != "7"
     shoot(owner, "owner-only-settings-owner")
     owner.click("#settings-panel-close")
 
@@ -341,11 +372,13 @@ def test_owner_only_settings(two_browsers: TwoBrowsers) -> None:
     expect(guest.locator("#settings-panel")).not_to_contain_text(PASSWORD)
     shoot(guest, "owner-only-settings-guest")
 
-    # A setting that is not the owner's alone is the guest's to change; the password stays.
+    # The settings of the machine are its owner's: what a guest types into one is not saved.
     guest.fill("#cfg-max-budget", "7")
     guest.click("#settings-panel-close")
+    world.internet_settings(guest)
+    expect(guest.locator("#cfg-max-budget")).to_have_value(budget)
     world.internet_settings(owner)
-    expect(owner.locator("#cfg-max-budget")).to_have_value("7")
+    expect(owner.locator("#cfg-max-budget")).to_have_value(budget)
     expect(owner.locator("#cfg-remote-password")).to_have_value(PASSWORD)
 
 
@@ -368,21 +401,24 @@ def test_users_subpanel(two_browsers: TwoBrowsers, shed: str) -> None:
     shoot(owner, "subpanel-both-owner")
     shoot(guest, "subpanel-both-guest")
 
-    # No Machines subpanel; the machine drop-down of the chat header lists the machines.
+    # No Machines subpanel; the machine drop-down of the chat header lists the machines.  The
+    # registered ones are the owner's: a guest is offered this machine alone.
     here = machines.local_machine_name()
-    for page in (owner, guest):
+    for page, offered in ((owner, [here, SHED]), (guest, [here])):
         headers = page.locator("#meta-panel .meta-section-toggle")
         expect(headers.filter(has_text="Machines")).to_have_count(0)
-        expect(page.locator("#chat-machine option")).to_have_text([here, SHED])
-    guest.select_option("#chat-machine", SHED)
-    expect(guest.locator("#chat-machine")).to_have_value(SHED)
-    expect(guest.locator("#chat-workdir")).to_have_attribute(
+        expect(page.locator("#chat-machine option")).to_have_text(offered)
+    owner.select_option("#chat-machine", SHED)
+    expect(owner.locator("#chat-machine")).to_have_value(SHED)
+    expect(owner.locator("#chat-workdir")).to_have_attribute(
         "title", f"The next task runs in {shed} on {SHED}",
     )
-    expect(guest.locator("#model-name")).to_have_text(re.compile(r"\w"))
-    shoot(guest, "subpanel-machine-picked-guest")
-    guest.select_option("#chat-machine", label=here)
-    expect(guest.locator("#chat-machine")).to_have_value("")
+    expect(owner.locator("#model-name")).to_have_text(re.compile(r"\w"))
+    shoot(owner, "subpanel-machine-picked-owner")
+    owner.select_option("#chat-machine", label=here)
+    expect(owner.locator("#chat-machine")).to_have_value("")
+    expect(guest.locator("#chat-machine option")).to_have_text([here])
+    shoot(guest, "subpanel-one-machine-guest")
 
     # The guest's browser closes: offline on the owner's page, and still listed.
     guest.context.close()
@@ -454,19 +490,16 @@ def test_the_plus_of_the_users_subpanel(two_browsers: TwoBrowsers, barn: None) -
     expect(form).to_have_count(0)
     expect(names).to_have_text([OWNER, GUEST, BARN_USER])
 
-    # The guest can sign in now, reads the same users and has no +.
+    # The guest can sign in now and has no +.  The barn is a machine of the owner's: the
+    # guest reads the users of this machine alone, also at the refresh button.
     guest = world.guest_page(viewport=DESKTOP)
     expect(world.user_row(guest, GUEST)).to_contain_text("(you)")
-    expect(guest.locator("#meta-users-list .sidebar-panel-name")).to_have_text(
-        [OWNER, GUEST, BARN_USER],
-    )
+    of_here = guest.locator("#meta-users-list .sidebar-panel-name")
+    expect(of_here).to_have_text([OWNER, GUEST])
     expect(guest.locator("#meta-users-add")).to_be_hidden()
     expect(world.user_row(owner, GUEST).get_by_role("img")).to_have_accessible_name("online")
-    # Both machines answer the guest's refresh button too.
     press_refresh(guest)
-    expect(guest.locator("#meta-users-list .sidebar-panel-name")).to_have_text(
-        [OWNER, GUEST, BARN_USER],
-    )
+    expect(of_here).to_have_text([OWNER, GUEST])
     shoot(guest, "plus-added-guest")
 
 
@@ -496,9 +529,12 @@ def test_one_user_is_not_named(two_browsers_with_tasks: TwoBrowsers) -> None:
     shoot(owner, "one-user-message-owner")
     assert task_users() == {QUIZ_TASK: OWNER, HOLD_TASK: OWNER}
 
-    # A guest signs in and opens the chat: now both pages name the owner.
+    # A guest signs in, and opens the chat once the owner shares it: now both pages name
+    # the owner.
     world.allow(owner, GUEST)
     guest = world.guest_page(viewport=DESKTOP)
+    expect(guest.locator("#history-list")).to_contain_text("No conversations yet")
+    share_chat(owner, HOLD_TASK, GUEST)
     open_chat(guest, HOLD_TASK)
     for page in (owner, guest):
         expect_said(page, PROMPT, [(OWNER, HOLD_TASK)])
@@ -514,8 +550,11 @@ def test_attribution(two_browsers_with_tasks: TwoBrowsers, task_model: _Model) -
     world.allow(owner, GUEST)
     guest = world.guest_page(viewport=DESKTOP)
 
-    # The owner's task runs; the guest opens its chat and types a message into it.
+    # The owner's task runs, in a chat the owner shares to write in.  The guest opens it and
+    # types a message, which waits there: the agent of a task is told what the user it runs
+    # for writes, and nobody else.
     world.send(owner, HOLD_TASK)
+    share_chat(owner, HOLD_TASK, GUEST, full=True)
     open_chat(guest, HOLD_TASK)
     expect_said(guest, PROMPT, [(OWNER, HOLD_TASK)])
     world.send(guest, "Blue, please.")
@@ -526,53 +565,57 @@ def test_attribution(two_browsers_with_tasks: TwoBrowsers, task_model: _Model) -
     shoot(owner, "attribution-message-owner")
     shoot(guest, "attribution-message-guest")
 
-    # The guest's task, in a chat of its own, asks three questions.  The first waits in that
-    # chat: the owner, who reads another, is not taken there.
+    # The guest's task, in a chat of its own that the guest shares, asks three questions.  The
+    # first waits in that chat: the owner, who reads another, is not taken there.
     guest.click("#new-chat-btn")
     world.send(guest, QUIZ_TASK)
-    expect(chat_row(owner, QUIZ_TASK).get_by_label("Waiting for your answer")).to_be_visible()
+    share_chat(guest, QUIZ_TASK, OWNER)
+    expect(chat_row(owner, QUIZ_TASK)).to_be_visible()
     expect(owner.locator(TASK)).to_contain_text([HOLD_TASK])
 
-    # The owner opens the guest's chat, and they answer in turn.
+    # The owner opens the guest's chat, and reads there what the guest answers.
     open_chat(owner, QUIZ_TASK)
-    pages = {OWNER: owner, GUEST: guest}
-    for number, (sender, text) in enumerate(ANSWERS[:2]):
-        answer(world, pages[sender], QUESTIONS[number], text)
+    for number, (_, text) in enumerate(ANSWERS[:2]):
+        answer(world, guest, QUESTIONS[number], text)
         for page in (owner, guest):
             expect_said(page, PROMPT, [(GUEST, QUIZ_TASK)])
-            expect_said(page, ANSWER, list(ANSWERS[: number + 1]))
+            expect_said(page, ANSWER, ANSWERS[: number + 1])
             expect(page.locator("#meta-user")).to_have_text(GUEST)
     shoot(owner, "attribution-answers-owner")
     shoot(guest, "attribution-answers-guest")
-    answer(world, owner, QUESTIONS[2], ANSWERS[2][1])
+    answer(world, guest, QUESTIONS[2], ANSWERS[2][1])
     for page in (owner, guest):
         expect(page.locator("#output .ev.rc")).to_contain_text("Done.")
 
-    # The owner's task ends: the guest, who reads the chat of their own task, stays there.
+    # The owner's task ends, and what the guest typed into it runs then, as a task of the
+    # guest's in that chat.
     task_model.released.set()
-    expect(chat_row(guest, "Paint the fence").get_by_label("Task completed")).to_be_visible()
-    expect(guest.locator(TASK)).to_contain_text([QUIZ_TASK])
+    assert wait_for(partial(has_run, "Blue, please."), TASK_SECONDS)
+    for page in (owner, guest):
+        expect(chat_row(page, "Paint the fence").get_by_label("Task completed")).to_be_visible()
 
-    # What the history database holds.
-    assert wait_for(no_task_runs, TASK_SECONDS)
-    assert task_users() == {HOLD_TASK: OWNER, QUIZ_TASK: GUEST}
+    # What the history database holds: the guest's message in the transcript of the owner's
+    # task, where it waited, and as the prompt of the task of the guest's that it became.
+    assert task_users() == {HOLD_TASK: OWNER, QUIZ_TASK: GUEST, "Blue, please.": GUEST}
     prompts = stored_events(HOLD_TASK, "prompt")
     assert [(event["user"], event.get("steer", False)) for event in prompts] == [
         (OWNER, False), (GUEST, True),
     ]
     assert "Blue, please." in prompts[1]["text"]
+    became = stored_events("Blue, please.", "prompt")
+    assert [(event["user"], event.get("steer", False)) for event in became] == [(GUEST, False)]
     answers = stored_events(QUIZ_TASK, "tool_result")
-    assert [(event["user"], event["content"]) for event in answers] == list(ANSWERS)
+    assert [(event["user"], event["content"]) for event in answers] == ANSWERS
 
     # The chats of the ended tasks, read again from the database, name the same senders.
     guest.reload()
+    open_chat(guest, "Pick the paint")
     guest.click("#output .trajectory-h")
     expect_said(guest, PROMPT, [(GUEST, QUIZ_TASK)])
-    expect_said(guest, ANSWER, list(ANSWERS))
+    expect_said(guest, ANSWER, ANSWERS)
     open_chat(owner, "Paint the fence")
     owner.click("#output .trajectory-h")
-    expect_said(owner, PROMPT, [(OWNER, HOLD_TASK)])
-    expect_said(owner, MESSAGE, [(GUEST, "Blue, please.")])
+    expect_said(owner, PROMPT, [(GUEST, "Blue, please.")])
     shoot(owner, "attribution-read-again-owner")
     shoot(guest, "attribution-read-again-guest")
 
@@ -592,9 +635,9 @@ def test_each_user_has_chats_of_their_own(
     expect(owner.locator("#output .ev.rc")).to_contain_text("Done.")
     world.allow(owner, GUEST)
 
-    # The guest signs in to a blank chat: the owner's is in the list of chats, to be opened.
+    # The guest signs in to a blank chat, and is listed no chat: the owner's is the owner's.
     guest = world.guest_page(viewport=DESKTOP)
-    expect(chat_row(guest, "Sweep the yard")).to_be_visible()
+    expect(guest.locator("#history-list")).to_contain_text("No conversations yet")
     expect(guest.locator("#welcome")).to_be_visible()
     expect(guest.locator(TABS)).to_have_count(1)
     shoot(guest, "own-chats-signed-in-guest")
@@ -605,6 +648,8 @@ def test_each_user_has_chats_of_their_own(
     guest.click("#new-chat-btn")
     world.send(guest, GATE_TASK)
     expect(guest.locator("#output .ev.rc")).to_contain_text("Done.")
+    expect(chat_row(owner, "Mend the gate")).to_have_count(0)
+    share_chat(guest, "Mend the gate", OWNER)
     expect(chat_row(owner, "Mend the gate").get_by_label("Task completed")).to_be_visible()
     expect_reads(owner, SWEEP_TASK)
     expect(owner.locator("#task-input")).to_have_value(DRAFT)
@@ -618,6 +663,8 @@ def test_each_user_has_chats_of_their_own(
     world.send(owner, HOLD_TASK)
     expect_reads(owner, HOLD_TASK)
     task_model.released.set()
+    expect(owner.locator("#output .ev.rc")).to_contain_text("Done.")
+    share_chat(owner, "Paint the fence", GUEST)
     expect(chat_row(guest, "Paint the fence").get_by_label("Task completed")).to_be_visible()
     expect(guest.locator("#welcome")).to_be_visible()
     expect(guest.locator("#task-input")).to_have_value(DRAFT)
@@ -637,7 +684,9 @@ def test_two_users_read_one_chat(two_browsers_with_tasks: TwoBrowsers, task_mode
     owners_tab = owner.locator(f"{TABS}.active").get_attribute("data-tab-id")
     assert owners_tab
 
-    # The guest opens the owner's chat from the list of chats and reads it.
+    # The owner shares the chat, to write in.  The guest opens it from the list of chats and
+    # reads it.
+    share_chat(owner, "Sweep the yard", GUEST, full=True)
     open_chat(guest, "Sweep the yard")
     expect_reads(guest, SWEEP_TASK)
     expect(guest.locator("#output .ev.rc")).to_contain_text("Done.")
@@ -665,9 +714,12 @@ def test_two_users_read_one_chat(two_browsers_with_tasks: TwoBrowsers, task_mode
         expect(page.locator("#stop-btn")).to_be_hidden()
 
     # The guest's New chat closes the guest's tab on the chat, not the owner's: once the
-    # guest's next task is in the owner's list of chats, the owner still reads this one.
+    # guest's next task, whose chat the guest shares, is in the owner's list of chats, the
+    # owner still reads this one.
     guest.click("#new-chat-btn")
     world.send(guest, "Rake the leaves.")
+    expect(guest.locator("#output .ev.rc")).to_contain_text("Done.")
+    share_chat(guest, "Rake the leaves", OWNER)
     expect(chat_row(owner, "Rake the leaves").get_by_label("Task completed")).to_be_visible()
     expect(owner.locator(f"{TABS}.active")).to_have_attribute("data-tab-id", owners_tab)
     expect_reads(owner, HOLD_TASK)
@@ -703,6 +755,8 @@ def test_a_sub_agent_shows_to_the_user_of_its_task_alone(
     task_model.released.set()
     expect(owner.locator("#output .ev.rc")).to_contain_text("Done.")
     expect(owner.locator(f"{TABS}.subagent-tab")).to_have_count(0)
+    # The owner shares the chat: listed for the guest, it was sent after all that ran in it.
+    share_chat(owner, "Have a sub-agent", GUEST)
     expect(chat_row(guest, "Have a sub-agent").get_by_label("Task completed")).to_be_visible()
     expect(guest.locator(TABS)).to_have_count(1)
     expect_reads(guest, GATE_TASK)

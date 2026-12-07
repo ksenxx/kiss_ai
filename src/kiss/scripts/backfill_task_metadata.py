@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 
 
 def _open(database: str) -> sqlite3.Connection:
@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
     from kiss.agents.sorcar.task_metadata import backfill_task_metadata
 
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--db", default=str(kiss_home() / "history.db"))
+    parser.add_argument("--db", default=str(machine_home() / "history.db"))
     parser.add_argument(
         "--refresh",
         action="store_true",

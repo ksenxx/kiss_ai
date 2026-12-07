@@ -53,6 +53,22 @@ Connections are kept alive for the life of the process by a single
 :class:`MCPManager` running an asyncio loop on a daemon thread; each
 server's transport + session is opened and closed inside one long-lived
 task (anyio cancel scopes must enter/exit in the same task).
+
+**Guests.**  One daemon serves several users of a machine
+(:mod:`kiss.core.user_context`).  Everything above is the owner's.  A
+guest has their own of each, and nothing of the owner's or of another
+guest's:
+
+* the servers of their own ``mcp.json`` (in their store, which
+  ``$KISS_HOME`` is for them) and of the work folder, read there only
+  when the file really is one of the guest's folders; never the
+  machine's ``mcp.json``, never the installed extensions and plugins;
+* stdio servers that run in the sandbox
+  (:func:`kiss.core.guest.command`), in the guest's environment;
+* remote servers at public addresses only (:mod:`kiss.core.guard_proxy`);
+* tokens under ``mcp_auth/`` of their store;
+* a manager of their own (:meth:`MCPManager.instance`), so no
+  connection, limit or eviction is shared with anybody.
 """
 
 from __future__ import annotations
@@ -61,6 +77,7 @@ import asyncio
 import atexit
 import concurrent.futures
 import contextlib
+import contextvars
 import functools
 import hashlib
 import inspect
@@ -76,7 +93,8 @@ from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 from kiss.agents.sorcar.mcp_tool_search import (
     ServerTools,
@@ -85,7 +103,7 @@ from kiss.agents.sorcar.mcp_tool_search import (
     upfront_tool_chars,
 )
 from kiss.agents.sorcar.skills import load_permission_rules, skill_permission
-from kiss.core import tool_interrupt
+from kiss.core import guard_proxy, guest, tool_interrupt, user_context
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked, locked_call
@@ -252,6 +270,12 @@ def mcp_auth_dir() -> Path:
     return kiss_home() / "mcp_auth"
 
 
+def _guest_store() -> Path | None:
+    """Return the store of the guest the calling code runs for; ``None`` for the owner."""
+    ctx = user_context.current()
+    return None if ctx is None else ctx.store
+
+
 def _strings(value: Any) -> tuple[str, ...]:
     """Return the items of the JSON list *value* as strings; none when it is no list."""
     return tuple(str(item) for item in value) if isinstance(value, list) else ()
@@ -300,14 +324,46 @@ def _parse_server_entry(name: str, raw: Any) -> MCPServerConfig | None:
     )
 
 
-def _load_config_file(path: Path) -> dict[str, MCPServerConfig]:
-    """Load every server from one ``{"mcpServers": {...}}`` file."""
+def _in_guest_work_folder(path: Path) -> bool:
+    """Whether the daemon reads or writes the config file *path* for a guest in a work folder.
+
+    Programs of the guest write there, and can put a symbolic link in
+    the file's place (to the owner's ``mcp.json``) or in its folder's
+    (``.kiss`` to the machine home).  Such a file is opened through
+    :func:`kiss.core.guest.open_file` only.  The guest's own file is in
+    their store, where no program of theirs writes.
+    """
+    return user_context.current() is not None and path != user_mcp_config_path()
+
+
+def _config_text(path: Path, work_dir: str) -> str:
+    """Return the text of the MCP config file *path*.
+
+    Args:
+        path: The user's file or a project's.
+        work_dir: The project directory, for a project's file.
+
+    Raises:
+        OSError: When the file cannot be read (``FileNotFoundError``:
+            there is none).
+        kiss.core.guest.Refused: When it is not a file the current
+            guest may read (:func:`_in_guest_work_folder`).
+    """
+    if not _in_guest_work_folder(path):
+        return path.read_text(encoding="utf-8")
+    opener = functools.partial(guest.open_file, work_dir=work_dir)
+    with open(path, encoding="utf-8", opener=opener) as file:
+        return file.read()
+
+
+def _load_config_file(path: Path, work_dir: str) -> dict[str, MCPServerConfig]:
+    """Load every server from one ``{"mcpServers": {...}}`` file (read as :func:`_config_text`)."""
     servers: dict[str, MCPServerConfig] = {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(_config_text(path, work_dir))
     except FileNotFoundError:
         return servers
-    except (OSError, ValueError):
+    except (OSError, ValueError, guest.Refused):
         logger.warning("unreadable MCP config: %s", path, exc_info=True)
         return servers
     entries = raw.get("mcpServers") if isinstance(raw, dict) else None
@@ -330,6 +386,13 @@ def load_mcp_servers(work_dir: str) -> dict[str, MCPServerConfig]:
     native project (:func:`project_mcp_config_path`).  A stdio server
     of a project file runs in *work_dir* (:attr:`MCPServerConfig.cwd`).
 
+    For a guest the user file is their own (``$KISS_HOME`` is their
+    store), the project is the folder they work in
+    (:func:`kiss.core.guest.work_dir`) and its files count only when
+    they are files of the guest's folders (:func:`_config_text`).  The
+    installed extensions and plugins are the owner's, with the owner's
+    settings: a guest gets none.
+
     Args:
         work_dir: The project directory whose servers to include.
 
@@ -339,14 +402,15 @@ def load_mcp_servers(work_dir: str) -> dict[str, MCPServerConfig]:
     # Imported here: ``packages`` imports this module.
     from kiss.agents.sorcar.packages import package_servers
 
+    work_dir = guest.work_dir(work_dir)
     user = user_mcp_config_path()
-    servers = package_servers(work_dir)
-    servers.update(_load_config_file(user))
+    servers = package_servers(work_dir) if user_context.current() is None else {}
+    servers.update(_load_config_file(user, work_dir))
     cwd = os.path.abspath(work_dir)
     for path in (claude_project_mcp_config_path(work_dir), project_mcp_config_path(work_dir)):
         if path == user:
             continue  # the home directory's: read above, as the user's
-        for name, cfg in _load_config_file(path).items():
+        for name, cfg in _load_config_file(path, work_dir).items():
             servers[name] = replace(cfg, cwd=cwd) if cfg.transport == "stdio" else cfg
     return servers
 
@@ -371,15 +435,21 @@ def save_mcp_server(cfg: MCPServerConfig, scope: str, work_dir: str) -> Path:
         OSError: When the file cannot be read or written, or another
             process held the config lock for :data:`_LOCK_TIMEOUT_S`
             (``TimeoutError``).
+        kiss.core.guest.Refused: When the project's file is not one the
+            current guest may write (:func:`_in_guest_work_folder`).
     """
+    work_dir = guest.work_dir(work_dir)
     path = (
         user_mcp_config_path() if scope == "user"
         else project_mcp_config_path(work_dir)
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if _in_guest_work_folder(path):
+        guest.make_dirs(path.parent, work_dir)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_file_lock(_config_lock_path(), timeout=_LOCK_TIMEOUT_S):
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(_config_text(path, work_dir))
         except FileNotFoundError:
             raw = {}
         except ValueError as exc:
@@ -390,7 +460,7 @@ def save_mcp_server(cfg: MCPServerConfig, scope: str, work_dir: str) -> Path:
                 f'{path} is not an MCP config ({{"mcpServers": {{...}}}}); fix or remove it'
             )
         entries[cfg.name] = cfg.to_json()
-        _atomic_write_config(path, raw)
+        _write_config(path, raw, work_dir)
     return path
 
 
@@ -406,6 +476,7 @@ def remove_mcp_server(name: str, work_dir: str) -> list[Path]:
     Returns:
         The config files the server was actually removed from.
     """
+    work_dir = guest.work_dir(work_dir)
     removed: list[Path] = []
     with exclusive_file_lock(_config_lock_path(), timeout=_LOCK_TIMEOUT_S):
         for path in (
@@ -414,24 +485,43 @@ def remove_mcp_server(name: str, work_dir: str) -> list[Path]:
             project_mcp_config_path(work_dir),
         ):
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                raw = json.loads(_config_text(path, work_dir))
+            except (OSError, ValueError, guest.Refused):
                 continue
             entries = raw.get("mcpServers") if isinstance(raw, dict) else None
             if isinstance(entries, dict) and name in entries:
                 del entries[name]
-                _atomic_write_config(path, raw)
+                _write_config(path, raw, work_dir)
                 removed.append(path)
     return removed
 
 
-def _atomic_write_config(path: Path, raw: dict[str, Any]) -> None:
-    """Atomically replace the MCP config *path* with *raw* as JSON.
+def _write_config(path: Path, raw: dict[str, Any], work_dir: str) -> None:
+    """Replace the MCP config *path* with *raw* as JSON.
 
     A new file is private (``0o600``: a server's ``env`` and ``headers``
     carry API keys and bearer tokens); an existing file keeps its bits.
+    The file is replaced atomically, except a guest's project file
+    (:func:`_in_guest_work_folder`), which is written in place: a
+    rename into place would follow a link put in its folder's place.
+
+    Args:
+        path: The user's file or a project's.
+        raw: The whole config.
+        work_dir: The project directory, for a project's file.
+
+    Raises:
+        OSError: When the file cannot be written.
+        kiss.core.guest.Refused: When it is not a file the current
+            guest may write.
     """
-    atomic_write_text(path, json.dumps(raw, indent=2) + "\n")
+    text = json.dumps(raw, indent=2) + "\n"
+    if not _in_guest_work_folder(path):
+        atomic_write_text(path, text)
+        return
+    opener = functools.partial(guest.open_file, work_dir=work_dir, mode=0o600)
+    with open(path, "w", encoding="utf-8", opener=opener) as file:
+        file.write(text)
 
 
 _RESERVED_BASENAMES = frozenset(
@@ -484,17 +574,40 @@ class FileTokenStorage:
     ``server_url`` too, the file name's digest being opaque).  The
     runtime provider and the sign-in both give the URL; a storage
     built from the name alone addresses the historical name-only file.
+
+    The file's place is decided when the storage is built, for whoever
+    is current then (``$KISS_HOME`` is a guest's store in their
+    context): what the SDK calls later, on the manager's loop or a
+    worker thread, reads and writes there and nowhere else.  A guest's
+    store is sealed and its folder removed once nobody works for the
+    guest (:mod:`kiss.server.user_store`).  A write that comes after
+    that is refused (:meth:`_write_lock`): it would make the folder
+    again, as one that is deleted, never sealed.
     """
 
     def __init__(self, server_name: str, server_url: str = "") -> None:
         self.path = mcp_auth_dir() / _token_file_name(server_name, server_url)
         self._lock_path = self.path.with_suffix(".lock")
         self.server_url = server_url
+        # A guest's store, which a write must find open; ``None`` for the owner.
+        self._store = _guest_store()
         # What a refresh by this storage's provider replaces (see put):
         # the stored tokens as it last read or wrote them, while it
         # holds the refresh lock.
         self._seen_tokens: Any = None
         self._refreshing = False
+
+    def _write_lock(self) -> Any:
+        """Return the inter-process lock every change of the stored JSON is made under.
+
+        Raises:
+            FileNotFoundError: When this is a guest's storage and their
+                store is closed (class docstring); the lock's own file
+                would already make the folder again.
+        """
+        if self._store is not None and not self._store.is_dir():
+            raise FileNotFoundError(f"{self._store} is closed; {self.path.name} is not written")
+        return exclusive_file_lock(self._lock_path, timeout=_LOCK_TIMEOUT_S)
 
     def _read(self) -> dict[str, Any]:
         """Read the stored JSON payload (empty dict when absent/bad)."""
@@ -631,8 +744,12 @@ class FileTokenStorage:
                 (:meth:`clear`) or replaced (a new sign-in) while the
                 refresh was at the server is not the one refreshed, and
                 stays as it is.
+
+        Raises:
+            FileNotFoundError: When this is a guest's storage and their
+                store is closed (:meth:`_write_lock`).
         """
-        with exclusive_file_lock(self._lock_path, timeout=_LOCK_TIMEOUT_S):
+        with self._write_lock():
             data = self._read()
             if refreshed and data.get("tokens") != self._seen_tokens:
                 logger.info("%s changed during a refresh: its answer is dropped", self.path)
@@ -724,8 +841,12 @@ class FileTokenStorage:
 
         Returns:
             ``True`` when a file was deleted, ``False`` when absent.
+
+        Raises:
+            FileNotFoundError: When this is a guest's storage and their
+                store is closed (:meth:`_write_lock`).
         """
-        with exclusive_file_lock(self._lock_path, timeout=_LOCK_TIMEOUT_S):
+        with self._write_lock():
             try:
                 self.path.unlink()
                 return True
@@ -893,11 +1014,153 @@ def _sse_http_client_factory() -> Any:
     return functools.partial(SSEHttpClient, follow_redirects=True)
 
 
+def _guest_http_client_factory(sse: bool) -> Any:
+    """Return the factory of the HTTP client of a guest's remote transport.
+
+    The client is the one the owner's transport has
+    (:func:`_sse_http_client_factory` for SSE, else httpx's own with the
+    setting of the SDK's ``create_mcp_http_client``), told to read
+    nothing of the daemon's environment (``trust_env=False``).  The
+    proxy named there is the owner's, with the owner's login for it: a
+    guest's requests would go out under that login, and to wherever the
+    proxy leads, of which the guard sees the proxy's address only.
+
+    Args:
+        sse: Whether the transport is SSE (else streamable HTTP).
+    """
+    import httpx
+
+    client = (
+        _sse_http_client_factory() if sse
+        else functools.partial(httpx.AsyncClient, follow_redirects=True)
+    )
+    return functools.partial(client, trust_env=False)
+
+
+@functools.cache
+def _guest_errlog() -> Any:
+    """The stream the MCP children of guests get as stderr: nowhere.
+
+    Not the daemon's (:func:`_child_errlog`): that can be the owner's
+    terminal, and a program of a guest gets no descriptor of it.
+    Opened once per process, as :func:`_fallback_errlog` is.
+    """
+    return open(os.devnull, "w")  # noqa: SIM115
+
+
+def _guest_stdio_parameters(config: MCPServerConfig) -> Any:
+    """Return the SDK's parameters that start the current guest's stdio server in the sandbox.
+
+    The server is a program the guest chose.  It runs as the child of
+    the sandbox launcher (:func:`kiss.core.guest.command`), in the
+    guest's environment under its entry's ``env``, never in the
+    daemon's, whatever ``inherit_env`` says: the launcher is started
+    with the SDK's default environment and builds the program's from
+    the policy.  Its folder is the project of its entry, or the guest's
+    own work folder for a server of their ``mcp.json``.
+
+    Raises:
+        kiss.core.guest.Refused: When the program cannot be put in the
+            sandbox (this machine has none, the folder is not one the
+            guest works in); the text is for the guest.
+    """
+    from mcp.client.stdio import StdioServerParameters
+
+    work = guest.work_dir(config.cwd)
+    argv, env = guest.command([config.command, *config.args], work, "", dict(config.env))
+    return StdioServerParameters(command=argv[0], args=argv[1:], env=env, cwd=work)
+
+
+def _refused_connection(exc: BaseException) -> PermissionError | None:
+    """Return the refusal of a connection that *exc* came of, if there is one.
+
+    A client library reports a connection that could not be made in
+    words of its own ("All connection attempts failed") and keeps the
+    reason as the cause, a task group as one of its members' causes.
+    """
+    seen: set[int] = set()
+    pending = [exc]
+    while pending:
+        error = pending.pop()
+        if isinstance(error, PermissionError):
+            return error
+        if id(error) not in seen:
+            seen.add(id(error))
+            inner = (*getattr(error, "exceptions", ()), error.__cause__, error.__context__)
+            pending += [e for e in inner if e is not None]
+    return None
+
+
+@contextlib.contextmanager
+def _public_addresses_only() -> Iterator[None]:
+    """Hold the connections the block makes to public addresses, and say so when one is not.
+
+    :func:`kiss.core.guard_proxy.guarded`, whose refusal the client
+    library hides (:func:`_refused_connection`): the failure the block
+    ends with is then the refusal itself, the sentence the guest reads.
+
+    Raises:
+        kiss.core.guest.Refused: When the block failed because a
+            connection of its own was refused.
+    """
+    try:
+        with guard_proxy.guarded():
+            yield
+    except Exception as exc:
+        refusal = _refused_connection(exc)
+        if refusal is None:
+            raise
+        raise guest.Refused(str(refusal)) from exc
+
+
+async def _guard_guest(stack: Any, url: str) -> None:
+    """Hold the current guest's connections to the remote server at *url* to public addresses.
+
+    Nothing for the owner.  A guest names the URL and the daemon
+    connects: to this machine it would connect as the owner (a loopback
+    peer of the daemon's own port is the owner), and the local network
+    is not a guest's to reach.  A host that is no public address is
+    refused here (:func:`kiss.core.guard_proxy.refused`).  Every
+    connection made for the server after that, by this task and the
+    tasks its transport starts (redirects, the sign-in's discovery,
+    registration and token requests, reconnects), is judged as it is
+    made, until *stack* closes (:func:`_public_addresses_only`).
+
+    Raises:
+        kiss.core.guest.Refused: With the reason, for a refused host.
+        ValueError: When *url* has a port that is no number.
+    """
+    if user_context.current() is None:
+        return
+    parts = urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    refusal = await asyncio.to_thread(guard_proxy.refused, parts.hostname or "", port)
+    if refusal:
+        raise guest.Refused(refusal)
+    stack.enter_context(_public_addresses_only())
+
+
 async def _enter_transport(stack: Any, config: MCPServerConfig, auth: Any) -> tuple:
-    """Open *config*'s transport on *stack* and return ``(read, write)``."""
+    """Open *config*'s transport on *stack* and return ``(read, write)``.
+
+    For a guest (whoever is current) a stdio server is started in the
+    sandbox (:func:`_guest_stdio_parameters`), and the connections to a
+    remote one are held to public addresses for as long as *stack* is
+    open (:func:`_guard_guest`) and made without the daemon's proxy
+    (:func:`_guest_http_client_factory`).
+
+    Raises:
+        kiss.core.guest.Refused: When a guest's server may not be
+            started or contacted; the text says why, for the guest.
+    """
     if config.transport == "stdio":
         from mcp.client.stdio import StdioServerParameters, stdio_client
 
+        if user_context.current() is not None:
+            read, write = await stack.enter_async_context(
+                stdio_client(_guest_stdio_parameters(config), errlog=_guest_errlog())
+            )
+            return read, write
         # ``stdio_client`` puts what it is given over the SDK's default
         # environment (``HOME``, ``PATH`` and the like), which is all a
         # server that does not inherit the daemon's gets under its own.
@@ -921,21 +1184,26 @@ async def _enter_transport(stack: Any, config: MCPServerConfig, auth: Any) -> tu
             stdio_client(params, errlog=_child_errlog())
         )
         return read, write
+    await _guard_guest(stack, config.url)
+    for_guest = user_context.current() is not None
     if config.transport == "sse":
         from mcp.client.sse import sse_client
 
+        factory = _guest_http_client_factory(sse=True) if for_guest else _sse_http_client_factory()
         read, write = await stack.enter_async_context(
             sse_client(
                 config.url, headers=dict(config.headers) or None, auth=auth,
-                httpx_client_factory=_sse_http_client_factory(),
+                httpx_client_factory=factory,
             )
         )
         return read, write
     from mcp.client.streamable_http import streamablehttp_client
 
+    # The owner's client is built by the SDK's own factory, as ever.
+    own = {"httpx_client_factory": _guest_http_client_factory(sse=False)} if for_guest else {}
     read, write, _ = await stack.enter_async_context(
         streamablehttp_client(
-            config.url, headers=dict(config.headers) or None, auth=auth,
+            config.url, headers=dict(config.headers) or None, auth=auth, **own,
         )
     )
     return read, write
@@ -961,6 +1229,11 @@ async def _park_until_stopped(
     written outside the SDKs, without ``ping``) is alive: failing it
     would kill and respawn it every interval, losing its state.
 
+    A guest's connection ends with their store: it is sealed once
+    nobody works for the guest, and a connection left behind would keep
+    a program of theirs running and refresh a token it can no longer
+    store (:class:`FileTokenStorage`).
+
     Args:
         conn: The connection being maintained.
         session: Its live MCP client session.
@@ -968,16 +1241,20 @@ async def _park_until_stopped(
 
     Raises:
         Exception: Whatever the failed ping raises, so the caller can
-            record the error and unwind the transport.
+            record the error and unwind the transport;
+            ``ConnectionError`` when the guest's store is closed.
     """
     from mcp import McpError
     from mcp.types import METHOD_NOT_FOUND
 
+    store = _guest_store()
     while True:
         try:
             await asyncio.wait_for(conn.stop.wait(), timeout=health_interval)
             return
         except TimeoutError:
+            if store is not None and not store.is_dir():
+                raise ConnectionError(f"{store} is closed") from None
             if conn.in_flight:
                 continue
             try:
@@ -1257,15 +1534,25 @@ def _settle(
 
 
 class MCPManager:
-    """Process-wide manager of live MCP server connections.
+    """Manager of one user's live MCP server connections.
 
     Runs a private asyncio event loop on a daemon thread; every server
     gets one long-lived task that owns its transport + session.  The
     synchronous facade (:meth:`connect_all`, :meth:`call_tool`) is what
     :func:`make_mcp_tools` and the agent tool wrappers use.
+
+    A manager belongs to whoever was current when it was built.  The
+    owner has the process-wide one and each guest one of their own
+    (:meth:`instance`), so no session, child process, tool catalog or
+    sign-in is handed from one user to another, however alike their
+    configurations, and the connection limit and the eviction of idle
+    connections count one user's connections only.  A manager works for
+    its user whichever thread calls it (:meth:`_start`).
     """
 
     _instance: MCPManager | None = None
+    #: The managers of the guests, each by the guest's store.
+    _guests: ClassVar[dict[Path, MCPManager]] = {}
     # RLock: :func:`locked_call` needs the owner check on release.  The
     # tool wrappers run on the task thread, where the runner's Stop
     # injects ``KeyboardInterrupt``; a plain ``with`` there can leak
@@ -1281,6 +1568,10 @@ class MCPManager:
     ) -> None:
         """Start the manager's loop thread.
 
+        The manager is the current user's.  Its thread is started for
+        nobody: it outlives the task that builds the manager, and what
+        is queued on its loop runs in the context it was queued in.
+
         Args:
             idle_timeout_s: Seconds a connection may sit unused before
                 the next :meth:`connect` reaps it.
@@ -1288,6 +1579,7 @@ class MCPManager:
                 recently used one is evicted when the cap is exceeded.
             health_interval_s: Seconds between idle health pings.
         """
+        self._user = user_context.current()
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self._loop.run_forever, name="mcp-manager", daemon=True,
@@ -1310,7 +1602,9 @@ class MCPManager:
         self._health_interval_s = health_interval_s
         atexit.register(self.shutdown)
         try:
-            tool_interrupt.call_without_injection(self._thread.start)
+            # In an empty context: for nobody, wherever threads inherit
+            # their starter's (:func:`kiss.core.guest.install`).
+            tool_interrupt.call_without_injection(contextvars.Context().run, self._thread.start)
         except BaseException:
             # A Stop landing as the thread starts (the task thread builds
             # the singleton): the construction fails, so nothing would
@@ -1321,28 +1615,38 @@ class MCPManager:
     @classmethod
     @locked(_instance_lock)
     def instance(cls) -> MCPManager:
-        """Return the process-wide singleton manager."""
-        if cls._instance is None:
-            cls._instance = MCPManager()
-        return cls._instance
+        """Return the manager of whoever is current, built on first use.
+
+        The owner's is the process-wide singleton.  A guest's is their
+        own, kept by their store.
+        """
+        store = _guest_store()
+        if store is None:
+            if cls._instance is None:
+                cls._instance = MCPManager()
+            return cls._instance
+        if store not in cls._guests:
+            cls._guests[store] = MCPManager()
+        return cls._guests[store]
 
     @classmethod
     def disconnect_existing(cls) -> None:
-        """Disconnect the singleton's servers when one exists; never create one.
+        """Disconnect every user's servers; never create a manager.
 
         The daemon's shutdown paths call this: a process that never
         used an MCP server has no manager, and building one (a loop
         thread plus an ``atexit`` hook) just to disconnect an empty
         pool left a live loop thread behind in every embedder or test
-        process that stopped a server (conc1018 D1-F2).  The instance
-        is read under the lock and disconnected outside it, so a
-        manager busy closing its children does not stall
-        :meth:`instance` callers.
+        process that stopped a server (conc1018 D1-F2).  The managers
+        are read under the lock and disconnected outside it, one after
+        the other, so a manager busy closing its children does not
+        stall :meth:`instance` callers.
         """
         with cls._instance_lock:
-            manager = cls._instance
-        if manager is not None:
-            manager.disconnect_all()
+            managers = [cls._instance, *cls._guests.values()]
+        for manager in managers:
+            if manager is not None:
+                manager.disconnect_all()
 
     def connect(self, config: MCPServerConfig) -> _Connection:
         """Connect to *config* (reusing a live connection when possible).
@@ -1385,9 +1689,18 @@ class MCPManager:
         return [conn for _, conn in started]
 
     def _start(self, config: MCPServerConfig) -> tuple[str, _Connection]:
-        """Start (or reuse) the connection for *config*; return its key and record."""
+        """Start (or reuse) the connection for *config*; return its key and record.
+
+        For the manager's user, whoever the calling thread runs for: a
+        thread that lost a guest's context (a worker of a pool) and
+        reconnects the guest's server must not start it as the owner,
+        outside the sandbox and with the owner's tokens.  The
+        maintainer is queued in that context and runs in it.
+        """
         key = _connection_key(config)
-        return key, locked_call(self._lock, self._connection_for, key, config)
+        return key, user_context.run_in(
+            self._user, locked_call, self._lock, self._connection_for, key, config,
+        )
 
     def _await_ready(self, key: str, conn: _Connection, deadline: float) -> None:
         """Wait until *conn* is ready or *deadline* (``time.monotonic()``) passes.
@@ -1791,8 +2104,9 @@ class MCPManager:
     def shutdown(self) -> None:
         """Disconnect everything and stop the manager loop thread.
 
-        Also resets the process-wide singleton when it points at this
-        manager, so a later :meth:`instance` call builds a fresh manager
+        Also forgets this manager where :meth:`instance` keeps it (the
+        process-wide singleton, or its guest's), so a later
+        :meth:`instance` call builds a fresh manager
         with a live loop instead of scheduling work on a stopped one
         (which would silently never run and time out every connect).
         Once the loop thread has stopped, the loop is closed (its
@@ -1804,6 +2118,8 @@ class MCPManager:
         with MCPManager._instance_lock:
             if MCPManager._instance is self:
                 MCPManager._instance = None
+            if self._user is not None and MCPManager._guests.get(self._user.store) is self:
+                del MCPManager._guests[self._user.store]
             if self._shut_down:
                 return
             self._shut_down = True

@@ -15,13 +15,23 @@
 //   window.__daemon.run.last(phase)     index of a phase's last step
 //   window.__daemon.run.position()      index of the last step played,
 //                                       -1 before the first
+//
+// A stored task that waits for an answer goes on once it has one, in the
+// steps of data.sequels[taskId] (data_run.py: _sequel), which the
+// storyboard plays as well:
+//
+//   window.__daemon.run.sequel(taskId, index)   emit one of those steps
 (function () {
   'use strict';
   const daemon = window.__daemon;
   const data = daemon.data.run;
-  const live = data.live;
+  // The script of the task a submit plays: the offsite's, or the one
+  // data.scripts holds for the submitted text.
+  let live = data.live;
   const stored = data.stored;
-  const steps = live.steps;
+  let steps = live.steps;
+  Object.assign(daemon.files, data.files);
+  for (const script of Object.values(data.scripts)) Object.assign(daemon.files, script.files);
 
   // The submitted task: its tab, when it and each sub-agent started, the
   // steps played, the events sent to each sub-agent's tab, and the Task
@@ -67,6 +77,8 @@
   function submit(command) {
     const now = Date.now();
     const ids = command.promptId ? [command.promptId] : [];
+    live = data.scripts[command.prompt.trim()] || data.live;
+    steps = live.steps;
     run = {
       tabId: command.tabId, starts: {}, played: {}, at: -1, ended: false,
       sent: {}, answer: '', update: null,
@@ -277,8 +289,50 @@
   function first(phase) { return phases().indexOf(phase); }
   function last(phase) { return phases().lastIndexOf(phase); }
   function position() { return run ? run.at : -1; }
+  function script() { return steps; }
 
-  daemon.run = {play: play, last: last, position: position};
+  // Broadcast step `index` of the sequel of stored task `taskId` to the tab
+  // that shows the task.  What the step adds to the task's transcript is
+  // stored with it: a chat that opens the task later replays that as well
+  // (resumeSession, getTaskEvents).  With a step that changes the task's
+  // state, its row in the Chats sidebar and the stored task say so, and
+  // every page reads its history anew (as `list` has it for a submitted
+  // task).
+  function sequel(taskId, index) {
+    const step = data.sequels[taskId][index];
+    const task = stored[taskId];
+    const now = Date.now();
+    let tabId = '';
+    daemon.chatTabs.forEach(function (entry, id) { if (entry.taskId === taskId) tabId = id; });
+    for (const template of step.events) {
+      const event = JSON.parse(JSON.stringify(template)
+        .replace(/"@start"/g, String(task.startTs)).replace(/"@now"/g, String(now)));
+      event.tabId = tabId;
+      event.ts = now;
+      // The first piece of a running task's replay is all of its transcript;
+      // the outline holds the panels, without the usage and the result
+      // (lazy_replay.py: Plan.outline).
+      if (event.taskId !== undefined) {
+        task.first.push(event);
+        if (event.type !== 'usage_info' && event.type !== 'result') task.outline.push(event);
+      }
+      daemon.emit(event);
+    }
+    if (!step.row) return;
+    const row = daemon.data.history.rows.find(function (other) {
+      return other.task_id === taskId;
+    });
+    Object.assign(row, step.row);
+    Object.assign(task, {question: '', running: row.is_running});
+    if (!row.is_running) {
+      row.endTs = now;
+      // A replay of the task says when it ended (data_run.py: _task).
+      task.extra = JSON.stringify(Object.assign(JSON.parse(task.extra), {endTs: now}));
+    }
+    daemon.emit({type: 'tasks_updated'});
+  }
+
+  daemon.run = {play: play, last: last, position: position, script: script, sequel: sequel};
   daemon.on('submit', submit);
   daemon.on('userAnswer', userAnswer);
   daemon.on('getTaskUpdate', getTaskUpdate);

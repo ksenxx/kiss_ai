@@ -11,13 +11,15 @@ non-agentic tasks only).
 
 import contextlib
 import copy
+import functools
+import inspect
 import json
 import logging
 import os
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -104,7 +106,7 @@ class ModelInfo:
 
 PACKAGE_MODEL_INFO_PATH = Path(__file__).parent / "MODEL_INFO.json"
 
-USER_MY_MODELS_PATH = config_module.kiss_home() / "MY_MODELS.json"
+USER_MY_MODELS_PATH = config_module.machine_home() / "MY_MODELS.json"
 
 
 def user_model_info_path() -> Path:
@@ -118,7 +120,7 @@ def user_model_info_path() -> Path:
     :func:`_select_catalog_path`); a development checkout keeps reading
     the bundled :data:`PACKAGE_MODEL_INFO_PATH`.
     """
-    return config_module.kiss_home() / "MODEL_INFO.json"
+    return config_module.machine_home() / "MODEL_INFO.json"
 
 
 def _is_installed_package(package_file: Path | None = None) -> bool:
@@ -2841,6 +2843,95 @@ def model(
     return built
 
 
+_BINDING_FIELDS = ("base_url", "api_key", "bedrock")
+"""The adapters' constructor parameters that say where a model's requests go, and as whom."""
+_CLIENT_FIELDS = ("client", "_client_inputs", "_http_client")
+"""What holds an adapter's SDK client: the client, what it was built from, Gemini's pool."""
+_NAME_FIELDS = ("info", "info_aws_region", "_api_model_name", "_catalog_model_name")
+"""What an adapter made of its model's name when it was built: the catalog entry, the id sent."""
+
+
+def _keep_client(
+    model: Model,
+    info: ModelInfo | None,
+    aws_region: str | None,
+    inputs: tuple[Any, ...],
+    build: Callable[[], Any],
+) -> None:
+    """``Model._reuse_client`` of a model that sends through another's client: it keeps that client.
+
+    An adapter that reads its account settings again before every
+    request (GPT on Bedrock: region and credentials) would otherwise
+    leave the client for one built from what the settings name by now.
+    The request then goes where that client sends it, so the model is
+    billed by the entry it was bound with (*info*, *aws_region*), not
+    by the prices of the region the adapter just read.  A model whose
+    adapter dropped the client (to abort a request) builds one as any
+    model does.
+    """
+    if model.client is None:
+        Model._reuse_client(model, inputs, build)
+    else:
+        model.info, model.info_aws_region = info, aws_region
+
+
+def share_client(source: Model, target: Model) -> None:
+    """Have *target* send through the SDK client *source* holds, in whatever state that is.
+
+    The client fixes what no request names again: the endpoint's URL,
+    the key or token, the default headers (an Anthropic workspace, a
+    gateway's own), the proxies.  No client is shared as well: an
+    OpenAI-compatible adapter that aborted a request has closed its
+    client, and the model handed that state builds a new one from its
+    own fields, as after an abort of its own.
+
+    Args:
+        source: The model whose client is used from now on.
+        target: A model of the same adapter class.
+    """
+    for field in _CLIENT_FIELDS:
+        if hasattr(source, field):
+            setattr(target, field, getattr(source, field))
+
+
+def bound_like(live: Model, model_name: str, model_config: dict[str, Any]) -> Model:
+    """Return a model named *model_name* whose requests go where *live*'s go, as *live* sends them.
+
+    For a call made on behalf of the task *live* runs by another model
+    of its provider (a progress summary): the adapter class, the
+    endpoint, the credential and the SDK client are read from *live*
+    itself.  Nothing is looked up for the new model, as :func:`model`
+    would: not the routing of its name, not the registry, not the
+    settings, not the environment, which may name another endpoint or
+    account by now.  The caller returns the client when its call is
+    done (:func:`share_client`).
+
+    A model of *live*'s own name sends the id and is billed by the
+    entry *live* was built with, whatever the registry says of that
+    name by now; another name is resolved as its adapter resolves any
+    name, and looked up when it is billed (:func:`_name_and_info`).
+
+    Args:
+        live: The model that makes the task's calls.
+        model_name: The name the new model sends, of the same provider.
+        model_config: The new model's configuration; what of it routes
+            a request is the caller's to take from *live*'s.
+    """
+    accepted = inspect.signature(type(live).__init__).parameters
+    binding = {field: getattr(live, field) for field in _BINDING_FIELDS if field in accepted}
+    twin = type(live)(model_name=model_name, model_config=model_config, **binding)
+    twin.send_once = live.send_once
+    share_client(live, twin)
+    if model_name == live.model_name:
+        for field in _NAME_FIELDS:
+            if hasattr(live, field):
+                setattr(twin, field, getattr(live, field))
+    twin._reuse_client = functools.partial(  # type: ignore[method-assign]
+        _keep_client, twin, twin.info, twin.info_aws_region
+    )
+    return twin
+
+
 def _build_model(
     model_name: str,
     info: ModelInfo | None,
@@ -3142,6 +3233,19 @@ def _model_for_first_configured_provider(choices: dict[str, str]) -> str:
     return "No model"
 
 
+def _fast_models() -> dict[str, str]:
+    """Return the cheap/fast model of each provider label (``""``: no ``bedrock/`` model)."""
+    return {
+        "Anthropic": _ANTHROPIC_FAST_MODEL,
+        "OpenAI": "gpt-6-luna-medium",
+        "Gemini": "gemini-4-hydrogen-medium",
+        "OpenRouter": "openrouter/anthropic/claude-haiku-5.5-medium",
+        "Bedrock": registered_bedrock_model(cheapest=True) or "",
+        "Claude Code CLI": "cc/haiku",
+        "Codex CLI": "codex/gpt-6-luna",
+    }
+
+
 def get_fast_model() -> str:
     """Return a cheap/fast model based on which API keys are available.
 
@@ -3152,17 +3256,32 @@ def get_fast_model() -> str:
     Returns:
         A fast model name for the first available provider.
     """
-    return _model_for_first_configured_provider(
-        {
-            "Anthropic": _ANTHROPIC_FAST_MODEL,
-            "OpenAI": "gpt-6-luna-medium",
-            "Gemini": "gemini-4-hydrogen-medium",
-            "OpenRouter": "openrouter/anthropic/claude-haiku-5.5-medium",
-            "Bedrock": registered_bedrock_model(cheapest=True) or "",
-            "Claude Code CLI": "cc/haiku",
-            "Codex CLI": "codex/gpt-6-luna",
-        }
-    )
+    return _model_for_first_configured_provider(_fast_models())
+
+
+def get_fast_model_for(model_name: str) -> str:
+    """Return the cheap/fast model of the provider the name *model_name* routes to.
+
+    The provider is read from the name alone
+    (:func:`get_model_provider`): a ``bedrock/`` name gets the Bedrock
+    id of the fast model, an ``openrouter/`` name OpenRouter's (a Claude
+    model, whatever vendor the name is of), a ``cc/`` or ``codex/`` name
+    the CLI's.  A helper call made for a task on *model_name* then needs
+    no credential but that provider's.  Whether the task really runs
+    there (the name may be registered at an endpoint of its own) and
+    whether its content may be sent to that model is the caller's to
+    decide (:func:`kiss.agents.sorcar.step_summaries.usable_small_model`).
+
+    Args:
+        model_name: A model name.
+
+    Returns:
+        A fast model name; ``""`` when the provider has no fast model
+        here (another OpenAI-compatible vendor, a name no provider
+        routes) or no configured credential.
+    """
+    label = get_model_provider(_strip_provider_prefix(model_name))
+    return _fast_models().get(label, "") if _configured_providers().get(label) else ""
 
 
 def get_default_model() -> str:

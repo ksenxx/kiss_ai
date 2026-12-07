@@ -20,7 +20,11 @@ mean:
 * a task whose command names no folder or no model takes its project's
   default one before the product's (:func:`run_settings`).
 
-The settings apply to tasks that run on this machine.
+The settings apply to tasks that run on this machine.  A project is its
+creator's (``projects.user``, ``""`` for the owner of the machine), and
+so are its API keys: a task of somebody the project was shared with
+takes its folder, model and switches, never its keys
+(:func:`run_settings`).
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ import math
 from typing import Any
 
 from kiss.agents.sorcar import persistence
+from kiss.core import user_context
 from kiss.core.secret_redaction import add_secrets
 from kiss.core.user_config import API_KEY_ENV_VARS, DEFAULTS
 
@@ -73,6 +78,9 @@ _OVERLAY_FIELDS = {
     "codex_use_subscription": "codex_use_subscription",
 }
 """The ``kiss.core.config.Config`` field a run reads each of these settings from."""
+
+_OWNER_SWITCHES = ("chrome_bridge", "claude_code_use_subscription", "codex_use_subscription")
+"""The switches that put something of the machine owner's to use: their Chrome, their plans."""
 
 
 def product_key(key: str) -> str:
@@ -197,7 +205,14 @@ def stored_settings(project: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def run_settings(chat_id: str, named: object = None) -> dict[str, Any]:
-    """Return what the project of a run overrides.
+    """Return what the project of a run overrides, for whoever the calling code runs for.
+
+    That is the guest of the calling context
+    (:func:`kiss.core.user_context.current`), else the owner of the
+    machine.  The project's API keys are its creator's: a task of
+    anybody else runs without them.  The switches that put the owner's
+    Chrome or plans to use (:data:`_OWNER_SWITCHES`) count in the
+    owner's task in a project of the owner's, and nowhere else.
 
     Args:
         chat_id: The run's chat.
@@ -205,9 +220,22 @@ def run_settings(chat_id: str, named: object = None) -> dict[str, Any]:
 
     Returns:
         :func:`stored_settings` of the run's project
-        (:func:`run_project`): ``{}`` for a run in no project.
+        (:func:`run_project`) minus what is not the runner's to use:
+        ``{}`` for a run in no project.
     """
-    return stored_settings(run_project(chat_id, named))
+    project = run_project(chat_id, named)
+    settings = stored_settings(project)
+    if project is None:
+        return settings
+    guest = user_context.current()
+    creator = persistence._project_owners([project["id"]]).get(project["id"], "")
+    own = creator == (guest.user if guest is not None else "")
+    if not own:
+        settings.pop("api_keys", None)
+    if not own or guest is not None:
+        for switch in _OWNER_SWITCHES:
+            settings.pop(switch, None)
+    return settings
 
 
 def config_with(config: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
@@ -270,20 +298,3 @@ def register_secrets() -> None:
     """Have the API keys of every stored project replaced in tool output (:func:`register_keys`)."""
     for project in persistence._list_projects():
         register_keys(project["settings"])
-
-
-def projects_event(with_chats: bool) -> dict[str, Any]:
-    """Build the ``projects`` event: every project, oldest first.
-
-    Args:
-        with_chats: Whether to add ``chatProjects``, the project of every
-            chat that is in one (the reply to ``getProjects``; the
-            broadcast after a change carries the list alone).
-
-    Returns:
-        The event.
-    """
-    event: dict[str, Any] = {"type": "projects", "projects": persistence._list_projects()}
-    if with_chats:
-        event["chatProjects"] = persistence._chat_projects()
-    return event

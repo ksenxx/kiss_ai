@@ -15,7 +15,7 @@ guest, a user the owner lets sign in, whose address the entry holds
 as ``user``.  An entry of the owner has no such key, so a machine
 nobody else signs in to keeps the file it always had.  A tab is the
 user's who made it, which the registry learns from the commands that
-name it (:meth:`TabRegistry.note_user`, :meth:`TabRegistry.user_of`).
+name it (:meth:`TabRegistry.claim`, :meth:`TabRegistry.user_of`).
 A daemon that has this machine registered makes tabs here for its own
 users, over the owner's connection: those of its owner are the
 owner's here, those of a guest of its own are kept under a user of
@@ -85,10 +85,11 @@ class OpenTabOutcome(enum.Enum):
     """A new tab was appended (and the registry persisted)."""
 
     EXISTS = "exists"
-    """The tab id is already registered; nothing changed."""
+    """The tab id is already registered, or blank; nothing changed."""
 
     FULL = "full"
-    """The registry is at its hard cap; the tab was refused."""
+    """The registry is at its hard cap, or the id is no tab's and
+    not blank (:func:`_no_tab`); the tab was refused."""
 
     REPLAYED = "replayed"
     """The open's ``ack`` token was already decided (a page's transport
@@ -104,9 +105,20 @@ grow the registry (and its user's ``tabs_state`` snapshots) without
 bound.  Per user: one user's tabs never keep another from opening one."""
 
 _MAX_NOTED = 4096
-"""How many tabs without an entry :meth:`TabRegistry.note_user`
-remembers the guest of (oldest forgotten first): the tabs guests' pages
-made and never announced, and the ones they closed."""
+"""How many tabs without an entry the registry remembers as one user's
+(:meth:`TabRegistry.claim`): the tabs that user's pages made and never
+announced, their views that are listed nowhere, and the tabs of theirs
+that were closed.  Per user: nobody's tabs cost another user one.  Not
+among them: the tabs that programs on this machine named for the
+owner (*spare* at :meth:`TabRegistry.claim`), which have as much room
+beside and are noted beyond it when they are all open."""
+
+_MAX_TAB_ID_CHARS = 1024
+"""How long the id of a tab may be.  A page's id is a few dozen
+characters and every level of sub-agents adds as many: two dozen
+levels fit.  A longer id is no tab's (:func:`_no_tab`): it is told
+where an id comes in, so what an id costs to keep and to look up does
+not grow with what a client sends."""
 
 _MAX_DECIDED_ACKS = 4096
 """How many ``openTab`` ``ack`` tokens :meth:`TabRegistry.open_tab`
@@ -186,12 +198,46 @@ def peer_user(address: str) -> str:
     return f"{_PEER}{address}" if address else ""
 
 
-def _root(tab_id: str) -> str:
-    """Return the chat tab that *tab_id* hangs under: itself, or the root of a sub-agent's tab.
+def _no_tab(tab_id: str) -> bool:
+    """Whether *tab_id* is no tab's id: it is nobody's, and no entry or note is kept under it.
 
-    Every surface names a sub-agent's tab ``{parent tab}__sub_{task}``.
+    The empty id.  ``task``, which every surface writes for the tab
+    above when a sub-agent hangs under none (``task__sub_{task}``):
+    whoever had it would have the tabs of all those sub-agents.  And an
+    id longer than :data:`_MAX_TAB_ID_CHARS`.
+
+    Such an id is nobody's to name (:meth:`TabRegistry.claim`) and, as
+    any tab nobody named, the owner's to :meth:`TabRegistry.user_of`;
+    no entry is made for it and no token of an open decided
+    (:meth:`TabRegistry.open_tab`, :meth:`TabRegistry.update_tab`); no
+    list brings it in, a page's or the one on disk
+    (:func:`_sanitize_entries`); and no tab hangs under it
+    (:func:`_lineage`).  Each of these tells such an id first: before
+    an entry or a note is looked for under it, and before it is
+    hashed.
     """
-    return tab_id.split("__sub_", 1)[0]
+    return tab_id in ("", "task") or len(tab_id) > _MAX_TAB_ID_CHARS
+
+
+def _lineage(tab_id: str) -> list[str]:
+    """Return *tab_id* and the tabs it hangs under, the nearest first, its chat tab last.
+
+    Every surface names a sub-agent's tab ``{parent tab}__sub_{task}``,
+    the tab of a sub-agent's own sub-agent too: its parent is a
+    sub-agent's tab then.  The tab above is what stands before the
+    last ``__sub_``, as the server and the pages read an id: a task's
+    id has no ``__sub_`` in it, and a tab's own id may end in
+    ``__sub``.  What stands there may be no tab's id (:func:`_no_tab`:
+    ``task``, or nothing): the tab hangs under no tab then, and is
+    the last.
+    """
+    tabs = [tab_id]
+    while "__sub_" in tabs[-1]:
+        above = tabs[-1].rsplit("__sub_", 1)[0]
+        if _no_tab(above):
+            break
+        tabs.append(above)
+    return tabs
 
 
 def _clean_work_dir(value: Any) -> str:
@@ -227,9 +273,11 @@ def _sanitize_entries(
 
     The ONE sanitising pass behind both :meth:`TabRegistry._load` (the
     on-disk ``tabs.json``) and :meth:`TabRegistry.merge_if_empty` (a
-    legacy client's ``restoredTabs``): non-dict items, blank or
-    repeated tab ids and a user's later duplicates of an already-bound
-    chat are dropped, every field is stripped, the title is capped and
+    legacy client's ``restoredTabs``): non-dict items, repeated tab
+    ids, ids that are no tab's (:func:`_no_tab`, told before such an id
+    is looked up or reserves a chat) and a user's later duplicates of
+    an already-bound chat are dropped, every field is stripped, the
+    title is capped and
     — like every other creation path — defaults to ``"new chat"``, and
     at most :data:`_MAX_TABS` entries of a user survive.
 
@@ -253,7 +301,9 @@ def _sanitize_entries(
             continue
         tab_id = _clean_str(entry.get("tabId"))
         whose = _clean_str(entry.get("user")) if persisted else user
-        if not tab_id or tab_id in seen or counts.get(whose, 0) >= _MAX_TABS:
+        if _no_tab(tab_id):
+            continue
+        if tab_id in seen or counts.get(whose, 0) >= _MAX_TABS:
             continue
         chat_id = _clean_str(entry.get("chatId"))
         if chat_id:
@@ -329,10 +379,13 @@ class TabRegistry:
         # closed meanwhile must not come back.
         self._seedable = True
         self._had_tabs: set[str] = set()
-        # The guest of each tab WITHOUT an entry that is a guest's
-        # (insertion ordered, so the oldest is forgotten first; never
-        # persisted): see :meth:`note_user`.
-        self._noted: dict[str, str] = {}
+        # The tabs WITHOUT an entry that are somebody's, the owner's
+        # (``""``) as much as a guest's: (user, spare) -> {tab: the
+        # connections that show it}, the oldest first; never persisted.
+        # A tab no connection shows is a closed one, and the spare ones
+        # are those that programs on this machine named, kept apart
+        # from the tabs of that user's pages.  See :meth:`claim`.
+        self._noted: dict[tuple[str, bool], dict[str, set[str]]] = {}
         # The file's text as this instance last wrote it, or as it loaded
         # it: :meth:`flush` writes when the state no longer matches, be it
         # after a write that failed or one a task's Stop cut short.
@@ -463,9 +516,11 @@ class TabRegistry:
     def user_of(self, tab_id: str) -> str:
         """Return the user *tab_id* belongs to: a guest's address, ``""`` for the owner.
 
-        A sub-agent's tab is its root tab's (:func:`_root`).  The entry
-        of the tab says whose it is; a tab without an entry is the
-        guest's noted for it (:meth:`note_user`), else the owner's.
+        The tab's entry says whose it is; a tab without an entry is
+        the user's noted for it (:meth:`claim`).  A sub-agent's tab
+        that has neither is the user's of the nearest tab it hangs
+        under that has one (:func:`_lineage`), and a tab nobody named
+        is the owner's, as is an id that is no tab's (:func:`_no_tab`).
 
         Args:
             tab_id: A chat tab or a sub-agent's tab.
@@ -474,49 +529,220 @@ class TabRegistry:
 
     def _user_of_locked(self, tab_id: str) -> str:
         """Under ``_lock``: the body of :meth:`user_of`."""
-        root = _root(tab_id)
-        entry = self._find_locked(root)
-        if entry is not None:
-            return _user(entry)
-        return self._noted.get(tab_id) or self._noted.get(root, "")
+        return self._whose_locked(tab_id) or ""
 
-    def note_user(self, tab_id: str, user: str) -> None:
-        """Note that a command of the guest *user* named *tab_id*.
+    def _whose_locked(self, tab_id: str) -> str | None:
+        """Under ``_lock``: whose *tab_id* is: ``None`` for nobody's, ``""`` for the owner's.
 
-        A tab is the user's who made it, and a page names a tab in a
-        command before the registry has an entry for it: a tab whose
-        root has no entry is from now on that guest's
-        (:meth:`user_of`), and the entry it gets takes the note
-        (:meth:`open_tab`, :meth:`update_tab`).  A tab whose root has
-        an entry stays that entry's user's, whoever names it.  A
-        command of the owner (*user* empty) notes nothing: a tab
-        nobody noted is the owner's.
+        What the tab itself has, an entry or a note, says first, then
+        the tab right above it, and so on up to its chat tab: a tab
+        that is somebody's is not taken with a tab it hangs under.  An
+        id that is no tab's (:func:`_no_tab`) is nobody's, and nothing
+        is looked up for it.
+        """
+        if _no_tab(tab_id):
+            return None
+        for tab in _lineage(tab_id):
+            entry = self._find_locked(tab)
+            if entry is not None:
+                return _user(entry)
+            noted = self._noted_for_locked(tab)
+            if noted is not None:
+                return noted[0]
+        return None
+
+    def _noted_for_locked(self, tab_id: str) -> tuple[str, bool] | None:
+        """Under ``_lock``: the (user, spare) *tab_id* itself is noted for; ``None`` for nobody."""
+        for noted, tabs in self._noted.items():
+            if tab_id in tabs:
+                return noted
+        return None
+
+    def claim(
+        self, tab_id: str, user: str, conn: str = "", shows: bool = True, spare: bool = False,
+    ) -> bool:
+        """Report whether *tab_id* is *user*'s to name, making it theirs when it is nobody's yet.
+
+        What a connection's command goes through before it acts on a
+        tab, so that no user steers, closes or takes over the tab of
+        another.  A tab is the user's who made it, and a page names a
+        tab in a command before the registry has an entry for it: a
+        tab that has an entry is that entry's user's, whoever names
+        it, and one without is the user's who named it first; a
+        sub-agent's tab that has neither is the user's of the nearest
+        tab it hangs under that has one (:meth:`user_of`).  A tab that
+        is nobody's, as are the tabs it hangs under, becomes
+        *user*'s and is noted, the owner's as a guest's: a view of the
+        owner's that no entry lists (a sub-agent's row opened from the
+        history, a run a program reconnects to) is no tab for a guest
+        to name, and so to close.  The entry a tab gets is made for
+        its user and takes the note (:meth:`open_tab`,
+        :meth:`update_tab`).
+
+        A noted tab is open while a connection that named it shows
+        it: until the server closes the tab or the last of those
+        connections ends (:meth:`left`).  It stays its user's whatever
+        anybody names, lists or closes meanwhile.  A closed one (its
+        entry was removed, its close went through:
+        :meth:`finalize_removal`, :meth:`retire_unregistered`, or the
+        connections that showed it are gone) stays its user's too,
+        for the task that may still run in it and for the page that
+        comes back to it, while that user has room for it
+        (:data:`_MAX_NOTED`), and is open again once they name it; a
+        tab under it that they name leaves it closed.  A close counts
+        when it goes through, not from when it began: the server then
+        drops what the tab has, so a tab its user named while the
+        close was under way is a closed one all the same (only a tab
+        published again since makes the close stand down).  A user
+        without room, whose noted tabs are all open, is refused the
+        next tab they name, and so is anybody who names an id that is
+        no tab's (:func:`_no_tab`).
+
+        A program on this machine that acts for the owner (*spare*: an
+        agent's dispatch, the command line) names a tab of its own,
+        and is the daemon's own.  The tabs such programs name are
+        noted apart from those of their user's pages, with as much
+        room again.  One is noted whatever tabs those pages show, so
+        it is never nobody's, for another user to name, and it costs
+        those pages none, open or closed, whoever names it afterwards:
+        a program that lost its connection comes back to the tab it
+        left, where its task may still run.  It is not refused
+        either: one more takes the place of the oldest closed one of
+        the programs' tabs, and is noted all the same when they are
+        all open, as is one of them that closes then.
 
         Args:
             tab_id: The tab the command names.
-            user: The guest whose connection sent the command, ``""``
-                for a connection of the owner.
+            user: The user of the connection that sent the command: a
+                guest's address, ``""`` for the owner.
+            conn: The id of that connection, which shows the tab from
+                now on; ``""`` for a caller that is no connection and
+                so never ends: what it names is open until the server
+                closes it.
+            shows: False for a connection that shows no tab: another
+                daemon's link, which is sent the answers to what it
+                asks and, of the events stamped with no tab, those for
+                its user or for everybody save the list of projects
+                (``WebPrinter._send_global``), never a copy of a task's
+                events, and stays for as long as both daemons run.  A
+                tab it names is a closed one from the start, and one
+                it names again is left as it was.
+            spare: True for a program on this machine that acts for
+                the owner: a tab that was nobody's is noted among the
+                tabs of such programs, apart from those of *user*'s
+                pages.
+
+        Returns:
+            Whether the tab is *user*'s.
         """
-        tab_id = _clean_str(tab_id)
-        if tab_id and user:
-            locked_call(self._lock, self._note_user_locked, tab_id, user)
+        shown_by = {conn} if shows else set()
+        return locked_call(
+            self._lock, self._claim_locked, _clean_str(tab_id), user, shown_by, spare,
+        )
 
-    def _note_user_locked(self, tab_id: str, user: str) -> None:
-        """Under ``_lock``: the body of :meth:`note_user`."""
-        if self._find_locked(_root(tab_id)) is None:
-            self._note_locked(tab_id, user)
+    def _claim_locked(self, tab_id: str, user: str, shown_by: set[str], spare: bool) -> bool:
+        """Under ``_lock``: the body of :meth:`claim`, for the connections *shown_by*."""
+        whose = self._whose_locked(tab_id)
+        if whose is None:
+            return self._note_locked(tab_id, user, shown_by, spare)
+        noted = self._noted_for_locked(tab_id)
+        if whose == user and noted is not None:
+            self._noted[noted][tab_id] |= shown_by  # its user names it: open (again)
+        return whose == user
 
-    def _note_locked(self, tab_id: str, user: str) -> None:
-        """Under ``_lock``: remember *tab_id*, which has no entry, as *user*'s.
+    def left(self, conn: str) -> None:
+        """Record that the connection *conn* ended: what it alone showed is closed.
 
-        The owner's (*user* empty) is forgotten: a tab nobody noted is
-        the owner's.
+        Each tab without an entry that *conn* named (:meth:`claim`)
+        and that no other connection shows becomes a closed one, the
+        newest of its user's: still that user's while they have room,
+        open again when they name it.  Nothing else of the tab
+        changes: a replay under way in it, which another connection
+        of the page that comes back may have asked for, goes on
+        (unlike at :meth:`retire_unregistered`, the server's close).
+
+        Args:
+            conn: The id of the connection; ``""`` is none, and is
+                ignored.
         """
-        self._noted.pop(tab_id, None)
-        if user:
-            self._noted[tab_id] = user
-            if len(self._noted) > _MAX_NOTED:
-                del self._noted[next(iter(self._noted))]
+        if conn:
+            locked_call(self._lock, self._left_locked, conn)
+
+    def _left_locked(self, conn: str) -> None:
+        """Under ``_lock``: the body of :meth:`left`."""
+        for noted, tabs in self._noted.items():
+            for tab_id in [tab_id for tab_id, shown_by in tabs.items() if conn in shown_by]:
+                tabs[tab_id].discard(conn)
+                if not tabs[tab_id]:
+                    self._close_note_locked(noted, tab_id)
+
+    def _close_note_locked(self, noted: tuple[str, bool], tab_id: str) -> None:
+        """Under ``_lock``: the open note of *tab_id*, one of *noted*, is a closed one from now on.
+
+        It stays where it is noted, a page's or a program's, as the
+        newest there: it makes room after the older ones
+        (:meth:`_note_locked`), and its user has room for it.
+        """
+        del self._noted[noted][tab_id]
+        self._note_locked(tab_id, noted[0], set(), noted[1])
+
+    def _note_locked(
+        self, tab_id: str, user: str, shown_by: set[str], spare: bool = False,
+    ) -> bool:
+        """Under ``_lock``: note *tab_id*, which is nobody's, as *user*'s; False without room.
+
+        A user has room for :data:`_MAX_NOTED` noted tabs.  One more
+        takes the place of the oldest closed one of that user's.  An
+        open one is never forgotten, and no user's make room for
+        another's: a user whose noted tabs are all open has no room,
+        for a tab they name (the claim is refused) or for one that is
+        closed (it is nobody's from then on).  The tabs of programs
+        on this machine (*spare*, see :meth:`claim`) are noted apart,
+        with as much room, and take none of that of the user's pages;
+        one more is noted even when they are all open, be it one that
+        a program names or one of them that closes (which stays until
+        the next takes its place).  Nobody has room for an id that is
+        no tab's (:func:`_no_tab`).
+
+        Args:
+            tab_id: The tab.
+            user: Its user.
+            shown_by: The connections that show it: the one that named
+                it; none for a tab the server closed, or one that a
+                connection which shows no tab named.
+            spare: Whether the tab is noted among those of programs
+                on this machine, and so never refused.
+        """
+        if _no_tab(tab_id):
+            return False
+        tabs = self._noted.setdefault((user, spare), {})
+        if len(tabs) >= _MAX_NOTED:
+            oldest = next((tab for tab, shown in tabs.items() if not shown), None)
+            if oldest is not None:
+                del tabs[oldest]
+            elif not spare:
+                return False
+        tabs[tab_id] = shown_by
+        return True
+
+    def _forget_locked(self, tab_id: str) -> None:
+        """Under ``_lock``: drop the note of *tab_id* itself, if it has one."""
+        noted = self._noted_for_locked(tab_id)
+        if noted is not None:
+            del self._noted[noted][tab_id]
+            if not self._noted[noted]:
+                del self._noted[noted]
+
+    def _closed_locked(self, tab_id: str) -> None:
+        """Under ``_lock``: the server closed *tab_id*, which has no entry.
+
+        A note of it that was open is a closed one from now on,
+        whoever shows the tab, and the newest of its user's: it makes
+        room after the older ones (:meth:`_note_locked`).
+        """
+        noted = self._noted_for_locked(tab_id)
+        if noted is not None and self._noted[noted][tab_id]:
+            self._close_note_locked(noted, tab_id)
 
     def _add_locked(self, entry: dict[str, str]) -> None:
         """Under ``_lock``: list *entry*, a tab made or seeded here, which takes the tab's note.
@@ -526,19 +752,20 @@ class TabRegistry:
         (:meth:`merge_if_empty`).
         """
         self._tabs.append(entry)
-        self._noted.pop(entry["tabId"], None)
+        self._forget_locked(entry["tabId"])
         self._had_tabs.add(_user(entry))
 
     def _remove_locked(self, entry: dict[str, str]) -> None:
-        """Under ``_lock``: take *entry* out of the list; its tab stays its user's.
+        """Under ``_lock``: take *entry* out of the list; its tab stays its user's, noted as closed.
 
         A task started in the tab may still run and send events stamped
         with it, and whatever registers the tab again registers it for
-        the same user.
+        the same user, while that user has room for the note
+        (:meth:`_note_locked`).
         """
         self._tabs.remove(entry)
         self._generations.pop(entry["tabId"], None)
-        self._note_locked(entry["tabId"], _user(entry))
+        self._note_locked(entry["tabId"], _user(entry), set())
 
     def _full_locked(self, user: str) -> bool:
         """Under ``_lock``: whether *user* has as many tabs as a user may (:data:`_MAX_TABS`)."""
@@ -755,7 +982,8 @@ class TabRegistry:
         stamped_token`` — stands down.  A no-op when the tab has a
         row: that generation belongs to the row's publisher, and the
         close of a row goes through :meth:`close_tab`, which pops the
-        token itself.
+        token itself.  A tab without a row that is noted as a user's
+        (:meth:`claim`) is a closed one from then on.
 
         Args:
             tab_id: The shared tab identifier being closed.
@@ -769,6 +997,7 @@ class TabRegistry:
         """Under ``_lock``: the body of :meth:`retire_unregistered`."""
         if self._find_locked(tab_id) is None:
             self._generations.pop(tab_id, None)
+            self._closed_locked(tab_id)
 
     def retire_unregistered_and_observe(self, tab_id: str) -> int:
         """Retire a rowless token AND read the clock, atomically.
@@ -808,8 +1037,10 @@ class TabRegistry:
     ) -> OpenTabOutcome:
         """Register a new tab (no-op when it already exists).
 
-        The tab is the guest's noted for it (:meth:`note_user`), else
-        the owner's.
+        The tab is listed for the user it is (:meth:`user_of`): who
+        named it first (:meth:`claim`), for a sub-agent's tab nobody
+        named the user of the nearest tab it hangs under that is
+        somebody's, else the owner.
 
         Args:
             tab_id: The shared tab identifier.
@@ -829,13 +1060,18 @@ class TabRegistry:
             when the id is already registered (also returned for a
             blank id — nothing to open, nothing to reject),
             :attr:`~OpenTabOutcome.FULL` when the tab's user has as many
-            tabs as a user may, and :attr:`~OpenTabOutcome.REPLAYED`
+            tabs as a user may or the id is another that is no tab's
+            (:func:`_no_tab`: told first, the registry is not read and
+            *ack* not decided),
+            and :attr:`~OpenTabOutcome.REPLAYED`
             when *ack* was already decided (the registry is left as it
             is).
         """
         tab_id = _clean_str(tab_id)
         if not tab_id:
             return OpenTabOutcome.EXISTS
+        if _no_tab(tab_id):
+            return OpenTabOutcome.FULL
         return locked_call(self._lock, self._open_tab_locked, tab_id, title, work_dir, ack)
 
     def _open_tab_locked(
@@ -849,7 +1085,7 @@ class TabRegistry:
             if len(self._decided_acks) > _MAX_DECIDED_ACKS:
                 del self._decided_acks[next(iter(self._decided_acks))]
         entry = self._find_locked(tab_id)
-        user = _user(entry) if entry is not None else self._noted.get(tab_id, "")
+        user = self._whose_locked(tab_id) or ""
         if entry is not None:
             outcome = OpenTabOutcome.EXISTS
         elif self._full_locked(user):
@@ -959,7 +1195,8 @@ class TabRegistry:
         order).  A check-then-retire split across two lock
         acquisitions left a seam where a replay stamped between them
         was erased by a stale teardown (gpt-5.6-sol round-6 review,
-        finding 1).
+        finding 1).  A tab the teardown still owns that is noted as a
+        user's (:meth:`claim`) is a closed one from then on.
 
         Args:
             tab_id: The shared tab identifier being torn down.
@@ -982,6 +1219,7 @@ class TabRegistry:
         # rowless stamp at or below *token* — never a row owner's
         # publication token.
         self._generations.pop(tab_id, None)
+        self._closed_locked(tab_id)
         return True
 
     def close_tab(self, tab_id: str) -> int:
@@ -1174,7 +1412,9 @@ class TabRegistry:
         showed no chat): they were picked for that task.
 
         Args:
-            tab_id: The shared tab identifier.
+            tab_id: The shared tab identifier.  One that is no tab's
+                (:func:`_no_tab`) changes nothing: it is told first,
+                and the registry is not read.
             chat_id: New chat binding (``None`` keeps the current one).
             title: New title (``None``/empty keeps the current one).
             work_dir: New working directory (``None``/empty keeps it).
@@ -1190,9 +1430,9 @@ class TabRegistry:
                 ``None`` keeps the current value; ``""`` clears it (the
                 tab tracks the chat's latest task again).
             create: Register the tab first when it is unknown, for the
-                guest noted for it (:meth:`note_user`), else for the
-                owner; not when that user has as many tabs as a user
-                may.
+                user it is (:meth:`user_of`, as :meth:`open_tab`
+                does); not when that user has as many tabs as a user
+                may, nor under an id that is no tab's (:func:`_no_tab`).
             by_run: The binding is that of a task started in the tab
                 (``_cmd_run``), not of a chat opened in it.
 
@@ -1204,7 +1444,7 @@ class TabRegistry:
             generation token (``0`` when nothing was published).
         """
         tab_id = _clean_str(tab_id)
-        if not tab_id:
+        if _no_tab(tab_id):
             return False, [], 0
         return locked_call(
             self._lock, self._update_tab_locked,
@@ -1227,7 +1467,7 @@ class TabRegistry:
         changed = False
         displaced: list[tuple[str, int]] = []
         if entry is None:
-            user = self._noted.get(tab_id, "")
+            user = self._whose_locked(tab_id) or ""
             if not create or self._full_locked(user):
                 return False, [], 0
             entry = _entry(tab_id, user=user)
@@ -1289,7 +1529,10 @@ class TabRegistry:
         registry that never had a tab list on disk; once the registry
         has been read from disk, or the user has had a tab here, their
         tabs are canonical, empty or not, and later announcements are
-        ignored.
+        ignored.  An id that is another user's tab, listed or noted
+        (:meth:`claim`), is never adopted, and neither is one that is
+        no tab's (:func:`_no_tab`); a row that is not adopted takes
+        nothing, the chat it names, from the user's own rows after it.
 
         Args:
             entries: Sanitized ``restoredTabs`` entries
@@ -1307,12 +1550,15 @@ class TabRegistry:
         """Under ``_lock``: the body of :meth:`merge_if_empty`."""
         if not self._seedable or user in self._had_tabs:
             return False
-        # A tab id is one tab: the id of another user's tab is not adopted.
-        taken = {entry["tabId"] for entry in self._tabs}
-        adopted = [
-            entry for entry in _sanitize_entries(entries, persisted=False, user=user)
-            if entry["tabId"] not in taken
+        # A tab id is one tab: the id of another user's tab is not adopted, be it
+        # listed or noted only (a view no entry lists, a closed tab whose task runs).
+        # Its row is left out before the rows are sifted: it reserves no chat.
+        free = [
+            entry for entry in entries
+            if isinstance(entry, dict)
+            and self._whose_locked(_clean_str(entry.get("tabId"))) in (None, user)
         ]
+        adopted = _sanitize_entries(free, persisted=False, user=user)
         if not adopted:
             return False
         for entry in adopted:

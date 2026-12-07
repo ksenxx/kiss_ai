@@ -24,7 +24,10 @@ from kiss.agents.sorcar.persistence import (
     _load_file_usage,
     _prefix_match_tasks,
 )
+from kiss.core import guest, user_context
 from kiss.core.models.model_info import MODEL_INFO, get_available_models
+from kiss.server import access
+from kiss.server.file_index import Picker
 from kiss.server.helpers import SUGGESTION_LIMIT as _COMPLETIONS_LIMIT
 from kiss.server.helpers import clip_autocomplete_suggestion, model_vendor
 from kiss.server.prompt_vocabulary import vocabulary_matches
@@ -85,7 +88,22 @@ def trailing_identifier(query: str) -> str:
     return token if len(token) >= 2 else ""
 
 
-def read_active_file_head(path: str) -> str:
+def _asker() -> access.Viewer:
+    """Return who the calling thread completes for: the guest of its context, else the owner."""
+    ctx = user_context.current()
+    return access.viewer_of({}, ctx.user if ctx is not None else "")
+
+
+def _file_usage() -> dict[str, int]:
+    """Return how often each file was mentioned, for the picker of whoever is current.
+
+    The counts are one table of the machine, written by its owner's
+    picks: a guest's picker ranks without them.
+    """
+    return {} if user_context.current() is not None else _load_file_usage()
+
+
+def read_active_file_head(path: str, work_dir: str = "") -> str:
     """Return up to the first 50 000 characters of *path*.
 
     Unreadable or non-UTF-8 files yield ``""`` (best effort — the
@@ -101,16 +119,23 @@ def read_active_file_head(path: str) -> str:
     ``O_NONBLOCK`` (and no FIFO open-blocking hazard); the flag
     degrades to 0 there instead of raising ``AttributeError``.
 
+    A guest's file is read only where a guest may read
+    (:func:`kiss.core.guest.open_file`): in the work folder and in the
+    guest's own home.
+
     Args:
         path: Path of the active editor file.
+        work_dir: The work folder of the tab the request came from,
+            which a guest may read in.
 
     Returns:
-        The capped file content, or ``""`` on any read failure or when
-        *path* is not a regular file.
+        The capped file content, or ``""`` on any read failure, when
+        *path* is not a regular file or when it is not the asker's to
+        read.
     """
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, ValueError):  # ValueError: a NUL byte in the path
+        fd = guest.open_file(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0), work_dir)
+    except (OSError, ValueError, guest.Refused):  # ValueError: a NUL byte in the path
         return ""
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -255,12 +280,15 @@ class _AutocompleteMixin:
         _file_index: FileIndexRegistry
         _files_latest_request: dict[str, object]
 
+        def _tab_work_dir(self, tab_id: str) -> str: ...
+
     def _active_file_identifier_matches(
         self,
         query: str,
         snapshot_file: str = "",
         snapshot_content: str | None = None,
         chat_id: str = "",
+        tab_id: str = "",
     ) -> list[str]:
         """Return every identifier from the active file/chat context.
 
@@ -278,6 +306,11 @@ class _AutocompleteMixin:
         caller can build the textarea-replacement text by combining
         the leading non-token portion of the query with each
         identifier.
+
+        What is read is the asker's to read (:func:`_asker`): a guest's
+        file on disk only in the work folder of the tab *tab_id* or in
+        the guest's home, and the chat only for somebody who may read
+        all of it (a chat of which single tasks were shared gives none).
         """
         partial = trailing_identifier(query)
         if not partial:
@@ -289,10 +322,22 @@ class _AutocompleteMixin:
             # identifiers the user has deleted from the unsaved buffer.
             content = snapshot_content
         elif snapshot_file:
-            content = read_active_file_head(snapshot_file)
+            # The owner's file is read wherever it is, a guest's in the
+            # folder the guest may work in from that tab.
+            work_dir = (
+                guest.work_dir(self._tab_work_dir(tab_id))
+                if user_context.current() is not None else ""
+            )
+            content = read_active_file_head(snapshot_file, work_dir)
         else:
             content = ""
-        chat_text = _load_chat_context_text(chat_id)
+        viewer = _asker()
+        # Every row of a machine that never had a guest is its owner's:
+        # answered without a read, at every keystroke.
+        whole_chat = (viewer.owner and not viewer.others) or bool(
+            access.chat_mode(viewer, chat_id),
+        )
+        chat_text = _load_chat_context_text(chat_id) if whole_chat else ""
         if not content and not chat_text:
             return []
         combined = content + ("\n" + chat_text if chat_text else "")
@@ -371,7 +416,7 @@ class _AutocompleteMixin:
         completions: list[dict[str, str]] = []
         if len(query) >= 2:
             completions = self._complete_many(
-                query, snapshot_file, snapshot_content, chat_id,
+                query, snapshot_file, snapshot_content, chat_id, tab_id,
             )
         # Re-check freshness AFTER the (potentially slow) computation:
         # a newer request on the same connection may have advanced the
@@ -405,6 +450,7 @@ class _AutocompleteMixin:
         snapshot_file: str = "",
         snapshot_content: str | None = None,
         chat_id: str = "",
+        tab_id: str = "",
     ) -> list[dict[str, str]]:
         """Gather every fast-complete candidate for *query*.
 
@@ -440,7 +486,13 @@ class _AutocompleteMixin:
         Duplicates (same ``text``) are removed while preserving the
         earlier source's ordering so e.g. a history task that
         happens to equal a trick body never appears twice.
+
+        Every source is the asker's own (:func:`_asker`: the guest
+        whose context the calling thread is in, else the owner): the
+        tasks and messages that user sent, that user's tricks, and
+        what that user may read of the active file and the chat.
         """
+        viewer = _asker()
         out: list[dict[str, str]] = []
         seen: set[str] = set()
 
@@ -452,7 +504,9 @@ class _AutocompleteMixin:
             seen.add(text)
             out.append({"type": kind, "text": text})
 
-        for task in _prefix_match_tasks(query, limit=_COMPLETIONS_LIMIT):
+        for task in _prefix_match_tasks(
+            query, limit=_COMPLETIONS_LIMIT, own=access.own_rows_sql(viewer),
+        ):
             _add("task", task)
             if len(out) >= _COMPLETIONS_LIMIT:
                 return out
@@ -463,13 +517,13 @@ class _AutocompleteMixin:
                 return out
 
         for ident in self._active_file_identifier_matches(
-            query, snapshot_file, snapshot_content, chat_id,
+            query, snapshot_file, snapshot_content, chat_id, tab_id,
         ):
             _add("identifier", ident)
             if len(out) >= _COMPLETIONS_LIMIT:
                 return out
 
-        for word in vocabulary_matches(query, _COMPLETIONS_LIMIT):
+        for word in vocabulary_matches(query, _COMPLETIONS_LIMIT, viewer):
             _add("word", word)
             if len(out) >= _COMPLETIONS_LIMIT:
                 return out
@@ -610,8 +664,25 @@ class _AutocompleteMixin:
         A work_dir whose covering root was never indexed is left
         alone: the first ``getFiles`` there scans it from scratch.  An
         empty *work_dir* is the daemon-wide one, as for :meth:`_get_files`.
+        The registry's worker, which lists folders for every user, is
+        started for nobody when this call starts it: a guest's task
+        ends in that guest's context.
         """
-        self._file_index.refresh(work_dir or self.work_dir)
+        with user_context.use(None):
+            self._file_index.refresh(work_dir or self.work_dir)
+
+    def _picker(self, work_dir: str) -> Picker | None:
+        """Return what the ``@``-mention picker of whoever is current searches in *work_dir*.
+
+        The owner's lists the work dir and the rest of the home
+        directory.  A guest's lists the work dir alone: the home
+        directory is the owner's.  ``None`` while the folder is not
+        indexed yet.
+        """
+        picker = self._file_index.picker_for(work_dir)
+        if picker is None or user_context.current() is None:
+            return picker
+        return Picker(picker.local, None, None)
 
     def _emit_files(
         self,
@@ -696,12 +767,20 @@ class _AutocompleteMixin:
         contents.  The token is removed once the request is answered
         or abandoned, so the map only ever holds connections with a
         build in flight.
+
+        A guest's picker is rooted where the guest may work: *work_dir*
+        when it is such a folder, else the work folder of the guest's
+        home (:func:`kiss.core.guest.work_dir`).  It lists that folder
+        alone (:meth:`_picker`) and ranks without the usage counts,
+        which are the owner's (:func:`_file_usage`).  The index is built
+        by the registry's one worker, started for nobody; the reply of
+        a cold index is then sent in the asker's context.
         """
-        wd = work_dir or self.work_dir
+        wd = guest.work_dir(work_dir or self.work_dir)
         token: object = object()
         with self._state_lock:
             self._files_latest_request[conn_id] = token
-        picker = self._file_index.picker_for(wd)
+        picker = self._picker(wd)
         if picker is None:
             # The placeholder must be emitted BEFORE the build is
             # requested.  Both events belong to the same request and
@@ -712,19 +791,19 @@ class _AutocompleteMixin:
             self._emit_files(
                 [], conn_id, loading=True, prefix=prefix, tab_id=tab_id, work_dir=wd,
             )
-            queued = self._file_index.ensure(
-                wd,
-                functools.partial(
-                    self._emit_indexed_files, prefix, wd, conn_id, tab_id, token,
-                ),
+            on_ready = functools.partial(
+                user_context.run_in, user_context.current(),
+                self._emit_indexed_files, prefix, wd, conn_id, tab_id, token,
             )
+            with user_context.use(None):
+                queued = self._file_index.ensure(wd, on_ready)
             if not queued:
                 # Registry stopped or its worker could not start: nobody
                 # will answer, so do not leave the token behind.
                 self._release_files_token(conn_id, token)
             return
         try:
-            ranked = picker.search(prefix, _load_file_usage())
+            ranked = picker.search(prefix, _file_usage())
             self._emit_files(ranked, conn_id, prefix=prefix, tab_id=tab_id, work_dir=wd)
         finally:
             # This request is answered (or has failed for good — e.g.
@@ -759,19 +838,18 @@ class _AutocompleteMixin:
         emission can never be followed by this stale one (audit0903 F5).
         """
         try:
-            picker = self._file_index.picker_for(work_dir)
+            picker = self._picker(work_dir)
             if picker is None:
                 with self._state_lock:
                     superseded = self._files_latest_request.get(conn_id) is not token
-                if not superseded and not self._file_index.ensure(
-                    work_dir,
-                    functools.partial(
-                        self._emit_indexed_files, prefix, work_dir, conn_id, tab_id, token,
-                    ),
-                ):
+                on_ready = functools.partial(
+                    user_context.run_in, user_context.current(),
+                    self._emit_indexed_files, prefix, work_dir, conn_id, tab_id, token,
+                )
+                if not superseded and not self._file_index.ensure(work_dir, on_ready):
                     self._release_files_token(conn_id, token)
                 return
-            ranked = picker.search(prefix, _load_file_usage())
+            ranked = picker.search(prefix, _file_usage())
             with self._state_lock:
                 reqs = self._files_latest_request
                 if reqs.get(conn_id) is not token:

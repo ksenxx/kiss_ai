@@ -923,11 +923,21 @@ while True:
         assert {exact.pid, nested.pid, forking.pid} <= set(listed)
         kill_env_marked(mark)
         assert [p.wait(timeout=10) for p in (exact, nested, forking)] == [-9, -9, -9]
-        groups = subprocess.run(["ps", "-eo", "pgid=,stat="], capture_output=True, text=True,
-                                check=True, timeout=10).stdout.split("\n")
-        left = [line for line in groups if line.split()[:1] == [str(forking.pid)]
-                and not line.split()[1].startswith("Z")]
-        assert left == []
+
+        def left() -> list[str]:
+            groups = subprocess.run(["ps", "-eo", "pgid=,stat="], capture_output=True, text=True,
+                                    check=True, timeout=10).stdout.split("\n")
+            return [line for line in groups if line.split()[:1] == [str(forking.pid)]
+                    and not line.split()[1].startswith("Z")]
+
+        # A SIGKILLed process stays listed, not yet a zombie, until the kernel has torn it
+        # down: a few milliseconds on an idle machine, and in a loaded full run 78 of the
+        # forked sleepers were still there in state ``D``.  One that was missed sleeps on
+        # for ten minutes, so the wait hides no survivor.
+        deadline = time.monotonic() + 30
+        while left() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert left() == []
         assert lookalike.poll() is None and naming.poll() is None and renaming.poll() is None
     finally:
         for process in (exact, nested, victim, forking, lookalike, naming, renaming):

@@ -79,8 +79,8 @@ from kiss.agents.sorcar.shell_scan import (
     simple_commands,
     walks,
 )
-from kiss.core import tool_interrupt
-from kiss.core.config import DEFAULT_CONFIG, kiss_home, run_overlay_env
+from kiss.core import guest, tool_interrupt, user_context
+from kiss.core.config import DEFAULT_CONFIG, machine_home, run_overlay_env
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.locked import locked_call
 from kiss.core.models.model import (
@@ -294,7 +294,7 @@ def _is_scratch_path(resolved: Path, work_dir: str | None) -> bool:
     clone a task made in its scratch dir and works in): its files are the
     work.
     """
-    if resolved.is_relative_to((kiss_home() / "cron" / "work").resolve()):
+    if resolved.is_relative_to((machine_home() / "cron" / "work").resolve()):
         return True
     temp_dir = kiss_tmp_dir()
     if not resolved.is_relative_to(temp_dir):
@@ -322,8 +322,13 @@ def _absolutize(file_path: str, work_dir: str | None) -> str:
     ``~``-prefixed paths are expanded to the user's home directory
     first (matching the shell semantics the Bash tool already has);
     without this, ``Write("~/notes.txt", ...)`` would silently create
-    a directory literally named ``~`` under *work_dir*.
+    a directory literally named ``~`` under *work_dir*.  For a guest of
+    the machine (:mod:`kiss.core.guest`) ``~`` is the guest's home, as
+    it is for the guest's programs, not the home of the OS account.
     """
+    ctx = user_context.current()
+    if ctx is not None and (file_path == "~" or file_path.startswith("~/")):
+        file_path = f"{ctx.home}{file_path[1:]}"
     try:
         p = Path(file_path).expanduser()
     except RuntimeError:
@@ -732,13 +737,15 @@ def _swap_root(match: re.Match[str], wt_root: str) -> str:
     return wt_root
 
 
-def _suggest_close_path(resolved: Path) -> str:
+def _suggest_close_path(resolved: Path, work_dir: str | None = None) -> str:
     """Return a ``Did you mean: …`` suffix for a missing file, or ``""``.
 
     Looks in *resolved*'s parent directory for the closest filename
     (case-insensitive) via :func:`difflib.get_close_matches`.  If the
     parent itself does not exist, walks upward to the nearest existing
-    ancestor and suggests an entry from it.
+    ancestor and suggests an entry from it.  A guest gets a suggestion
+    only from a folder the guest may read (:func:`_folder_names`, with
+    the run's *work_dir*).
     """
     parent = resolved.parent
     while parent != parent.parent and not parent.is_dir():
@@ -746,8 +753,8 @@ def _suggest_close_path(resolved: Path) -> str:
     if not parent.is_dir():
         return ""
     try:
-        names = [p.name for p in parent.iterdir()]
-    except OSError:  # pragma: no cover — permission edge case
+        names = _folder_names(parent, work_dir)
+    except OSError:  # a folder a guest may not read; else a permission edge case
         return ""
     matches = difflib.get_close_matches(resolved.name, names, n=1, cutoff=0.6)
     if not matches:
@@ -961,7 +968,9 @@ class _Capture:
             return
         shown, path = spill
         try:
-            self._file = open(path, "w", encoding="utf-8", errors="replace", newline="")
+            self._file = open(
+                path, "w", encoding="utf-8", errors="replace", newline="", opener=_own_opener,
+            )
         except OSError:
             return
         self.spilled_to = shown
@@ -1120,7 +1129,7 @@ def _read_end_bytes(path: Path, max_bytes: int, lead: int = 0) -> tuple[bytes, b
     Raises:
         OSError: When the file cannot be read.
     """
-    with open(path, "rb") as f:
+    with open(path, "rb", opener=_own_opener) as f:
         size = f.seek(0, os.SEEK_END)
         start = max(0, size - max_bytes)
         first = max(0, start - 1 - lead)
@@ -1221,12 +1230,24 @@ def _start_log_matcher(
         "import sys; from kiss.agents.sorcar.useful_tools import _match_log_until; "
         "_match_log_until(*sys.argv[1:])"
     )
-    return popen_process_group(
+    # A guest's matcher searches in the guest's sandbox (for the owner the
+    # command and the environment stay as they are): the pattern is the
+    # guest's and the log lies where the guest's programs write, so an
+    # unconfined search of a link put in the log's place would tell, match by
+    # match, what a file of the owner holds.  The worker imports this module
+    # from where the daemon does.
+    argv, env = _sandboxed(
         [sys.executable, "-c", _SUPERVISE_LOG_MATCHER]
         + [sys.executable, "-c", search, str(log_path), until.pattern],
+        "",
+        extra_env={k: v for k, v in os.environ.items() if k == "PYTHONPATH"},
+    )
+    return popen_process_group(
+        argv,
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=env,
     )
 
 
@@ -1334,10 +1355,7 @@ def _search_output(
         deadline: ``time.monotonic`` time at which the search is ended.
         matched: Set when the child found a match.
     """
-    spool = tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", errors="surrogatepass", suffix=".txt", delete=False,
-    )
-    path = Path(spool.name)
+    path, spool = _new_spool()
     start = functools.partial(_start_log_matcher, path, regex, True)
     try:
         with spool:
@@ -1369,8 +1387,13 @@ def _searched(
         event for event in (cancel, tool_interrupt.current_tool_interrupt_event())
         if event is not None
     ]
+    # The search is for whoever this thread works for: a guest's runs in the guest's sandbox.
     owner = threading.Thread(
-        target=_search_output, args=(output, pattern, done, stops, deadline, matched),
+        target=user_context.run_in,
+        args=(
+            user_context.current(), _search_output,
+            output, pattern, done, stops, deadline, matched,
+        ),
         daemon=True,
     )
     try:
@@ -1827,8 +1850,66 @@ def _tools_dir(scratch_dir: str | None, name: str) -> Path:
         OSError: When the folder cannot be made.
     """
     path = Path(scratch_dir or kiss_tmp_dir(), name)
-    path.mkdir(parents=True, exist_ok=True)
+    try:
+        guest.make_dirs(path, "")
+    except guest.Refused as e:
+        raise PermissionError(str(e)) from e
     return path
+
+
+def _own_opener(path: str, flags: int) -> int:
+    """The ``opener`` of ``open`` for a file of the tools' own: a job's log, a spilled output.
+
+    The commands of the task write where these files are, so the open
+    is :func:`_open_regular`'s: a FIFO put in a file's place is not
+    waited for (a log read would hold the tool call for good), and only
+    a regular file is opened.  A guest's scratch dir lies in the guest's
+    home: there the file is opened so that a symbolic link put in its
+    place, or in the place of its folder, leads nowhere
+    (:func:`kiss.core.guest.open_file`), and a scratch dir outside the
+    guest's home is refused.
+
+    Raises:
+        OSError: When the file cannot be opened (``PermissionError``
+            for a guest's file that is not in the guest's home) or is
+            not a regular file.
+    """
+    fd = _open_regular(Path(path), flags)
+    if fd is None:
+        raise OSError(errno.EINVAL, "Not a regular file", path)
+    return fd
+
+
+def _sandboxed(
+    argv: list[str], work_dir: str, scratch_dir: str = "",
+    extra_env: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str] | None]:
+    """:func:`kiss.core.guest.command`; a refusal is the error of a command that cannot start.
+
+    Raises:
+        PermissionError: A guest's command that cannot be put in the sandbox.
+    """
+    try:
+        return guest.command(argv, work_dir, scratch_dir, extra_env)
+    except guest.Refused as e:
+        raise PermissionError(str(e)) from e
+
+
+def _new_spool() -> tuple[Path, IO[str]]:
+    """Open a new temporary file for the text a matcher child searches; its path and the file.
+
+    A guest's is in the guest's temp directory, where the guest's
+    matcher, which runs in the sandbox, can read it.
+    """
+    if not guest.active():
+        spool = tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", errors="surrogatepass", suffix=".txt", delete=False,
+        )
+        return Path(spool.name), spool
+    path = kiss_tmp_dir() / f"search-{uuid.uuid4().hex}.txt"
+    return path, open(
+        path, "x", encoding="utf-8", errors="surrogatepass", opener=_own_opener,
+    )
 
 
 def _output_budget(max_output_chars: int) -> int:
@@ -1879,6 +1960,57 @@ def _clean_env(work_dir: str | None = None, private_dir: str | None = None) -> d
             names += ["TMP", "TEMP"]
         env.update(dict.fromkeys(names, private_dir))
     return env
+
+
+def _guest_env(private_dir: str | None) -> dict[str, str]:
+    """Return what a guest's command gets besides the environment of its sandbox policy.
+
+    The mark of a sub-agent's commands (:data:`SUBAGENT_DIR_ENV`), by
+    which they are found and killed when the sub-agent ends.  Not the
+    API keys of the run's project
+    (:func:`~kiss.core.config.run_overlay_env`): a project shared with
+    the guest keeps the keys of its owner, which the daemon uses for the
+    model calls it makes itself and which no program of the guest gets.
+    The guest's own keys are part of the policy
+    (:func:`kiss.core.guest.policy`).
+    """
+    return {SUBAGENT_DIR_ENV: private_dir} if private_dir else {}
+
+
+def _for_whoever(
+    popen_kwargs: dict[str, Any], cwd: str | None, private_dir: str | None,
+) -> dict[str, Any]:
+    """Return *popen_kwargs* with the environment of a command, for whoever is current.
+
+    For the owner: the command of *popen_kwargs* (:func:`_popen_kwargs`)
+    and :func:`_clean_env`.  For a guest of the machine
+    (:mod:`kiss.core.guest`): the command of the sandbox launcher, whose
+    policy has *cwd* as the work folder and *private_dir* (a sub-agent's
+    folder) as the temp directory and gives the program
+    :func:`_guest_env` besides the guest's own variables.  Nothing of the
+    daemon's environment reaches a guest's program.
+
+    Raises:
+        PermissionError: A guest's command that cannot be put in the
+            sandbox.
+    """
+    if not guest.active():
+        return {**popen_kwargs, "env": _clean_env(cwd, private_dir)}
+    argv = popen_kwargs["args"]
+    if popen_kwargs.get("shell"):  # pragma: no cover — a host without bash
+        argv = ["/bin/sh", "-c", argv]
+    wrapped, env = _sandboxed(argv, cwd or "", private_dir or "", _guest_env(private_dir))
+    return {"args": wrapped, "env": env}
+
+
+def _program_env(cwd: str | None, private_dir: str | None) -> dict[str, str]:
+    """Return the environment the program of a command runs in, for whoever is current.
+
+    :func:`_clean_env` for the owner, the sandbox policy's for a guest
+    (as :func:`_for_whoever` starts it).
+    """
+    built = guest.policy(cwd or "", private_dir or "", _guest_env(private_dir))
+    return _clean_env(cwd, private_dir) if built is None else built.env
 
 
 def _format_bash_result(
@@ -2055,13 +2187,14 @@ def _host_sleep_probe(cwd: str | None, private_dir: str | None, word: str) -> st
     (:func:`_runs_environment_text`) or no answer came (no shell, one
     that hangs or fails).
     """
-    env = _clean_env(cwd, private_dir)
-    if _runs_environment_text(env):
-        return ""
     try:
-        asked = run_process_group(
-            [_BASH or "/bin/sh", "-c", SLEEP_PROBE, "sh", word], _SHADOW_PROBE_SECONDS, env=env)
-    except (OSError, subprocess.TimeoutExpired):
+        if _runs_environment_text(_program_env(cwd, private_dir)):
+            return ""
+        started = _for_whoever(
+            {"args": [_BASH or "/bin/sh", "-c", SLEEP_PROBE, "sh", word]}, cwd, private_dir,
+        )
+        asked = run_process_group(started["args"], _SHADOW_PROBE_SECONDS, env=started["env"])
+    except (OSError, subprocess.TimeoutExpired, guest.Refused):
         return ""
     return asked.stdout if asked.returncode == 0 else ""
 
@@ -2375,7 +2508,8 @@ def spill_report(scratch_dir: str | None, kind: str, text: str) -> str | None:
     """
     try:
         path = _tools_dir(scratch_dir, SPILL_DIR) / f"{uuid.uuid4().hex[:6]}-{kind}.txt"
-        path.write_text(text, encoding="utf-8")
+        with open(path, "w", encoding="utf-8", opener=_own_opener) as file:
+            file.write(text)
     except OSError:
         return None
     return path.as_posix()
@@ -2728,15 +2862,14 @@ def _spawn_job(
     command was killed half done.
     """
     try:
-        with open(log_path, "wb") as log_file:
+        with open(log_path, "wb", opener=_own_opener) as log_file:
             if followed is not None:
-                followed.append(open(log_path, "rb"))
+                followed.append(open(log_path, "rb", opener=_own_opener))
             return popen_process_group(
-                **popen_kwargs,
+                **_for_whoever(popen_kwargs, cwd, private_dir),
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
-                env=_clean_env(cwd, private_dir),
                 cwd=cwd,
             )
     except BaseException:
@@ -2757,8 +2890,14 @@ def _spawn_job(
 _FILE_WRITE_LOCK = threading.RLock()
 
 
-def _open_regular(resolved: Path, flags: int) -> int | None:
+def _open_regular(resolved: Path, flags: int, work_dir: str = "") -> int | None:
     """Open *resolved* with the ``os.open`` *flags*: its descriptor, ``None`` when not regular.
+
+    For a guest of the machine the open is :func:`kiss.core.guest.open_file`:
+    the file is one the guest may read (write, for *flags* that write)
+    with *work_dir* as the work folder, by its real path and by what the
+    open really reached, so a symbolic link a program of the guest puts
+    in the path between the tool's check and the open gains nothing.
 
     The type check and the open are one step, on the descriptor: a
     path checked with ``is_file`` and then opened may have been swapped
@@ -2776,12 +2915,22 @@ def _open_regular(resolved: Path, flags: int) -> int | None:
         flags: ``os.O_RDONLY``, or ``os.O_WRONLY | os.O_CREAT`` with
             ``os.O_TRUNC`` or ``os.O_APPEND``; a file created gets the
             mode ``open`` gives.
+        work_dir: The work folder of the run, for a guest; without one
+            a guest's file is in the guest's home.
 
     Raises:
         OSError: When the file cannot be opened (``FileNotFoundError``
-            when it does not exist and *flags* do not create it).
+            when it does not exist and *flags* do not create it,
+            ``PermissionError`` for a file a guest may not open).
     """
-    fd = os.open(resolved, flags | getattr(os, "O_NONBLOCK", 0), 0o666)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    if guest.active():
+        try:
+            fd = guest.open_file(resolved, flags, work_dir)
+        except guest.Refused as e:
+            raise PermissionError(str(e)) from e
+    else:
+        fd = os.open(resolved, flags, 0o666)
     regular = False
     try:
         regular = stat.S_ISREG(os.fstat(fd).st_mode)
@@ -2827,7 +2976,12 @@ def _unstopped[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
     def call_unstopped(*args: P.args, **kwargs: P.kwargs) -> T:
         result: Future[T] = Future()
         work = functools.partial(fn, *args, **kwargs)
-        worker = threading.Thread(target=_run_unstopped, args=(work, result), daemon=True)
+        # The file is opened for whoever the caller works for (a guest's is checked).
+        worker = threading.Thread(
+            target=user_context.run_in,
+            args=(user_context.current(), _run_unstopped, work, result),
+            daemon=True,
+        )
         try:
             tool_interrupt.call_without_injection(worker.start)
             return tool_interrupt.call_without_injection(result.result)
@@ -2840,20 +2994,21 @@ def _unstopped[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
 
 
 @_unstopped
-def _read_regular(resolved: Path) -> str | None:
+def _read_regular(resolved: Path, work_dir: str = "") -> str | None:
     """Return the UTF-8 text of the regular file *resolved*, ``None`` when it is not one.
 
     The line endings are the file's: nothing is translated.
 
     Args:
         resolved: The path to read (:func:`_open_regular`).
+        work_dir: The work folder of the run (:func:`_open_regular`).
 
     Raises:
         OSError: When the file cannot be opened (``FileNotFoundError``
             when it does not exist).
         UnicodeDecodeError: When it is not UTF-8 text.
     """
-    fd = _open_regular(resolved, os.O_RDONLY)
+    fd = _open_regular(resolved, os.O_RDONLY, work_dir)
     if fd is None:
         return None
     with open(fd, encoding="utf-8", newline="") as f:
@@ -2902,7 +3057,7 @@ def _cut_line(piece: str, pieces: Iterator[str], limit: float) -> tuple[str, int
 @_unstopped
 def _scan_text(
     resolved: Path, start_line: int, max_lines: int, budget: float,
-    outline_lines: int, file_path: str,
+    outline_lines: int, file_path: str, work_dir: str = "",
 ) -> tuple[list[str], int, str | None] | None:
     """Read the regular file *resolved* for ``Read``; ``None`` when it is not a regular file.
 
@@ -2923,6 +3078,7 @@ def _scan_text(
         outline_lines: The lines past which the file gets an outline
             (:func:`_outline`); 0 for none.
         file_path: The path as the model passed it, for the outline.
+        work_dir: The work folder of the run (:func:`_open_regular`).
 
     Returns:
         The window's lines, the file's line count and its outline
@@ -2932,7 +3088,7 @@ def _scan_text(
         OSError: When the file cannot be opened.
         UnicodeDecodeError: When it is not UTF-8 text, wherever in it.
     """
-    fd = _open_regular(resolved, os.O_RDONLY)
+    fd = _open_regular(resolved, os.O_RDONLY, work_dir)
     if fd is None:
         return None
     pattern = None  # what a line an outline lists starts with
@@ -2967,17 +3123,18 @@ def _scan_text(
 
 
 @_unstopped
-def _read_regular_bytes(resolved: Path, limit: int) -> bytes | None:
+def _read_regular_bytes(resolved: Path, limit: int, work_dir: str = "") -> bytes | None:
     """Return the first *limit* bytes of the regular file *resolved*, ``None`` when it is not one.
 
     Args:
         resolved: The path to read (:func:`_open_regular`).
         limit: The most bytes to read.
+        work_dir: The work folder of the run (:func:`_open_regular`).
 
     Raises:
         OSError: When the file cannot be opened.
     """
-    fd = _open_regular(resolved, os.O_RDONLY)
+    fd = _open_regular(resolved, os.O_RDONLY, work_dir)
     if fd is None:
         return None
     with open(fd, "rb") as f:
@@ -2985,7 +3142,42 @@ def _read_regular_bytes(resolved: Path, limit: int) -> bytes | None:
 
 
 @_unstopped
-def _write_regular(resolved: Path, content: str, flags: int) -> None:
+def _guest_folder_names(folder: Path, work_dir: str) -> list[str]:
+    """Return the names in *folder* for a guest: of the folder that was really opened.
+
+    Raises:
+        OSError: When the folder cannot be opened (``PermissionError``
+            for one the guest may not read).
+    """
+    try:
+        fd = guest.open_file(folder, os.O_RDONLY | os.O_DIRECTORY, work_dir)
+    except guest.Refused as e:
+        raise PermissionError(str(e)) from e
+    try:
+        return os.listdir(fd)
+    finally:
+        os.close(fd)
+
+
+def _folder_names(folder: Path, work_dir: str | None) -> list[str]:
+    """Return the names of the entries of *folder*, for whoever is current.
+
+    A guest of the machine gets the names of a folder the guest may
+    read (:func:`kiss.core.guest.open_file`, with *work_dir* as the work
+    folder), listed through its descriptor: a symbolic link a program of
+    the guest puts in the folder's place does not get an owner's folder
+    listed.
+
+    Raises:
+        OSError: When the folder cannot be listed.
+    """
+    if guest.active():
+        return _guest_folder_names(folder, work_dir or "")
+    return [entry.name for entry in folder.iterdir()]
+
+
+@_unstopped
+def _write_regular(resolved: Path, content: str, flags: int, work_dir: str = "") -> None:
     """Write *content* into the regular file *resolved* in place, as UTF-8, line endings as given.
 
     The file is created when missing; *flags* say where the text goes
@@ -3002,7 +3194,7 @@ def _write_regular(resolved: Path, content: str, flags: int) -> None:
             (nothing is opened, nothing written).
     """
     data = content.encode("utf-8")
-    fd = _open_regular(resolved, os.O_WRONLY | os.O_CREAT | flags)
+    fd = _open_regular(resolved, os.O_WRONLY | os.O_CREAT | flags, work_dir)
     if fd is None:
         raise OSError(
             f"{resolved} is not a regular file (FIFO/device/socket); refusing to write to it"
@@ -3079,8 +3271,14 @@ def _copy_xattrs(source: Path, target: Path) -> None:
             os.removexattr(target, name)
 
 
-def _write_file(resolved: Path, content: str) -> None:
+def _write_file(resolved: Path, content: str, work_dir: str = "") -> None:
     """Replace the content of *resolved* with *content*, as UTF-8 with its line endings as given.
+
+    A guest's file (:mod:`kiss.core.guest`) is written in place, opened
+    as :func:`_open_regular` opens it for a guest: the temporary file
+    and the rename described below go by path, through a folder the
+    guest's programs write, where a symbolic link put in the path would
+    send them to a file of the owner.  The rest is the owner's.
 
     The text goes to a sibling temporary file renamed over *resolved*
     (``os.replace``, atomic), with the mode of the file it replaces: a
@@ -3106,6 +3304,9 @@ def _write_file(resolved: Path, content: str) -> None:
     a name near the file system's limit leaves no room for a longer
     sibling.
     """
+    if guest.active():
+        _write_regular(resolved, content, os.O_TRUNC, work_dir)
+        return
     try:
         st: os.stat_result | None = resolved.stat()
     except FileNotFoundError:
@@ -3136,7 +3337,7 @@ def _write_file(resolved: Path, content: str) -> None:
 
 
 def _write_or_append(
-    resolved: Path, content: str, pending: tuple[Path, str, str] | None,
+    resolved: Path, content: str, pending: tuple[Path, str, str] | None, work_dir: str = "",
 ) -> None:
     """The critical section of :meth:`UsefulTools.Write`: overwrite *resolved*, or append to it."""
     if pending is not None and (resolved, content) == (pending[0], pending[1] + pending[2]):
@@ -3145,14 +3346,14 @@ def _write_or_append(
         # opened for appending as the shell's ``>>`` opens it, so what
         # another writer appended since the file was read for the
         # call, or appends now, is kept.
-        _write_regular(resolved, pending[2], os.O_APPEND)
+        _write_regular(resolved, pending[2], os.O_APPEND, work_dir)
     else:
-        _write_file(resolved, content)
+        _write_file(resolved, content, work_dir)
 
 
 def _edit_locked(
     file_path: str, resolved: Path, pairs: list[tuple[str, str, bool]], exact: bool = False,
-    rewrite: MechanicalEdit | None = None,
+    rewrite: MechanicalEdit | None = None, work_dir: str = "",
 ) -> str | tuple[str, list[tuple[int, int, str]]]:
     """The critical section of :meth:`UsefulTools.Edit`: apply *pairs* to *resolved*.
 
@@ -3167,7 +3368,7 @@ def _edit_locked(
         The new content and ``(position, occurrences, new text)`` per
         edit, or the error naming what went wrong (nothing written).
     """
-    original = _read_regular(resolved)
+    original = _read_regular(resolved, work_dir)
     if original is None:
         return f"Error: File not found: {file_path}"
     content = original
@@ -3224,7 +3425,7 @@ def _edit_locked(
             f"Error: {file_path} changed since the {rewrite.what} was read as this Edit, which "
             "the command no longer stands for: nothing was written. Re-issue the command."
         )
-    _write_file(resolved, content)
+    _write_file(resolved, content, work_dir)
     return content, placed
 
 
@@ -3376,7 +3577,7 @@ class UsefulTools:
         rule stays a rule.
         """
         try:
-            content = _read_regular(resolved)
+            content = _read_regular(resolved, self.work_dir or "")
         except (OSError, UnicodeDecodeError):
             content = None
         if content is None:
@@ -3415,14 +3616,13 @@ class UsefulTools:
             The started subprocess.
         """
         return popen_process_group(
-            **_popen_kwargs(command),
+            **_for_whoever(_popen_kwargs(command), cwd, self.private_dir),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=_clean_env(cwd, self.private_dir),
             cwd=cwd,
         )
 
@@ -3499,6 +3699,12 @@ class UsefulTools:
         """
         job_id = "j" + uuid.uuid4().hex[:8]
         popen_kwargs = _popen_kwargs(command)
+        if machine and guest.active():
+            # ssh would use the keys of the machine's owner.
+            return None, (
+                "Error: a guest of this machine cannot run a command on another machine "
+                "(machine= is the owner's)."
+            )
         if machine:
             from kiss.agents.sorcar.machines import find_machine, ssh_command
 
@@ -3594,9 +3800,11 @@ class UsefulTools:
                 for event in (self.stop_event, tool_interrupt.current_tool_interrupt_event())
                 if event is not None
             ]
+            # The matcher is for whoever this thread works for (a guest's is sandboxed).
             matcher = threading.Thread(
-                target=_run_log_matcher,
+                target=user_context.run_in,
                 args=(
+                    user_context.current(), _run_log_matcher,
                     functools.partial(_start_log_matcher, job.log_path, until),
                     done, stops, deadline, matched, failed,
                 ),
@@ -3661,6 +3869,9 @@ class UsefulTools:
         try:
             self._pending_append = self._pending_edit = None
             resolved = resolve_tool_path(file_path, self.work_dir, Path.exists)
+            refusal = guest.readable(str(resolved), self.work_dir or "")
+            if refusal:
+                return f"Error: {refusal}"
 
             if resolved.is_dir():
                 return self._read_directory_listing(file_path, resolved)
@@ -3684,6 +3895,7 @@ class UsefulTools:
                 scan = _scan_text(
                     resolved, start_line, max_lines, budget if whole_file_requested else math.inf,
                     DEFAULT_CONFIG.read_outline_lines if whole_file_requested else 0, file_path,
+                    self.work_dir or "",
                 )
             except UnicodeDecodeError:
                 logger.debug("Binary file detected", exc_info=True)
@@ -3692,7 +3904,7 @@ class UsefulTools:
                     self._mark_read(resolved)
                 return shown
             except FileNotFoundError:
-                suggestion = _suggest_close_path(resolved)
+                suggestion = _suggest_close_path(resolved, self.work_dir)
                 return f"Error: File not found: {file_path}.{suggestion}"
             if scan is None:
                 return _not_regular_error(file_path)
@@ -3747,7 +3959,10 @@ class UsefulTools:
         listing so the model can self-correct on the next turn.
         """
         try:
-            entries = sorted(p.name + ("/" if p.is_dir() else "") for p in resolved.iterdir())
+            entries = sorted(
+                name + ("/" if (resolved / name).is_dir() else "")
+                for name in _folder_names(resolved, self.work_dir)
+            )
         except OSError as e:  # pragma: no cover — permission edge case
             return f"Error: Cannot list directory {file_path}: {e}"
         listing = "\n".join(entries) if entries else "(empty directory)"
@@ -3770,7 +3985,7 @@ class UsefulTools:
                     f"ffmpeg/ImageMagick to downscale, or split the file) "
                     f"to produce a smaller artifact first."
                 )
-            data = _read_regular_bytes(resolved, _MAX_BINARY_READ_BYTES)
+            data = _read_regular_bytes(resolved, _MAX_BINARY_READ_BYTES, self.work_dir or "")
             if data is None:
                 return _not_regular_error(file_path)
             header = (
@@ -3801,6 +4016,10 @@ class UsefulTools:
         try:
             pending, self._pending_append, self._pending_edit = self._pending_append, None, None
             resolved = resolve_tool_path(file_path, self.work_dir)
+            work_dir = self.work_dir or ""
+            refusal = guest.writable(str(resolved), work_dir)
+            if refusal:
+                return f"Error: {refusal}"
             if resolved.exists() and not resolved.is_file():
                 return (
                     f"Error: {file_path} exists and is not a regular file "
@@ -3812,8 +4031,10 @@ class UsefulTools:
                 and not _is_scratch_path(resolved, self.work_dir)
             ):
                 return self._unread_error(file_path, "overwriting")
-            resolved.parent.mkdir(parents=True, exist_ok=True)
-            locked_call(_FILE_WRITE_LOCK, _write_or_append, resolved, content, pending)
+            guest.make_dirs(resolved.parent, work_dir)
+            locked_call(
+                _FILE_WRITE_LOCK, _write_or_append, resolved, content, pending, work_dir,
+            )
             self._mark_read(resolved)
             self.written_files.add(resolved)
             return f"Successfully wrote {len(content)} characters to {file_path}"
@@ -3863,6 +4084,9 @@ class UsefulTools:
         try:
             pending, self._pending_edit, self._pending_append = self._pending_edit, None, None
             resolved = resolve_tool_path(file_path, self.work_dir, Path.is_file)
+            refusal = guest.writable(str(resolved), self.work_dir or "")
+            if refusal:
+                return f"Error: {refusal}"
             if not resolved.is_file():
                 return f"Error: File not found: {file_path}"
             pairs = _edit_pairs(edits) if edits else [(old_string, new_string, replace_all)]
@@ -3875,6 +4099,7 @@ class UsefulTools:
                 return self._unread_edit_refusal(file_path, resolved, pairs[0][0])
             applied = locked_call(
                 _FILE_WRITE_LOCK, _edit_locked, file_path, resolved, pairs, exact, rewrite,
+                self.work_dir or "",
             )
             if isinstance(applied, str):
                 return applied
@@ -4010,7 +4235,7 @@ class UsefulTools:
         old = ""
         if copy.append and resolved.exists():
             try:
-                text = _read_regular(resolved)
+                text = _read_regular(resolved, self.work_dir or "")
             except (OSError, UnicodeDecodeError) as e:
                 return f"Error: cannot append to {path}: {e}"
             if text is None:
@@ -4067,7 +4292,7 @@ class UsefulTools:
         content: str | None = None
         if resolved.is_file():
             with suppress(OSError, UnicodeDecodeError):
-                content = _read_regular(resolved)
+                content = _read_regular(resolved, self.work_dir or "")
             if content is None and not self._is_read(resolved):
                 call = edit_call(path, edit.edits)
                 return (

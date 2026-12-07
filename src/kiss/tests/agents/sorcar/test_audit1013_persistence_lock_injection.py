@@ -345,7 +345,13 @@ def run_two_stops(second: str) -> None:
     peer = _Peer(driver)
     peer.start()
     worker.start()
-    deadline = time.monotonic() + 10.0
+    # A connection the stops broke ends the worker with an error, or hangs
+    # it: it does not slow it down.  So the time allowed only has to cover
+    # a slow machine.  The 100 rounds take 0.5 s alone and took up to 4.9 s
+    # among 80 such children and 250 busy loops on 80 cores (6.3 s for a
+    # worker no stop was injected into); in a full run of the suite one
+    # child had done 88 of them when 10 s were over.
+    deadline = time.monotonic() + 60.0
     while time.monotonic() < deadline and worker.is_alive() and not recovered():
         time.sleep(0.01)
     worker.stop.set()

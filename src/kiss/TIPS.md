@@ -8,9 +8,9 @@ If the Update button in settings fails, run the full installation command again.
 curl -fsSL https://raw.githubusercontent.com/ksenxx/kiss_ai/main/scripts/install.sh | bash
 ```
 
-If you have `Claude Code` or `Codex` subscription and if they are already authenticated, you will see `cc/*` or `codex/*` models in the model picker.  You can use them to get started quickly without API keys, but API keys with the `bestrouter` model are highly recommended for serious work. For simplicity, you should get an `openrouter` API key and select `orbestrouter` in the model picker. 
+If you have `Claude Code` or `Codex` subscription and if they are already authenticated, you will see `cc/*` or `codex/*` models in the model picker.  You can use them to get started quickly without API keys, but API keys with the `bestrouter` model are highly recommended for serious work. For simplicity, you should get an `openrouter` API key and select `ksrouter` in the model picker. 
 
-For **enterprise and team support**, please contact [kisssorcar@gmail.com]. 
+For **enterprise and team support**, please contact [kisssorcar@gmail.com](kisssorcar@gmail.com). 
 
 # Tip
 
@@ -62,7 +62,7 @@ You can ask a question about the current task or the last task by prefixing the 
 
 **What `autorouter` does.** Frontier models cost 40 to 100 times more per token than small models, while most agent tokens go to exploration, file reads, test output, and mechanical edits that a small model handles as well. `autorouter` splits the task into units of work that each have a mechanical acceptance check, classifies every unit into a `small`, `medium`, or `frontier` tier with the cheap non-generative `decide` tool, dispatches each unit to the cheapest model of that tier that your installation can run, verifies the result through the acceptance check, and escalates one tier up on a verified failure. Its objective is cost per accepted task, not cost per token. Every routing decision is appended to the ledger `~/{{HOME_DIR}}/MODEL_DECISIONS.md`, and `/rsi7d all` refreshes the router's per-model cost, speed, and reliability evidence from your own task history into `~/{{HOME_DIR}}/AUTOROUTER.md`, which the router reads on every run.
 
-**What `bestrouter` does.** It answers simple questions and queries on `claude-opus-5-5-high`, writes the documents, reports and results a human reads (the final summary included) on `gemini-4-neon-high`, and runs every other task, including software development, on `claude-fable-5-2-xhigh`, then dispatches `gpt-6-astra-high` through a non-blocking `run_agent` for a read-only review and debugging pass over that work, on at most 75% of the task budget. Use it when quality matters more than cost; it needs `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`, set in Settings.
+**What `bestrouter` does.** It answers simple questions and queries on `claude-opus-5-5-medium`, writes the documents, reports and results a human reads (the final summary included) on `gemini-4-neon-high`, and runs every other task, including software development, on `claude-fable-5-2-xhigh`, then dispatches `gpt-6-astra-high` through a non-blocking `run_agent` for a read-only review and debugging pass over that work, on at most 75% of the task budget. Use it when quality matters more than cost; it needs `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`, set in Settings.
 
 
 # Tip

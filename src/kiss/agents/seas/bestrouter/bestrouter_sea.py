@@ -33,7 +33,7 @@ from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
 
-SIMPLE_MODEL = "claude-opus-5-5-high"
+SIMPLE_MODEL = "claude-opus-5-5-medium"
 """The model a tab starts on; it answers simple questions and queries itself."""
 
 PRIMARY_MODEL = "claude-fable-5-2-xhigh"
@@ -52,7 +52,7 @@ Use '{SIMPLE_MODEL}' for simple questions and queries.
 Use '{WRITER_MODEL}' for writing any documents, papers, reports, results which
 will be read by a human.  The writing must read like human-written  with
 natural tone with no AI slop.
-Use '{PRIMARY_MODEL}' model for all other complex tasks, including software development and
+Use '{PRIMARY_MODEL}' model for all other tasks, including software development and
 analysis. A task that mostly dispatches sub-agents may dispatch, wait and log on
 '{SIMPLE_MODEL}', but its judgement steps run on '{PRIMARY_MODEL}': call
 `set_model("{PRIMARY_MODEL}")` before you triage a failed test run, before you act on a
@@ -122,7 +122,43 @@ Working rules:
   `<scratch dir>/` files before composing.
 - When the `Steps:` footer of a tool result ends in 9, make your next call `summary`;
   otherwise the 10th, 20th, ... call is refused.
-"""
+
+## Lessons from recent runs (rsi7d)
+
+- After `create_worktree`, start every Bash command with `cd <worktree>` and never name
+  the main checkout's path (`/home/ksen/kiss/...`, heredoc bodies included) except its
+  shared `.venv`; inspect the main branch with `git show <branch>:<path>`. When a command
+  is refused with "command references the parent-repo path ... outside the active
+  worktree", re-send the rewritten command the refusal prints, as is, instead of
+  composing a new one. (Three refusals in one run: ea0792493e98 [257], [1666], [1841].)
+- After `commit_and_merge` the work dir is the main checkout again: make no further
+  `Edit`/`Write` there (they are refused) and never rewrite its files from a Bash or
+  python script. When its result says "Your uncommitted changes could not be
+  auto-restored ... Run 'git stash pop'", the conflict is the user's: leave the tree as
+  it is and put the conflicted file, the `git stash list` line and the conflict marker
+  lines in the final summary. (92be133f46e6 [191], [193] refused Edits, [195] python
+  rewrite of src/kiss/server/README.md.)
+- A multi-file `grep` match or a `sed -i` rewrite does not make a file read for
+  `Edit`/`Write`: `Read` its worktree copy before the first `Edit`, so no edit is
+  refused and re-sent. (f50b9eeeaadf [54], [56];
+  7710f76a3b69 [87]; f846307d91ee [1022].)
+- Do not `run_agent` a single sub-task on your own model at your own effort: it is
+  refused as "the same model with less context". Do that work inline, give `model=`
+  another model (the reviewer model for a review, the simple-questions model for
+  mechanical work), or use `run_parallel` with tasks that name disjoint files.
+  (ea0792493e98 [183].)
+- Change a memory page only with `memory_write` (after `memory_read` when you extend
+  it), never with `Edit` of a file path you guess for it: pages sit under
+  `memories/<memory>/<page>.md` in the KISS home, not under `memory/`.
+  (bd76a1e13cb6 [13] "File not found".)
+- Never `Read` a `.png` screenshot: one costs about 52k characters of context, and the
+  session that did it twice ended at the context limit with the task unfinished
+  (ksrouter 151009294b08 [417], [810]). Measure a layout with a script that prints
+  numbers (element boxes, sizes), or take one `screenshot` per layout check.
+- Run a post-change verification (ssh checks, `curl` health, `findmnt`, `df`) once, in
+  one Bash call, and act on its output; a JSON line in that output is no reason to run
+  the same checks again (ksrouter a848b6c6af64 [40], [44], [48] ran identical checks
+  three times)."""
 """The routing protocol added to the system prompt of every run.
 
 A module-level f-string so ``/rsi7d`` can tune it; routers derived from

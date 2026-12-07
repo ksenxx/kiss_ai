@@ -48,6 +48,7 @@ from kiss.agents.sorcar.machines import (
     merged_history,
 )
 from kiss.agents.sorcar.persistence import (
+    _EVERY_ROW,
     TASK_USAGE_LOCK,
     _backfill_task_machines,
     _chat_first_tasks,
@@ -56,6 +57,7 @@ from kiss.agents.sorcar.persistence import (
     _flush_chat_events,
     _get_adjacent_task_by_chat_id,
     _history_date_range,
+    _history_work_dirs,
     _is_failed_result,
     _load_chat_events_by_task_id,
     _load_default_model,
@@ -83,7 +85,7 @@ from kiss.core.models.model_info import (
     list_custom_models,
 )
 from kiss.core.utils import is_root_dir
-from kiss.server import agent_state, lazy_replay
+from kiss.server import access, agent_state, lazy_replay, user_store
 from kiss.server.agent_state import AgentState
 from kiss.server.autocomplete import (
     _AutocompleteMixin,
@@ -119,6 +121,25 @@ from kiss.server.terminal_tab import TerminalService
 __all__ = ["AgentServer"]
 
 logger = logging.getLogger(__name__)
+
+_OWN_ROW_MARKS: dict[str, Any] = {
+    "owner": "", "access": access.OWNER, "shared_by": "", "shared_with": 0,
+}
+"""What ``access.row_marks`` says of a row of the machine owner's that nobody shares."""
+
+
+def _access_marks(tab_access: tuple[str, str]) -> dict[str, str]:
+    """Return the two fields a frame of a tab says its user's access with.
+
+    Args:
+        tab_access: What ``access.tab_access`` returned: the mode
+            (``owner``, ``full`` or ``read``) and who shared.
+
+    Returns:
+        ``{"access", "sharedBy"}``, which the page reads from every
+        ``task_events`` frame and from the ``status`` frames.
+    """
+    return {"access": tab_access[0], "sharedBy": tab_access[1]}
 
 
 _REPLAY_STRIPPED_EXTRA_KEYS = (
@@ -958,6 +979,7 @@ class AgentServer(
         self._tab_chat_views: dict[str, str] = self.tab_registry.bindings()
         self.printer.end_subagent_view = self._end_subagent_view
         self.printer.tab_user = self.tab_user
+        self.printer.tab_marks = self.tab_marks
         # ``tabs_state`` publication bookkeeping, all under the
         # condition: every registry mutation requests a generation,
         # one sender at a time ships snapshots until the generation on
@@ -1096,12 +1118,18 @@ class AgentServer(
             _close_thread_db()
 
     def drop_connection_state(self, conn_id: str) -> None:
-        """Discard per-connection autocomplete state for a closed connection.
+        """Discard the per-connection state of a closed connection.
 
         Called by :class:`RemoteAccessServer` when a client connection
         (one per browser tab) goes away, so the
         per-connection active-file snapshots and autocomplete sequence
         counters do not accumulate forever in a long-lived daemon.
+        Nor do the tabs the connection named that the registry lists
+        nowhere stay open: each that no other connection shows is a
+        closed one of its user's from now on
+        (:meth:`TabRegistry.left <kiss.server.tab_registry.TabRegistry.left>`),
+        which makes room when that user names one tab more than the
+        registry keeps for a user.
 
         Args:
             conn_id: The connection id that was stamped (as ``connId``)
@@ -1120,6 +1148,7 @@ class AgentServer(
             # is still in flight when the window closes would leave
             # the departed connection's entry behind forever.
             self._files_latest_request.pop(conn_id, None)
+        self.tab_registry.left(conn_id)
 
     def _broadcast_tabs_state(self, ack: str = "") -> None:
         """Send the full tab registry snapshot to EVERY connected client.
@@ -1429,6 +1458,108 @@ class AgentServer(
         """
         return self.tab_registry.user_of(tab_id)
 
+    def _tab_address(self, tab_id: str) -> str:
+        """Return the address the user of *tab_id* acts under here; ``""`` for the owner.
+
+        A guest of another daemon, whose tabs are kept under
+        ``peer <address>`` (:func:`~kiss.server.tab_registry.peer_user`),
+        acts here under that address: the commands that daemon forwards
+        for them are stamped with it.
+        """
+        return self.tab_user(tab_id).rpartition(" ")[2]
+
+    def _tab_viewer(self, tab_id: str) -> access.Viewer:
+        """Return who *tab_id* is shown to: what its user is to the access rules.
+
+        What is replayed into a tab and streamed to it is what that
+        viewer may read, whoever sent the command that asked for it
+        (the ``resumeSession`` the daemon builds itself at ``ready``
+        included).
+        """
+        return access.viewer_of({}, self._tab_address(tab_id))
+
+    def _may_follow(self, tab_id: str, state: AgentState) -> bool:
+        """Report whether *tab_id* may be sent what the run of *state* emits.
+
+        ``access.may_follow`` for the tab's user; a run is its own
+        tab's user's.  Asks the history database, unless the tab is the
+        owner's of a machine that never had a guest.
+        """
+        return access.may_follow(
+            self._tab_viewer(tab_id), str(state.task_id or ""), self._tab_address(state.tab_id),
+        )
+
+    def tab_marks(self, tab_id: str) -> dict[str, str]:
+        """Return the ``access`` and ``sharedBy`` of the ``status`` frames of *tab_id*.
+
+        The printer's ``tab_marks``: what the tab's user may do in the
+        chat the registry binds the tab to (a sub-agent's tab: its chat
+        tab), which is what the replay of that chat said
+        (:meth:`_replay_session`).  Nothing for a tab the registry
+        binds to no chat: the page keeps what the tab's replay said.
+
+        Read under the registry's lock alone, like :meth:`tab_user`: a
+        frame is sent under whatever locks its sender holds.
+
+        Args:
+            tab_id: A chat tab or a sub-agent's tab.
+        """
+        chat_id = self.tab_registry.bindings().get(tab_id.split("__sub_", 1)[0], "")
+        if not chat_id:
+            return {}
+        return _access_marks(access.tab_access(self._tab_viewer(tab_id), chat_id))
+
+    def _unpin(self, tab_id: str, task_id: str) -> None:
+        """Take the pin of *tab_id* on *task_id* back on every surface.
+
+        For a task the tab's user may not read (a share was taken
+        back): the tab then shows what its user may read of the chat.
+        """
+        with self._state_lock:
+            if self._tab_opened_task_ids.get(tab_id) == task_id:
+                del self._tab_opened_task_ids[tab_id]
+            unpinned = self.tab_registry.unpin_task(tab_id, task_id)
+        if unpinned:
+            self._publish_tabs_state()
+
+    def revoke(self, grantee: str | None = None) -> None:
+        """Show the tabs of *grantee* what they may see now.
+
+        Called after something stopped being shared with *grantee* or
+        is shared in another mode: a tab of theirs stops following a
+        run they may no longer read (a sub-agent's tab is ended), and
+        each of their tabs on a chat of somebody else is replayed
+        again, with the tasks they may still read and what they may do
+        in it, or closed when nothing of its chat is left to them
+        (:meth:`_replay_session`).
+
+        Args:
+            grantee: The address the share was with; ``None`` for
+                everybody, after a change that is about no one user (a
+                chat left a project that is shared).
+        """
+        if grantee is not None:
+            grantee = grantee.strip().lower()
+        with self._state_lock:
+            for task_id, tab_id in self.printer.subscriptions():
+                state = agent_state.get(task_id)
+                if (
+                    state is None
+                    or grantee not in (None, self._tab_viewer(tab_id).user)
+                    or self._may_follow(tab_id, state)
+                ):
+                    continue
+                if not self._end_subagent_view_locked(tab_id, task_id, {}):
+                    self._printer_cleanup_tab(tab_id)
+        for tab_id, chat_id, task_id in self.tab_registry.bound_tabs():
+            viewer = self._tab_viewer(tab_id)
+            # A chat of their own shows what it showed.
+            if (
+                grantee in (None, viewer.user)
+                and access.chat_mode(viewer, chat_id) != access.OWNER
+            ):
+                self._replay_session(chat_id, tab_id, task_id=task_id or None)
+
     def _tab_model(self, tab_id: str) -> str:
         """Return the model picked in *tab_id*, else the default model.
 
@@ -1593,7 +1724,11 @@ class AgentServer(
 
         Returns:
             One entry per model: its ``name``, prices and ``vendor``
-            (``"Router"`` for a SEA), and its endpoint for a custom one.
+            (``"Router"`` for a SEA), and its endpoint for a custom one,
+            with the endpoint's key and headers when the list is built
+            for the owner.  They are the machine's: a list built for a
+            guest (:mod:`kiss.core.user_context`) names the endpoint
+            without them, as ``get_custom_model_entry`` does.
         """
         models_list: list[dict[str, Any]] = []
         catalog_names = ranked_function_calling_models()
@@ -1609,12 +1744,14 @@ class AgentServer(
             entry.update(cli_prices.get(name, {}))
             models_list.append(entry)
 
+        from kiss.core import user_context
         from kiss.core.user_config import (
             _parse_custom_headers,
             get_custom_model_entry,
             load_config,
         )
 
+        for_owner = user_context.current() is None
         cfg = load_config()
         custom = get_custom_model_entry(cfg)
         if custom:
@@ -1646,8 +1783,8 @@ class AgentServer(
                     "out": output_price,
                     "vendor": "Custom",
                     "endpoint": cm["endpoint"],
-                    "api_key": cm["api_key"],
-                    "extra_headers": _parse_custom_headers(cm["headers"]),
+                    "api_key": cm["api_key"] if for_owner else "",
+                    "extra_headers": _parse_custom_headers(cm["headers"]) if for_owner else {},
                 },
             )
 
@@ -1683,6 +1820,10 @@ class AgentServer(
         one window refreshing its model picker must not repaint
         another window's picker or change its selected model.
 
+        A list nobody's connection asked for is the owner's pages'
+        alone: it holds the keys of the machine's custom models
+        (:meth:`_offered_models`), and a guest's page asks for its own.
+
         Args:
             conn_id: Requesting connection id (``""`` for direct callers).
             generation: The ``getModels`` command's generation, echoed
@@ -1705,7 +1846,10 @@ class AgentServer(
         }
         if generation:
             event["generation"] = generation
-        self._broadcast_to_conn(event, conn_id)
+        if conn_id:
+            self._broadcast_to_conn(event, conn_id)
+        else:
+            self.printer.broadcast_to_user("", event)
 
     def _get_running_task_ids(self) -> set[str]:
         """Return the set of task_history row ids with alive worker threads.
@@ -1811,8 +1955,27 @@ class AgentServer(
         work_dir: str = "",
         project: str = "",
         limit: int = 0,
+        viewer: access.Viewer | None = None,
+        scope: str = "",
     ) -> None:
         """Send conversation history with pagination support.
+
+        ``viewer`` is who the page is for.  It holds the tasks that
+        person may see, their own and what is shared with them, and so
+        do the dates, the folders and the first tasks of chats that
+        come with it; each row says whose its chat is and what the
+        viewer may do with it (``access.row_marks``).  ``scope`` picks
+        among those rows: ``"mine"`` the viewer's own chats,
+        ``"shared"`` what others shared with them, ``""`` both.  The
+        registered machines are the owner's: a guest's page holds what
+        ran on this machine only.  Each machine is asked for the rows
+        of the viewer and of ``scope``, as it is sent their commands
+        (``machines.fetch_history``): it lists what they may see there
+        and says on each row what they may do with it.  A row of a
+        machine from before there were users says nothing: it is that
+        machine's owner's, and so the viewer's own.  ``None`` (a caller
+        that is no command) lists every row, unmarked, as before there
+        were users.
 
         ``limit`` is how many rows the page holds: ``HISTORY_PAGE``
         when 0, and ``HISTORY_MAX_PAGE`` at most.  The CHATS panel asks
@@ -1853,8 +2016,10 @@ class AgentServer(
         another tab's history panel.
         """
         running_task_ids = self._get_running_task_ids()
-        registered = load_machines()
-        own_only = machine == LOCAL_MACHINE or bool(work_dir) or bool(project)
+        guest = viewer is not None and not viewer.owner
+        visible = _EVERY_ROW if viewer is None else access.visible_tasks_sql(viewer, scope)
+        registered = [] if guest else load_machines()
+        own_only = machine == LOCAL_MACHINE or bool(work_dir) or bool(project) or guest
         remote_only = bool(machine) and not own_only
         if own_only:
             machines: list[Machine] = []
@@ -1884,6 +2049,7 @@ class AgentServer(
                 # sync copied in from the machine they ran on.
                 own_only=own_only,
                 project_id=project,
+                visible=visible,
             )
         )
 
@@ -1983,13 +2149,21 @@ class AgentServer(
         # the launch time of its LATEST task and the star and the pin
         # the user gave the chat (all ``chat_summaries``).
         chat_ids = [str(s["id"]) for s in sessions]
-        first_tasks = _chat_first_tasks(chat_ids)
+        first_tasks = _chat_first_tasks(chat_ids, visible)
         summaries = _chat_summaries(chat_ids)
         # A click on a finished task of a chat that is running opens the
         # chat on its running task; that task's row may not be on this
         # page (a search lists the tasks that match), so each row says
         # it for its chat.
         running_chat_ids = self._get_running_chat_ids()
+        if viewer is not None:
+            access.row_marks(viewer, sessions)
+            # Somebody shown single tasks of a chat is not shown what is
+            # about the chat as a whole: its summary, its latest task,
+            # that one of its tasks is running.
+            modes = access.chat_modes(viewer, set(chat_ids))
+            summaries = {c: s for c, s in summaries.items() if modes[c]}
+            running_chat_ids = {c for c in running_chat_ids if modes.get(c)}
         for session in sessions:
             chat_id = str(session["id"])
             session["chat_running"] = chat_id in running_chat_ids
@@ -2000,7 +2174,7 @@ class AgentServer(
             session["chat_last_finished"] = summary.get("last_finished", 0)
             session["chat_is_favorite"] = summary.get("is_favorite", False)
             session["chat_is_pinned"] = summary.get("is_pinned", False)
-        min_ts, max_ts = (None, None) if remote_only else _history_date_range()
+        min_ts, max_ts = (None, None) if remote_only else _history_date_range(visible)
         if machines or remote_only:
             page = merged_history(
                 HistoryPage(sessions, min_ts, max_ts),
@@ -2010,8 +2184,14 @@ class AgentServer(
                 offset,
                 page_size,
                 late=self._history_landed_late,
+                user="" if viewer is None else viewer.user,
+                scope=scope,
             )
             sessions, min_ts, max_ts = page.rows, page.date_min, page.date_max
+            if viewer is not None:
+                # A machine from before there were users does not mark its
+                # rows: they are its owner's, and so the viewer's own.
+                sessions = [{**_OWN_ROW_MARKS, **row} for row in sessions]
         # After the merge, which may have asked the machines their host
         # names (note_host) and keeps the local copy of a task both
         # this daemon and the machine it ran on have.
@@ -2034,7 +2214,7 @@ class AgentServer(
         # The WORKDIR dropdown's options, sent with page one of a view
         # only; the later pages of a scroll change nothing.
         if offset == 0:
-            event["workDirs"] = self._work_dir_options()
+            event["workDirs"] = self._work_dir_options(viewer, scope)
             # Every page-one refresh, whatever its machine filter, and
             # another daemon's query too (so a machine in the middle of
             # a nested dispatch catches up its own remote sub-agents):
@@ -2053,7 +2233,9 @@ class AgentServer(
         """
         self.printer.broadcast({"type": "tasks_updated"})
 
-    def _work_dir_options(self) -> list[str]:
+    def _work_dir_options(
+        self, viewer: access.Viewer | None = None, scope: str = "",
+    ) -> list[str]:
         """Return the directories the history panel's WORKDIR filter offers.
 
         The same list as the chat header's working-directory drop-down:
@@ -2065,9 +2247,29 @@ class AgentServer(
         no longer existing): it is the one in use.  The directories the
         history merely ran in (sub-agent worktrees, cron run
         directories) are not offered: a filter on those would be noise.
+
+        Those are the owner's.  A guest is offered their own: their
+        work folder, then the folders the tasks the page lists ran in
+        (those of *scope* among the tasks they may see), the most
+        recently used first.  What others shared (*scope*
+        ``"shared"``) ran in the folders of others: anybody is then
+        offered the folders those tasks ran in, and no folder of their
+        own.
+
+        Args:
+            viewer: Who the list is for; ``None`` is the owner.
+            scope: Which of the viewer's rows the page lists
+                (:meth:`_get_history`).
         """
         from kiss.core.user_config import recent_work_dirs
 
+        if viewer is not None and (scope == "shared" or not viewer.owner):
+            # (A guest without an address may see no task, and has no folder.)
+            ran_in = _history_work_dirs(access.visible_tasks_sql(viewer, scope))
+            if scope == "shared" or not viewer.user:
+                return ran_in
+            work = str(user_store.default().context(viewer.user).home / "work")
+            return list(dict.fromkeys([work, *ran_in]))
         paths = [str(entry["path"]) for entry in recent_work_dirs()]
         current = self.work_dir
         listed = {os.path.normpath(p) for p in paths}
@@ -2075,7 +2277,9 @@ class AgentServer(
             paths.insert(0, current)
         return paths
 
-    def _get_input_history(self, conn_id: str = "", since: float = 0.0) -> None:
+    def _get_input_history(
+        self, conn_id: str = "", since: float = 0.0, viewer: access.Viewer | None = None,
+    ) -> None:
         """Send deduplicated composer texts for arrow-key cycling.
 
         Loads the persisted history — the tasks stored in
@@ -2084,7 +2288,9 @@ class AgentServer(
         than ``INPUT_HISTORY_TEXT_CHARS`` — so ArrowUp can traverse
         each text the user typed.  Stamped with the
         requesting connection's ``conn_id`` (when non-empty) so the
-        reply reaches only the window that asked.
+        reply reaches only the window that asked.  With a *viewer* the
+        texts are the ones that person typed, whoever they shared the
+        chat with.
 
         The reply's ``newest`` is the time of the most recent use among
         the texts sent; a page that passes it back as *since* (the
@@ -2107,11 +2313,14 @@ class AgentServer(
             conn_id: Requesting connection id (``""`` for direct callers).
             since: The ``newest`` of the reply the client holds;
                 ``0`` for the whole list.
+            viewer: Whose texts; ``None`` (a caller that is no command)
+                for everybody's.
         """
         cut = self._input_history_cut
         if since < cut:
             since = 0.0
-        texts = _load_input_texts(since=since)
+        own = _EVERY_ROW if viewer is None else access.own_rows_sql(viewer)
+        texts = _load_input_texts(since=since, own=own)
         tasks = list(dict.fromkeys(t for raw, _used in texts if (t := raw.strip())))
         newest = max((used for _raw, used in texts), default=0.0)
         event: dict[str, Any] = {
@@ -3025,6 +3234,16 @@ class AgentServer(
         if not tab_id:
             return
         pinned = str(task_id or "")
+        # The tab's user gets what they may read, as in a full replay
+        # (:meth:`_replay_session`): nothing of the chat closes the tab,
+        # and a pin on a task that is not theirs to read is taken back.
+        viewer = self._tab_viewer(tab_id)
+        if not access.tab_access(viewer, chat_id)[0]:
+            self._close_tab(tab_id)
+            return
+        if pinned and not access.task_mode(viewer, pinned):
+            self._unpin(tab_id, pinned)
+            pinned, task_id = "", None
         with self._state_lock:
             if self._shown_view_locked(tab_id) != (chat_id, pinned):
                 return
@@ -3087,7 +3306,9 @@ class AgentServer(
         }
         parent_task_id = pinned
         if not pinned:
-            row = _load_latest_chat_events_by_chat_id(chat_id, with_events=False)
+            row = _load_latest_chat_events_by_chat_id(
+                chat_id, with_events=False, visible=access.visible_tasks_sql(viewer),
+            )
             parent_task_id = (_coerce_id(row.get("task_id")) or "") if row else ""
             offer["latestTaskId"] = parent_task_id
         with self._state_lock:
@@ -3255,6 +3476,9 @@ class AgentServer(
         replay_scope: dict[str, Any] = {"connId": conn_id} if conn_id else {}
         if replay_id:
             replay_scope["replayId"] = replay_id
+        # A chat is shown task by task: the tab gets what its user may
+        # read, whoever asked for the replay.
+        viewer = self._tab_viewer(tab_id)
         row = None
         live: AgentState | None = None
         # A recovering client's run: what the client names it by (a row
@@ -3263,12 +3487,21 @@ class AgentServer(
         run_rows: list[str] = []
         if task_id is not None:
             row = _load_chat_events_by_task_id(task_id, with_events=False)
+            if row and not access.task_mode(viewer, task_id):
+                # Not the tab's user's to read (a share was taken back
+                # since the tab was pinned to it): a recovery is
+                # answered with nothing, and the tab shows what its
+                # user may read of the chat it is bound to.
+                if recovery:
+                    return
+                self._unpin(tab_id, task_id)
+                task_id = row = None
             if row:
                 chat_id = str(row.get("chat_id", "") or chat_id)
                 if not recovery and self._unpin_past_of_running_chat(tab_id, chat_id, row):
                     task_id = None
                     row = None
-            else:
+            elif task_id is not None:
                 # A run in its setup window has no row yet: a client
                 # that lost its connection then names it by the token
                 # it stamped on the ``run`` or by the provisional key.
@@ -3281,7 +3514,7 @@ class AgentServer(
             if run_name:
                 # Read before the attach below, and again after the
                 # replay (see the end of this method).
-                run_rows = _rows_of_run(_chat_task_tree(chat_id), run_name)
+                run_rows = self._readable_rows_of_run(viewer, chat_id, run_name)
         # The row the replay names, judged above to be the one to show.
         named_row = row if row and not recovery else None
         if not row and live is None and not run_name:
@@ -3289,7 +3522,28 @@ class AgentServer(
             # nothing: the chat's latest row is another task's once the
             # daemon lost the run (a restart), and its result would
             # pass for the run's.
-            row = _load_latest_chat_events_by_chat_id(chat_id, with_events=False)
+            row = _load_latest_chat_events_by_chat_id(
+                chat_id, with_events=False, visible=access.visible_tasks_sql(viewer),
+            )
+        tab_access = access.tab_access(viewer, chat_id)
+        marks = _access_marks(tab_access)
+        if not tab_access[0]:
+            if row is None and not recovery:
+                # Nothing of the chat is the tab's user's to read (a
+                # share was taken back): the tab closes on every
+                # surface, after the status that settles a page that
+                # waits for this replay.
+                self._broadcast_replay_status(tab_id, replay_scope)
+                self._close_tab(tab_id)
+                return
+            # A task of theirs to read in a chat that gives them no
+            # mode (a sub-agent's row in a chat of its own, a
+            # recovering run of their own): the frame says what the
+            # status frames of the tab say, the access of its user to
+            # the chat the tab hangs under, and "to read" without one.
+            marks = self.tab_marks(tab_id)
+            if not marks.get("access"):
+                marks = _access_marks((access.READ, ""))
         no_row = not row
         # A run allocates its history row after setup, so the chat can
         # be live without a row: replay it as an empty row whose
@@ -3542,9 +3796,13 @@ class AgentServer(
         # The frame of such a row, sent behind an event of its block
         # the tab had just been sent, put the client back on older
         # totals.
+        # Every ``task_events`` frame says what the tab's user may do in
+        # the chat: the page takes a frame without it for a chat of
+        # their own.
+        row_scope = {**replay_scope, **marks}
         for row_id in run_rows:
             locked_call(
-                TASK_USAGE_LOCK, self._replay_row_spend, row_id, tab_id, replay_scope,
+                TASK_USAGE_LOCK, self._replay_row_spend, row_id, tab_id, row_scope,
                 finished=rebound_state is not None,
             )
         replay_payload: dict[str, Any] = {
@@ -3554,6 +3812,7 @@ class AgentServer(
             "chat_id": chat_id,
             "extra": _extra_for_replay(result.get("extra", "")),
             "tabId": tab_id,
+            **marks,
             **self._prompts_taken_from(tab_id),
             **replay_scope,
         }
@@ -3629,11 +3888,11 @@ class AgentServer(
             # behind its row once the block is over (a late charge is
             # in the row alone), and was sent after the row's frame.
             locked_call(
-                TASK_USAGE_LOCK, self._replay_row_spend, attached_task_id, tab_id, replay_scope,
+                TASK_USAGE_LOCK, self._replay_row_spend, attached_task_id, tab_id, row_scope,
                 finished=True,
             )
         if run_name and (
-            run_rows != _rows_of_run(_chat_task_tree(chat_id), run_name)
+            run_rows != self._readable_rows_of_run(viewer, chat_id, run_name)
             or (rebound_state is not None and rebound_state.task_id != attached_task_id)
         ):
             # A block of the run got its row, or the run the key of its
@@ -3676,6 +3935,24 @@ class AgentServer(
                 # Fenced like the transcript above.
                 root=(tab_id, bound_chat, bound_task) if bound_chat or bound_task else None,
             )
+
+    @staticmethod
+    def _readable_rows_of_run(viewer: access.Viewer, chat_id: str, run_name: str) -> list[str]:
+        """Return the rows of the run a recovering client names that *viewer* may read.
+
+        Args:
+            viewer: The user of the client's tab.
+            chat_id: The chat the run is in.
+            run_name: A row of the run, or its token.
+
+        Returns:
+            The ids of the run's rows so far, oldest block first; none
+            of a run that is not the viewer's to read.
+        """
+        return [
+            row_id for row_id in _rows_of_run(_chat_task_tree(chat_id), run_name)
+            if access.task_mode(viewer, row_id)
+        ]
 
     def _replay_row_spend(
         self, task_id: str, tab_id: str, replay_scope: dict[str, Any], finished: bool = False,
@@ -4097,7 +4374,10 @@ class AgentServer(
            nearest ancestor that still runs.  The ``task`` prefix of a
            parentless spawn means "no parent".
 
-        Then, each tier skipping sub-agent states:
+        Then, each tier skipping sub-agent states and the tabs of
+        another user than *sub_tab_id*'s (somebody shown a sub-agent of
+        a task that is shared with them has no tab of the task's user,
+        and is told of none):
 
         1. **Task-id match.**  Scan
            the agent-state registry for a non-subagent state registered
@@ -4132,14 +4412,19 @@ class AgentServer(
                 prefix = ancestor
             if prefix and prefix != "task":
                 return prefix
+        user = self.tab_user(sub_tab_id)
         with self._state_lock:
             if parent_task_id is not None:
                 parent = agent_state.get(parent_task_id)
-                if parent is not None and not parent.is_subagent and parent.tab_id:
+                if (
+                    parent is not None and not parent.is_subagent and parent.tab_id
+                    and self.tab_user(parent.tab_id) == user
+                ):
                     return parent.tab_id
 
             non_sub_states = [
-                st for st in agent_state.agent_states.values() if not st.is_subagent and st.tab_id
+                st for st in agent_state.agent_states.values()
+                if not st.is_subagent and st.tab_id and self.tab_user(st.tab_id) == user
             ]
 
             if chat_id:
@@ -4529,7 +4814,9 @@ class AgentServer(
         # → printer locks; ``subscribe_tab``'s catch-up broadcast only
         # schedules sends, so nothing here blocks under the lock.
         with self._state_lock:
-            if live is not None and live.running():
+            # A tab follows only a run its user may read
+            # (:meth:`_may_follow`), whichever way the run is found.
+            if live is not None and live.running() and self._may_follow(new_tab_id, live):
                 source = live
             if source is None and task_id is not None:
                 candidate = agent_state.get(task_id)
@@ -4538,7 +4825,11 @@ class AgentServer(
                 # real, and a viewer resuming its chat must attach to
                 # it rather than be treated as opening a finished
                 # session.
-                if candidate is not None and candidate.running():
+                if (
+                    candidate is not None
+                    and candidate.running()
+                    and self._may_follow(new_tab_id, candidate)
+                ):
                     source = candidate
             if source is None and chat_id and not is_subagent and not recovery:
                 # The tab's own run first: two tasks of one chat can
@@ -4560,7 +4851,7 @@ class AgentServer(
                     for t in agent_state.agent_states.values():
                         if t.chat_id != chat_id or t.is_subagent:
                             continue
-                        if t.running():
+                        if t.running() and self._may_follow(new_tab_id, t):
                             source = t
                             break
             source_task_id = source.task_id if source is not None else ""
@@ -4981,7 +5272,11 @@ class AgentServer(
                 view = current
             elif view != current:
                 return
-        result = _get_adjacent_task_by_chat_id(chat_id, task_id, direction, with_events=not lazy)
+        # A task the tab's user may not read is stepped over.
+        result = _get_adjacent_task_by_chat_id(
+            chat_id, task_id, direction, with_events=not lazy,
+            visible=access.visible_tasks_sql(self._tab_viewer(tab_id)),
+        )
         event: dict[str, Any] = {
             "type": "adjacent_task_events",
             "direction": direction,

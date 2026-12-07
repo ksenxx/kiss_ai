@@ -56,7 +56,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.html_to_markdown import html_to_markdown
 from kiss.core.kiss_tmp import kiss_tmp_dir
@@ -72,7 +72,7 @@ from kiss.core.utils import atomic_write_text, ensure_html
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DB_PATH = kiss_home() / "history.db"
+DEFAULT_DB_PATH = machine_home() / "history.db"
 DEFAULT_PROBE_MODEL = "claude-fable-5-1"
 RECALL_KS = (1, 3, 5)
 _PAGE_BODY_BYTES = MAX_PAGE_BYTES - 700  # the rest of a page's bytes is left for its frontmatter

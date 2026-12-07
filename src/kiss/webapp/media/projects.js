@@ -10,7 +10,9 @@
 // Settings sheet: name, description, then one row with the max
 // budget, the default model and the default working directory, the
 // check boxes two to a row, the API keys, then Cancel and Save, and a
-// pin button at its top right corner.
+// pin button at its top right corner.  A shared project says so in a
+// line at the top of its panel; one another user shared is shown, not
+// edited (paintAccess).
 //
 //   const view = ProjectsView.create(host, {
 //     api,                 // saveProject / deleteProject / setProjectPinned
@@ -18,6 +20,8 @@
 //                          // ('model') or the folder ('folder') in the
 //                          // button, which opens the list to pick from
 //     dressSecretInput,    // (input, noun): mask a key box, add its eye toggle
+//     shareText,           // (project): what the mark of a shared project
+//                          // says, '' for one that is not shared
 //     close,               // (): close the page's tab, content window too
 //   });
 //   view.update({projects, config, apiKeys})  -> repaint
@@ -221,6 +225,7 @@
   }
 
   const PANEL_MARKUP =
+    '<p class="project-sharing" hidden></p>' +
     '<button type="button" class="project-pin-btn" aria-pressed="false">' +
     PIN_SVG +
     '</button>' +
@@ -268,6 +273,11 @@
 
   // What the lock of the New project panel disables: all but Cancel.
   const LOCKED = 'input, textarea, select, button:not(.project-cancel)';
+
+  // What a panel shows to the owner of its project alone: the pin, the
+  // API keys and the buttons that change or delete the project.
+  const OWNERS =
+    '.project-pin-btn, .config-divider, .config-subpanel, .project-actions';
 
   // Shown in a panel whose save was out when the connection dropped.
   const UNCONFIRMED =
@@ -417,6 +427,32 @@
   }
 
   /**
+   * Show the panel of a project as the user's access to it allows.
+   * The line at its top says with how many users the project is
+   * shared, or who shared it and how (`shareText` of main.js).  A
+   * project another user shared (`access` "read" or "full") is shown,
+   * not edited: its fields are disabled, and it has no pin, no API
+   * keys and no Delete, Cancel and Save.  The line says why.
+   */
+  function paintAccess(panel, page) {
+    const project = panel.project;
+    const line = field(panel, '.project-sharing');
+    const guest = project.access === 'read' || project.access === 'full';
+    const shared = page.deps.shareText(project);
+    line.textContent = guest
+      ? shared + '. Only its owner can change its settings.'
+      : shared;
+    line.hidden = !line.textContent;
+    panel.el.classList.toggle('project-shared', guest);
+    for (const control of panel.el.querySelectorAll(LOCKED)) {
+      control.disabled = guest;
+    }
+    for (const part of panel.el.querySelectorAll(OWNERS)) {
+      part.hidden = guest;
+    }
+  }
+
+  /**
    * Lock or unlock the form of the New project panel.  It is locked
    * while its create is out: the answer closes the page, so an edit
    * made meanwhile would go with it, and a second Save would create a
@@ -471,7 +507,7 @@
   class ProjectsPage {
     /**
      * @param {HTMLElement} host The empty element the page fills.
-     * @param {{api: object, wirePickField: Function, dressSecretInput: Function, close: Function}} deps
+     * @param {{api: object, wirePickField: Function, dressSecretInput: Function, shareText: Function, close: Function}} deps
      *   What the page needs from main.js (see the head of this file).
      */
     constructor(host, deps) {
@@ -515,6 +551,7 @@
         if (at !== panel.el) list.insertBefore(panel.el, at);
         if (panel.dirty || panel.requestId) paintPin(panel, project.isPinned);
         repaintPanel(panel, this);
+        paintAccess(panel, this);
       }
       for (const [id, panel] of this.panels) {
         if (!kept.has(id)) panel.el.remove();

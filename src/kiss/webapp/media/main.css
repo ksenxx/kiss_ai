@@ -1519,6 +1519,14 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
   overflow-wrap: anywhere; word-break: break-word;
 }
 
+/* Under a question that another user alone can answer: who that is. */
+.tc-question-note {
+  padding: 0 var(--space-3) var(--space-2-5);
+  font-size: var(--fs-base); line-height: 1.5;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
 .tc.collapsed > :not(.tc-h, .panel-copy-btn, .panel-stop-btn) { display: none; }
 
 .tc-summary-desc {
@@ -1911,9 +1919,10 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 
 /* Collapsing the composer hides the textarea (and file chips /
    autocomplete) but keeps #input-footer -- the button bar below the
-   text area -- visible. */
+   text area -- visible, and over it the line that says who shared the
+   chat (#share-notice): it is why those buttons may be disabled. */
 #input-area.drawer-collapsed > :not(#input-drawer-btn, #input-container) { display: none !important; }
-#input-area.drawer-collapsed #input-container > :not(#input-footer) { display: none !important; }
+#input-area.drawer-collapsed #input-container > :not(#input-footer, #share-notice) { display: none !important; }
 
 #input-area.drawer-collapsed { min-height: 12px; }
 
@@ -1974,6 +1983,36 @@ body.remote-chat.ask-answering #input-container:focus-within {
   border-color: color-mix(in srgb, var(--red) 60%, transparent);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--red) 30%, transparent);
 }
+
+/* The chat on screen is another user's (main.js syncTabAccess): the
+   line over the text box names who shared it.  One shared read-only
+   takes no message: its text box offers nothing to type (no
+   placeholder, no caret), and Stop and the mic are dimmed like Send
+   and the entries of the ... menu, which have their own rules. */
+#share-notice {
+  margin-bottom: var(--space-1-5);
+  color: var(--dim);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+/* The box is enabled while it is the answer box of a question of the
+   user's own task, and then looks like any answer box. */
+body.shared-read-only #task-input:disabled { cursor: not-allowed; }
+
+body.shared-read-only #task-input:disabled::placeholder,
+body.remote-chat.shared-read-only #task-input:disabled::placeholder { color: transparent; }
+
+#stop-btn:disabled,
+#dictate-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* Nor does a reader stop a tool call or deal with a message that
+   waits for the agent: the Stop of a running tool's panel and the
+   Force and Delete of a waiting message are not shown.  A task of
+   the reader's own keeps the Stop of its tool (shared-no-stop is set
+   when the running task is somebody else's). */
+body.shared-no-stop .tc[data-start-ms]:not([data-time-done]) > .panel-stop-btn,
+body.shared-read-only .steer-actions { display: none; }
 
 #input-wrap { display: flex; align-items: flex-start; gap: var(--space-1); }
 #input-text-wrap { flex: 1; min-width: 0; position: relative; }
@@ -5775,9 +5814,10 @@ a.content-binary-note:hover { text-decoration: underline; }
    (a list of many chats must not become a stack of bands).  No
    tooltip: the line is all there is.  Clicking the row opens the chat;
    only the fold button folds the task panels under it.
-   A four-column grid: the first column is the slot of the last
+   A five-column grid: the first column is the slot of the last
    task's status icon (the icon's 12px and the 6px to the title), then
-   the title, then the two buttons.
+   the title, the mark of a shared chat (no width without one), then
+   the two buttons.
    The row's fill (hover, active chat) keeps 8px from the panel's
    edges - the right margin counts the list's scrollbar gutter in, see
    #history-list - and 2px from the next row's.
@@ -5786,7 +5826,7 @@ a.content-binary-note:hover { text-decoration: underline; }
 .history-project-header,
 .history-chat-header {
   display: grid;
-  grid-template-columns: calc(var(--space-3) + var(--space-1-5)) minmax(0, 1fr) auto auto;
+  grid-template-columns: calc(var(--space-3) + var(--space-1-5)) minmax(0, 1fr) auto auto auto;
   align-items: center;
   margin: 1px calc(var(--space-2) - var(--history-gutter, 0px)) 1px var(--space-2);
   background: transparent;
@@ -6063,11 +6103,14 @@ body.remote-chat .running-item.history-active-task:hover {
   transition: opacity var(--dur-base), background var(--dur-base), color var(--dur-base);
 }
 
+.history-chat-header > .sidebar-item-shared,
+.history-project-header > .sidebar-item-shared { grid-column: 3; }
+
 .history-chat-header > .sidebar-item-collapse,
-.history-project-header > .sidebar-item-collapse { grid-column: 3; }
+.history-project-header > .sidebar-item-collapse { grid-column: 4; }
 
 .history-chat-header > .sidebar-item-more,
-.history-project-header > .sidebar-item-more { grid-column: 4; }
+.history-project-header > .sidebar-item-more { grid-column: 5; }
 
 .history-project-header:hover > .sidebar-item-collapse,
 .history-project-header:hover > .sidebar-item-more,
@@ -6227,7 +6270,8 @@ body.remote-chat .running-item.history-active-task:hover {
    the buttons, inset to the icons' edge. */
 .sidebar-item-actions > .sidebar-item-launched,
 .sidebar-item-actions > .history-chat-launched,
-.sidebar-item-actions > .sidebar-item-machine {
+.sidebar-item-actions > .sidebar-item-machine,
+.sidebar-item-actions > .sidebar-item-sharing {
   flex: none;
   margin: 0 var(--space-2-5);
   padding: var(--space-0-5) 0;
@@ -6248,10 +6292,211 @@ body.remote-chat .running-item.history-active-task:hover {
 .sidebar-item-actions > .history-chat-launched > .sidebar-item-launched::before { content: 'Last task '; }
 .sidebar-item-actions > .sidebar-item-machine::before { content: 'on '; }
 
+/* The last of those lines, on a shared item: with how many users it
+   is shared, or who shared it and how (main.js shareMarkText).  A
+   chat's line is there from the start and shows once it has a text. */
+.sidebar-item-actions > .sidebar-item-sharing[hidden] { display: none; }
+
+/* The mark of a shared task, chat or project (main.js makeShareMark):
+   two people after the row's text, in the faintest text step.  The
+   pointer resting on it reads what the menu's last line says. */
+.sidebar-item-shared {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  margin-left: var(--space-1);
+  color: var(--faint);
+}
+
+.sidebar-item-shared[hidden] { display: none; }
+
+/* The share dialog (main.js openShareDialog) takes the place of the
+   lines of the row menu it was opened from, in the same card: the
+   Schedule row editor's fields and buttons (.sidebar-inline-form) at a
+   width of its own (the card is as wide as its longest line, and a
+   line of the dialog may be an address of any length), or at what the
+   sidebar leaves of it: main.js keeps the card that holds the dialog
+   inside the sidebar's width (placeShareMenu).  It draws no hairline
+   over itself as the menu's last lines do. */
+.sidebar-item-actions.sharing > :not(.sidebar-share-form) { display: none; }
+
+.sidebar-item-actions.sharing > .sidebar-share-form {
+  flex: none;
+  width: 300px;
+  max-width: 100%;
+  margin: 0;
+  padding: var(--space-1-5) var(--space-2);
+  border-top: none;
+  white-space: normal;
+  cursor: default;
+}
+
+.sidebar-share-title { font-weight: 600; }
+
+/* The users the item can be shared with, under the box they are
+   searched in: a framed list as tall as its users, three at most
+   (main.js stamps the count), which scrolls past that.  The height is
+   the list's whatever the box filters out, so typing moves nothing
+   under it. */
+.sidebar-share-users {
+  display: flex;
+  flex-direction: column;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.sidebar-share-users[data-rows="2"] { height: 54px; }
+.sidebar-share-users[data-rows="3"] { height: 80px; }
+
+.sidebar-share-user-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.sidebar-share-user-list[hidden] { display: none; }
+
+.sidebar-share-user,
+.sidebar-share-note {
+  display: block;
+  padding: 0 var(--space-2-5);
+  overflow: hidden;
+  line-height: 26px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-share-user { cursor: pointer; }
+
+/* The user under the pointer and, a step stronger as in the other
+   lists a text box drives, the one Enter would choose. */
+.sidebar-share-user:hover { background: var(--hover); }
+.sidebar-share-user[aria-selected="true"] { background: var(--selected); }
+
+.sidebar-share-note { color: var(--faint); }
+.sidebar-share-note[hidden] { display: none; }
+
+/* The access to give: two of them, each a radio button beside the
+   name of the access and, under the name in dimmer text, a sentence
+   or two that say all it gives.  The form's rules for a label (a
+   column) and for an input (a framed text field) are not theirs. */
+.sidebar-share-modes {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.sidebar-inline-form .sidebar-share-mode {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0 var(--space-1-5);
+  align-items: center;
+  cursor: pointer;
+}
+
+.sidebar-inline-form .sidebar-share-mode input {
+  width: auto;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.sidebar-inline-form .sidebar-share-mode input:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sidebar-share-mode-note {
+  grid-column: 2;
+  font-size: var(--fs-md);
+  color: var(--dim);
+}
+
+.sidebar-share-error[hidden] { display: none; }
+
+/* The users the item is shared with, under a hairline: the address,
+   then the access as a small select and the cross that ends the
+   share.  An address too long to have the two beside it takes the
+   line to itself, wrapping rather than hide its end, and they go
+   under it, at the right as in the other rows. */
+.sidebar-share-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-top: var(--space-1-5);
+  border-top: 1px solid var(--border);
+}
+
+.sidebar-share-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-0-5) var(--space-1-5);
+}
+
+.sidebar-share-grantee {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sidebar-share-row-controls {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.sidebar-share-row-mode {
+  flex: none;
+  padding: var(--space-0-5) var(--space-1);
+  font: inherit;
+  font-size: var(--fs-md);
+  color: var(--fg);
+  background: var(--surface2);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.sidebar-share-remove {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--faint);
+  cursor: pointer;
+  transition: background var(--dur-base), color var(--dur-base);
+}
+
+.sidebar-share-remove:hover {
+  color: var(--error);
+  background: var(--hover-strong);
+}
+
+.sidebar-share-row-mode:focus-visible,
+.sidebar-share-remove:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* The row's action icons: ghost icon buttons, faint at rest. */
 .sidebar-item-delete,
 .sidebar-item-copy,
 .sidebar-item-edit,
+.sidebar-item-share,
 .sidebar-item-favorite,
 .sidebar-item-pin {
   flex-shrink: 0; border: none; cursor: pointer; padding: var(--space-0-5) 0; margin-left: var(--space-0-5);
@@ -6267,6 +6512,7 @@ body.remote-chat .running-item.history-active-task:hover {
 .sidebar-item-delete:hover,
 .sidebar-item-copy:hover,
 .sidebar-item-edit:hover,
+.sidebar-item-share:hover,
 .sidebar-item-favorite:hover,
 .sidebar-item-pin:hover {
   color: var(--fg);
@@ -7527,6 +7773,16 @@ body.remote-mobile .project-pin-btn::after { content: ''; position: absolute; in
 /* The first row, the project's name, leaves the corner to the pin. */
 .project-pin-btn + .config-label { margin-right: calc(28px + var(--space-3)); }
 
+/* A shared project says so over its name (projects.js paintAccess):
+   with how many users it is shared, or who shared it and how.  The
+   line leaves the corner to the pin too. */
+.project-sharing {
+  margin: 0 calc(28px + var(--space-3)) var(--space-2) 0;
+  font-size: var(--fs-md);
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
 .project-error { margin: var(--space-2) 0; font-size: var(--fs-md); color: var(--error); }
 
 .project-confirm {
@@ -7543,7 +7799,9 @@ body.remote-mobile .project-pin-btn::after { content: ''; position: absolute; in
 
 /* Flex boxes, which the `hidden` attribute alone would not hide. */
 .project-confirm[hidden],
-.project-delete[hidden] { display: none; }
+.project-delete[hidden],
+.project-pin-btn[hidden],
+.project-actions[hidden] { display: none; }
 
 .project-delete,
 .project-delete-yes { color: var(--error); }

@@ -10,7 +10,9 @@ the DevTools workflow (act, then verify the effect with ``wait_for``,
 instead of re-reading the accessibility tree blindly, plus the two routes
 into the user's own Chrome), is appended to the system prompt by the SEA's
 ``system_prompt`` method, and ``settings`` switches the browser tools on
-(``use_web_tools``), since the workflow is nothing without them.  The text
+(``use_web_tools``), since the workflow is nothing without them.  A guest
+of the machine has neither tool of those two routes, so a guest's run gets
+the workflow without its last section, which is about them.  The text
 used to be the bundled ``browser-devtools`` skill
 (``claude_skills/browser/skills/browser-devtools/SKILL.md``), which the
 model had to think of loading; as a SEA the user picks it, and the whole
@@ -30,14 +32,16 @@ the result should land.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
+from kiss.core import guest
 
 SECTION_HEADING = "## Browser DevTools workflow (devtools)"
 """The heading of the appended section (:data:`SYSTEM_PROMPT`)."""
 
-SYSTEM_PROMPT = f"""\
+_WORKFLOW = f"""\
 {SECTION_HEADING}
 
 The accessibility tree shows what a page *says*; the DevTools tools show what
@@ -109,7 +113,10 @@ Rules of thumb:
 - `wait_for("Loading", disappear=True)`: spinner gone.
 - Timeout cap is 120 s; a shorter timeout plus one retry beats one long
   wait when the outcome is uncertain.
+"""
+"""The workflow up to its last section: all a guest's ``/devtools`` run is told of it."""
 
+_OWNERS_CHROME = """\
 ### Authenticated apps: the user's real Chrome
 
 Two ways in, depending on which browser the task needs:
@@ -134,7 +141,18 @@ Two ways in, depending on which browser the task needs:
 Act with restraint in both: read first, confirm before anything
 irreversible.
 """
-"""The DevTools workflow appended to the system prompt of every ``/devtools`` run."""
+"""The last section of the workflow: the two tools that drive a Chrome of the owner's.
+
+A guest of the machine has neither tool.  Cut line by line where it names
+them, the section would be left with bullets that lost their tool, so it
+is left out whole (:meth:`DevtoolsSea.system_prompt`).
+"""
+
+SYSTEM_PROMPT = _WORKFLOW + "\n" + _OWNERS_CHROME
+"""The DevTools workflow appended to the system prompt of every ``/devtools`` run of the owner's."""
+
+_PASTED_OWNERS_CHROME = re.compile(r"\n{0,2}" + re.escape(_OWNERS_CHROME.rstrip("\n")) + r"\n?")
+"""That section in a prompt that carries it already, with the blank line that sets it off."""
 
 
 class DevtoolsSea(BaseSea):
@@ -156,11 +174,18 @@ class DevtoolsSea(BaseSea):
 
         Idempotent: a prompt that already carries the section (a custom
         base prompt that pasted it in) is returned as is, so the workflow
-        is stated once.
+        is stated once.  In a run for a guest of the machine the
+        workflow ends before its section on the owner's Chrome
+        (:data:`_OWNERS_CHROME`): that section is not appended, and it
+        is cut from a prompt that carries it already.
         """
+        workflow = SYSTEM_PROMPT
+        if guest.active():
+            workflow = _WORKFLOW
+            system_prompt = _PASTED_OWNERS_CHROME.sub("\n", system_prompt)
         if SECTION_HEADING in system_prompt:
             return system_prompt
-        return system_prompt.rstrip("\n") + "\n\n" + SYSTEM_PROMPT
+        return system_prompt.rstrip("\n") + "\n\n" + workflow
 
     def settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         """Switch the browser tools on: the workflow is nothing without them."""

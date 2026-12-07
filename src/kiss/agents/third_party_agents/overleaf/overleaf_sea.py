@@ -19,6 +19,11 @@ feature).  Config lives in ``$KISS_HOME/third_party_agents/overleaf/config.json`
 Overleaf has no inbound message stream, so ``--channel`` poll mode is
 disabled (``main`` passes ``make_backend=None`` to ``channel_main``).
 
+For a guest of the machine (:mod:`kiss.core.guest`) a local file a tool
+reads or writes is one the guest may open (:data:`_open_for_user`; a
+file to write is asked about before anything is fetched), and git runs
+in the guest's sandbox (:meth:`OverleafChannelBackend._git`).
+
 Usage::
 
     agent = OverleafAgent()
@@ -32,6 +37,7 @@ import json
 import os
 import posixpath
 import subprocess
+from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -47,6 +53,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     channel_main,
 )
 from kiss.agents.third_party_agents._overleaf_realtime import fetch_file_tree, flatten_tree
+from kiss.core import guest, user_context
 from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
 
@@ -80,6 +87,9 @@ _STATE_ACTIONS = {
 
 _OVERLEAF_DIR = kiss_home() / "third_party_agents" / "overleaf"
 _config = ChannelConfig(_OVERLEAF_DIR, ("session_cookie",))
+# The ``opener`` of a local file the agent named: ``os.open`` for the owner;
+# a guest's file is one the guest may read (or write, when opened to write).
+_open_for_user = partial(guest.open_file, work_dir="")
 
 
 class OverleafSea(ChannelSea):
@@ -117,6 +127,45 @@ def _error(message: str) -> str:
 def _ok(data: Any) -> str:
     """Return an ``{"ok": true, "result": data}`` JSON string capped at 8000 chars."""
     return json.dumps({"ok": True, "result": data})[:_MAX_OUTPUT]
+
+
+def _local_file(path: str) -> Path:
+    """Return the local file the agent named *path*.
+
+    ``~`` is the home of whoever is current: the home of the OS account
+    for the owner, the guest's own home for a guest of the machine.
+    """
+    ctx = user_context.current()
+    if ctx is not None and (path == "~" or path.startswith("~/")):
+        return Path(ctx.home, path[2:])
+    return Path(path).expanduser()
+
+
+def _write_refusal(path: str) -> str:
+    """Return ``""`` when the local file *path* may be written, else why a guest may not."""
+    return guest.writable(str(_local_file(path)), "")
+
+
+def _read_file(path: str) -> bytes:
+    """Return the bytes of the local file *path*.
+
+    Raises:
+        OSError: The file cannot be read.
+        kiss.core.guest.Refused: A guest of the machine may not read it.
+    """
+    with open(_local_file(path), "rb", opener=_open_for_user) as file:
+        return file.read()
+
+
+def _write_file(path: str, content: bytes) -> None:
+    """Write *content* to the local file *path*.
+
+    Raises:
+        OSError: The file cannot be written.
+        kiss.core.guest.Refused: A guest of the machine may not write it.
+    """
+    with open(_local_file(path), "wb", opener=_open_for_user) as file:
+        file.write(content)
 
 
 def _text_result(path: str, text: str) -> str:
@@ -440,12 +489,15 @@ class OverleafChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status, path, and byte count.
         """
+        refusal = _write_refusal(output_path)
+        if refusal:
+            return _error(refusal)
         resp, err = self._request("GET", path, accept="*/*", **kwargs)
         if resp is None:
             return err
         try:
-            Path(output_path).expanduser().write_bytes(resp.content)
-        except OSError as e:
+            _write_file(output_path, resp.content)
+        except (OSError, guest.Refused) as e:
             return _error(f"could not write {output_path}: {e}")
         return json.dumps({"ok": True, "path": output_path, "bytes": len(resp.content)})
 
@@ -665,8 +717,8 @@ class OverleafChannelBackend(ToolMethodBackend):
             JSON string with ok status and the new ``project_id``.
         """
         try:
-            content = Path(zip_path).expanduser().read_bytes()
-        except OSError as e:
+            content = _read_file(zip_path)
+        except (OSError, guest.Refused) as e:
             return _error(f"could not read {zip_path}: {e}")
         return self._call(
             "POST",
@@ -829,10 +881,13 @@ class OverleafChannelBackend(ToolMethodBackend):
             JSON string with ok status, output path, and byte count.
         """
         try:
+            refusal = _write_refusal(output_path)
+            if refusal:
+                return _error(refusal)
             content, err = self._entity_bytes(project_id, path)
             if content is None:
                 return err
-            Path(output_path).expanduser().write_bytes(content)
+            _write_file(output_path, content)
             return json.dumps({"ok": True, "path": output_path, "bytes": len(content)})
         except Exception as e:
             return _error(str(e))
@@ -870,11 +925,14 @@ class OverleafChannelBackend(ToolMethodBackend):
             JSON string with ok status and the entity id and type.
         """
         try:
-            local = Path(local_path).expanduser()
-            content = local.read_bytes()
+            content = _read_file(local_path)
             folder_id = self._ensure_folder(project_id, folder_path)
             return self._upload(
-                project_id, folder_id, local.name, content, "application/octet-stream"
+                project_id,
+                folder_id,
+                _local_file(local_path).name,
+                content,
+                "application/octet-stream",
             )
         except Exception as e:
             return _error(str(e))
@@ -998,6 +1056,9 @@ class OverleafChannelBackend(ToolMethodBackend):
             JSON string with ok status, path, and byte count, or the
             compile status when no PDF was produced.
         """
+        refusal = _write_refusal(output_path)
+        if refusal:
+            return _error(refusal)
         data, err = self._compile(project_id, False, False)
         if err:
             return err
@@ -1415,23 +1476,43 @@ class OverleafChannelBackend(ToolMethodBackend):
         variables, so the token never lands in ``.git/config``, the
         remote URL, or the process arguments.
 
+        A guest's git is a program run for the guest: it runs in the
+        guest's sandbox (:func:`kiss.core.guest.command`) with *cwd* as
+        its work folder, and gets the token variables from the sandbox
+        launcher instead of the daemon's environment.
+
         Args:
             args: git arguments, e.g. ``["push"]``.
             cwd: Working directory.
 
         Returns:
             ``(returncode, combined stdout+stderr)``.
+
+        Raises:
+            kiss.core.guest.Refused: For a guest of the machine, when
+                *cwd* is not a folder the guest may write or the machine
+                cannot run a program in the sandbox.
         """
         auth = base64.b64encode(f"git:{self._git_token}".encode()).decode()
-        env = {
-            **os.environ,
+        token_env = {
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": "http.extraHeader",
             "GIT_CONFIG_VALUE_0": f"Authorization: Basic {auth}",
         }
+        if guest.active():
+            cwd = os.path.realpath(cwd)
+            refusal = guest.writable(cwd, "")
+            if refusal:
+                raise guest.Refused(refusal)
+        argv, env = guest.command(["git", *args], cwd, extra_env=token_env)
         proc = subprocess.run(
-            ["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=300
+            argv,
+            cwd=cwd,
+            env={**os.environ, **token_env} if env is None else env,
+            capture_output=True,
+            text=True,
+            timeout=300,
         )
         return proc.returncode, (proc.stdout + proc.stderr).strip()
 
@@ -1441,6 +1522,8 @@ class OverleafChannelBackend(ToolMethodBackend):
         Args:
             project_id: The project id.
             dest_dir: Local directory to clone into (must not exist yet).
+                For a guest of the machine its parent folder must exist
+                and be one the guest may write.
 
         Returns:
             JSON string with ok status and git's output.
@@ -1448,8 +1531,10 @@ class OverleafChannelBackend(ToolMethodBackend):
         if not self._git_token:
             return _NO_GIT_TOKEN
         try:
-            dest = str(Path(dest_dir).expanduser())
-            rc, out = self._git(["clone", self._git_remote_url(project_id), dest], ".")
+            dest = str(_local_file(dest_dir))
+            # A guest's git works in the folder the clone is made in.
+            cwd = os.path.dirname(os.path.abspath(dest)) if guest.active() else "."
+            rc, out = self._git(["clone", self._git_remote_url(project_id), dest], cwd)
             return json.dumps({"ok": rc == 0, "path": dest, "output": out[-_MAX_OUTPUT:]})
         except Exception as e:
             return _error(str(e))
@@ -1467,7 +1552,7 @@ class OverleafChannelBackend(ToolMethodBackend):
         if not self._git_token:
             return _NO_GIT_TOKEN
         try:
-            cwd = str(Path(repo_dir).expanduser())
+            cwd = str(_local_file(repo_dir))
             rc, out = self._git(["add", "-A"], cwd)
             steps = [{"step": "add", "rc": rc, "output": out}]
             if rc == 0 and self._git(["diff", "--cached", "--quiet"], cwd)[0] != 0:

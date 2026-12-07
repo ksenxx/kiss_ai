@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from kiss.agents.sorcar import history_columns, persistence
 from kiss.scripts import sync_db
 from kiss.tests.conftest import posix_only
 
@@ -1977,3 +1978,171 @@ def test_a_chat_started_again_after_its_deletion_keeps_its_row(tmp_path: Path) -
         assert rows(path, "SELECT deleted_ts FROM deleted_chats WHERE chat_id = 'again'") == [
             (9000.0,)
         ], flags
+
+
+def _daemon_db(path: Path) -> sqlite3.Connection:
+    """Create a database as the daemon does, with every table of the current release."""
+    conn = sqlite3.connect(path, isolation_level=None)
+    persistence._init_tables(conn)
+    return conn
+
+
+def _sharing(path: Path) -> tuple[list[tuple], list[tuple]]:
+    """Return a database's ``chat_owners`` rows and the ``(kind, object_id)`` of its shares."""
+    return (
+        rows(path, "SELECT chat_id, user FROM chat_owners ORDER BY chat_id"),
+        rows(path, "SELECT kind, object_id FROM shares ORDER BY kind, object_id"),
+    )
+
+
+def test_a_chat_that_arrives_gets_its_owner_and_what_is_deleted_takes_its_shares(
+    tmp_path: Path,
+) -> None:
+    """``chat_owners`` and ``shares`` do not travel; a merge keeps the target's in step.
+
+    A chat whose tasks arrive gets the row the daemon would have written
+    with its first task: the user of its oldest task that is no
+    sub-agent's.  A chat that has a row keeps it, whatever arrives, and
+    a chat of sub-agent rows alone gets none.  A deleted task takes its
+    shares; a deleted chat that has no task left takes its shares and
+    its owner row; the rest stays shared.  A dry run changes neither
+    table, and a target from before the tables is not given them.
+    """
+    source, target, plain = (tmp_path / name for name in ("src.db", "dst.db", "plain.db"))
+    src = make_db(source)
+    src.execute("ALTER TABLE task_history ADD COLUMN user TEXT DEFAULT ''")
+    add_task(src, "new-2", chat_id="chat-new", timestamp=2000.0)
+    add_task(src, "new-1", chat_id="chat-new", timestamp=1000.0)
+    add_task(src, "new-sub", chat_id="chat-new", parent_task_id="new-1", timestamp=500.0)
+    add_task(src, "known-2", chat_id="chat-known", timestamp=500.0)
+    add_task(src, "sub-only", chat_id="chat-sub", parent_task_id="elsewhere")
+    src.execute(
+        "UPDATE task_history SET user = 'ann@example.org'"
+        " WHERE id IN ('new-1', 'new-sub', 'known-2')"
+    )
+    src.execute("UPDATE task_history SET user = 'bob@example.org' WHERE id = 'new-2'")
+    _tombstone(src, "deleted_tasks", "gone-task", 5000.0)
+    _tombstone(src, "deleted_chats", "chat-gone", 5000.0)
+    src.close()
+    dst = _daemon_db(target)
+    add_task(dst, "known-1", chat_id="chat-known", timestamp=900.0)
+    add_task(dst, "gone-task", chat_id="chat-known", timestamp=950.0)
+    add_task(dst, "gone-1", chat_id="chat-gone", timestamp=100.0)
+    dst.executemany(
+        "INSERT INTO chat_owners VALUES (?, 'cy@example.org')", [("chat-known",), ("chat-gone",)]
+    )
+    dst.executemany(
+        "INSERT INTO shares VALUES (?, ?, 'bob@example.org', 'read', 'cy@example.org', 1.0)",
+        [("task", "known-1"), ("task", "gone-task"), ("task", "gone-1"),
+         ("chat", "chat-known"), ("chat", "chat-gone"), ("project", "chat-gone")],
+    )
+    dst.close()
+    before = _sharing(target)
+
+    assert sync(str(source), str(target), "--dry-run").returncode == 0
+    assert _sharing(target) == before
+    done = sync(str(source), str(target))
+
+    assert done.returncode == 0, done.stderr
+    assert task_ids(target) == ["known-1", "known-2", "new-1", "new-2", "new-sub", "sub-only"]
+    after = (
+        [("chat-known", "cy@example.org"), ("chat-new", "ann@example.org")],
+        [("chat", "chat-known"), ("project", "chat-gone"), ("task", "known-1")],
+    )
+    assert _sharing(target) == after
+    assert sync(str(source), str(target)).returncode == 0
+    assert _sharing(target) == after
+
+    # A target from before the tables gets its tasks and neither table.
+    make_db(plain).close()
+    assert sync(str(source), str(plain)).returncode == 0
+    assert "chat-new" in {row[0] for row in rows(plain, "SELECT chat_id FROM task_history")}
+    assert rows(
+        plain, "SELECT name FROM sqlite_master WHERE name IN ('chat_owners', 'shares')"
+    ) == []
+
+
+def test_a_deleted_task_ends_what_its_share_in_full_mode_allowed(tmp_path: Path) -> None:
+    """A task deleted on another machine ends here what its share in full mode allowed.
+
+    Whoever was shared a task in full mode got a share in full mode of
+    each task they added to its chat after it; the daemon ends those
+    with the share (``persistence._end_follow_up_shares``), and so does
+    a merge that deletes the task.  Bob loses the one of the task he
+    added to the chat.  What stays: his share of a task of that chat
+    that is not his, the one of his task in another chat, Ann's share
+    of his task, and Dan's of his own, as Dan had the deleted task to
+    read only; and what is no share in full mode of a task: Bob's
+    share to read only of another task he added, and his share of a
+    chat that has the id of his task.
+    """
+    source, target = tmp_path / "src.db", tmp_path / "dst.db"
+    src = make_db(source)
+    _tombstone(src, "deleted_tasks", "shared", 5000.0)
+    src.close()
+    dst = _daemon_db(target)
+    users = {
+        "shared": "cy", "cys": "cy", "bobs": "bob", "bobread": "bob", "elsewhere": "bob",
+        "dans": "dan",
+    }
+    for task_id, user in users.items():
+        add_task(dst, task_id, chat_id="bobs" if task_id == "elsewhere" else "chat")
+        dst.execute(
+            "UPDATE task_history SET user = ? WHERE id = ?", (f"{user}@example.org", task_id)
+        )
+    dst.executemany(
+        "INSERT INTO shares VALUES (?, ?, ?, ?, 'cy@example.org', 1.0)",
+        [(kind, shared_id, f"{grantee}@example.org", mode) for kind, shared_id, grantee, mode in (
+            ("task", "shared", "bob", "full"), ("task", "bobs", "bob", "full"),
+            ("task", "cys", "bob", "full"), ("task", "elsewhere", "bob", "full"),
+            ("task", "bobs", "ann", "full"), ("task", "shared", "dan", "read"),
+            ("task", "dans", "dan", "full"), ("task", "bobread", "bob", "read"),
+            ("chat", "bobs", "bob", "full"),
+        )],
+    )
+    dst.close()
+    twin = Path(shutil.copy(target, tmp_path / "twin.db"))
+
+    done = sync(str(source), str(target))
+
+    assert done.returncode == 0, done.stderr
+    assert task_ids(target) == ["bobread", "bobs", "cys", "dans", "elsewhere"]
+    shared = [
+        ("chat", "bobs", "bob@example.org", "full"), ("task", "bobread", "bob@example.org", "read"),
+        ("task", "bobs", "ann@example.org", "full"), ("task", "cys", "bob@example.org", "full"),
+        ("task", "dans", "dan@example.org", "full"),
+        ("task", "elsewhere", "bob@example.org", "full"),
+    ]
+    of_whom = "SELECT kind, object_id, grantee, mode FROM shares ORDER BY kind, object_id, grantee"
+    assert rows(target, of_whom) == shared
+    # No sync writes a share, so nothing brings one back: a second one changes none.
+    assert sync(str(source), str(target)).returncode == 0
+    assert rows(target, of_whom) == shared
+    # The merge runs where the daemon's code is not, so each states the rule itself: on
+    # the database as it was, the daemon's ends the same shares with Bob's of the task.
+    daemon = sqlite3.connect(twin, isolation_level=None)
+    persistence._end_follow_up_shares(daemon, "task", "shared", "bob@example.org")
+    daemon.execute("DELETE FROM shares WHERE kind = 'task' AND object_id = 'shared'")
+    daemon.close()
+    assert rows(twin, of_whom) == shared
+
+
+def test_owners_are_not_worked_out_from_tasks_that_record_no_user(tmp_path: Path) -> None:
+    """A target with ``chat_owners`` whose tasks have no ``user`` column is left as it is.
+
+    No daemon makes such a database (it adds the column before it
+    creates the table); the merge must not trip over one all the same.
+    """
+    source, target = tmp_path / "src.db", tmp_path / "dst.db"
+    src = make_db(source)
+    add_task(src, "t1", chat_id="chat")
+    src.close()
+    dst = make_db(target)
+    dst.execute(history_columns.OWNER_DDL)
+    dst.close()
+
+    done = sync(str(source), str(target))
+
+    assert done.returncode == 0, done.stderr
+    assert task_ids(target) == ["t1"]
+    assert rows(target, "SELECT * FROM chat_owners") == []

@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AbstractContextManager, ExitStack, suppress
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
@@ -47,6 +47,7 @@ from kiss.agents.sorcar.persistence import (
     _append_chat_event,
     _chat_project,
     _close_thread_db,
+    _next_task_parent_among,
     _save_task_extra,
     _save_task_result,
     _set_chat_project,
@@ -81,7 +82,7 @@ from kiss.agents.sorcar.sorcar_agent import (
 )
 from kiss.agents.sorcar.task_classifier import classification_enabled
 from kiss.core import config as config_module
-from kiss.core import tool_interrupt
+from kiss.core import guest, sandbox, tool_interrupt, user_context
 from kiss.core.llm_reply import LLMReply
 from kiss.core.locked import _race_delay, locked_call
 from kiss.core.models.model import Attachment, framework_flags_over
@@ -90,13 +91,19 @@ from kiss.core.models.model_info import (
     custom_model_config,
     get_available_models,
     get_default_model,
+    get_model_provider,
     is_known_model,
 )
 from kiss.core.printer import parse_result_yaml
 from kiss.core.tool_verdict import Verdict
-from kiss.core.user_config import build_model_config, load_config
+from kiss.core.user_config import (
+    API_KEY_ENV_VARS,
+    build_model_config,
+    load_config,
+    stored_api_keys,
+)
 from kiss.core.utils import is_root_dir
-from kiss.server import agent_state
+from kiss.server import access, agent_state, user_store
 from kiss.server.agent_state import AgentState
 from kiss.server.browser_tab import BrowserTabService
 from kiss.server.json_printer import (
@@ -104,12 +111,18 @@ from kiss.server.json_printer import (
     JsonPrinter,
     continued_task_of,
     name_prompts,
+    owner_wrote,
     prompt_ids_of,
+    reaches_agent,
+    run_user,
     sent_by,
     stamp_event_ts,
     user_of,
 )
 from kiss.server.tab_registry import TabRegistry
+
+if TYPE_CHECKING:
+    from kiss.server.commands import _Sender
 
 logger = logging.getLogger(__name__)
 
@@ -375,10 +388,44 @@ def _retagged(task: str) -> str:
     )
 
 
+def _owner_sent(user: str) -> bool:
+    """Whether a queued message that *user* sent is the owner's of this machine.
+
+    Judged as ``ServerApi.dispatch`` stamps a command (``isOwner``):
+    nobody's and the owner's own address are the owner's, a guest's of
+    this machine is not, and any other address (a user of another
+    daemon, whose link forwards their commands) only on a machine that
+    is signed in nowhere, which serves that daemon's owner.
+    """
+    return owner_wrote(user, access.viewer_of({"isOwner": True}))
+
+
+_ROUTING_FIELDS = ("type", "tabId", "chatId", "workDir", "model")
+"""The fields of a finished ``run`` command that say where a run goes, not what is asked of it.
+
+All that the re-run of a message another user queued on that run takes
+from its command (``TaskRunner._redispatch_leftover_prompts``): the
+tab, the chat, and the folder and the model that are then settled for
+the message's own sender.
+"""
+
+
+def _own_message(viewer: access.Viewer, user: str) -> bool:
+    """Whether a queued message that *user* sent is *viewer*'s own, whom a run acts for.
+
+    A guest's own carry the guest's address; the owner's are what the
+    owner sent from any connection (:func:`_owner_sent`).  The rule by
+    which a running agent is given a message
+    (:func:`~kiss.server.json_printer.reaches_agent`).
+    """
+    return _owner_sent(user) if viewer.owner else viewer.owns(user)
+
+
 def _drain_followup_subtasks(
     state: AgentState,
     last: bool,
     cut: int | None,
+    viewer: access.Viewer,
 ) -> tuple[list[str], list[list[Attachment]]]:
     """Under ``STATE_LOCK``: take the queued follow-ups the subtask loop can run itself.
 
@@ -393,8 +440,17 @@ def _drain_followup_subtasks(
     re-submits them in order as the tab's next runs, and a ``<task>``
     message typed meanwhile follows them there
     (:func:`_pending_message_reruns`).
+
+    Nor can a follow-up that somebody other than *viewer*, whom the
+    run acts for, sent (:func:`_own_message`): a task runs as its
+    sender, with that user's files, keys and sandbox.  The drain stops
+    before the first such follow-up too, which is left with the rest.
     """
     tasks = state.queued_followup_tasks
+    foreign = next(
+        (i for i, t in enumerate(tasks) if not _own_message(viewer, user_of(t))), len(tasks),
+    )
+    cut = foreign if cut is None else min(cut, foreign)
     taken, files = tasks[:cut], state.queued_followup_files[:cut]
     del tasks[:cut]
     del state.queued_followup_files[:cut]
@@ -405,6 +461,18 @@ def _drain_followup_subtasks(
         state.queued_followup_files.clear()
         state.followup_queue_closed = True
     return taken, files
+
+
+def _queue_message(state: AgentState | None, message: str) -> None:
+    """Under ``STATE_LOCK``: queue *message* on the run of *state* as a message typed into it is.
+
+    Called with what was sent as the answer to a question of the run by
+    somebody the run does not act for.  An answer comes through the
+    queue of a state, so there is one.
+    """
+    assert state is not None
+    state.pending_user_messages.append(message)
+    state.pending_user_attachments.append([])
 
 
 def _pending_message_reruns(state: AgentState) -> list[tuple[str, list[Attachment]]]:
@@ -418,7 +486,8 @@ def _pending_message_reruns(state: AgentState) -> list[tuple[str, list[Attachmen
     ``<task>`` message is a re-run of its own with its own files —
     never joined with a plain one, which ``parse_task_tags`` would then
     drop, and never given another message's files.  The two lists are
-    index-aligned by their one writer, ``_route_prompt_to_owner``.
+    index-aligned by their writers, ``_route_prompt_to_owner`` and
+    :func:`_queue_message`.
     """
     reruns: list[tuple[str, list[Attachment]]] = []
     joinable = False  # the last re-run is a plain prompt, which a plain message of its user joins
@@ -1231,6 +1300,119 @@ def _save_subtask_extra(
     )
 
 
+_CLI_PROVIDERS = frozenset({"Claude Code CLI", "Codex CLI"})
+"""The providers (:func:`get_model_provider`) whose models are a program of the owner's account.
+
+A ``cc/`` or ``codex/`` model is the ``claude`` or ``codex`` command,
+started under the OS account of the daemon and signed in with the
+owner's plan.
+"""
+
+
+def _sender_context(viewer: access.Viewer) -> AbstractContextManager[object]:
+    """Return the context a task of *viewer* runs in, to be entered around all of it.
+
+    The owner's (and nobody's: the scheduler's) is no guest context,
+    whatever the calling thread started with.  A guest's is the guest
+    context with the guest's store held open
+    (:meth:`~kiss.server.user_store.UserStores.use`), so that the
+    files, keys, settings and programs of the task are the guest's own
+    from its first step to its last.  Entering it blocks while a
+    sealed store is opened, and raises what the store does when it
+    cannot be.
+
+    Args:
+        viewer: Who the task acts for.
+
+    Raises:
+        kiss.core.guest.Refused: *viewer* is a guest and this machine
+            cannot seal a store or cannot confine a guest's programs;
+            the text is the reason.
+    """
+    if viewer.owner:
+        return user_context.use(None)
+    stores = user_store.default()
+    unavailable = stores.available() or sandbox.available()
+    if unavailable:
+        raise guest.Refused(unavailable)
+    return stores.use(viewer.user)
+
+
+def _in_context_of(viewer: access.Viewer) -> bool:
+    """Whether the calling thread runs for *viewer*: in that guest's context, in none for the owner.
+
+    Args:
+        viewer: Who a command acts for.
+    """
+    current = user_context.current()
+    if viewer.owner:
+        return current is None
+    return current is not None and current.user == viewer.user
+
+
+def _run_folder(viewer: access.Viewer, requested: str) -> str:
+    """Return the folder a task of *viewer* works in when it asks for *requested*.
+
+    The owner's is *requested*.  A guest's is *requested* when it is in
+    the guest's home or shared with the guest in full mode, else the
+    work folder of the guest's home (:func:`kiss.core.guest.work_dir`,
+    which reads the guest context of the calling thread).  Blocking for
+    a guest (reads the history).
+
+    Args:
+        viewer: Who the task acts for.
+        requested: The folder asked for; may be empty.
+    """
+    if viewer.owner:
+        return requested
+    return guest.work_dir(requested, access.shared_folders(viewer))
+
+
+def _own_api_keys() -> dict[str, str]:
+    """Return the API keys the calling guest stored for themselves; none for the owner.
+
+    What a guest's run adds to its overlay
+    (:func:`kiss.core.config.run_overlay`), so that the model calls the
+    daemon makes for it use the guest's own key of a provider where
+    the guest has one and the machine's elsewhere.  Only the variables
+    of :data:`~kiss.core.user_config.API_KEY_ENV_VARS` count, as for a
+    project's keys: the guest's store is the guest's to write, and no
+    other field of the configuration is a guest's to set.
+    """
+    if not guest.active():
+        return {}
+    return {
+        name: value for name, value in stored_api_keys().items()
+        if name in API_KEY_ENV_VARS and value
+    }
+
+
+def _guest_run_refusal(cmd: dict[str, Any], model: str) -> str:
+    """Return why a guest may not have the run of *cmd* on *model*; ``""`` when they may.
+
+    A guest's task runs now, in the guest's sandbox, on a model the
+    daemon calls itself.  What reaches past that is the owner's alone:
+    a scheduled run (``cronJob``, settled before the SEA ran), a run
+    in a Docker container (the owner's Docker daemon) and a
+    command-line model (:data:`_CLI_PROVIDERS`).
+
+    Args:
+        cmd: The ``run`` command, after its SEA settled its fields.
+        model: The model the run is about to start on.
+    """
+    if cmd.get("cronJob"):
+        return "Scheduled tasks are not available to a guest of this machine."
+    docker_image = cmd.get("dockerImage")
+    if isinstance(docker_image, str) and docker_image:
+        return "Docker mode is not available to a guest of this machine."
+    if get_model_provider(model) in _CLI_PROVIDERS:
+        return (
+            f'The command-line model "{model}" is not available to a guest of this machine.'
+            "  Pick another model."
+        )
+    return ""
+
+
 class _TaskRunnerMixin:
     """Task-lifecycle methods (run, stop, user-question callback)."""
 
@@ -1245,6 +1427,8 @@ class _TaskRunnerMixin:
         tab_registry: TabRegistry
 
         def _tab_model(self, tab_id: str) -> str: ...
+        def _tab_viewer(self, tab_id: str) -> access.Viewer: ...
+        def revoke(self, grantee: str | None = None) -> None: ...
         def _registry_update_tab(
             self,
             tab_id: str,
@@ -1259,6 +1443,10 @@ class _TaskRunnerMixin:
         ) -> int: ...
         def _dispose_if_closed(self, tab_id: str) -> None: ...
         def _cmd_run(self, cmd: dict[str, Any]) -> None: ...
+        def _refuse_run(
+            self, tab_id: str, text: str, lost: str = "", cmd: dict[str, Any] | None = None,
+        ) -> None: ...
+        def _sender(self, cmd: dict[str, Any]) -> _Sender: ...
         def _broadcast_run_notice(self, cmd: dict[str, Any], tab_id: str) -> None: ...
         def _refuse_unanswered_prompts(self, tab_id: str, prompts: list[str]) -> None: ...
         def _shown_own_state_locked(self, tab_id: str) -> AgentState | None: ...
@@ -1445,7 +1633,25 @@ class _TaskRunnerMixin:
         return overridden
 
     def _run_task(self, cmd: dict[str, Any]) -> None:
-        """Run the agent with the given task.
+        """Run the agent with the task of *cmd*, as the user who sent it.
+
+        A task acts for its sender from its first step to its last
+        (:func:`_sender_context`): the owner's in no guest context, a
+        guest's in the guest context with the guest's store held open.
+        :meth:`_run_task_as_sender` enters that context inside its
+        cleanup guarantee; it is left here, once that cleanup is over,
+        so what the cleanup disposes of and re-dispatches is still
+        done as the sender.
+
+        Args:
+            cmd: The ``run`` command, stamped with its sender
+                (``ServerApi.dispatch``).
+        """
+        with ExitStack() as sender_scope:
+            self._run_task_as_sender(cmd, sender_scope)
+
+    def _run_task_as_sender(self, cmd: dict[str, Any], sender_scope: ExitStack) -> None:
+        """Run the agent with the given task, in the context of its sender.
 
         An outer try/finally guarantees that ``status: running: False``
         is **always** broadcast when this method exits, regardless of
@@ -1457,6 +1663,12 @@ class _TaskRunnerMixin:
         clearing ``state.task_thread`` and the ``running=False``
         broadcast, bricking the tab (``_cmd_run`` queues instead of
         running while ``task_thread`` is set) until a daemon restart.
+
+        Args:
+            cmd: The ``run`` command.
+            sender_scope: Where the sender's context is entered
+                (:func:`_sender_context`): the caller leaves it after
+                this method's cleanup.
         """
         tab_id = cmd.get("tabId", "")
         start_ms = int(time.time() * 1000)
@@ -1496,6 +1708,12 @@ class _TaskRunnerMixin:
             if client_task_id:
                 status_start["taskId"] = client_task_id
             self.printer.broadcast(status_start)
+            # From here on the run is its sender's, the SEA below
+            # included: a guest runs the SEAs a guest may, reads the
+            # guest's own settings and keys, and starts programs in
+            # the guest's sandbox.  Opening a sealed store takes a
+            # while, so the tab shows the run first.
+            sender_scope.enter_context(_sender_context(self._sender(cmd).viewer))
             # Agent-script overrides (wire field ``seaPath``) rewrite the
             # run command's parameter fields, so they run FIRST — before
             # any field is read, including the ``chatId`` that
@@ -1540,6 +1758,13 @@ class _TaskRunnerMixin:
                     # (``resolve_settings`` drops ``""``): it names the
                     # chat to resume.
                     override_chat_id = str(cmd["chatId"])
+                    # The chat the command named passed ``_cmd_run``'s
+                    # gate; the script's has not been asked about yet.
+                    refusal = access.refusal(
+                        self._sender(cmd).mode("chat", override_chat_id), access.FULL,
+                    )
+                    if refusal:
+                        raise guest.Refused(refusal)
                     locked_call(
                         self._state_lock,
                         self._put_run_on_chat_locked,
@@ -1619,6 +1844,12 @@ class _TaskRunnerMixin:
                     setup_fail_text,
                     tab_id,
                 )
+            elif isinstance(exc, guest.Refused):
+                # What a guest may not have (this machine cannot seal
+                # or confine, a schedule, Docker, a command-line
+                # model): the reason is the task's error as it stands.
+                logger.info("Task refused: tab_id=%s reason=%s", tab_id, exc)
+                setup_fail_text = str(exc)
             else:
                 logger.warning(
                     "Task setup failed: tab_id=%s error=%s",
@@ -1727,10 +1958,27 @@ class _TaskRunnerMixin:
         key (``_state_key``) to the state that has just been torn down.
         Each re-run goes out under the ids of the messages it stands
         for (``promptIds``) and as a command of the user who sent them
-        (``user``: another user may have typed into the run), and a
+        (``user`` and ``isOwner``: another user may have typed into the
+        run), admitted in that user's context (:func:`_sender_context`)
+        as a command of theirs is, and a
         ``<task>`` message sent to continue
         a task its sender had loaded as the continuation of that one
         (its own ``continueTaskId``, :func:`continued_task_of`).
+
+        What the finished run's sender asked of that run is theirs
+        alone.  The re-run of a message somebody else sent
+        (:func:`_own_message`) takes from the finished command where a
+        run goes (:data:`_ROUTING_FIELDS`) and nothing else: no
+        instruction to the model, file, key or setting of the other
+        user.  Its folder and its model are then settled for its own
+        sender, as those of any command of theirs are
+        (:meth:`_apply_project_defaults`, :func:`_guest_run_refusal`).
+
+        A re-run this machine does not take from its sender (a guest's,
+        where no store can be sealed or no program confined:
+        :func:`_sender_context`) is turned down as a re-run that
+        ``_cmd_run`` refuses is (``_refuse_run``): the message goes back
+        with the reason, in the tab of the run that has ended.
 
         The tab is free from the run's release on, so it can be closed
         before a re-run is admitted.  Each re-run says what it is
@@ -1745,11 +1993,17 @@ class _TaskRunnerMixin:
         """
         stamps = ("taskId", "_state_key", "promptId", "continueTaskId")
         base = {k: v for k, v in cmd.items() if k not in stamps}
+        routing = {k: cmd[k] for k in _ROUTING_FIELDS if k in cmd}
+        ran_for = self._sender(cmd).viewer
         for prompt, files in reruns:
-            followup = dict(base)
+            own = _own_message(ran_for, user_of(prompt))
+            followup = dict(base if own else routing)
             followup["prompt"] = str(prompt)
             followup["promptIds"] = prompt_ids_of(prompt)
             followup["user"] = user_of(prompt)
+            if not own or followup["user"] != str(cmd.get("user") or ""):
+                # Not the sender of the run, whose stamps *base* carries.
+                followup["isOwner"] = _owner_sent(followup["user"])
             followup["_leftover"] = True
             continued = continued_task_of(prompt)
             if continued:
@@ -1759,7 +2013,15 @@ class _TaskRunnerMixin:
                 for att in files
             ]
             try:
-                self._cmd_run(followup)
+                try:
+                    with _sender_context(self._sender(followup).viewer):
+                        self._cmd_run(followup)
+                except guest.Refused as refused:
+                    # This machine runs no task of a guest's (no sandbox, no stores): the
+                    # message is handed back with the reason, where ``_cmd_run`` hands back
+                    # a re-run it refuses (the tab of the run that has ended).
+                    tab_id = str(followup.get("tabId") or "")
+                    self._refuse_run(tab_id, str(refused), cmd=followup)
             except BaseException:
                 logger.debug("Leftover prompt re-dispatch error", exc_info=True)
 
@@ -2309,6 +2571,30 @@ class _TaskRunnerMixin:
         state.chat_id = chat_id
         self._tab_chat_views[tab_id] = chat_id
 
+    def _named_project(self, cmd: dict[str, Any], chat_id: str) -> object:
+        """Return the project the run *cmd* starts puts its chat in: its ``projectId``, if it may.
+
+        Only the owner of a chat moves it between projects, and a chat
+        that has no task yet is its sender's.  A run somebody else
+        sends into the chat (it was shared with them in full mode)
+        leaves the chat in the project it is in, whatever the page
+        that sent it lists the chat under.  Blocking unless every chat
+        is the sender's (reads the history).
+
+        Args:
+            cmd: The ``run`` command.
+            chat_id: The chat the run is on.
+
+        Returns:
+            The command's ``projectId`` (a project's id, ``""`` for
+            none, anything else when the page named none), or ``None``
+            when its sender may not move the chat.
+        """
+        named = cmd.get("projectId")
+        if isinstance(named, str) and self._sender(cmd).mode("chat", chat_id) != access.OWNER:
+            return None
+        return named
+
     def _apply_project_defaults(self, cmd: dict[str, Any], chat_id: str) -> None:
         """Settle the folder of the run *cmd* starts, and its model when its tab or project has one.
 
@@ -2338,20 +2624,22 @@ class _TaskRunnerMixin:
         existing directory named by its absolute path, or is a
         file-system root, is passed over with a warning.
 
+        A guest's task runs in the folder so settled when it is the
+        guest's to work in, and else in the work folder of the guest's
+        home (:func:`_run_folder`).
+
         Args:
             cmd: The ``run`` command, completed in place.
             chat_id: The chat the run was admitted on.
         """
         picked_folder, picked_model = self.tab_registry.picks(cmd.get("tabId", ""))
-        project = projects.run_project(chat_id, cmd.get("projectId"))
+        project = projects.run_project(chat_id, self._named_project(cmd, chat_id))
         if project is not None and not cmd.get("parentTaskId"):
             cmd["workDir"] = ""
         elif not cmd.get("workDir") and picked_folder:
             cmd["workDir"] = picked_folder
         if not cmd.get("model") and picked_model:
             cmd["model"] = picked_model
-        if cmd.get("workDir") and cmd.get("model"):
-            return
         settings = projects.stored_settings(project)
         if not cmd.get("workDir"):
             folder = settings.get("default_work_dir", "")
@@ -2366,17 +2654,21 @@ class _TaskRunnerMixin:
             cmd["workDir"] = folder or self.work_dir
         if not cmd.get("model") and settings.get("default_model"):
             cmd["model"] = settings["default_model"]
+        cmd["workDir"] = _run_folder(self._sender(cmd).viewer, cmd["workDir"])
 
     def _enter_project(self, cmd: dict[str, Any], chat_id: str) -> dict[str, Any]:
         """Put the run's chat in the project *cmd* names; return its project's settings.
 
         A string ``projectId`` on the command is the project the page
         lists the chat in (``""``: none): the chat is moved there and
-        every page told (:meth:`_move_chat_to_project`).  The settings
+        every page told (:meth:`_move_chat_to_project`), when the
+        run's sender may move it (:meth:`_named_project`).  The settings
         returned are those of the project the chat is in afterwards.  The calling
         context's ``Config`` overlay (:func:`kiss.core.config.run_overlay`,
-        opened by :meth:`_run_task`) gets that project's API keys and
-        switches, and a project that drives the user's Chrome has the
+        opened by :meth:`_run_task`) gets the API keys a guest stored
+        for themselves (:func:`_own_api_keys`), then that project's
+        switches and, in a run of the project's creator, its API keys;
+        and a project that drives the user's Chrome has the
         bridge started for its task.
 
         Args:
@@ -2388,7 +2680,7 @@ class _TaskRunnerMixin:
             What the chat's project overrides
             (:func:`~kiss.agents.sorcar.projects.run_settings`).
         """
-        named = cmd.get("projectId")
+        named = self._named_project(cmd, chat_id)
         if isinstance(named, str):
             self._move_chat_to_project(chat_id, named)
         settings = projects.run_settings(chat_id)
@@ -2396,6 +2688,7 @@ class _TaskRunnerMixin:
         cmd["_project_model"] = settings.get("default_model", "")
         overlay = config_module.current_run_overlay()
         if overlay is not None:
+            overlay.update(_own_api_keys())
             overlay.update(projects.overlay_fields(settings))
         if settings.get("chrome_bridge"):
             chrome_bridge.start_if_enabled(True)
@@ -2426,14 +2719,26 @@ class _TaskRunnerMixin:
         then the printer's delivery lock.  The broadcast hands the event
         to the event loop: no socket is written under the lock.
 
+        The tabs of a connected user who reaches the chat otherwise
+        after the move (it entered or left a project that is shared
+        with them) are then shown what that user may see
+        (``AgentServer.revoke``), as after a ``setChatProject`` command.
+
         Args:
             chat_id: The run's chat; ``""`` when it has none yet.
             project_id: The project the run's command names.
         """
         # Imported here, not at the top: ``commands`` imports this module.
-        from kiss.server.commands import _PROJECTS_PUBLISH_LOCK
+        from kiss.server.commands import _PROJECTS_PUBLISH_LOCK, mode_of
 
+        if _chat_project(chat_id) == project_id:
+            return
+        viewers = list(self.printer.connected_viewers().values())
+        reached = [mode_of(viewer, "chat", chat_id) for viewer in viewers]
         locked_call(_PROJECTS_PUBLISH_LOCK, self._publish_chat_move, chat_id, project_id)
+        for viewer, before in zip(viewers, reached):
+            if mode_of(viewer, "chat", chat_id) != before:
+                self.revoke(viewer.user)
 
     def _publish_chat_move(self, chat_id: str, project_id: str) -> None:
         """Under the projects' publication lock: store the move, hand its event to the printer.
@@ -2463,14 +2768,31 @@ class _TaskRunnerMixin:
             )
 
     def _tell_chat_project(self, chat_id: str, project_id: str, told: list[bool]) -> None:
-        """Hand the ``chatProject`` of a stored move to the printer and note it in *told*."""
-        # The empty stamp makes it a global event: sent from the
+        """Hand the ``chatProject`` of a stored move to the printer and note it in *told*.
+
+        One event per connected user who may read the chat, as a
+        ``setChatProject`` command's (``commands._publish_chat_project``):
+        somebody who may not see the project is told the chat is in
+        none, and whoever does not own the chat is nudged to ask for
+        their history again (``tasks_updated``), since the chat may be
+        theirs to see, or no longer, through the project it entered or
+        left.
+        """
+        # Imported here, not at the top: ``commands`` imports this module.
+        from kiss.server.commands import mode_of
+
+        # The empty stamp makes each a global event: sent from the
         # run's thread without one, it would be a copy of the
-        # run's task and reach only the tabs that show it.
-        self.printer.broadcast({
-            "type": "chatProject", "chatId": chat_id, "projectId": project_id,
-            "tabId": "",
-        })
+        # run's task, recorded with its events.
+        for user, viewer in self.printer.connected_viewers().items():
+            mode = mode_of(viewer, "chat", chat_id)
+            if mode:
+                seen = project_id if mode_of(viewer, "project", project_id) else ""
+                self.printer.broadcast_to_user(user, {
+                    "type": "chatProject", "chatId": chat_id, "projectId": seen, "tabId": "",
+                })
+            if mode != access.OWNER:
+                self.printer.broadcast_to_user(user, {"type": "tasks_updated", "tabId": ""})
         told.append(True)
 
     def _tell_cut_chat_move(self, chat_id: str, project_id: str, told: list[bool]) -> None:
@@ -2499,7 +2821,8 @@ class _TaskRunnerMixin:
         already showed, which asks the daemon for nothing) or else the
         task the tab was opened at
         (:meth:`_take_opened_task_pin_locked`).  The pin is consumed
-        either way: the page's click is the later one.
+        either way: the page's click is the later one.  A task the
+        run's sender may not read is not continued.
 
         Args:
             cmd: The ``run`` command.
@@ -2508,10 +2831,13 @@ class _TaskRunnerMixin:
 
         Returns:
             The task id, or ``""`` when the run continues its chat's
-            last task.
+            last task (the last its sender may read).
         """
         opened = locked_call(self._state_lock, self._take_opened_task_pin_locked, tab_id, chat_id)
-        return _continued_task_named(cmd) or opened
+        task_id = _continued_task_named(cmd) or opened
+        if task_id and not self._sender(cmd).mode("task", task_id):
+            return ""
+        return task_id
 
     def _subscribe_launching_tab_locked(self, task_id: str, chat_id: str, tab_id: str) -> None:
         """Under ``_state_lock``: subscribe the launching *tab_id* to *task_id*'s stream.
@@ -2559,8 +2885,20 @@ class _TaskRunnerMixin:
         # show the raw ``/xxx text`` the user typed.
         _raw_display = cmd.get("displayPrompt")
         display_prompt = _raw_display if isinstance(_raw_display, str) else prompt
-        work_dir = cmd.get("workDir") or self.work_dir
+        # Whose run this is.  ``_run_task`` entered that user's context:
+        # nothing of a guest's run happens outside it, where the files
+        # and programs below would be the owner's.
+        viewer = self._sender(cmd).viewer
+        if not _in_context_of(viewer):
+            raise guest.Refused("This task was not started as the user who sent it.")
+        work_dir = _run_folder(viewer, cmd.get("workDir") or self.work_dir)
         active_file = cmd.get("activeFile")
+        if not viewer.owner and (
+            not isinstance(active_file, str) or guest.readable(active_file, work_dir)
+        ):
+            # The file open in a guest's editor is named to the run
+            # only when it is one the guest may read.
+            active_file = None
         # Caller-supplied custom base system prompt (wire field
         # ``systemPrompt``).  Non-blank replaces the default SYSTEM.md
         # prompt for the agent and its sub-agents; anything else
@@ -2584,6 +2922,10 @@ class _TaskRunnerMixin:
         tab_id = cmd.get("tabId", "")
         state = self._resolve_run_state(cmd)
         model = cmd.get("model") or self._tab_model(tab_id)
+        if not viewer.owner:
+            not_for_guests = _guest_run_refusal(cmd, model)
+            if not_for_guests:
+                raise guest.Refused(not_for_guests)
 
         agent = locked_call(self._state_lock, _ensure_agent, state)
         agent._tab_id = tab_id
@@ -2631,11 +2973,26 @@ class _TaskRunnerMixin:
         agent.user = (
             _task_user(parent_task_id, _stamped_user) if parent_task_id else _stamped_user
         )
+        # What that user may read of the chat: the run continues the
+        # latest task among it and inherits nothing outside it.  Set
+        # unconditionally, like the user.
+        agent.readable_tasks = access.visible_tasks_sql(viewer)
+        # A task of theirs that follows one shared with them in full
+        # mode is shared with them (``persistence._add_task``); not a
+        # sub-task, and nothing for whoever owns every row.
+        agent.follows = (
+            (viewer.user, agent.readable_tasks)
+            if viewer.user and not (viewer.owner and not viewer.others) and not parent_task_id
+            else None
+        )
         # The verdict ``cron_agent.is_unattended`` reads (``_unattended``
         # was decided on the submitted text in ``_run_task``, before a
         # SEA's ``prompt()`` could drop the preamble).
         agent.is_unattended = bool(cmd.get("_unattended"))
-        _open_bare_path = not _sea_run and not parent_task_id
+        # Not for a guest either: the opener works on the desktop of
+        # this machine, which is its owner's, and looking the path up
+        # would tell a guest which files exist outside their reach.
+        _open_bare_path = viewer.owner and not _sea_run and not parent_task_id
         _raw_parent_tab_id = cmd.get("parentTabId")
         parent_tab_id = _raw_parent_tab_id if isinstance(_raw_parent_tab_id, str) else ""
         agent._subagent_info = (
@@ -3235,6 +3592,7 @@ class _TaskRunnerMixin:
                 # after this one (see ``_drain_followup_subtasks``) —
                 # not in a sub-agent, whose leftovers are never re-run
                 # (``_release_run_state``): there it stays a subtask.
+                # A follow-up of another user is no subtask anywhere.
                 queued_snapshot: list[str] = locked_call(
                     self._state_lock, list, state.queued_followup_tasks
                 )
@@ -3247,6 +3605,7 @@ class _TaskRunnerMixin:
                     state,
                     subtask_index >= len(subtasks) - 1,
                     command_index,
+                    viewer,
                 )
                 if queued_followups:
                     subtask_files.extend(files or None for files in queued_files)
@@ -3573,8 +3932,12 @@ class _TaskRunnerMixin:
             cleanup_timer = threading.Timer(300.0, self.printer.cleanup_task, args=(task_id,))
             cleanup_timer.daemon = True
             # On the run's thread: a Stop raised as the start takes the lock
-            # of the thread's event would leave the timer never run.
-            tool_interrupt.call_without_injection(cleanup_timer.start)
+            # of the thread's event would leave the timer never run.  The
+            # timer outlives the run, and with it the hold of a guest's
+            # store: it is started for nobody.
+            tool_interrupt.call_without_injection(
+                user_context.run_in, None, cleanup_timer.start,
+            )
         except RuntimeError:
             # Thread exhaustion ("can't start new thread") — the same
             # regime ``_stop_task``'s inline fallback and ``_cmd_run``'s
@@ -3789,7 +4152,11 @@ class _TaskRunnerMixin:
         sub_info = getattr(agent, "_subagent_info", None)
         if sub_info:
             extra["subagent"] = sub_info
-        extra["chat_parent_id"] = continued_task_id
+        # The loaded task, else the chat's last, of those the row's
+        # sender may read.
+        extra["chat_parent_id"] = _next_task_parent_among(
+            state.chat_id, continued_task_id, getattr(agent, "readable_tasks", ("", ())),
+        )
         # Whose command this is; the row of a sub-agent takes its
         # parent's user instead (``_add_task``).
         extra["user"] = getattr(agent, "user", "")
@@ -3798,6 +4165,7 @@ class _TaskRunnerMixin:
             # The run's only row, found as an agent's are by a client
             # that was away when the answer came.
             task_id=_run_row_id(state.client_run_token, 0),
+            follows=getattr(agent, "follows", None),
         )
         if agent is not None:
             agent._chat_id = state.chat_id
@@ -4075,6 +4443,11 @@ class _TaskRunnerMixin:
         # status hijacked by a task it never launched.
         if viewer_state is not None and viewer_state.busy():
             return
+        # A tab follows the task only when its user may read it: a chat
+        # is shown task by task, and somebody who holds a share of one
+        # task of it is not shown the next.  The task has its row.
+        if not access.may_follow(self._tab_viewer(viewer_tab_id), task_id, ""):
+            return
         watching_run = previous_task_id in self.printer.tasks_for_tab(viewer_tab_id)
         self.printer.subscribe_tab(task_id, viewer_tab_id)
         if watching_run:
@@ -4097,7 +4470,7 @@ class _TaskRunnerMixin:
         """Resolve *tab_id* to the running task state a stop-like command targets.
 
         Shared by :meth:`_stop_task` (whole-task Stop) and
-        :meth:`_interrupt_tool_call` (per-panel Stop).  Callers hold
+        ``_cmd_interrupt_tool`` (per-panel Stop).  Callers hold
         ``self._state_lock``.
 
         The tab's own state is used when it owns a stoppable run; a
@@ -4146,59 +4519,6 @@ class _TaskRunnerMixin:
                     break
         return owner_state
 
-    def _interrupt_tool_call(
-        self,
-        tab_id: str,
-        tool_name: str = "",
-        call_id: int | None = None,
-    ) -> None:
-        """Interrupt the tool call the task on *tab_id* is running.
-
-        The per-panel Stop button: unlike :meth:`_stop_task` the task
-        survives — only the tool call in progress on its thread is
-        interrupted (:func:`kiss.core.tool_interrupt.interrupt_tool_call`),
-        and the agent loop receives ``"User interrupted the tool
-        call."`` as that tool's result.  A ``tool_interrupt_ack`` is
-        broadcast to the tab either way so the button can show whether
-        the click landed on a running tool call.
-
-        The interrupt is issued under ``_state_lock``, the lock the
-        printer bridge clears ``task_thread`` under when a run ends, so
-        a thread whose run has already finished (and whose ident the
-        OS may have reused for an unrelated thread) is never hit.
-
-        Args:
-            tab_id: The tab whose tool-call panel was clicked.  Sub-agent
-                tabs resolve to the sub-agent's own thread.
-            tool_name: The tool the clicked panel shows.  The interrupt
-                is rejected when the thread meanwhile moved on to a
-                different tool.
-            call_id: The ``callId`` the clicked panel's ``tool_call``
-                event carried, when the client has one.  Names exactly
-                that call, so a click that arrives after it returned
-                never hits the next call — even one of the same name.
-        """
-        if not tab_id:
-            logger.warning("Tool interrupt requested without a tabId; ignoring")
-            return
-        with self._state_lock:
-            owner_state = self._resolve_running_state(tab_id)
-            owner_task_id = owner_state.task_id if owner_state is not None else ""
-            accepted = owner_state is not None and self._interrupt_tool_of_locked(
-                owner_state, tab_id, tool_name, call_id,
-            )
-        logger.info(
-            "Tool interrupt for tab %s (task %s, tool %r, call %s): %s",
-            tab_id,
-            owner_task_id,
-            tool_name,
-            call_id,
-            "accepted" if accepted else "no matching running tool call",
-        )
-        self.printer.broadcast(
-            {"type": "tool_interrupt_ack", "accepted": accepted, "tabId": tab_id},
-        )
-
     def _interrupt_tool_of_locked(
         self,
         owner_state: AgentState,
@@ -4208,10 +4528,15 @@ class _TaskRunnerMixin:
     ) -> bool:
         """Interrupt the tool call the thread of *owner_state*'s task runs.
 
-        The step both the per-panel Stop (:meth:`_interrupt_tool_call`)
+        The step both the per-panel Stop (``_cmd_interrupt_tool``)
         and a forced message (``_cmd_force_steer_message``) take.  A
         pending ``ask_user_question`` that the interrupt ends is closed
         on every tab showing it.
+
+        The interrupt is issued under ``_state_lock``, the lock the
+        printer bridge clears ``task_thread`` under when a run ends, so
+        a thread whose run has already finished (and whose ident the
+        OS may have reused for an unrelated thread) is never hit.
 
         MUST be called while holding ``self._state_lock``.
 
@@ -4489,7 +4814,7 @@ class _TaskRunnerMixin:
         reaches only this ask (see ``_cmd_user_answer``).
 
         Nothing is published for a tool call whose Stop was already
-        accepted (``_interrupt_tool_call``, under this lock): that Stop
+        accepted (``_interrupt_tool_of_locked``, under this lock): that Stop
         found no question to close and the wait aborts at once, so the
         question would stay open on every surface with nobody waiting
         for its answer.
@@ -4592,27 +4917,37 @@ class _TaskRunnerMixin:
         subscribers only (none, once the user closed the task's tabs)
         and a History panel with no tab on the task would miss it.
 
-        The answer is a user message, and whoever is signed in may give
-        it, not only the user the task runs for.  It remembers its
-        sender (``_deliver_user_answer``), and the printer is told, so
-        that the ``tool_result`` event of this call names that user, in
-        the live broadcast and in the stored event.
+        The answer is a user message, which remembers its sender
+        (``_deliver_user_answer``), and the agent is given it on the
+        terms of any message (:func:`~kiss.server.json_printer.reaches_agent`):
+        it is the result of a tool call, which the agent acts on with
+        the keys of the user the task runs for.  So the answer of
+        anybody else, whom the task is shared with in full, is no
+        answer: it is queued as a message of theirs, which runs once
+        this task ended, and the question is asked again.  The printer
+        is told who answered, so that the ``tool_result`` event of this
+        call names that user, in the live broadcast and in the stored
+        event.
         """
         state = self._resolve_task_state()
         q = state.user_answer_queue if state is not None else None
+        runs_for, owner = run_user(), access.viewer_of({})
         try:
-            # The pending-state assignment and the initial ``askUser``
-            # broadcast form ONE critical section: publishing the
-            # pending question and then broadcasting outside the lock
-            # would let a session replay re-emit the question AND a
-            # client answer it (``askUserDone``) before the initial
-            # broadcast hits the wire — reopening the question on every
-            # client after its answer already closed it.
-            locked_call(self._state_lock, self._publish_ask, q, state, question)
-            self.printer.broadcast({"type": "tasks_updated", "tabId": ""})
-            answer = self._await_user_response(q)
-            self.printer.answer_given_by(user_of(answer))
-            return answer
+            while True:
+                # The pending-state assignment and the initial ``askUser``
+                # broadcast form ONE critical section: publishing the
+                # pending question and then broadcasting outside the lock
+                # would let a session replay re-emit the question AND a
+                # client answer it (``askUserDone``) before the initial
+                # broadcast hits the wire — reopening the question on every
+                # client after its answer already closed it.
+                locked_call(self._state_lock, self._publish_ask, q, state, question)
+                self.printer.broadcast({"type": "tasks_updated", "tabId": ""})
+                answer = self._await_user_response(q)
+                if reaches_agent(answer, runs_for, owner):
+                    self.printer.answer_given_by(user_of(answer))
+                    return answer
+                locked_call(self._state_lock, _queue_message, state, answer)
         finally:
             if state is not None:
                 locked_call(self._state_lock, state.clear_pending_ask)

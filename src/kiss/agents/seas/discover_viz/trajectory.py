@@ -34,6 +34,7 @@ from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.task_digest import _tool_call_args, clip, load_task
 from kiss.agents.sorcar.useful_tools import _edit_pairs
 from kiss.core.kiss_tmp import kiss_tmp_dir
+from kiss.server import access
 
 LOOP_FILES = ("pareto.md", "explored-ideas.md", "ideas.md", "split.md")
 """The files a ``/discover`` run keeps in its scratch directory."""
@@ -159,7 +160,9 @@ def run_line(task: dict[str, Any]) -> str:
 
 def recent_runs() -> str:
     """List the newest ``/discover`` runs of the history, one :func:`run_line` each."""
-    rows = persistence.tasks_matching(sea=DISCOVER_SEA, limit=RECENT_RUNS)
+    rows = persistence.tasks_matching(
+        sea=DISCOVER_SEA, limit=RECENT_RUNS, own=access.caller_rows_sql(),
+    )
     if not rows:
         return "The history holds no /discover run."
     return "\n".join(["Newest /discover runs:", *map(run_line, rows)])
@@ -177,10 +180,11 @@ def find_task(ref: str) -> dict[str, Any] | str:
         error followed by :func:`recent_runs` when *ref* names no single task.
     """
     ref = ref.strip().lower()
+    own = access.caller_rows_sql()
     if ref in ("", "latest"):
-        rows = persistence.tasks_matching(sea=DISCOVER_SEA, limit=1)
+        rows = persistence.tasks_matching(sea=DISCOVER_SEA, limit=1, own=own)
     elif _ID_PREFIX.fullmatch(ref):
-        rows = persistence.tasks_matching(id_prefix=ref, limit=2)
+        rows = persistence.tasks_matching(id_prefix=ref, limit=2, own=own)
     else:
         rows = []
     task = load_task(str(rows[0]["id"])) if len(rows) == 1 else None

@@ -10,7 +10,9 @@ A tool call that runs longer than that (a test suite, a build, a
 sub-agent fan-out) lets the cache expire, and the next step re-writes
 the whole context at 1.25x the input price instead of reading it at
 0.1x (0.025x on Claude Fable 5.1).  The 72 h audit of 2026-09-20
-attributed 42 % of cache-miss spend to such gaps.
+attributed 42 % of cache-miss spend to such gaps.  A Claude model
+reached through OpenRouter has the same cache and, with the ``pings``
+cache lever, the same pings.
 
 :class:`PromptCacheKeepAlive` runs a daemon thread beside the tool call
 that asks the model to re-read its cached prefix every

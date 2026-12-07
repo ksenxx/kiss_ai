@@ -195,15 +195,23 @@ of channel identity (see `BaseChannelAgent` in `_channel_agent_utils.py`):
   the run's **system** prompt before `system_prompt()` adds the channel guidance; the
   task text itself is not modified (the `kiss-<channel>` CLI launcher no longer appends
   `channel_system_prompt` to the prompt either).
-- Config lives under `~/.kiss/third_party_agents/<service>/` (`$KISS_HOME` overrides
-  `~/.kiss`; a white-label build uses the `home_dir` of its `brand.json` instead, so a
-  Seamless Loop install keeps all of this under `~/.s10s/`, and every `~/.kiss` path
-  in this document moves with it). On Linux, outbound API secrets for the 24
+- Config lives under `~/.kiss/third_party_agents/<service>/` for the machine owner
+  (`$KISS_HOME` overrides `~/.kiss`; a white-label build uses the `home_dir` of its
+  `brand.json` instead, so a Seamless Loop install keeps all of this under `~/.s10s/`,
+  and every `~/.kiss` path in this document moves with it). For an allowed guest, the
+  same per-service directories live under that guest's own store
+  (`~/.kiss/users/<slug>/store/third_party_agents/<service>/`, sealed on disk when
+  idle), and each channel's config and token paths resolve dynamically per user on
+  every call. On Linux for the machine owner, outbound API secrets for the 24
   Muse-covered services (see below) migrate out of those files into the
   `~/.kiss/muse_auth/vault` credential vault on first use; non-secret settings and
-  inbound-verification secrets (LINE's `channel_secret`) stay in the service directory. The Google Workspace agents
-  store their token pair straight into the vault when they sign in (see *Google sign-in* below). Because auth tools are always available,
-  a not-yet-configured agent can walk you through authentication *in chat* — you never
+  inbound-verification secrets (LINE's `channel_secret`, Zalo's `oa_secret_key`) stay
+  in the service directory, and the Google Workspace agents store their token pair
+  straight into the vault when they sign in (see *Google sign-in* below). For allowed
+  guests, Muse-auth is always off (the vault belongs to the machine owner), so guest
+  credentials stay in each guest's private store instead. Because auth tools are always
+  available, a not-yet-configured agent can walk you through authentication *in chat* —
+  you never
   have to hand-edit `config.json` first.
 - A `<name>_sea.py` module whose platform has an inbound message stream also
   defines a module-level `_make_backend()` factory returning its backend, which
@@ -227,10 +235,10 @@ initials), under a status line that reads "N of M connected": connected services
 first, in their brand's colour; the others are
 greyed out, with a warning dot when the state could not be checked; and the status line
 names the tile under the pointer or with the keyboard focus instead ("Slack: not
-connected. Click to connect in a new task"). The daemon probes the channels in a
-short-lived subprocess
-(`python -m kiss.agents.third_party_agents.auth_status`; the result is cached for 30
-seconds). Inside that subprocess every channel is probed concurrently with a 20-second
+connected. Click to connect in a new task"). The daemon probes each user's channels
+separately in a short-lived subprocess
+(`python -m kiss.agents.third_party_agents.auth_status`; cached per user for 30
+seconds, opening an allowed guest's sealed store only for the probe). Inside that subprocess every channel is probed concurrently with a 20-second
 deadline: a channel still running when it expires is reported as unknown ("status check
 timed out"), as is one whose agent cannot be built. The subprocess itself has 45
 seconds; if it fails or overruns, the daemon gets no list at all and serves the last
@@ -250,7 +258,7 @@ one connects it.
 
 Clicking (or tapping) a connected tile asks what to do with it in an inline question box
 that opens in the Connectors grid under the tile's row (not in a notification; Escape
-or **Cancel** closes it). A service with a gateway
+or **Cancel** closes it). For the machine owner, a service with a gateway
 mode offers **Use for tasks**, **Disconnect** and **Cancel**; any other connected service
 offers **Disconnect** and **Cancel**. **Use for tasks** opens a new chat that sets up an
 [always-on gateway](#schedules-and-always-on-gateways) on one of the service's chats: the
@@ -264,7 +272,9 @@ Clicking a badged tile asks whether to **Stop channel**, which removes the gatew
 scheduled job; of a failing channel the question also quotes what the last check
 reported. **Disconnect** stops the channel too, then runs the service's
 `clear_<service>_auth` tool: the sign-in stored on this machine is forgotten and the
-account at the service is left alone. While a **Stop channel** or a **Disconnect** is
+account at the service is left alone. Always-on gateway jobs belong to the machine owner
+only; for an allowed guest, connected tiles show no gateway badges and offer only
+**Disconnect** (which clears only that guest's own credential) and **Cancel**. While a **Stop channel** or a **Disconnect** is
 under way the status line says so ("Disconnecting Slack…") and the refresh button turns,
 whatever the panel's regular checks repaint meanwhile, and a click on a connected tile
 asks nothing until it is done. If it fails, the line says why, in the error colour, until
@@ -277,9 +287,14 @@ and several channels go further with a guided sign-in. Three styles exist, and i
 every one your secrets stay in your hands — the agent never types or asks for
 your password or 2FA code. Everything else the agent does itself where it can.
 
-The sign-in page or developer portal opens in **your own browser**, the one you are
-signed in to everything with (`kiss.core.browser_handoff.open_for_user`). Each
-place is tried in this order and the first that works is used:
+For the machine owner, the sign-in page or developer portal opens in **your own
+browser**, the one you are signed in to everything with
+(`kiss.core.browser_handoff.open_for_user`). For an allowed guest, `open_for_user`
+never opens the owner's Chrome, default browser, or streamed Browser tab: it returns
+`NOT_OPENED` (the empty string), so the caller hands the sign-in URL to the guest in
+chat to complete on their own device (and paste back any loopback callback URL or token
+needed). For the owner, each place is tried in this order and the first that works is
+used:
 
 1. **Your Chrome**, when the *KISS Sorcar Bridge* extension is connected there: you
    load it once, unpacked, from `~/kiss_chrome_extension`, and "Drive my Chrome" in
@@ -356,7 +371,8 @@ so you can finish by hand when no window appeared.
   set; that variable overrides an embedded ID as well, for example with an app you
   registered yourself (the module docstring lists the settings such an app needs). Microsoft Teams additionally requires
   Muse-auth: its delegated token pair must live in the vault for the daemon to
-  refresh it, so with `KISS_MUSE_AUTH=0` the Teams sign-in refuses. A
+  refresh it, so with `KISS_MUSE_AUTH=0` — and for allowed guests, since the Muse
+  vault belongs to the machine owner — the Teams sign-in refuses. A
   Slack or Discord sign-in yields a *user* token: Slack acts as you (its posts appear
   under your name, and in channel mode it answers other people, not messages you
   wrote yourself), and Discord can list your servers and post to the one channel you
@@ -368,9 +384,15 @@ so you can finish by hand when no window appeared.
   <name>`) runs the MCP authorization flow directly against the server: the client
   registers itself (CIMD or dynamic registration), the page opens as described above
   (the agent clicks Allow in your Chrome or in the Browser tab, else you sign in and
-  click it), and the tokens land in `~/.kiss/mcp_auth/<server>.<digest>.json` (one
-  file per server
-  name and URL, the file naming its URL), where later runs refresh them. The flow
+  click it), and the tokens land in `~/.kiss/mcp_auth/<server>.<digest>.json` for the
+  owner, or `mcp_auth/<server>.<digest>.json` inside an allowed guest's private store
+  (one file per server name and URL, the file naming its URL), where later runs refresh
+  them. For an allowed guest, the OAuth flow starts no loopback listener and opens no
+  owner browser: the agent prints the sign-in URL so the guest approves access on their
+  own device, copies the complete `http://localhost:...` callback address (carrying
+  `code=` and `state=`) from their browser, and pastes it into chat for
+  `finish_mcp_server_connect(name, callback_url=...)`. Allowed guests can only connect
+  servers at public addresses (via the guard proxy). The flow
   waits up to ten minutes for you to click Allow (`_LOGIN_TIMEOUT`; the whole
   flow, handshake included, is bounded by that plus the minute of
   `CONNECT_TIMEOUT`) and then fails with `sign-in was not completed`; a flow that
@@ -406,7 +428,13 @@ so you can finish by hand when no window appeared.
   above; the account is picked and Allow is clicked there (by the agent in your Chrome
   or in the Browser tab, else by you), and `finish_<service>_auth` stores the token
   pair (answering `pending`
-  until the approval lands, and refusing a grant with a permission unticked). Each
+  until the approval lands, and refusing a grant with a permission unticked). For an
+  allowed guest (or any PKCE loopback sign-in — Slack, Discord, or Google — where no
+  loopback listener is started), the guest opens the consent link on their own device,
+  copies the full `http://localhost:53682/callback?...` URL after clicking Allow, and
+  pastes it into chat; the agent then passes that URL to
+  `sign_in_callback(callback_url)` and calls `finish_<service>_auth()` (with no
+  arguments) to exchange the code and store the token in the guest's private store. Each
   service has its own pair: in the Muse vault when Muse-auth is on, where the daemon
   refreshes it and the agent process holds only a surrogate, otherwise in
   `<service>/oauth.json` (0600), refreshed by the agent. A pair stored in the file
@@ -427,7 +455,11 @@ so you can finish by hand when no window appeared.
   Google Chat has two conditions of Google's own: the Chat API serves Google Workspace
   accounts only, and sending or changing anything needs a Chat app (name, avatar URL,
   description) configured in the client's Cloud project; reading does not. Google Chat
-  can instead act as a Chat bot via `authenticate_googlechat_service_account(path)`.
+  can instead act as a Chat bot via
+  `authenticate_googlechat_service_account(service_account_json_path="")`, which reads a
+  service-account JSON key file (copying it into the user's Google Chat store, or using
+  the stored key when empty; allowed guests may supply any readable key file inside their
+  allowed directories).
 - **Portal hand-off with token paste-back** (the API-key channels such as Brave,
   Notion's REST agent, Firecrawl, Twilio, LINE, Feishu, QQ, Weixin, Zalo, Telegram;
   Overleaf, which has no OAuth or public API, is the same flow with the
@@ -449,8 +481,10 @@ your **next** prompt:
 
 ## Credential isolation (Muse auth)
 
-On Linux, credentials for the 24 Muse-supported services are isolated by default behind
-a Meta-Muse-style security boundary implemented in the `muse_auth/` package: legacy
+For the machine owner on Linux, credentials for the 24 Muse-supported services are
+isolated by default behind a Meta-Muse-style security boundary implemented in the
+`muse_auth/` package (Muse-auth is always disabled for allowed guests regardless of
+`KISS_MUSE_AUTH`; guest tokens live in each guest's private sealed store instead): legacy
 tokens auto-migrate into a vault owned by a local auth daemon on first use (a one-time
 hand-off of the real credential through the agent process), after which ordinary
 boundary-routed requests carry only opaque surrogate tokens that the daemon swaps for
@@ -515,8 +549,8 @@ never race to launch two, and a running daemon exits on its own as soon as its
 `~/.kiss/muse_auth` state directory is deleted (a temporary home torn down), so it
 never re-creates a removed directory from its periodic sweep of stale pending files.
 `grant SERVICE write` defaults to a single-use grant (`--scope once`); use `--scope ttl --ttl 3600`,
-`--scope session`, or `--scope perpetual` for a standing one. Opt out with
-`KISS_MUSE_AUTH=0` in `~/.kiss/api_keys.env`.
+`--scope session`, or `--scope perpetual` for a standing one. Opt out with `KISS_MUSE_AUTH=0` in `~/.kiss/api_keys.env` (for allowed guests,
+Muse-auth is always off and the owner's vault is never consulted).
 
 ## Agent catalog
 
@@ -547,7 +581,7 @@ helpers noted below, such as `finish_<service>_auth` and the browser-setup tools
 | Home Assistant | `homeassistant` | no | `base_url` + long-lived token, `homeassistant/config.json` | `ha_get_states`, `ha_call_service`, `ha_list_services`, `ha_get_history`, `ha_render_template`, `ha_fire_event` |
 | iMessage (macOS AppleScript) | `imessage` | no | local Messages app, `imessage/config.json` | `send_imessage`, `send_attachment`, `list_conversations`, `list_messages` |
 | IRC | `irc` | yes | server/nick (+ NickServ), `irc/config.json` | `connect_irc`, `join_irc_channel`, `leave_channel`, `post_message`, `send_notice`, `get_topic`, `set_topic`, `kick_user`, `whois`, `identify_nickserv` |
-| LINE | `line` | yes | channel access token, `line/config.json` | `push_text_message`, `reply_message`, `get_profile`, `get_quota`, `leave_group`, `push_image_message` |
+| LINE | `line` | yes | channel access token, plus the channel secret for the gateway (webhook events are verified with it; without one the gateway does not start), `line/config.json` | `push_text_message`, `reply_message`, `get_profile`, `get_quota`, `leave_group`, `push_image_message` |
 | Matrix | `matrix` | yes | browser sign-in via the homeserver's OAuth 2.0 device grant (`authenticate_matrix(homeserver_url)`, `finish_matrix_auth`; matrix.org and other MAS-backed servers; the agent renews the short-lived token itself) or a hand-supplied access token (matrix-nio), `matrix/config.json` | `list_rooms`, `join_room`, `leave_room`, `send_text_message`, `send_notice`, `get_room_members`, `invite_user`, `kick_user`, `create_room`, `get_profile`, `refresh_if_needed` (renews an OAuth-issued token) |
 | Mattermost | `mattermost` | yes | server URL + personal access token, `mattermost/config.json` | `list_teams`, `list_channels`, `get_channel`, `list_channel_posts`, `create_post`, `delete_post`, `get_user`, `list_users`, `create_direct_message_channel`, `add_reaction` |
 | Microsoft Teams | `msteams` | yes | browser sign-in via the Entra device code flow through the KISS multi-tenant app (`authenticate_msteams()`, optional `tenant_id`; `finish_msteams_auth`; delegated token refreshed by the Muse daemon, so Muse-auth must be enabled), `msteams/config.json` | `list_teams`, `get_team`, `list_channels`, `list_channel_messages`, `post_channel_message`, `reply_to_message`, `list_chats`, `post_chat_message`, `list_team_members` |
@@ -556,7 +590,7 @@ helpers noted below, such as `finish_<service>_auth` and the browser-setup tools
 | ntfy pub-sub | `ntfy` | yes | `topic` (+ optional `server`, `token`), `ntfy/config.json` | `publish_notification`, `poll_topic` |
 | Phone control (Android companion app) | `phone` | yes | device IP + optional port/API key of the companion REST app, `phone/config.json` | `send_sms`, `make_call`, `end_call`, `list_sms_conversations`, `get_sms_messages`, `get_call_log`, `get_device_info`, `list_notifications`, `dismiss_notification`, `send_notification_reply` |
 | QQ bot platform | `qq` | yes | app id/secret (Ed25519 webhook), `qq/config.json` | `send_group_message`, `send_c2c_message` |
-| Signal (signal-cli) | `signal` | yes | link like Signal Desktop: `authenticate_signal()` runs `signal-cli link` and shows a QR code to scan from the phone, `finish_signal_auth` records the account; or an already registered signal-cli number, `signal/config.json` | `send_signal_message`, `receive_messages`, `send_attachment`, `list_contacts` (each contact's `number`, saved `name`, `profile_name` and `username`), `update_contact` (saves or renames a contact, so it can be messaged by that name), `list_groups` |
+| Signal (signal-cli) | `signal` | yes | link like Signal Desktop: `authenticate_signal()` runs `signal-cli link` and shows a QR code to scan from the phone, `finish_signal_auth` records the account; or an already registered signal-cli number, `signal/config.json` (owner-only connector SEA; not in `GUEST_CONNECTORS`) | `send_signal_message`, `receive_messages` (signal-cli prints straight into a file under `signal/received/`, one message per line, so what it printed is kept when it is stopped at the deadline or by a Stop of the call, when a byte is not UTF-8 and when a line is not JSON; every result with a message names that file and shows as many of its lines as fit in one result; the tool never deletes a file that holds a message, so delete the files in `signal/received/` that are no longer needed), `send_attachment`, `list_contacts` (each contact's `number`, saved `name`, `profile_name` and `username`), `update_contact` (saves or renames a contact, so it can be messaged by that name), `list_groups`, `create_group` (a group with the account's owner in it; returns its `group_id`). A recipient (and a gateway's `--channel`) may be a phone number, a group id (sent with `-g`) or the account's own number (Note to Self); since the gateway runs on a device linked to the owner's account, the owner's own messages from their phone in that group or Note to Self count as the owner's (allow-list `--allow-users` with the owner's number). A gateway's `receive` prints into a file `signal/received/gateway-*.jsonl` as well, read once signal-cli has ended or has been stopped at its 30 s deadline, so a stop loses no message that signal-cli had printed; the file is deleted, when it can be, as soon as all its lines have been handed to the gateway as printed; one that is still there is never read again and, unless it merely could not be deleted, holds what was not handed on as printed (a line that is not JSON or not UTF-8, a tick that was interrupted or killed) |
 | SimpleX Chat | `simplex` | yes | local `simplex-chat -p 5225` WebSocket, `simplex/config.json` | `send_simplex_message`, `list_simplex_contacts`, `get_simplex_address` |
 | Slack | `slack` | yes | click-Allow sign-in through the KISS Slack app with PKCE (`authenticate_slack`, `finish_slack_auth`; rotating user token refreshed by the Muse daemon); one credential set per workspace | `list_channels`, `read_messages`, `read_thread`, `post_message`, `update_message`, `delete_message`, `list_users`, `get_user_info`, `create_channel`, `invite_to_channel`, `add_reaction`, `search_messages`, `set_channel_topic`, `upload_file`, `get_channel_info` |
 | SMS / voice (Twilio) | `sms` | yes | account SID + auth token + from number, `sms/config.json` | `send_sms`, `send_mms`, `list_messages`, `get_message`, `list_phone_numbers`, `get_account_info`, `send_whatsapp_message`, `create_call`, `list_calls`, `get_call`, `cancel_message` |
@@ -567,8 +601,8 @@ helpers noted below, such as `finish_<service>_auth` and the browser-setup tools
 | Webhook routes (inbound HMAC webhooks) | `webhook` | yes | listener `port` (routes added via `add_webhook_route`), `webhook/config.json` | `add_webhook_route`, `remove_webhook_route`, `list_webhook_routes` |
 | WeCom group robots | `wecom` | no | robot webhook, `wecom/config.json` | `post_message`, `post_markdown` |
 | Weixin / WeChat Official Accounts | `weixin` | yes | app id/secret, optional callback token (enables callback verification), `weixin/config.json` | `send_text_message`, `get_user_info` |
-| WhatsApp (personal, QR-paired bridge) | `whatsapp` | yes | whatsapp-mcp Go bridge (auth tools also: `start_whatsapp_bridge`, `get_whatsapp_qr_code`, `wait_for_whatsapp_pairing`, `stop_whatsapp_bridge`), `whatsapp/` | `search_whatsapp_contacts`, `list_whatsapp_chats`, `get_whatsapp_chat`, `get_whatsapp_direct_chat_by_contact`, `get_whatsapp_contact_chats`, `get_whatsapp_last_interaction`, `list_whatsapp_messages`, `get_whatsapp_message_context`, `send_whatsapp_message`, `send_whatsapp_file`, `send_whatsapp_audio_message`, `download_whatsapp_media` |
-| Zalo Official Account | `zalo` | yes | OA access token, `zalo/config.json` | `send_text_message`, `send_image_message`, `get_follower_profile`, `get_followers`, `get_oa_info`, `get_recent_messages`, `get_conversation`, `upload_image` |
+| WhatsApp (personal, QR-paired bridge) | `whatsapp` | yes | whatsapp-mcp Go bridge (auth tools also: `start_whatsapp_bridge`, `get_whatsapp_qr_code`, `wait_for_whatsapp_pairing`, `stop_whatsapp_bridge`), `whatsapp/` (owner-only; refused for allowed guests) | `search_whatsapp_contacts`, `list_whatsapp_chats`, `get_whatsapp_chat`, `get_whatsapp_direct_chat_by_contact`, `get_whatsapp_contact_chats`, `get_whatsapp_last_interaction`, `list_whatsapp_messages`, `get_whatsapp_message_context`, `send_whatsapp_message`, `send_whatsapp_file`, `send_whatsapp_audio_message`, `download_whatsapp_media` |
+| Zalo Official Account | `zalo` | yes | OA access token, plus the OA secret key for the gateway (webhook events are verified with it; without one the gateway does not start), `zalo/config.json` | `send_text_message`, `send_image_message`, `get_follower_profile`, `get_followers`, `get_oa_info`, `get_recent_messages`, `get_conversation`, `upload_image` |
 
 Platform notes: BlueBubbles and iMessage are macOS-only (BlueBubbles needs a Mac running
 the BlueBubbles server; iMessage sends through the local Messages app via `osascript`
@@ -591,7 +625,24 @@ the token: the first request fails with "Synology webhook token missing from the
 vault; reauthentication required (authenticate_synology with the webhook URL including
 its token)." until you run `authenticate_synology` again with the full webhook URL.
 Microsoft Teams' `list_*` tools report a Graph error as `{"ok": false, "error": ...}`
-instead of an empty list.
+instead of an empty list, and `poll_messages` skips Graph system events
+(`messageType != "message"`) and tolerates null `from`/`user` fields on app-posted
+messages.
+
+**Allowed-guest channel limits**: Guest tasks may load only the 28 connectors listed
+in `sea_commands.GUEST_CONNECTORS` (Python socket-based services whose shared
+HTTP/network helpers keep guest traffic to public addresses). Connectors that read an
+OS-account store (`imessage`, `whatsapp`, `overleaf`), spawn external helper programs
+(`signal`, `muse_auth`), or listen on a port / use C libraries or unguarded protocols
+(`postgres`, `email`, `irc`, `webhook`, `a2a`, `oai`, `synology`, `dingtalk`, `line`,
+`qq`, `weixin`, `zalo`) are refused for allowed guests before instantiation, and
+Microsoft Teams refuses guest sign-in because it requires the owner's Muse vault.
+`simplex` is in `GUEST_CONNECTORS`: a guest cannot reach the owner's default loopback
+`simplex-chat` server, but can configure a reachable public WebSocket URL. Across
+allowed connectors, guest outbound HTTP/network connections remain restricted to public
+addresses (never relaxed by `guest_tcp_ports`, which applies to direct sandbox TCP
+access), and file arguments (attachments, downloads, uploads, Google Drive reads/writes,
+Google Chat service-account key files) are confined to the guest's allowed folders.
 
 ### Service APIs (10)
 
@@ -625,7 +676,8 @@ blocks every mutating `gh_*` tool.
 
 Neither of these two modules is listed as a channel (their SEAs derive from `BaseSea`,
 not `ChannelSea`, and `oai` is `hidden`) — they are not services you ask Sorcar to act
-on, but ways for *other software* to send prompts to your daemon.
+on, but ways for *other software* to send prompts to your daemon. Both are restricted
+to the machine owner; allowed guests cannot configure or use `oai` or `a2a`.
 
 - **OpenAI-compatible server** (`oai/oai_sea.py`). Turns kiss-web into an
   OpenAI-style backend: unauthenticated `GET /v1/models` and `POST

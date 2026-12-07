@@ -42,7 +42,7 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
 from kiss.agents.seas.base.base_sea import ChannelSea
-from kiss.agents.sorcar.channel_workspace import WORKSPACE_ENV_VAR
+from kiss.agents.sorcar.channel_workspace import active_workspace
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ToolMethodBackend,
@@ -67,6 +67,7 @@ from kiss.agents.third_party_agents._oauth_apps import (
     oauth_client_id,
 )
 from kiss.agents.third_party_agents.muse_auth.client import MuseAuthError
+from kiss.core import guest
 from kiss.core.config import kiss_home
 
 logger = logging.getLogger(__name__)
@@ -91,12 +92,13 @@ class SlackSea(ChannelSea):
         Called by the kiss-web daemon when this module's path is passed as
         the API's ``sea_path``: builds a fresh agent from the token
         persisted under ``$KISS_HOME`` and returns its authentication and
-        backend tools.  The workspace comes from the
-        ``KISS_CHANNEL_WORKSPACE`` environment variable (set by the
-        launcher while the task runs), defaulting to ``"default"``.
+        backend tools.  The workspace is the one the run entered
+        (:func:`~kiss.agents.sorcar.channel_workspace.active_workspace`:
+        the ``KISS_CHANNEL_WORKSPACE`` environment variable the launcher
+        sets while the owner's task runs, a guest's own choice for a
+        guest's), defaulting to ``"default"``.
         """
-        workspace = os.environ.get(WORKSPACE_ENV_VAR, "default") or "default"
-        return tools + SlackAgent(workspace=workspace)._get_tools()
+        return tools + SlackAgent(workspace=active_workspace())._get_tools()
 
     def system_prompt(self, system_prompt: str) -> str:
         """Return the channel guidance appended to the run's system prompt."""
@@ -222,7 +224,14 @@ def _token_path(workspace: str = "default") -> Path:
 
     Returns:
         Path to ``$KISS_HOME/third_party_agents/slack/{workspace}/token.json``.
+
+    Raises:
+        ValueError: A guest (:mod:`kiss.core.guest`) named a workspace
+            that is not one folder name: the path would leave the
+            guest's own Slack folder for another user's token.
     """
+    if guest.active() and (workspace in ("", ".", "..") or Path(workspace).name != workspace):
+        raise ValueError(f"{workspace!r} is not a Slack workspace name: use one folder name")
     return _slack_dir() / workspace / "token.json"
 
 
@@ -294,6 +303,9 @@ def _save_token(
 def _refresh_legacy_token(workspace: str, cfg: dict[str, str]) -> dict[str, str]:
     """Rotate a legacy-mode token with the refresh-token grant and save it.
 
+    A guest's request reads nothing of the daemon's environment: the
+    proxy named there is the owner's, with the owner's login for it.
+
     Args:
         workspace: Workspace identifier.
         cfg: The stored token dict (must carry ``refresh_token``).
@@ -310,7 +322,9 @@ def _refresh_legacy_token(workspace: str, cfg: dict[str, str]) -> dict[str, str]
         "client_id": cfg.get("client_id", ""),
     }
     try:
-        data = requests.post(_token_url(), data=form, timeout=30).json()
+        with requests.Session() as session:
+            session.trust_env = not guest.active()
+            data = session.post(_token_url(), data=form, timeout=30).json()
     except (requests.RequestException, ValueError) as e:
         raise SlackApiError(f"Slack token refresh failed: {type(e).__name__}", None) from None
     if not isinstance(data, dict) or not data.get("ok") or not data.get("access_token"):

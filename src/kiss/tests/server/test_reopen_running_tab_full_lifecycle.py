@@ -36,7 +36,7 @@ import threading
 import time
 import unittest
 
-from kiss.server import agent_state
+from kiss.server import access, agent_state
 from kiss.server.json_printer import _take_pending_messages
 from kiss.server.server import AgentServer
 
@@ -71,8 +71,9 @@ class TestReopenRunningTabFullLifecycle(unittest.TestCase):
             # queued when the run ends are re-submitted by ``_run_task``
             # as a hidden next run, which would race the follow-up ``run``
             # the test sends after this one finishes.
+            owner = access.viewer_of({})
             with agent_state.STATE_LOCK:
-                _take_pending_messages(state)
+                _take_pending_messages(state, "", owner)
 
         self.server._run_task_inner = fake_inner  # type: ignore[assignment]
 
