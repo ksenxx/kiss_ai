@@ -21,6 +21,7 @@ from kiss.agents.third_party_agents.msteams.msteams_sea import MSTeamsChannelBac
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
+    recording_server,
     serve_recording,
 )
 
@@ -30,6 +31,17 @@ _GRAPH_MESSAGE = {
     "createdDateTime": "2024-05-01T00:00:00Z",
     "from": {"user": {"id": "U1", "displayName": "Alice"}},
     "body": {"content": "hello", "contentType": "html"},
+}
+
+
+# Shape from Microsoft's channel-list-messages example (GitHub issue #74).
+_GRAPH_SYSTEM_EVENT = {
+    "id": "MSG2",
+    "lastModifiedDateTime": "2024-05-01T00:01:00Z",
+    "createdDateTime": "2024-05-01T00:01:00Z",
+    "messageType": "systemEventMessage",
+    "from": None,
+    "body": {"content": "<systemEventMessage/>", "contentType": "html"},
 }
 
 
@@ -45,6 +57,15 @@ class _GraphHandler(RecordingHandler):
         """Serve a recorded POST with a Graph create payload."""
         self.record_request(self._read_raw().decode())
         self._json(200, {"id": "NEW1"})
+
+
+class _GraphSystemEventHandler(RecordingHandler):
+    """Returns a user message followed by a sender-less system event."""
+
+    def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        """Serve a recorded GET with a user message and a system event."""
+        self.record_request(None)
+        self._json(200, {"value": [dict(_GRAPH_MESSAGE), dict(_GRAPH_SYSTEM_EVENT)]})
 
 
 @pytest.fixture()
@@ -73,6 +94,22 @@ def test_msteams_poll_uses_channels_url_and_message_ids(graph_server) -> None:
     assert msgs[0]["thread_ts"] == "MSG1"
     assert msgs[0]["user"] == "U1"
     assert cursor == "2024-05-01T00:00:00Z"
+
+
+def test_msteams_system_event_does_not_drop_batch() -> None:
+    """A ``"from": null`` system event must not discard the user messages.
+
+    Reproduces GitHub issue #74: the poll returned no messages and kept
+    its cursor, so every later poll failed the same way.
+    """
+    with recording_server(_GraphSystemEventHandler) as server:
+        backend = _make_backend(server)
+        msgs, cursor = backend.poll_messages("team1:chan1", "0", limit=5)
+        assert [(m["id"], m["user"], m["text"]) for m in msgs] == [("MSG1", "U1", "hello")]
+        assert cursor == "2024-05-01T00:01:00Z"
+        listed = json.loads(backend.list_channel_messages("team1", "chan1"))
+        assert listed["ok"] is True
+        assert [m["from"] for m in listed["messages"]] == ["Alice", ""]
 
 
 def test_msteams_poll_applies_filter_for_real_cursor(graph_server) -> None:

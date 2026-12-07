@@ -20,15 +20,22 @@ so callers can swap implementations without changing call sites.
 """
 
 import base64
+import contextlib
+import copy
+import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any, NamedTuple
 
 from openai.resources.responses import Responses
 from openai.types.responses import response_create_params
+from pydantic import BaseModel
 
+from kiss.core import stop_signal
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.model import (
     Attachment,
@@ -37,11 +44,13 @@ from kiss.core.models.model import (
     _get_attr_or_key,
     accepted_request_params,
     checked_nonempty,
+    split_system_cache_break,
     strip_system_cache_break,
 )
 from kiss.core.models.openai_compatible_model import (
     OpenAICompatibleBase,
     OpenAICompatibleModel,
+    _await_call,
     _conversation_with_tools_prompt,
     _extract_deepseek_reasoning,
     _function_call_entry,
@@ -49,6 +58,7 @@ from kiss.core.models.openai_compatible_model import (
     _streamed_slot,
     _terminal_error,
 )
+from kiss.core.models.stream_abort import shutdown_pool_sockets
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +241,225 @@ def supports_reasoning_context(model_name: str) -> bool:
     return (int(version.group(1)), int(version.group(2) or 0)) >= (5, 6)
 
 
+# Lever ``prefix``: how many shared parts of a system prompt get an explicit
+# cache breakpoint of their own in the leading message (the framework's
+# prompt, the user's standing instructions).  A request may carry four
+# breakpoints, and the conversation takes up to two of them
+# (:meth:`OpenAICompatibleModel2._system_prompt_message`).
+_MAX_SHARED_PROMPT_BLOCKS = 2
+
+
+def _system_prompt_blocks(
+    system_instruction: str, cache_breakpoint: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Return the ``input_text`` blocks that carry *system_instruction* in a leading message.
+
+    Each shared part of the instruction
+    (:func:`~kiss.core.models.model.split_system_cache_break`: the text in
+    front of a marker, the whole instruction when it has none) ends in
+    *cache_breakpoint*, so the request up to it is one cache entry that
+    every request with the same prefix reads; the shared parts after the
+    first travel as one block (:data:`_MAX_SHARED_PROMPT_BLOCKS`).  The
+    per-run tail after the last marker follows unmarked, unless it is blank.
+
+    Args:
+        system_instruction: The configured instruction, markers included.
+        cache_breakpoint: The ``prompt_cache_breakpoint`` of a shared block.
+
+    Returns:
+        The blocks; none when the instruction holds no text.
+    """
+    shared, tail = split_system_cache_break(system_instruction, _MAX_SHARED_PROMPT_BLOCKS)
+    blocks: list[dict[str, Any]] = [
+        {"type": "input_text", "text": part, "prompt_cache_breakpoint": dict(cache_breakpoint)}
+        for part in shared
+    ]
+    if tail.strip():
+        blocks.append({"type": "input_text", "text": tail})
+    return blocks
+
+
+def _with_breakpoint(item: Any) -> dict[str, Any] | None:
+    """Return a copy of *item* whose last text ends in an explicit cache breakpoint.
+
+    Args:
+        item: One item of a normalized ``input`` array.
+
+    Returns:
+        The copy for a tool result with text and for a user message with
+        text; ``None`` for every other item (an image alone, a blank tool
+        result, a reply of the model), which can carry no breakpoint.
+    """
+    if not isinstance(item, dict):
+        return None
+    mark = {"prompt_cache_breakpoint": {"mode": "explicit"}}
+    if item.get("type") == "function_call_output":
+        output = item.get("output")
+        if isinstance(output, str) and output.strip():
+            return {**item, "output": [{"type": "input_text", "text": output, **mark}]}
+        return None
+    if item.get("role") != "user":
+        return None
+    content = item.get("content")
+    if isinstance(content, str):
+        return {**item, "content": [{"type": "input_text", "text": content, **mark}]}
+    parts: list[Any] = list(content or ())
+    for position in range(len(parts) - 1, -1, -1):
+        part = parts[position]
+        if isinstance(part, dict) and part.get("type") == "input_text":
+            parts[position] = {**part, **mark}
+            return {**item, "content": parts}
+    return None
+
+
+def _with_conversation_breakpoint(items: list[Any]) -> list[Any]:
+    """Return *items* with an explicit cache breakpoint on the text that ends the conversation.
+
+    A Claude request through OpenRouter whose system prompt carries
+    explicit breakpoints needs one on the conversation too: the top-level
+    ``cache_control`` alone moves a breakpoint along the conversation on
+    four of OpenRouter's five upstreams, but Amazon Bedrock ignores it
+    next to explicit ones, and every request then pays the whole
+    conversation at the input price (measured on 2026-12-06 with
+    ``claude-haiku-5.5``, third request of a task: 7,217 of 15,510 tokens
+    uncached there, 2 with this breakpoint on each of the five;
+    ``evidence/B/claude_providers_haiku55_*.out`` and
+    ``evidence/B/route_matrix_claude_haiku55_fixed_*.out``; the
+    ``evidence/`` files this module names are in
+    ``reports/2026-12-06-prompt-cache-levers/evidence.tar.gz``).
+
+    The last item that can carry one gets it (:func:`_with_breakpoint`);
+    the stored conversation is not touched.
+
+    Args:
+        items: The normalized ``input`` array, without the leading message.
+
+    Returns:
+        The array to send; *items* itself when no item can carry a breakpoint.
+    """
+    for index in range(len(items) - 1, -1, -1):
+        marked = _with_breakpoint(items[index])
+        if marked is not None:
+            return [*items[:index], marked, *items[index + 1 :]]
+    return items
+
+
+# Lever ``pings``: a keep-alive ping is given up after this many seconds
+# (the Anthropic adapter's bound), and asks for this much output: OpenRouter
+# answers a cap of 1 with an ``incomplete`` reply of one output token
+# (``evidence/B/ping_quick_openrouter_claude_haiku55.out``), whatever a
+# ``max_tokens`` the caller passed through beside it says
+# (``evidence/OB/live_max_tokens.out``).
+_PING_TIMEOUT_SECONDS = 30.0
+_PING_MAX_OUTPUT_TOKENS = 1
+
+# ``claude-<tier>-<major>[.<minor>]``, or ``claude-<major>.<minor>-<tier>``
+# as the 3.x ids spell it.
+_CLAUDE_VERSION = re.compile(r"claude-(?:[a-z]+-)?(\d+)(?:\.(\d+))?")
+
+
+def _as_sent(value: Any) -> Any:
+    """Return a part of a request as the SDK sends it: one of its models as its set fields."""
+    return value.model_dump(exclude_unset=True) if isinstance(value, BaseModel) else value
+
+
+def _output_cap_sets_thinking_budget(model_name: str, reasoning: Any) -> bool:
+    """Return whether a Claude request's thinking budget follows ``max_output_tokens``.
+
+    Claude before 4.6 thinks within a token budget, which OpenRouter
+    derives from the reasoning effort and the output cap; the prompt cache
+    is keyed on that budget, so a request re-sent with a smaller cap reads
+    the tools and the system prompt only and writes the conversation again.
+    Measured on 2026-12-06 with ``claude-haiku-4.5``, tokens read and
+    written by the request re-sent under a cap of 1: 7,289 and 3,412 with
+    ``reasoning`` ``{"effort": "low"}``, 7,148 and 3,352 with ``{"enabled":
+    true}``; everything read and nothing written with effort ``none``
+    (10,701), with ``{"enabled": false}`` alone or beside an effort (11,304,
+    10,701), with a ``summary`` alone (10,500) and with a budget of the
+    caller's own, ``{"max_tokens": 2000}`` (10,925)
+    (``evidence/OB/live_old_claude_reasoning_haiku45.out`` and
+    ``..._b.out``).  Claude 4.6 and later think adaptively and read the
+    same entries under any cap (``claude-sonnet-4.6`` read 10,702 and wrote
+    nothing, ``evidence/B/ping_cap1_claude_sonnet46.out``), and so are the
+    ``-latest`` aliases treated, which name no version.
+
+    Args:
+        model_name: The model name as the catalog spells it.
+        reasoning: The ``reasoning`` field of the request as it was sent:
+            a mapping, or the SDK's model of one.
+
+    Returns:
+        ``True`` for a Claude model before 4.6 whose request turns reasoning
+        on (an effort other than ``none``, or ``enabled``) and not off again.
+    """
+    version = _CLAUDE_VERSION.search(model_name)
+    if version is None or (int(version.group(1)), int(version.group(2) or 0)) >= (4, 6):
+        return False
+    reasoning = _as_sent(reasoning)
+    if not isinstance(reasoning, Mapping) or reasoning.get("enabled") is False:
+        return False
+    return reasoning.get("enabled") is True or reasoning.get("effort") not in (None, "none")
+
+
+def _carries_cache_breakpoint(items: list[Any]) -> bool:
+    """Return whether a content part of *items* carries a ``prompt_cache_breakpoint``.
+
+    The adapter stores none in the conversation, so such a part is the
+    caller's own: he places the breakpoints of his requests himself.
+
+    Args:
+        items: A normalized ``input`` array; an item and a part may be a
+            mapping or one of the SDK's models.
+    """
+    for item in map(_as_sent, items):
+        parts = item.get("content") if isinstance(item, Mapping) else None
+        if isinstance(parts, (list, tuple)) and any(
+            isinstance(part, Mapping) and "prompt_cache_breakpoint" in part
+            for part in map(_as_sent, parts)
+        ):
+            return True
+    return False
+
+
+def _carries_system_text(item: Any, text: str) -> bool:
+    """Return whether *item* is a ``role="system"`` input item whose text is *text*.
+
+    Args:
+        item: One item of a normalized ``input`` array.
+        text: The configured system instruction (cache marker stripped).
+
+    Returns:
+        ``True`` when the item's string content, or the joined ``text`` of
+        its parts, equals *text* once any cache-break marker is removed.
+    """
+    if not isinstance(item, dict) or item.get("role") != "system":
+        return False
+    content = item.get("content")
+    if isinstance(content, list):
+        content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    return isinstance(content, str) and strip_system_cache_break(content) == text
+
+
+def _is_system_prompt(item: Any, text: str) -> bool:
+    """Return whether *item* is a ``role="system"`` input item that holds *text* and nothing else.
+
+    Args:
+        item: One item of a normalized ``input`` array.
+        text: The configured system instruction (cache marker stripped).
+
+    Returns:
+        ``True`` when the item carries *text* (:func:`_carries_system_text`)
+        in a string or in ``input_text`` parts only: an item that also
+        holds an image or a file is more than the prompt.
+    """
+    if not _carries_system_text(item, text):
+        return False
+    content = item["content"]
+    return isinstance(content, str) or all(
+        isinstance(part, dict) and part.get("type") == "input_text" for part in content
+    )
+
+
 class OpenAICompatibleModel2(OpenAICompatibleBase):
     """OpenAI-compatible model that targets the Responses API.
 
@@ -239,7 +468,10 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
     parameters are reshaped accordingly (``reasoning.effort`` instead of
     ``reasoning_effort``, flat tool schemas, ``instructions`` instead of a
     ``system`` message, ``input_text``/``input_image``/``input_file``
-    content parts, ``function_call_output`` items for tool results).
+    content parts, ``function_call_output`` items for tool results).  Where
+    the provider honours explicit prompt-cache breakpoints the system
+    prompt travels in a leading message instead of ``instructions``
+    (:meth:`_system_prompt_message`).
     """
 
     _TEXT_PART_TYPE = "input_text"
@@ -276,6 +508,40 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             thinking_callback=thinking_callback,
         )
         self._pending_function_calls: list[dict[str, str]] = []
+        # The request sent last, kept where a keep-alive ping may re-send it
+        # (keep_prompt_cache_warm): a copy of its kwargs and the client it
+        # went through; None once a ping showed that the cache no longer
+        # holds it.
+        self._last_request: tuple[dict[str, Any], Any] | None = None
+        # The client of the keep-alive pings, built with ``self.client``
+        # (_ensure_client); None where no ping is sent.
+        self._ping_client: Any = None
+
+    def _ensure_client(self) -> None:
+        """Build the SDK client as the base class does and, where pings are sent, theirs with it.
+
+        A keep-alive ping needs a connection pool of its own: giving a
+        ping up shuts down every socket of its pool, which must not cut a
+        request a tool has open on the adapter's.  The SDK and httpx read
+        the proxies, the organization, the project and more headers from
+        the environment whenever a client is built, and a client has no
+        public way to hand them on (``evidence/OB/httpx_client_attrs.out``).
+        So the pings' client is built here, by the adapter's own builder
+        and right after the adapter's client: nothing about a ping's route
+        or headers is read when it is sent, however the environment has
+        changed by then.
+        """
+        client = self.client
+        super()._ensure_client()
+        if self.client is client:
+            return
+        if self._ping_client is not None:
+            self._ping_client.close()
+        self._ping_client = (
+            self._build_client().with_options(max_retries=0)
+            if self._pings_prompt_cache()
+            else None
+        )
 
     def keeps_reasoning_turns(self) -> bool:
         """Return whether the requests render the current turn's reasoning only.
@@ -298,7 +564,9 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
 
         The ``system_instruction`` (if any) is captured separately and
         forwarded to the Responses API via the top-level ``instructions``
-        argument — it is never injected as a message.
+        argument, or in a leading message built for each request
+        (:meth:`_system_prompt_message`) — it is never stored in the
+        conversation.
 
         Args:
             prompt: The initial user prompt.
@@ -328,7 +596,11 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
     ) -> tuple[str, list[dict[str, str]], Any, _StreamOrder]:
         """Issue one Responses request, streaming iff a token callback is set.
 
-        The single place the transport talks to ``responses.create``.
+        The single place a turn talks to ``responses.create``; a keep-alive
+        ping sends the same request again (:meth:`keep_prompt_cache_warm`),
+        from a copy taken here, kept with the client the request goes
+        through: the conversation the kwargs share their items with is
+        edited and grows while the tool calls run.
 
         Args:
             kwargs: The request kwargs; ``stream`` is set here when
@@ -338,6 +610,12 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             ``(content, tool_calls, response, order)``; ``order`` is empty
             for a non-streamed turn, whose items carry no output indexes.
         """
+        self._last_request = None
+        if self._pings_prompt_cache():
+            # A value of the caller's that cannot be copied (a read-only
+            # mapping) raises here: the request is sent as ever, and not pinged.
+            with contextlib.suppress(Exception):
+                self._last_request = (copy.deepcopy(kwargs), self.client)
         if self.token_callback is not None:
             return self._stream_request(self.client.responses.create, kwargs, self._consume_stream)
         # Billed already (see _consume_stream): a failed status, a parse
@@ -352,6 +630,140 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             raise KISSError(f"Responses API returned {status} response")
         content, tool_calls = self._parse_non_streaming(response)
         return content, tool_calls, response, _StreamOrder({}, None)
+
+    def _pings_prompt_cache(self) -> bool:
+        """Return whether a keep-alive ping may re-send this adapter's requests.
+
+        With lever ``pings`` (``Config.cache_gateway_pings``), on a row of
+        the route table that pings (:attr:`CacheRoute.pings`: a Claude model
+        through OpenRouter, its cache on).
+        """
+        from kiss.core.config import DEFAULT_CONFIG
+
+        # The lever first: with it off, nothing of the request is looked at.
+        if not DEFAULT_CONFIG.cache_gateway_pings:
+            return False
+        route = self._cache_route()
+        return route is not None and route.pings
+
+    def keep_prompt_cache_warm(
+        self,
+        function_map: dict[str, Callable[..., Any]],
+        tools_schema: list[dict[str, Any]] | None = None,
+    ) -> Any | None:
+        """Send the last request again so that the cache entries it left live five more minutes.
+
+        With lever ``pings`` (``Config.cache_gateway_pings``), for a Claude
+        model through OpenRouter: its cache entries live five minutes, and
+        a tool call that outlasts them makes the next request write the
+        whole conversation again.  Measured on 2026-12-06 with
+        ``claude-haiku-5.5``: 330 seconds after a request the next one read
+        nothing and wrote 13,292 tokens; with a ping at 240 seconds it read
+        12,424 and wrote 121 (``evidence/B/ping_240_330_arm_control.out``,
+        ``evidence/B/ping_240_330_arm_ping.out``).  The ping is the request
+        the last step sent, with its prompt, tools, reasoning and
+        ``cache_control``, so it reads the very entries the next request
+        looks for and writes nothing; the conversation, which by now ends
+        with the reply whose tool calls are running, is not read.  Its
+        output is capped at :data:`_PING_MAX_OUTPUT_TOKENS`, whatever cap
+        the step's ``extra_body`` named, except where the thinking budget
+        of the request as it was sent follows the cap
+        (:func:`_output_cap_sets_thinking_budget`): there the request goes
+        as it was and the reply is generated again (``claude-haiku-4.5``
+        read all 10,724 tokens so;
+        ``evidence/B/ping_old_claude_haiku45_fixed.out``).
+
+        The ping goes through a client of its own, built together with
+        the one the request went through (:meth:`_ensure_client`): giving
+        a ping up shuts down every socket of its pool, which must not cut
+        a request a tool has open on the adapter's, and nothing about its
+        route or its headers is read from the environment at this point,
+        so a conversation and a key leave as the requests of the task do.
+        A ping given up takes that client with it: no further ping is
+        sent until the adapter builds its clients again.
+
+        A ping that wrote to the cache or read nothing from it kept
+        nothing warm (the entry had expired, or another upstream served
+        the request): the pings of this tool call end there, since each
+        further one could write the conversation once more.
+
+        No other family of this transport gets pings: GPT-5.6 and later
+        keep an entry for 30 minutes, and the others bill no cache write
+        for the requests this adapter sends
+        (``evidence/B/families_summary.txt``).
+
+        Args:
+            function_map: The agent's tools; unused, the last request
+                carries them.
+            tools_schema: The pre-built tool schema list; unused likewise.
+
+        Returns:
+            The raw response of the ping, for cost accounting, or ``None``
+            when there is nothing to keep warm or no way to send it: the
+            lever is off, the requests are on no row of the route table
+            that pings, no request was sent yet, a ping found the cache
+            cold, the client the request went through is no longer the
+            adapter's (it was replaced, or a request given up took it
+            down), or the pings have no client (none is built while the
+            lever is off, and a ping given up took the last one down).
+
+        Raises:
+            TimeoutError: No reply within :data:`_PING_TIMEOUT_SECONDS`, or
+                the task was stopped meanwhile.  The request went down
+                with the pool it was sent through, which is the ping's own.
+            Exception: What the SDK raised for a ping the gateway refused.
+        """
+        last_request, ping_client = self._last_request, self._ping_client
+        if last_request is None or ping_client is None or not self._pings_prompt_cache():
+            return None
+        request, client = last_request
+        if client is not self.client:
+            return None
+        # The SDK merges the extra body into the request last: what it names
+        # is what was sent, and a cap set beside it would be replaced.
+        extra_body = {
+            key: value
+            for key, value in (request.get("extra_body") or {}).items()
+            if key not in ("stream", "stream_options")
+        }
+        reasoning = {**request, **extra_body}.get("reasoning")
+        if not _output_cap_sets_thinking_budget(self.model_name, reasoning):
+            extra_body["max_output_tokens"] = _PING_MAX_OUTPUT_TOKENS
+        kwargs = {**request, "timeout": _PING_TIMEOUT_SECONDS, "extra_body": extra_body}
+        kwargs.pop("stream", None)
+        kwargs.pop("stream_options", None)
+        # No SDK retries: a failed ping is just a cold cache, and the agent
+        # thread waits for this request when the tool call ends.  The SDK
+        # timeout bounds the silence between bytes only, so the request as
+        # a whole gets the same deadline and is torn down at once when the
+        # task is stopped (the keep-alive thread carries its stop event).
+        outcome: dict[str, Any] = {}
+        deadline = time.monotonic() + _PING_TIMEOUT_SECONDS
+        _await_call(
+            outcome,
+            ping_client.responses.create,
+            kwargs,
+            deadline,
+            partial(shutdown_pool_sockets, ping_client),
+            "openai-keepalive-ping",
+        )
+        if "response" not in outcome:
+            # A request given up holds the connection error of its own teardown.
+            if stop_signal.stop_requested() or time.monotonic() >= deadline:
+                self._ping_client = None
+                ping_client.close()
+                raise TimeoutError(
+                    f"keep-alive ping given up after {_PING_TIMEOUT_SECONDS:.0f}s "
+                    "or at the task's stop"
+                )
+            raise outcome["error"]
+        response = outcome["response"]
+        _, _, cache_read, *cache_writes = self.extract_input_output_token_counts_from_response(
+            response
+        )
+        if not cache_read or any(cache_writes):
+            self._last_request = None
+        return response
 
     @staticmethod
     def _attachment_to_content_part(att: Attachment) -> dict[str, Any] | None:
@@ -851,21 +1263,125 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             text: The configured system instruction (cache marker stripped).
 
         Returns:
-            ``True`` when one of the system items has exactly that text,
-            comparing string content or the joined ``text`` of part lists
-            with any cache-break marker removed.
+            ``True`` when one of the system items has exactly that text
+            (:func:`_carries_system_text`).
         """
-        for item in items:
-            if not isinstance(item, dict) or item.get("role") != "system":
-                continue
-            content = item.get("content")
-            if isinstance(content, list):
-                content = "".join(
-                    str(part.get("text", "")) for part in content if isinstance(part, dict)
-                )
-            if isinstance(content, str) and strip_system_cache_break(content) == text:
-                return True
-        return False
+        return any(_carries_system_text(item, text) for item in items)
+
+    def _prompt_cache_key(self) -> str | None:
+        """Return the ``prompt_cache_key`` that names this model's shared prompt, or ``None``.
+
+        With lever ``prefix`` (``Config.cache_prefix_breakpoint``), on a row
+        of the route table that takes a key (:attr:`CacheRoute.cache_key`:
+        DeepSeek, xAI, Moonshot and Z-AI through OpenRouter): a digest of
+        the first shared part of the system prompt (the whole prompt when
+        it has no :data:`~kiss.core.models.model.SYSTEM_CACHE_BREAK`), the
+        same for every task that starts with that part.  OpenRouter keeps
+        the requests of one key on one upstream provider and hands the key
+        on to it, so the first request of a task reads what the last task
+        left in that provider's cache.
+
+        Returns:
+            The key, or ``None`` when the lever is off, the requests are
+            on no such row, the caller's extra body names a key of his own
+            (one in the model config is kept by the caller of this method),
+            or the prompt has no shared part.
+        """
+        from kiss.core.config import DEFAULT_CONFIG
+
+        if (
+            not DEFAULT_CONFIG.cache_prefix_breakpoint
+            or (route := self._cache_route()) is None
+            or not route.cache_key
+            or "prompt_cache_key" in self._extra_body()
+        ):
+            return None
+        shared, _tail = split_system_cache_break(self.model_config.get("system_instruction") or "")
+        if not shared:
+            return None
+        return hashlib.sha256(shared[0].encode("utf-8", "replace")).hexdigest()[:32]
+
+    def _system_prompt_message(self) -> dict[str, Any] | None:
+        """Return the leading input message that carries the system prompt, or ``None``.
+
+        With lever ``prefix`` (``Config.cache_prefix_breakpoint``), on a row
+        of the route table whose provider honours explicit cache
+        breakpoints (:attr:`CacheRoute.leading_role`), the system prompt
+        goes as the first input message instead of the ``instructions``
+        string, which can carry none: the shared parts end in a breakpoint
+        (:func:`_system_prompt_blocks`), so the first request of every task
+        that shares them reads them from the cache.  Measured on
+        2026-12-06, first request of a second task, with ``instructions``
+        and then with the message:
+
+        * A Claude model through OpenRouter takes it as ``system``
+          (``claude-haiku-5.5``: read 0 and wrote 22,115 tokens, then read
+          21,707 and wrote 37;
+          ``evidence/B/prefix_pair_openrouter_claude_haiku55.out``).
+        * GPT-5.6 and later take it as ``developer``, on OpenAI's endpoint
+          (``gpt-6-luna``: read 0 and wrote 18,513, then read 17,373 and
+          wrote 29; ``evidence/B/prefix_pair_openai_gpt6luna.out``) and
+          through OpenRouter (read 0 and wrote 6,933, then read 6,624 and
+          wrote 29; ``evidence/B/prefix_pair_openrouter_gpt6luna.out``);
+          Amazon Bedrock documents the same breakpoint for them
+          (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html).
+          From GPT-6.2 on, ``instructions`` are billed uncached on every
+          request (``gpt-6.2-sol``, second step of a task: 4,601 tokens
+          uncached and none read, then 3 uncached and 4,399 read;
+          ``evidence/B/agent_shape_openai_gpt62sol_off_stream.out`` and
+          ``..._on_stream.out``).
+
+        With lever ``ttl`` (``Config.cache_long_prefix``) the shared blocks
+        ask OpenAI's endpoint for twelve hours instead of thirty minutes,
+        written at 2.5 times the input price instead of 1.25.  Measured on
+        2026-12-06 with ``gpt-6-luna``, first request of a task that
+        started 40 minutes after the last one: read 0 and wrote 6,935
+        tokens with the default lifetime, read 6,483 and wrote 29 with
+        this one (``evidence/B/ttl_wait_2400_gpt6luna_on.out`` and
+        ``..._on+ttl.out``).  No other route is asked: Amazon Bedrock
+        documents thirty minutes only and, as OpenRouter's upstream,
+        answers the lifetime with HTTP 400
+        (``evidence/B/route_matrix_gpt6luna_ttl_amazon-bedrock.out``), and
+        OpenRouter documents that it drops a lifetime on the way to Claude.
+
+        Every other model keeps ``instructions``: with breakpoints, Qwen
+        through OpenRouter wrote the prompt on every task and read
+        nothing, and reads it without them
+        (``evidence/B/families_summary.txt``).  So does every model on
+        another endpoint (a gateway of the user's own), whatever route
+        prefix its name has: what such an endpoint does with a breakpoint
+        is not known.  And so does a request whose ``instructions`` the
+        caller names himself, in the model config or the extra body, or
+        whose ``input`` his extra body names (it is on no row): his field
+        would travel beside the message, or replace it (the SDK merges
+        the extra body in last) and leave the request without a prompt.
+
+        The message is built for each request and never stored in the
+        conversation, so a hand-off to another adapter finds none.  A
+        request may carry four breakpoints: the two of the shared blocks
+        leave room for the conversation's, which are an explicit one
+        (:func:`_with_conversation_breakpoint`) beside the top-level
+        ``cache_control`` in a Claude request and the implicit one in a
+        GPT request.
+
+        Returns:
+            The message, or ``None`` when the prompt goes as ``instructions``:
+            the lever is off, the requests are on no row with a leading
+            role, or the instruction holds no text.
+        """
+        from kiss.core.config import DEFAULT_CONFIG
+
+        if (
+            not DEFAULT_CONFIG.cache_prefix_breakpoint
+            or (route := self._cache_route()) is None
+            or not route.leading_role
+        ):
+            return None
+        cache_breakpoint = {"mode": "explicit"}
+        if DEFAULT_CONFIG.cache_long_prefix and route.ttl:
+            cache_breakpoint["ttl"] = "12h"
+        blocks = _system_prompt_blocks(self.model_config["system_instruction"], cache_breakpoint)
+        return {"role": route.leading_role, "content": blocks} if blocks else None
 
     def _shape_responses_kwargs(
         self,
@@ -883,7 +1399,8 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
 
         Translations applied:
 
-        * ``system_instruction`` → top-level ``instructions=``.
+        * ``system_instruction`` → top-level ``instructions=``, or the
+          leading message of :meth:`_system_prompt_message`.
         * ``reasoning_effort`` → ``reasoning.effort`` (merged into a
           shallow-copy of any caller-supplied ``reasoning`` dict so the
           caller's config is never mutated).  Whenever an effort is sent,
@@ -942,10 +1459,28 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
         # (``set_model``, the fallback switch) already carries the configured
         # prompt as its ``role="system"`` message, which travels through
         # ``input`` verbatim; adding ``instructions`` too would send it twice.
-        if system_instruction and not self._input_carries_system_text(
-            normalized, system_instruction
-        ):
-            kwargs["instructions"] = system_instruction
+        # The leading message replaces that copy: it is the one every task
+        # sends, byte for byte and with its cache breakpoints.  A copy that
+        # holds more than the prompt (an image beside the text) cannot be
+        # replaced, and is then the request's one prompt, as before.  So is
+        # the request of a caller who placed a breakpoint of his own in the
+        # conversation: four are all a request may carry.
+        if system_instruction:
+            leading = self._system_prompt_message()
+            rest = [
+                item for item in normalized if not _is_system_prompt(item, system_instruction)
+            ]
+            if (
+                leading is not None
+                and not self._input_carries_system_text(rest, system_instruction)
+                and not _carries_cache_breakpoint(normalized)
+            ):
+                route = self._cache_route()
+                if route is not None and route.conversation_breakpoint:
+                    rest = _with_conversation_breakpoint(rest)
+                kwargs["input"] = [leading, *rest]
+            elif not self._input_carries_system_text(normalized, system_instruction):
+                kwargs["instructions"] = system_instruction
         reasoning_cfg = kwargs.get("reasoning")
         reasoning_cfg = dict(reasoning_cfg) if isinstance(reasoning_cfg, dict) else {}
         if reasoning_effort is not None:
@@ -968,6 +1503,9 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             if parallel_tool_calls is not None:
                 kwargs["parallel_tool_calls"] = parallel_tool_calls
 
+        cache_key = self._prompt_cache_key()
+        if cache_key:
+            kwargs.setdefault("prompt_cache_key", cache_key)
         self._sanitize_stream_options(kwargs)
         return self._finish_request_kwargs(kwargs, _RESPONSES_REQUEST_PARAMS, "OpenAI Responses")
 

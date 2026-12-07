@@ -1181,8 +1181,9 @@
       window.localStorage.getItem(HISTORY_BY_PROJECT_KEY) !== '0';
   } catch {}
   // What the project panels on screen were built from
-  // (historyProjectsStamp): a change of the projects is a rebuild even
-  // when the rows did not change.
+  // (historyProjectsStamp): a change of the projects, or of the Sharing
+  // filter that says whose are listed, is a rebuild even when the rows
+  // did not change.
   let historyRenderedProjects = -1;
   // A destructive history rebuild is deferred while a press (mouse
   // button or touch contact) is held inside the list: replacing ANY row
@@ -1374,6 +1375,12 @@
       id: _id,
       title: title || 'new chat',
       backendChatId: '',
+      // What the user may do in the chat shown here when another user
+      // shared it ('read' or 'full') and who shared it, as the daemon's
+      // task_events and status frames say (setTabAccess); '' for a
+      // chat of the user's own.
+      access: '',
+      sharedBy: '',
       currentTaskId: null,
       // Set by sendMessage() the moment a submit leaves this tab, so the tab
       // owns the task before the daemon has told anyone its real id.
@@ -1546,6 +1553,21 @@
       // The prompt the user was composing when the question arrived:
       // parked while the composer is the answer box, back afterwards.
       promptDraft: '',
+      // The `askUser` event of the question that is open in the tab,
+      // held while its daemon says who is asked: the question is
+      // judged again when the machine says who the page's user is
+      // (showHeldQuestions).  null when no such question is open.
+      heldAsk: null,
+      // Who the tab took that question to be asked of
+      // (questionAnswerer), or the daemon said it is by refusing an
+      // answer (refuseQuestionIn): null while it waits to learn who
+      // the page's user is.
+      heldAnswerer: null,
+      // Whether the daemon that asks the question the tab is answering
+      // says who is asked (the `answerer` of its askUser): such a
+      // daemon refuses by name an answer it does not take
+      // (sentAnswers).
+      answersNamed: false,
     };
   }
 
@@ -2145,6 +2167,10 @@
       const chat = getTab(reportedChatTabId);
       if (chat) lendChatSurface(chat);
       renderContentTabStop();
+      // The composer's buttons under the file follow that chat too:
+      // one shared read-only has them disabled (syncTabAccess), and
+      // none is once no chat is left.
+      syncTabAccess(getTab(chatTargetTabId()));
     }
   }
   // filechat-coverage:end
@@ -2323,7 +2349,7 @@
     }
     const hideInput = worktreeBar || (tab.isSubagentTab && !tab.isRunning);
     if (inputContainer) inputContainer.style.display = hideInput ? 'none' : '';
-    updateInputDisabled();
+    syncTabAccess(tab);
     resetAdjacentState();
     restoreAdjacentState(savedAdjacent);
     syncAskComposer();
@@ -3844,7 +3870,10 @@
    * Forget the per-tab state of a chat tab that closed here (closeTab)
    * or on another surface (reconcileTabs): its pending file links, its
    * machine pick and binding, the project, folder and model picked for
-   * it and the ready reports it had not delivered.
+   * it, the ready reports it had not delivered, and the answers the
+   * page holds for it (the ones it sent, sentAnswers, and the one kept
+   * for its question, savedAskDrafts), which have no text box to come
+   * back to.
    * @param {string} id The closed tab's id.
    */
   function forgetClosedTabState(id) {
@@ -3855,6 +3884,12 @@
     tabModelPicks.delete(id);
     tabBoundMachines.delete(id);
     discardReadyReports(id);
+    // sharing-coverage:start
+    for (const answerId of Object.keys(sentAnswers)) {
+      if (sentAnswers[answerId].tabId === id) delete sentAnswers[answerId];
+    }
+    delete savedAskDrafts[id];
+    // sharing-coverage:end
   }
 
   let contentArea = null;
@@ -8053,7 +8088,13 @@
     // unackedPrompts and lostPrompt; an echoed one is the daemon's
     // already).
     const inputDrafts = {};
-    const askDrafts = {};
+    // sharing-coverage:start
+    // An answer the page holds for a tab's question (savedAskDrafts)
+    // is kept on as it is until that question is asked again or is
+    // over, whether or not its tab is back yet: a reload before the
+    // daemon listed the tabs loses none.
+    const askDrafts = Object.assign({}, savedAskDrafts);
+    // sharing-coverage:end
     tabs.forEach(t => {
       // A file tab has no draft: the composer it hides on a stacked
       // surface still holds the text of the chat left, which that chat
@@ -8077,18 +8118,34 @@
       // replay after the reload is recognised as already seen.
       const answer = (asked ? typed : t.unackedAnswer) || '';
       const question = asked ? t.askPendingQuestion : t.unackedQuestion;
-      if ((answer || asked) && typeof question === 'string') {
+      // sharing-coverage:start
+      // The answer the page keeps for the tab (above) stands: the last
+      // one sent that no close confirmed may have been taken, that one
+      // was not.  (A tab whose answer box is open keeps none beside
+      // it: the askUser case, retagSubagentTab.)
+      const keeps = t.id in savedAskDrafts;
+      // sharing-coverage:end
+      if ((answer || asked) && typeof question === 'string' && !keeps) {
         askDrafts[t.id] = {question, answer};
         // With the daemon's id of that ask, when it gave one: the same
         // words under another id are a later question.
         const questionId = asked ? t.askQuestionId : t.unackedQuestionId;
         if (questionId) askDrafts[t.id].questionId = questionId;
+        // sharing-coverage:start
+        // An answer that went out already (to a daemon that names no
+        // refusal: unackedAnswer) is told from one that was only
+        // typed: the daemon may have taken it (returnKeptAnswer).
+        if (!asked) askDrafts[t.id].sent = true;
+        // sharing-coverage:end
       }
     });
     transport.setState({
       chatId: chatTabIdForHost(),
       inputDrafts,
       askDrafts,
+      // sharing-coverage:start
+      sentAnswers,
+      // sharing-coverage:end
       tabMachinePicks: Object.fromEntries(tabMachinePicks),
       tabProjectPicks: Object.fromEntries(tabProjectPicks),
       inputDrawerCollapsed: inputDrawerCollapsed,
@@ -8522,6 +8579,11 @@
       const lost = openingRequest(t);
       if (lost && t.replayRequested.at < _reconnectedAt) requestReplay(lost);
     });
+    // sharing-coverage:start
+    // An answer the daemon refused before its tab was listed comes
+    // back to it now.
+    returnRefusedAnswers();
+    // sharing-coverage:end
     renderTabBar();
     persistTabState();
   }
@@ -8595,9 +8657,42 @@
   // ({question, answer, questionId}): shown again when the daemon
   // re-asks that same question after the reload (it re-emits an
   // unanswered question on every replay, under the id it was asked
-  // with), dropped when it asks nothing or something else — the answer
-  // had arrived after all.
-  let savedAskDrafts = null;
+  // with).
+  // sharing-coverage:start
+  // More exactly, the answer the page holds for the question each tab
+  // was asked last: what was typed into its answer box when the page
+  // reloaded, and, once the daemon asks a question again, the answers
+  // the tab had sent to it (claimAnswers).  It is kept, also across
+  // further reloads (persistTabState), until that question is asked
+  // again, which shows it, or is over (returnKeptAnswer), or its tab
+  // closes.  One marked `sent` went to a daemon that names no
+  // refusal: taken, unless its question is asked again.
+  const savedAskDrafts = {};
+  // The answers the page sent to a daemon that refuses by name the
+  // ones it does not take (submitAskForTab), by the id each went out
+  // under (`answerId`): its tab, the id of its question and its text.
+  // Kept across reloads with the page's state (persistTabState).  An
+  // answer leaves when the daemon's refusal names it
+  // (restoreRefusedAnswer: marked `refused` until its tab is on the
+  // page to take the text back), when its question is asked again
+  // (claimAnswers) or when its tab closes (forgetClosedTabState).  The
+  // daemon names no answer it took: that one stays until its tab
+  // closes.  The ids are looked up as a refusal names them: the store
+  // has no inherited name for one to match.
+  const sentAnswers = Object.create(null);
+  // The questions that are not the user's to answer because the
+  // daemon refused an answer to one from this page for another reason
+  // than `closed` (restoreRefusedAnswer): so they are in every tab,
+  // whatever a machine said of its user, until the machine names the
+  // asked user after another one (refusalStands).  Each id is kept
+  // with the number of changes of user (userChanges) the page had
+  // seen when the refusal came.
+  const refusedAsks = new Map();
+  // The times a machine named another user of the page than it had
+  // named before (showHeldQuestions), oldest first: the machine, and
+  // what it said of the user before and then (as in machineUsers).
+  const userChanges = [];
+  // sharing-coverage:end
   (function () {
     const saved = bootState;
     const drafts = saved && saved.inputDrafts;
@@ -8611,7 +8706,6 @@
     }
     const asks = saved && saved.askDrafts;
     if (asks && typeof asks === 'object') {
-      savedAskDrafts = {};
       Object.keys(asks).forEach(id => {
         const d = asks[id];
         if (d && typeof d.question === 'string') {
@@ -8619,10 +8713,16 @@
             question: d.question,
             answer: typeof d.answer === 'string' ? d.answer : '',
             questionId: typeof d.questionId === 'string' ? d.questionId : '',
+            // sharing-coverage:start
+            sent: d.sent === true,
+            // sharing-coverage:end
           };
         }
       });
     }
+    // sharing-coverage:start
+    Object.assign(sentAnswers, saved && saved.sentAnswers);
+    // sharing-coverage:end
     const picks = saved && saved.tabMachinePicks;
     if (picks && typeof picks === 'object') {
       Object.keys(picks).forEach(id => {
@@ -8656,6 +8756,8 @@
   const sendBtn = document.getElementById('send-btn');
   const stopBtn = document.getElementById('stop-btn');
   const uploadBtn = document.getElementById('upload-btn');
+  const dictateBtn = document.getElementById('dictate-btn');
+  const shareNotice = document.getElementById('share-notice');
 
   const modelBtn = document.getElementById('model-btn');
   const modelDropdown = document.getElementById('model-dropdown');
@@ -12136,9 +12238,10 @@
   // This daemon's last `users` event: this page's user (`me`, '' while
   // the daemon knows none) and whether that user can chat.
   let usersEvent = {me: '', chat: false};
-  // The last `users` event of every machine: whether this page's user
-  // is the machine's owner there, and its users.  '' is this daemon's
-  // machine, the others are registered machines that answer.
+  // The last `users` event of every machine: who this page's user is
+  // there (`me`, '' while the machine knows none), whether that is the
+  // machine's owner, and its users.  '' is this daemon's machine, the
+  // others are registered machines that answer.
   const machineUsers = new Map();
   // The users the subpanel lists (mergedUsers of machineUsers).
   let allUsers = [];
@@ -12243,12 +12346,16 @@
       return;
     }
     const users = Array.isArray(ev.users) ? ev.users : [];
-    const listed = {isOwner: ev.isOwner === true, users: users};
-    const same =
-      JSON.stringify(listed) === JSON.stringify(machineUsers.get(machine));
+    const listed = {
+      me: String(ev.me || ''),
+      isOwner: ev.isOwner === true,
+      users: users,
+    };
+    const before = machineUsers.get(machine);
+    const same = JSON.stringify(listed) === JSON.stringify(before);
     machineUsers.set(machine, listed);
     if (!machine) {
-      const me = String(ev.me || '');
+      const me = listed.me;
       if (me !== usersEvent.me) {
         usersUnread.clear();
         usersUnreadKept = false;
@@ -12258,6 +12365,10 @@
         if (tab.userChatMe !== me) closeTab(tab.id);
       }
     }
+    showHeldQuestions(machine, before);
+    // Whether the task of the chat on screen is the user's own, to
+    // stop in a chat shared read-only, can be told anew (ownTask).
+    renderStopButton();
     if (
       usersAddPending &&
       usersAddPending.machine === machine &&
@@ -12537,9 +12648,11 @@
     usersAddForm.insertBefore(error, buttons);
     const note = mkEl('div', 'sidebar-panel-sub');
     note.textContent =
-      'They sign in with their own Google or Okta account and can do everything on ' +
+      'They sign in with their own Google or Okta account and get their own chats, ' +
+      'settings, keys and connected apps on ' +
       name +
-      ' that you can.';
+      '. They see nothing of yours unless you share it, and the programs they start ' +
+      'run confined to their own folders.';
     usersAddForm.appendChild(note);
     usersBody.insertBefore(usersAddForm, usersList);
     usersAddBtn.setAttribute('aria-expanded', 'true');
@@ -20381,12 +20494,25 @@
    */
   function renderChatProject() {
     const tab = getTab(activeTabId);
+    // Only its owner moves a chat: the chat another user shared has no
+    // drop-down (tab.access, see setTabAccess).
     const shown =
-      projects.length > 0 && !!tab && !tab.isContentTab && !tabMachine(tab.id);
+      projects.length > 0 &&
+      !!tab &&
+      !tab.isContentTab &&
+      !tabMachine(tab.id) &&
+      !tab.access;
     chatProjectSelect.parentNode.hidden = !shown;
     document.getElementById('chat-project-sep').hidden = !shown;
     if (!shown) return;
-    const entries = [['', 'Default']].concat(projects.map(p => [p.id, p.name]));
+    // A project shared read-only takes no chat: it is listed only for
+    // the chat that is in it already.
+    const current = tabProjectId(tab);
+    const entries = [['', 'Default']].concat(
+      projects
+        .filter(p => p.access !== 'read' || p.id === current)
+        .map(p => [p.id, p.name]),
+    );
     const options = Array.from(chatProjectSelect.options);
     const same =
       options.length === entries.length &&
@@ -20399,7 +20525,7 @@
         appendOption(chatProjectSelect, value, label),
       );
     }
-    chatProjectSelect.value = tabProjectId(tab);
+    chatProjectSelect.value = current;
     renderChatHeaderLabel(chatProjectSelect);
   }
 
@@ -20538,6 +20664,7 @@
           api: api,
           wirePickField: wirePickField,
           dressSecretInput: dressSecretInput,
+          shareText: projectShareText,
           close: closeProjectsTab,
         },
       );
@@ -21489,11 +21616,14 @@
    * yet).  A task whose tags can be edited also gets a remove button
    * on each chip (not on a lone one: a task keeps one tag) and, after
    * the chips, a select of the names it does not carry.  The controls
-   * are disabled while an edit awaits its answer.
+   * are disabled while an edit awaits its answer.  Only its owner
+   * edits a task's tags: the task of a chat another user shared
+   * (chatShared) shows its chips alone.
    */
   function renderMetaTags() {
     const tags = metaTags ? metaTags.tags : [];
-    const editable = tags.length > 0 && metaTags.editable === true;
+    const editable =
+      tags.length > 0 && metaTags.editable === true && !chatShared();
     const saving = metaTagsSaving !== null;
     metaTagsEl.textContent = tags.length ? '' : '\u2014';
     for (const tag of tags) {
@@ -21799,6 +21929,9 @@
     currentTaskSettings = s && typeof s === 'object' ? s : null;
     metaTimeNeighbour = null;
     updateMetaTaskDetails(currentTaskSettings);
+    // They name the user the task runs for, whose it is to stop in a
+    // chat shared read-only (ownTask).
+    renderStopButton();
   }
   // taskinfo-coverage:end
 
@@ -22073,6 +22206,9 @@
       'Loading ' + (direction === 'prev' ? 'previous' : 'next') + ' task…';
     if (direction === 'prev') {
       O.insertBefore(loader, O.firstChild);
+      // The row pushed the transcript down: a chat that follows its end
+      // is put back there (the browser's anchoring is off for it).
+      followChatEnd();
     } else {
       O.appendChild(loader);
     }
@@ -22181,12 +22317,17 @@
    * Measuring the element rather than the scroll height also absorbs
    * the browser's own scroll anchoring, which may already have moved
    * scrollTop for part of the change (and never does at scrollTop 0).
+   * The scroll lock is derived from where that leaves the chat, now:
+   * the scroll event of this move comes a frame later, when the
+   * transcript may have been laid out anew.
    *
    * @param {Element|null} anchor The element readerAnchor() returned.
    * @param {number} top Its viewport top before the change.
    */
   function restoreReaderAnchor(anchor, top) {
-    if (anchor) O.scrollTop += anchor.getBoundingClientRect().top - top;
+    if (!anchor) return;
+    O.scrollTop += anchor.getBoundingClientRect().top - top;
+    updateUserScrollLock();
   }
 
   /**
@@ -22200,6 +22341,12 @@
    * Task Info panel shows while the reader is parked on the neighbour.
    */
   function renderAdjacentTask(direction, task, events, taskId, extra) {
+    // The task before goes above the reader, whose place is restored
+    // and whose scroll lock is derived from it (restoreReaderAnchor).
+    // A chat that follows its end is put there first: a new layout the
+    // page has not answered yet (a content tab that opened just before
+    // this reply) is not part of the change.
+    if (direction === 'prev') followChatEnd();
     const anchor = direction === 'prev' ? readerAnchor() : null;
     const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
     removeAdjacentLoader();
@@ -22259,6 +22406,11 @@
     } else {
       O.appendChild(container);
       if (hasTaskId) newestLoadedTaskId = taskId;
+      // The thread reads on below, where the "Loading next task…" row
+      // was, and the page scrolled nothing: the scroll lock is derived
+      // from where that leaves the reader, who is held unless the chat
+      // is still at its bottom (a thread that fits its viewport).
+      updateUserScrollLock();
     }
     restoreReaderAnchor(anchor, anchorTop);
     // Splicing the transcript changes what is on screen even when nothing
@@ -23706,6 +23858,7 @@
         loadLazyPanel(panelEl);
       }
       collapsePreview(panelEl);
+      deriveIdleChatLock();
     });
     addCopyButton(panelEl);
     addPanelTimestamp(panelEl, ts);
@@ -24009,6 +24162,23 @@
     // The represented CHAT tab is tracked even while a content tab is
     // active, so it must follow the rename on its own.
     if (reportedChatTabId === oldId) reportChatTab(newTabId);
+    // sharing-coverage:start
+    // The answers the page holds for the tab (sentAnswers,
+    // savedAskDrafts) follow the rename as well: each comes back in the
+    // tab it was typed in, whatever id the daemon names that tab by.
+    for (const sent of Object.values(sentAnswers)) {
+      if (sent.tabId === oldId) sent.tabId = newTabId;
+    }
+    // A tab has one answer of its own: the one kept for it, or the
+    // one in its open answer box.  One that an earlier page kept under
+    // the new id gives way to it, as message text.
+    const own = savedAskDrafts[oldId];
+    if (own || tab.askPendingQuestion !== null) returnKeptAnswer(tab);
+    if (own) {
+      savedAskDrafts[newTabId] = own;
+      delete savedAskDrafts[oldId];
+    }
+    // sharing-coverage:end
   }
 
   /**
@@ -24437,6 +24607,7 @@
       if (im.path) img.title = im.path;
       img.addEventListener('click', () => {
         img.classList.toggle('tr-img-full');
+        deriveIdleChatLock();
       });
       box.appendChild(img);
       if (im.path) {
@@ -24804,7 +24975,8 @@
   /**
    * Render the *events* of a lazily loaded panel into its body.  The
    * panels that joined a Trajectory since the daemon counted (a late
-   * event of an ended task, see foldTrajectory) follow them.
+   * event of an ended task, see foldTrajectory) follow them.  The
+   * chat is settled around its new body (onChatPanelFilled).
    */
   function fillLazyPanel(panel, events, ownerTabId) {
     const workDir = panel._lazy.workDir;
@@ -24819,6 +24991,7 @@
     });
     late.forEach(el => sub.appendChild(el));
     collapsePreview(panel);
+    onChatPanelFilled(sub);
   }
 
   /**
@@ -25226,19 +25399,48 @@
   // back to the bottom of the chat.  Programmatic auto-scrolls always
   // land at the bottom, so they never engage the lock.
   let userScrollLock = false;
+  // Where the chat rested when its lock was last set or derived off
+  // (setUserScrollLock: also for a chat that goes on following), or
+  // where the page last put it at its end since (scrollChatToEnd).  A
+  // following chat that still rests at this offset has been scrolled
+  // by nobody since, however far a new layout of its transcript took
+  // its end away.
+  let chatEndTop = 0;
 
   function distanceFromBottom(el) {
     return Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
   }
 
+  /**
+   * Hold the chat where its reader is (`locked`), or let it follow its
+   * end.  The browser's scroll anchoring goes with the lock.  It keeps
+   * a held reader's place when the transcript is laid out anew.  It is
+   * off for a chat that follows its end: when the transcript wraps
+   * anew (a content tab opens beside the chat, the window changes) it
+   * would scroll the chat with its top line, short of the bottom, a
+   * scroll like a reader's.  Without it a new layout moves the chat
+   * nowhere, or to the bottom of a transcript that got shorter.
+   */
+  function setUserScrollLock(locked) {
+    userScrollLock = locked;
+    O.style.overflowAnchor = locked ? '' : 'none';
+    if (locked) return;
+    chatEndTop = O.scrollTop;
+    setNewOutputBtnVisible(false);
+  }
+
   function updateUserScrollLock() {
-    userScrollLock = distanceFromBottom(O) > 1;
-    if (!userScrollLock) setNewOutputBtnVisible(false);
+    setUserScrollLock(distanceFromBottom(O) > 1);
   }
 
   function resetUserScrollLock() {
-    userScrollLock = false;
-    setNewOutputBtnVisible(false);
+    setUserScrollLock(false);
+  }
+
+  /** Put the chat at its end, where a chat that follows it rests. */
+  function scrollChatToEnd() {
+    scrollPanelToEnd(O);
+    chatEndTop = O.scrollTop;
   }
 
   // "New output ↓": while the lock holds the chat where the user is
@@ -25255,12 +25457,15 @@
   if (O.parentNode) O.parentNode.insertBefore(newOutputBtn, O.nextSibling);
   newOutputBtn.addEventListener('click', () => {
     resetUserScrollLock();
-    scrollPanelToEnd(O);
+    scrollChatToEnd();
   });
 
   function setNewOutputBtnVisible(visible) {
     newOutputBtn.hidden = !visible;
   }
+
+  // A chat starts out following its end.
+  resetUserScrollLock();
 
   // Per-subpanel user scroll lock: the same override applies to every
   // scrollable subpanel of an event panel (thinking, thoughts, bash
@@ -25334,9 +25539,91 @@
     // append grows the distance from the bottom, so recomputing an
     // UNLOCKED state right after one would wrongly engage the lock.
     if (userScrollLock) updateUserScrollLock();
-    if (!userScrollLock) scrollPanelToEnd(O);
+    if (!userScrollLock) scrollChatToEnd();
     else setNewOutputBtnVisible(true);
   }
+
+  /**
+   * Put a chat that follows its end back there, after the page or the
+   * browser laid its transcript out anew.  An idle chat still at its
+   * top (the welcome screen, a transcript that fitted its viewport)
+   * stays on its top; a running chat's place is its end, wherever it
+   * is.
+   */
+  function followChatEnd() {
+    const tab = getTab(activeTabId);
+    if (!userScrollLock && ((tab && tab.isRunning) || O.scrollTop > 0))
+      scrollChatToEnd();
+  }
+
+  /**
+   * The transcript changed where its reader is or below, by no scroll
+   * of the reader's: the reader folded or unfolded a panel or enlarged
+   * or shrank a picture, or a lazily loaded panel was answered
+   * (onChatPanelFilled).  An idle chat off its top has its lock
+   * derived from where that leaves it.  One that rested at its end
+   * and no longer does is held where its reader is: the next resize
+   * would otherwise put it back at its end (followChatEnd).  One that
+   * was held and now rests at its bottom follows its end again.  A
+   * running chat is left as it is (one that follows its end is taken
+   * there by its next output), and so is an idle chat at its top.
+   */
+  function deriveIdleChatLock() {
+    const tab = getTab(activeTabId);
+    if (!(tab && tab.isRunning) && O.scrollTop > 0) updateUserScrollLock();
+  }
+
+  /**
+   * The daemon answered for a lazily loaded panel (fillLazyPanel),
+   * some time after it was asked, as a rule by the click that
+   * unfolded the panel: the panel's "Loading…" line went and its body
+   * came, which may be empty; `body` is where it starts.  Above what
+   * the reader sees, it moved the transcript: a chat that follows its
+   * end is put back there.  Else the panel changed in the reader's
+   * view or below it, as it did on the click: an idle chat's lock is
+   * derived as on that click (deriveIdleChatLock).  A body that is
+   * not laid out changed nothing on screen, nor did its line: it is
+   * of a folded panel, or of a hidden tab's transcript.
+   */
+  function onChatPanelFilled(body) {
+    if (!body.getClientRects().length) return;
+    if (body.getBoundingClientRect().top < O.getBoundingClientRect().top)
+      followChatEnd();
+    else deriveIdleChatLock();
+  }
+
+  /**
+   * The chat's box was resized: a content tab opened or closed beside
+   * it, the window or the input box changed.  A chat that follows its
+   * end is put back there.  A held chat keeps its reader's place, and
+   * its lock is derived anew, for the resize may have left it at its
+   * bottom.  A chat with no box (the app is hidden while the server is
+   * away) is left as it is, lock and all.
+   */
+  function onChatResize() {
+    if (!O.clientHeight) return;
+    if (userScrollLock) updateUserScrollLock();
+    else followChatEnd();
+  }
+  if (typeof ResizeObserver === 'function')
+    new ResizeObserver(onChatResize).observe(O);
+
+  /**
+   * A picture of the transcript on screen has loaded, or has failed to
+   * and shows its alt text: a tool result's (also one a replay only
+   * named, handleReplayImage), one the agent wrote to disk
+   * (loadInlineImages), one named by a URL.  It has its size now, which
+   * laid the transcript out anew with no scroll and no resize: a chat
+   * that follows its end is put back there, wherever the picture is.
+   * A chat with no box is left as it is (onChatResize).
+   */
+  function onChatPictureSized() {
+    if (O.clientHeight) followChatEnd();
+  }
+  // Neither event bubbles: both are heard on their way down to the
+  // picture.  A hidden tab's transcript is not under O.
+  O.addEventListener('load', onChatPictureSized, true);
+  O.addEventListener('error', onChatPictureSized, true);
 
   function autoScrollStreamed(el) {
     // Scroll every scrollable panel enclosing a streamed text update,
@@ -25960,9 +26247,23 @@
             'tc-question-pending',
           );
           setQuestionPanelPending(resultTarget, false);
+          dropQuestionNote(resultTarget);
           resultTarget.classList.add('tc-question-answered');
-          const qTab = answered && !_replaying ? getTab(evOwnerTab) : null;
-          if (qTab && qTab.askPendingQuestion !== null) clearAskForTab(qTab);
+          const qTab = _replaying ? null : getTab(evOwnerTab);
+          if (qTab && answered && qTab.askPendingQuestion !== null)
+            clearAskForTab(qTab);
+          // sharing-coverage:start
+          // Answered, the question is not judged again when the machine
+          // says who the page's user is (showHeldQuestions): not in
+          // this tab, nor in another one of the page that shows it
+          // (closeQuestion).
+          if (qTab) {
+            const answeredAsk = qTab.heldAsk;
+            qTab.heldAsk = null;
+            if (answeredAsk && answeredAsk.questionId)
+              closeQuestion(answeredAsk.questionId);
+          }
+          // sharing-coverage:end
         } else {
           const op = mkEl('div', 'bash-panel');
           const opContent = mkEl('div', 'bash-panel-content');
@@ -26131,6 +26432,9 @@
           const ownerTab = getTab(ownerTabId);
           if (ownerTab) {
             ownerTab.taskSettings = s;
+            // A file on screen may stand for this chat: Stop is for
+            // the user the task runs for (ownTask).
+            renderStopButton();
             // The settings name the task the tab is now running; a
             // background tab must adopt that id like the visible
             // tab's dispatcher would, or a later switch pairs the
@@ -27058,7 +27362,16 @@
   // visibletask-coverage:end
 
   O.addEventListener('scroll', () => {
-    updateUserScrollLock();
+    // A scroll event comes a frame after its scroll, when the
+    // transcript may have been laid out anew (a new width eases in
+    // over several frames) and its end be further down.  A chat that
+    // follows its end and still rests at the offset the page recorded
+    // (chatEndTop) was scrolled by nobody since: the event is the echo
+    // of the page's own scroll there, or of one the page has seen
+    // since (the browser's to the bottom of a shorter transcript), not
+    // a reader leaving the end.  Any other event derives the lock from
+    // where the chat rests.
+    if (userScrollLock || O.scrollTop !== chatEndTop) updateUserScrollLock();
     updateVisibleTask();
     prefetchNeighbourTask();
   });
@@ -27082,11 +27395,18 @@
     return pinnedRegion;
   }
 
-  /** Scroll the transcript so `region`'s first row tops the viewport. */
+  /**
+   * Scroll the transcript so `region`'s first row tops the viewport.
+   * The reader is held there unless that is the chat's end: the scroll
+   * lock is derived here, not left to the scroll event, which comes a
+   * frame later and not at all when the chat already rested on that
+   * offset (a switch between two finished chats).
+   */
   function putTaskRegionAtTop(region) {
     const outputRect = O.getBoundingClientRect();
     const top = region.first.getBoundingClientRect().top;
     O.scrollTop += top - outputRect.top;
+    updateUserScrollLock();
   }
 
   function scrollTaskRegionToTop(region) {
@@ -27162,7 +27482,9 @@
    * region yet (nothing rendered) lands at its end like a running one.
    * The landing is a fresh view: a scroll lock the user engaged by
    * reading elsewhere in the chat (a history click on the running
-   * task on screen) no longer holds the chat there.
+   * task on screen) no longer holds the chat there.  A finished chat
+   * that lands short of its end is held on its task's text
+   * (putTaskRegionAtTop).
    */
   function landOpenedTranscript() {
     resetUserScrollLock();
@@ -27481,7 +27803,8 @@
   /**
    * The value chosen in one of the history panel's filter dropdowns
    * ('' = all).
-   * @param {string} id `hf-tag`, `hf-machine` or `hf-workdir`.
+   * @param {string} id `hf-tag`, `hf-machine`, `hf-workdir` or
+   *     `hf-sharing`.
    * @returns {string}
    */
   function historyFilter(id) {
@@ -27491,9 +27814,11 @@
 
   /**
    * Ask the daemon for *limit* rows of history from row *offset* on,
-   * under the current search text and tag, machine and WORKDIR
-   * filters.  `offset` 0 (the default) is the first page of a fresh
-   * view; callers reset pagination before requesting it.
+   * under the current search text and tag, machine, WORKDIR and
+   * sharing filters (`scope`: '' = all the user may see, 'mine' = what
+   * the user owns, 'shared' = what others shared with the user).
+   * `offset` 0 (the default) is the first page of a fresh view;
+   * callers reset pagination before requesting it.
    *
    * @param {number=} offset How many rows of the stream come before.
    * @param {number=} limit How many rows are asked for: one page,
@@ -27506,6 +27831,7 @@
       tag: historyFilter('hf-tag'),
       machine: historyFilter('hf-machine'),
       workDir: historyFilter('hf-workdir'),
+      scope: historyFilter('hf-sharing'),
       offset,
       limit,
       generation: historyGeneration,
@@ -27580,7 +27906,8 @@
       (historySearch && historySearch.value) ||
       historyFilter('hf-tag') ||
       historyFilter('hf-machine') ||
-      historyFilter('hf-workdir')
+      historyFilter('hf-workdir') ||
+      historyFilter('hf-sharing')
     );
   }
 
@@ -28720,6 +29047,7 @@
           forgetClaudeUsageAsks();
           stopSidebarRefreshSpins();
           releaseSidebarFormSaves();
+          releaseShareSave();
           // userspanel-coverage:start
           releaseUsersWaits();
           // userspanel-coverage:end
@@ -29164,6 +29492,12 @@
         // The first frame of a replay's answer: the machine's chat is
         // here (its transcript follows at once, or there is none).
         removeRemoteChatLoader(evTab);
+        // sharing-coverage:start
+        // So do the status frames of a tab; one without the field (a
+        // daemon that does not share) changes nothing.
+        if (typeof ev.access === 'string')
+          setTabAccess(evTab, ev.access, ev.sharedBy);
+        // sharing-coverage:end
         // The machine of the chat on screen is gone (`lost` names it:
         // RemoteTabs.dropped), and with its stream the answer to the
         // neighbour asked of it (loadNeighbourTask): the loader row
@@ -29207,6 +29541,26 @@
           !evTab.isContentTab &&
           !evTab.isSubagentTab;
         // runstart-coverage:end
+        // sharing-coverage:start
+        // The task that ran in the tab is over, and no terminal event
+        // may have said so (markTabDone): its question goes with it,
+        // and the answer box of a chat shared read-only closes.  A
+        // status that names no tab is of the chat on screen
+        // (setRunningState).  Not when the tab's machine is lost
+        // (`lost`): the task may run there still, and asks again once
+        // its stream is back.  A question that is open still when the
+        // machine is back and says that nothing runs is over then.
+        const statusTab = ev.tabId === undefined ? getTab(activeTabId) : evTab;
+        if (
+          statusTab &&
+          !ev.running &&
+          !ev.lost &&
+          (statusTab.isRunning ||
+            statusTab.askPendingQuestion !== null ||
+            statusTab.heldAsk !== null)
+        )
+          endTabQuestion(statusTab);
+        // sharing-coverage:end
         if (evTab) {
           evTab.statusKnown = true;
           // donelabel-coverage:start
@@ -29333,6 +29687,10 @@
       // modelpick-coverage:end
       case 'projects':
         handleProjectsEvent(ev);
+        break;
+      // The daemon's answer to the share dialog's getShares or setShare.
+      case 'shares':
+        onSharesReply(ev);
         break;
       case 'chatProject':
         noteChatProject(String(ev.chatId), String(ev.projectId));
@@ -29755,45 +30113,82 @@
         const askQuestion = ev.question || '';
         const askQuestionId =
           typeof ev.questionId === 'string' ? ev.questionId : '';
-        const sameAsk = askTab.askQuestionId === askQuestionId;
-        // Before the duplicate check: a new ask of the same text must
-        // still take its own id (a replay re-sends the same one).
-        askTab.askQuestionId = askQuestionId;
-        // Duplicate delivery of the SAME pending question (the server
+        // Whether the tab's answer box is open for this very question:
+        // a duplicate delivery of the SAME pending question (the server
         // re-emits it on every session replay so clients that connect
-        // mid-question also show the modal). Re-initializing would
-        // wipe the answer the user is typing here just because
-        // another client reloaded; a genuinely new question follows
-        // an askUserDone, which resets the state to null, or (when
-        // that was missed) carries another id.
-        if (sameAsk && askTab.askPendingQuestion === askQuestion) break;
+        // mid-question also show the modal).  A genuinely new question
+        // follows an askUserDone, which resets the state to null, or
+        // (when that was missed) carries another id: a new ask of the
+        // same text is another question.
+        const sameAsk =
+          askTab.askQuestionId === askQuestionId &&
+          askTab.askPendingQuestion === askQuestion;
         // Another question is open here (its close was missed while
         // this surface was away): its answer draft and the prompt
         // parked before it come back first, losslessly, rather than
         // the draft being parked as the prompt over that prompt.
-        if (askTab.askPendingQuestion !== null) {
-          retireAskForTab(askTab);
-          askTab.askQuestionId = askQuestionId;
+        if (askTab.askPendingQuestion !== null && !sameAsk)
+          clearAskForTab(askTab);
+        // sharing-coverage:start
+        // The Question panel is told which question it shows, and what
+        // the page holds for that question is the answer kept for the
+        // tab from here on (an answer kept for another question has
+        // none to wait for any more).
+        stampQuestionPanel(askTab, ev);
+        claimAnswers(askTab, askQuestion, askQuestionId);
+        // An answer box that is open for this question keeps what is
+        // typed there: what the page held for the question besides
+        // (answers of an earlier page, under the id a sub-agent's tab
+        // got since) comes back as message text.
+        if (sameAsk) returnKeptAnswer(askTab);
+        // The question is judged anew at every ask, and the tab is as
+        // this judgement says, whatever an earlier one said: the line
+        // under the question is the one written now, or none.  The
+        // ask of a daemon that says who is asked is held with the
+        // judgement, which what the machine says of the page's user
+        // later may change (showHeldQuestions).
+        const answerer = questionAnswerer(askTab, ev);
+        askTab.heldAsk = typeof ev.answerer === 'string' ? ev : null;
+        askTab.heldAnswerer = answerer;
+        dropQuestionNote(lastQuestionPanel(askTab));
+        // One whose answerer cannot be told yet waits on its tab
+        // (showHeldQuestions), in a message box, and the kept answer
+        // with it: also what is typed in the answer box that the
+        // question had on what a machine said before.
+        if (answerer === null) {
+          if (sameAsk) holdAnswerBox(askTab);
+          break;
         }
+        // A question another user alone can answer leaves the composer
+        // a message box and brings nobody to its tab: the Question
+        // panel says who is asked, and the answer kept for the
+        // question comes back as message text.
+        if (answerer) {
+          yieldQuestion(askTab, takeKeptAnswer(askTab));
+          noteQuestionAnswerer(askTab, answerer);
+          break;
+        }
+        // The question is the user's: the kept answer goes back into
+        // its answer box (below).  A daemon that said who is asked
+        // refuses by name an answer it does not take (submitAskForTab).
+        askTab.answersNamed = typeof ev.answerer === 'string';
+        // sharing-coverage:end
+        // Re-initializing the box that is open for this question would
+        // wipe the answer the user is typing here just because another
+        // client reloaded.
+        if (sameAsk) break;
+        askTab.askQuestionId = askQuestionId;
         enterAnswerMode(askTab, askQuestion);
-        const draft = savedAskDrafts && savedAskDrafts[askTab.id];
         // The question this client was already answering when it
         // reloaded comes back in place; only a NEW question pulls the
-        // user over to its tab.  The same words under another id are a
-        // new question; an answer saved without an id (by the page code
-        // before the ids, or for an ask that had none) is told by its
-        // words alone.
-        const knownQuestion =
-          !!draft &&
-          draft.question === askQuestion &&
-          (!draft.questionId || draft.questionId === askQuestionId);
-        if (draft) {
-          // The same question is still open: the answer goes back into
-          // the (now empty) composer. A different one means the old
-          // answer was taken.
-          if (knownQuestion) setComposerTextOf(askTab, draft.answer);
-          delete savedAskDrafts[askTab.id];
-        }
+        // user over to its tab.  It is known by the answer the page
+        // keeps for it (claimAnswers: the same words under another id
+        // are a new question; an answer saved without an id, by the
+        // page code before the ids or for an ask that had none, is
+        // told by its words alone), which goes back into the (now
+        // empty) composer.
+        const knownQuestion = askTab.id in savedAskDrafts;
+        if (knownQuestion) setComposerTextOf(askTab, takeKeptAnswer(askTab));
         syncAskComposer();
         renderTabBar();
         // A new question brings its tab forward: the tab strip switches
@@ -29810,7 +30205,7 @@
           playReceiveSound(tabChatSounds(askTab));
         // chatsound-coverage:end
         // The question of a task another user started is that user's:
-        // it waits in its chat, where anybody may still answer it.
+        // it waits in its chat.
         if (
           !knownQuestion &&
           askTab.id !== activeTabId &&
@@ -29826,6 +30221,19 @@
         askTab.unackedAnswer = '';
         askTab.unackedQuestion = null;
         clearAskForMatchingChatTabs(askTab);
+        // sharing-coverage:start
+        // The tab's question is over: the tab holds it no longer to
+        // judge it again (showHeldQuestions), the line that said who
+        // can answer it goes for good (no answer follows the close of
+        // an interrupted one), and the answer the page kept for it has
+        // none to wait for.  So it is in every other tab of the page
+        // that shows the question (closeQuestion).
+        const closed = askTab.heldAsk;
+        askTab.heldAsk = null;
+        endQuestionPanel(lastQuestionPanel(askTab));
+        returnKeptAnswer(askTab);
+        if (closed && closed.questionId) closeQuestion(closed.questionId);
+        // sharing-coverage:end
         break;
       }
       case 'talk': {
@@ -29861,6 +30269,11 @@
             : getTab(activeTabId);
           if (refusedTab) restoreRefusedPrompt(refusedTab, ev.promptIds);
         }
+        // sharing-coverage:start
+        // Likewise the answer it was just sent, which it takes from
+        // the user the asking task runs for alone.
+        if (ev.code === 'answer_refused') restoreRefusedAnswer(ev);
+        // sharing-coverage:end
         // A remote chat the daemon could not fetch (the machine is
         // unreachable, say) is not on its way any more.
         if (isAddressed(ev)) removeRemoteChatLoader(findTabByEvt(ev));
@@ -30151,6 +30564,10 @@
       case 'task_events': {
         const teTabId = ev.tabId || activeTabId;
         const teTab = getTab(teTabId);
+        // sharing-coverage:start
+        // The replay says what the user may do in the chat it shows.
+        setTabAccess(teTab, ev.access, ev.sharedBy);
+        // sharing-coverage:end
         // faildot-coverage:start
         // The replay REPLACES the tab's transcript, so the status icon
         // must describe the replayed task: its own failed `result`
@@ -30679,6 +31096,11 @@
           setOwnTaskPanel(subTab.outputFragment, subDesc);
           subTab.welcomeVisible = false;
         }
+        // sharing-coverage:start
+        // An answer of this tab that the daemon refused before the tab
+        // was back after a reload comes back to it now.
+        returnRefusedAnswers();
+        // sharing-coverage:end
         renderTabBar();
         if (subTab.id === activeTabId) {
           if (inputContainer) inputContainer.style.display = '';
@@ -30798,9 +31220,21 @@
     // A photo still being converted must not be raced by a send: block the
     // button until every attachment slot holds real bytes. An answer to a
     // pending question is text only and never waits for one.
+    // sharing-coverage:start
+    // A chat shared read-only takes no message (syncTabAccess): its
+    // text box and Send are disabled, unless the box is the answer box
+    // of a question of the user's own task there (answersOwnTask).  No
+    // tab is on screen while the one that was is being closed.
+    const tab = getTab(activeTabId);
+    const closed =
+      document.body.classList.contains('shared-read-only') &&
+      !(tab && answersOwnTask(tab));
+    inp.disabled = closed;
+    // sharing-coverage:end
     sendBtn.disabled =
-      hasPendingAttachments() &&
-      !document.body.classList.contains('ask-answering');
+      closed ||
+      (hasPendingAttachments() &&
+        !document.body.classList.contains('ask-answering'));
   }
 
   /**
@@ -30823,6 +31257,14 @@
       'data-tooltip',
       stopping ? 'Stopping — waiting for the agent' : 'Stop agent',
     );
+    // sharing-coverage:start
+    // In a chat shared read-only the user stops a task of their own
+    // alone (ownTask).  For any other the button is disabled, and the
+    // body says so for the Stop of a running tool's panel (main.css).
+    const noStop = !!tab && tabReadOnly(tab) && !ownTask(tab);
+    stopBtn.disabled = noStop;
+    document.body.classList.toggle('shared-no-stop', noStop);
+    // sharing-coverage:end
   }
 
   /**
@@ -30986,12 +31428,33 @@
       tab.hasRunTask = true;
       if (failed) tab.lastTaskFailed = true;
       // faildot-coverage:end
-      // A question can only be answered while its task is alive. The server
-      // sends `askUserDone` only for an accepted answer, so a task that ends
-      // with a question outstanding must retire it here. Only THIS task
-      // ended, so tabs sharing its backend chat keep their own questions.
-      if (tab.askPendingQuestion !== null) clearAskForTab(tab);
+      endTabQuestion(tab);
     }
+  }
+
+  /**
+   * The task of *tab* is over, and its question with it.  A question
+   * can only be answered while its task is alive, and the server sends
+   * `askUserDone` only for an accepted answer, so a task that ends
+   * with a question outstanding retires it here: at its terminal event
+   * (markTabDone), or at the status that alone says that the tab runs
+   * no task any more (the `status` case).  Only THIS task ended, so
+   * tabs sharing its backend chat keep their own questions.
+   *
+   * @param {object} tab The tab whose task ended.
+   */
+  function endTabQuestion(tab) {
+    if (tab.askPendingQuestion !== null) clearAskForTab(tab);
+    // A question that was another user's to answer is over too.
+    endQuestionPanel(lastQuestionPanel(tab));
+    // sharing-coverage:start
+    // And so is one the tab holds to judge it again when the machine
+    // says who the user is (showHeldQuestions).
+    tab.heldAsk = null;
+    // No question is left for the answer the page kept for the tab
+    // across a reload.
+    returnKeptAnswer(tab);
+    // sharing-coverage:end
   }
 
   function focusFinishedTab(tabId) {
@@ -33857,6 +34320,7 @@
       hfTag,
       hfMachine,
       hfWorkDir,
+      hfSharing,
     } = getHistoryFilterEls();
     [hfRunning, hfErrors, hfCompleted, hfFavorite, hfCron, hfSea].forEach(
       el => {
@@ -33868,16 +34332,18 @@
     [hfFrom, hfTo].forEach(el => {
       if (el) el.addEventListener('change', onHistoryDateRangeChange);
     });
-    // The tag, the machine and the WORKDIR are applied by the daemon
-    // (rare tags and a machine's or a directory's rows live beyond the
-    // loaded page), so a change is a fresh view: refetch page one, like
-    // a changed search text.  Only the tag is a search
-    // (historySearchActive): a machine or a directory scopes the list
-    // and leaves every chat as collapsed as it was.  The loaded rows
-    // the filter excludes hide meanwhile; the pagination is reset
-    // first so an under-filled list asks for no next page of the old
-    // view (loadMoreHistory sees the list as loading).
-    [hfTag, hfMachine, hfWorkDir].forEach(el => {
+    // The tag, the machine, the WORKDIR and the sharing are applied by
+    // the daemon (rare tags and a machine's or a directory's rows live
+    // beyond the loaded page, and the daemon alone knows who may see
+    // what), so a change is a fresh view: refetch page one, like a
+    // changed search text.  Only the tag is a search
+    // (historySearchActive): a machine, a directory or the sharing
+    // scopes the list and leaves every chat as collapsed as it was.
+    // The loaded rows the tag, the machine or the directory excludes
+    // hide meanwhile; the pagination is reset first so an under-filled
+    // list asks for no next page of the old view (loadMoreHistory sees
+    // the list as loading).
+    [hfTag, hfMachine, hfWorkDir, hfSharing].forEach(el => {
       if (!el) return;
       el.addEventListener('change', () => {
         resetHistoryPagination();
@@ -33985,6 +34451,15 @@
       inputContainer.addEventListener('dragover', e => {
         e.preventDefault();
         e.stopPropagation();
+        // sharing-coverage:start
+        // A chat shared read-only takes no file: the pointer shows the
+        // drop as refused, and one that comes all the same is ignored
+        // (below).
+        if (tabReadOnly(getTab(chatTargetTabId()))) {
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+          return;
+        }
+        // sharing-coverage:end
         inputContainer.classList.add('drag-over');
       });
       inputContainer.addEventListener('dragleave', e => {
@@ -34002,6 +34477,9 @@
         const files = e.dataTransfer && e.dataTransfer.files;
         if (!files) return;
         const chat = getTab(chatTargetTabId());
+        // sharing-coverage:start
+        if (tabReadOnly(chat)) return;
+        // sharing-coverage:end
         Array.from(files).forEach(file => {
           if (isAttachableFile(file)) readFileAsAttachment(file, chat);
         });
@@ -34043,6 +34521,10 @@
       if (isFromSpeechTab(event) && showSpeechChat(event)) sendMessage();
     });
     // tableak-coverage:end
+    // sharing-coverage:start
+    // After the listener above, which may bring another chat on screen.
+    window.addEventListener('kiss-voice-compose', onVoiceComposeShared);
+    // sharing-coverage:end
   }
 
   // ---------------------------------------------------------------------
@@ -34538,6 +35020,14 @@
     // prompt in the composer instead; the user sends it once the
     // banner is gone.
     if (!daemonConnected) return;
+    const tab = getTab(activeTabId);
+    // sharing-coverage:start
+    // A chat shared read-only takes no message.  Its text box and its
+    // Send button are disabled (syncTabAccess); this stops whatever
+    // gets past them.  The answer to a question of the user's own task
+    // there goes out (below).
+    if (tabReadOnly(tab) && !answersOwnTask(tab)) return;
+    // sharing-coverage:end
 
     // The agent is blocked in ask_user_question: the composer text is
     // its answer, not a new prompt, and photos are not part of it (they
@@ -34550,7 +35040,6 @@
     // the parked prompt then comes back the same way (retireAskForTab).
     // An answer too large for its frame stays in the box, as a prompt
     // does (below), and the question stays to be answered.
-    const tab = getTab(activeTabId);
     if (!tab.isContentTab && tab.askPendingQuestion !== null) {
       if (!fitsOneFrame([prompt, tab.askPendingQuestion], ANSWER_TOO_LARGE))
         return;
@@ -34609,6 +35098,12 @@
       )
         return;
       // attachlatch-coverage:end
+      // sharing-coverage:start
+      // The share may have been lowered to read-only during the wait:
+      // the message stays in the box, which is disabled by now
+      // (syncTabAccess).
+      if (tabReadOnly(tab)) return;
+      // sharing-coverage:end
       // The composer may have been edited during the wait.
       prompt = inp.value.trim();
       if (!prompt) return;
@@ -34801,6 +35296,14 @@
    * keeps its mode and is re-announced by the daemon after the replay.
    */
   function reconcileReplayedQuestion(container, tab) {
+    // sharing-coverage:start
+    // Likewise the question the tab holds to judge it again when the
+    // machine says who the user is (showHeldQuestions): the daemon
+    // asks it again after the replay if it is open still.  Not the
+    // one of an answer box that stays open (below).
+    const held = tab.heldAsk;
+    tab.heldAsk = null;
+    // sharing-coverage:end
     if (tab.askPendingQuestion === null) return;
     const panels = container.querySelectorAll('.tc-question');
     const last = panels.length ? panels[panels.length - 1] : null;
@@ -34812,6 +35315,12 @@
       (last && last.classList.contains('tc-question-answered'))
     )
       clearAskForTab(tab);
+    // sharing-coverage:start
+    // The answer box that stays open keeps its ask: until the daemon
+    // asks again, too, the box follows what the machine says of the
+    // user, and takes no answer from one who is not asked.
+    if (tab.askPendingQuestion !== null) tab.heldAsk = held;
+    // sharing-coverage:end
   }
 
   function setQuestionPanelPending(panel, pending) {
@@ -35227,8 +35736,26 @@
     // asks of the same text.
     const frame = {answer: answer, question: question, tabId: tab.id};
     if (tab.askQuestionId) frame.questionId = tab.askQuestionId;
+    // sharing-coverage:start
+    // The text leaves the box.  For a daemon that refuses by name an
+    // answer it does not take, the page keeps the text under an id
+    // of its own, which the answer goes out with (sentAnswers).
+    if (tab.answersNamed) {
+      frame.answerId = genTabId();
+      sentAnswers[frame.answerId] = {
+        tabId: tab.id,
+        questionId: tab.askQuestionId,
+        text: answer,
+      };
+    }
+    // sharing-coverage:end
     api.userAnswer(frame);
     clearAskForMatchingChatTabs(tab);
+    // sharing-coverage:start
+    // Held by its name, the answer is not also kept as the last one
+    // that no close confirmed: that is for a daemon that names none.
+    if (frame.answerId) return;
+    // sharing-coverage:end
     tab.unackedAnswer = answer;
     tab.unackedQuestion = question;
     tab.unackedQuestionId = frame.questionId || '';
@@ -35901,10 +36428,12 @@
     '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="19" cy="12" r="1.75"/></svg>';
 
   // The menu buttons that answer inside the menu: copy shows its tick
-  // there, and the delete question (the trash, then Delete or Cancel)
-  // is asked and answered there.  Every other button closes the menu.
+  // there, the delete question (the trash, then Delete or Cancel) is
+  // asked and answered there, and Share opens its dialog there.  Every
+  // other button closes the menu.
   const SIDEBAR_MENU_STAYS_OPEN =
-    '.sidebar-item-copy, .sidebar-item-delete, .sidebar-item-confirm';
+    '.sidebar-item-copy, .sidebar-item-delete, .sidebar-item-confirm, ' +
+    '.sidebar-item-share, .sidebar-share-form';
 
   // The row menus are popovers.  A browser without them (one from before
   // 2024) does not know `:popover-open` and would throw on a query for
@@ -35939,22 +36468,30 @@
    * panel back: the rebuild would take the menu from under the pointer.
    * A menu whose delete was confirmed (its Delete is spent) waits for
    * exactly that rebuild, which removes the deleted row and the menu
-   * with it.
+   * with it.  The spent Share of the menu's share dialog is no such
+   * wait: the dialog stays for the daemon's answer.
    */
   function historyRowMenuParks() {
     const menu = historyOpenRowMenu();
-    return !!menu && !menu.querySelector('.sidebar-confirm-yes:disabled');
+    return (
+      !!menu &&
+      !menu.querySelector(
+        '.sidebar-item-confirm > .sidebar-confirm-yes:disabled',
+      )
+    );
   }
 
   // A menu hangs from its row: a list that scrolls, or a window that
   // changes size, would leave it behind.
   historyList.addEventListener('scroll', closeHistoryRowMenu, {passive: true});
-  window.addEventListener('resize', closeHistoryRowMenu);
+  window.addEventListener('resize', onHistoryMenuResize);
 
   /**
    * Place a row menu that is about to open: under its "…" button with
    * their right edges in line, above the button when the room below is
-   * too short, and inside the window either way.  The menu is still
+   * too short, and inside the window either way (also when the window
+   * no longer shows the button: it shrank under the menu that holds
+   * the share dialog, which is placed anew).  The menu is still
    * closed (beforetoggle), so `placing` lays it out, unseen, for the
    * measurement.
    *
@@ -35972,7 +36509,13 @@
     const top =
       below + size.height + edge <= window.innerHeight
         ? below
-        : Math.max(edge, btn.top - gap - size.height);
+        : Math.max(
+            edge,
+            Math.min(
+              btn.top - gap - size.height,
+              window.innerHeight - edge - size.height,
+            ),
+          );
     const left = Math.max(
       edge,
       Math.min(btn.right - size.width, window.innerWidth - edge - size.width),
@@ -36050,17 +36593,1381 @@
         if (first) first.focus({preventScroll: true});
         return;
       }
-      // The delete question does not outlive its menu, the keyboard's
-      // return to the "…" button is no reason for the row's tooltip
-      // (the tooltip of a row opens when something in it takes the
-      // focus), and a refresh that waited for the menu to close lands
-      // now.
+      // Neither the delete question nor the share dialog outlives its
+      // menu, the keyboard's return to the "…" button is no reason for
+      // the row's tooltip (the tooltip of a row opens when something
+      // in it takes the focus), and a refresh that waited for the menu
+      // to close lands now.
       resetInlineConfirms(actions);
+      if (actions.classList.contains('sharing')) closeShareDialog();
       hideTooltip();
       historyMaybeApplyPending();
     });
     return moreBtn;
   }
+
+  // sharing-coverage:start
+  // Sharing a task, a chat or a project with another user of the
+  // machine.  The daemon alone decides who may do what
+  // (kiss.server.access): it stamps every history row and project it
+  // lists with the user's `access` to it ('owner', 'full' or 'read'),
+  // and the page offers what that access allows.
+
+  // The Share line of a row menu: a person and a plus.
+  const SIDEBAR_SHARE_SVG =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>';
+  // The mark of a shared row: two people.
+  const SIDEBAR_SHARED_SVG =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
+  // The cross that ends a share.
+  const SIDEBAR_UNSHARE_SVG =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+
+  // The two ways of sharing, as the daemon names them, each with the
+  // name the dialog gives it.
+  const SHARE_MODES = [
+    ['read', 'Read-only'],
+    ['full', 'Full'],
+  ];
+
+  /**
+   * What an access gives the other user, as the dialog says it under
+   * the access's name: all that the daemon lets its holder do, so
+   * that nobody gives Full for less than it is.
+   *
+   * @param {string} mode 'read' or 'full'.
+   * @param {string} kind 'task', 'chat' or 'project': what is shared.
+   * @returns {string}
+   */
+  function shareModeNote(mode, kind) {
+    if (mode === 'read') return 'They can open and follow it.';
+    const chats = kind === 'project' ? ', start new chats in it' : '';
+    return (
+      'They can also send messages to it' +
+      chats +
+      ' and stop a running task. The programs their messages start' +
+      ' can change the files in its folder.'
+    );
+  }
+
+  // What the dialog is headed with, by the kind of item it shares.
+  const SHARE_TITLES = {
+    task: 'Share task',
+    chat: 'Share chat',
+    project: 'Share project',
+  };
+
+  // How many users the dialog lists under its box without scrolling.
+  const SHARE_USER_ROWS = 3;
+
+  // The share dialog open in a row menu, if any (one menu is open at
+  // a time): the item it shares (`kind`, `id`, and the registered
+  // `machine` it is on, '' = this daemon), the `token` its commands
+  // carry and the daemon's answers echo, its elements, and what the
+  // last answer said: the `users` the item can be shared with and the
+  // shares it has (`granted`).  `asked` is false until the first
+  // answer is in; `active` is the index of the listed user Enter
+  // would choose (-1 for none); `sent` is the address of the last
+  // Share pressed.
+  let shareDialog = null;
+  // How many dialogs were opened: the next one's token.
+  let shareDialogCount = 0;
+
+  /**
+   * What the user may do with an item the daemon listed (a history
+   * row, a project): 'owner', 'full' or 'read'; '' for an item of a
+   * daemon that knows no sharing, where every item is its user's.
+   *
+   * @param {Object} item The row or the project.
+   * @returns {string}
+   */
+  function itemAccess(item) {
+    return typeof item.access === 'string' ? item.access : '';
+  }
+
+  /**
+   * Whether *access* is that of an item another user shared with the
+   * user: such an item is not the user's to rename, flag, move, delete
+   * or share.
+   *
+   * @param {string} access What itemAccess gave.
+   * @returns {boolean}
+   */
+  function sharedByOther(access) {
+    return access === 'read' || access === 'full';
+  }
+
+  /**
+   * The projects the Chats list shows under its Sharing filter: Owner
+   * leaves out those another user shared with the user, Shared by
+   * others those the daemon says are the user's own.  A chat in a
+   * project of the user's is the user's too, so none of those holds a
+   * row that others shared.  A daemon that knows no sharing marks no
+   * project and applies no scope: its projects stay listed, as its
+   * rows do.
+   *
+   * @returns {Array<Object>} Projects of the daemon's list.
+   */
+  function historyListedProjects() {
+    const scope = historyFilter('hf-sharing');
+    if (scope === 'mine') {
+      return projects.filter(p => !sharedByOther(itemAccess(p)));
+    }
+    if (scope === 'shared') {
+      return projects.filter(p => itemAccess(p) !== 'owner');
+    }
+    return projects;
+  }
+
+  /**
+   * What the mark of a shared item says: who shared it with the user
+   * and how, or with how many users the user shares it; '' for an
+   * item that is not shared.
+   *
+   * @param {string} access The user's access to the item (itemAccess).
+   * @param {*} sharedBy The address of the user who shared it.
+   * @param {*} sharedWith How many users the user shares it with.
+   * @returns {string}
+   */
+  function shareMarkText(access, sharedBy, sharedWith) {
+    if (sharedByOther(access)) {
+      const mode = access === 'read' ? 'read-only' : 'full access';
+      return 'Shared by ' + (sharedBy || 'another user') + ', ' + mode;
+    }
+    const count = Number(sharedWith) || 0;
+    if (count < 1) return '';
+    return 'Shared with ' + count + (count === 1 ? ' user' : ' users');
+  }
+
+  /**
+   * What the mark of a project says (shareMarkText), on its panel of
+   * the Chats list and on the Projects page.
+   *
+   * @param {Object} project A project of the daemon's list.
+   * @returns {string}
+   */
+  function projectShareText(project) {
+    return shareMarkText(
+      itemAccess(project),
+      project.sharedBy,
+      project.sharedWith,
+    );
+  }
+
+  /**
+   * Have a row's mark say *text* (shareMarkText), to the pointer that
+   * rests on it and to a screen reader; a mark with nothing to say is
+   * hidden.
+   *
+   * @param {HTMLElement} mark The mark (makeShareMark).
+   * @param {string} text What it says.
+   */
+  function paintShareMark(mark, text) {
+    mark.hidden = !text;
+    mark.dataset.tooltip = text;
+    mark.setAttribute('aria-label', text);
+  }
+
+  /**
+   * The mark of a shared item in its row: two people.
+   *
+   * @param {string} text What the mark says (shareMarkText).
+   * @returns {HTMLSpanElement} The mark.
+   */
+  function makeShareMark(text) {
+    const mark = document.createElement('span');
+    mark.className = 'sidebar-item-shared';
+    mark.setAttribute('role', 'img');
+    mark.innerHTML = SIDEBAR_SHARED_SVG;
+    paintShareMark(mark, text);
+    return mark;
+  }
+
+  /**
+   * The Share line of a row menu: it opens the share dialog inside the
+   * menu, which stays open.
+   *
+   * @param {string} kind 'task', 'chat' or 'project'.
+   * @param {function(HTMLButtonElement): Array<*>} target Gives, for
+   *     the pressed line, the id of the item to share and the
+   *     registered machine it is on ('' = this daemon).
+   * @returns {HTMLButtonElement} The line's button.
+   */
+  function makeShareEntry(kind, target) {
+    const entry = sidebarRowButton(
+      'sidebar-item-share',
+      SIDEBAR_SHARE_SVG,
+      'Share',
+      () => {
+        const [id, machine] = target(entry);
+        openShareDialog(entry, kind, id, machine);
+      },
+    );
+    return entry;
+  }
+
+  /**
+   * Send a command of the open share dialog: it names the dialog's
+   * item and carries its token, and goes to the item's machine as
+   * the other commands of a row do (historyWrite).
+   *
+   * @param {string} command `getShares` or `setShare`.
+   * @param {Object} fields What the command says besides.
+   */
+  function sendShareCommand(command, fields) {
+    const d = shareDialog;
+    api[command](
+      historyWrite(
+        Object.assign({kind: d.kind, id: d.id, token: d.token}, fields),
+        d.machine,
+      ),
+    );
+  }
+
+  /**
+   * Place anew the menu that holds the share dialog: the dialog came,
+   * went or changed its height.  With the dialog in it the menu is no
+   * wider than the sidebar, less the 8px a row menu keeps from the
+   * window's edge on either side (placeSidebarRowMenu), so the dialog
+   * stays over the panel it was opened in; without it the menu is as
+   * wide as its lines again.  main.css keeps every row menu 200px wide
+   * at least, also in a sidebar dragged narrower than that.
+   *
+   * @param {HTMLElement} strip The menu.
+   */
+  function placeShareMenu(strip) {
+    strip.style.maxWidth = strip.classList.contains('sharing')
+      ? sidebar.offsetWidth - 16 + 'px'
+      : '';
+    placeSidebarRowMenu(strip, strip.previousElementSibling);
+  }
+
+  /**
+   * Say in the dialog why a share was not made ('' = say nothing).
+   *
+   * @param {string} text The reason.
+   */
+  function setShareError(text) {
+    const d = shareDialog;
+    d.error.textContent = text;
+    d.error.hidden = !text;
+    placeShareMenu(d.form.parentElement);
+  }
+
+  /**
+   * Mark the listed user Enter would choose (-1: none), for the eye
+   * and for a screen reader, whose focus stays in the box.
+   *
+   * @param {number} index The user's place in the list.
+   */
+  function setShareActive(index) {
+    const d = shareDialog;
+    d.active = index;
+    Array.from(d.listbox.children).forEach((option, i) => {
+      option.setAttribute('aria-selected', String(i === index));
+    });
+    if (index < 0) {
+      d.box.removeAttribute('aria-activedescendant');
+      return;
+    }
+    const option = d.listbox.children[index];
+    d.box.setAttribute('aria-activedescendant', option.id);
+    option.scrollIntoView({block: 'nearest'});
+  }
+
+  /**
+   * List, under the dialog's box, the users the item can be shared
+   * with whose address holds what the box holds: all of them under an
+   * empty box.  The list keeps the height of its users (three at
+   * most, then it scrolls) whatever the box filters out, so typing
+   * moves nothing below it.  While the box holds a part of an address
+   * the first match is the one Enter chooses; a whole address is the
+   * user's own word, and Enter shares with it.
+   */
+  function paintShareUsers() {
+    const d = shareDialog;
+    const typed = d.box.value.trim().toLowerCase();
+    const matches = d.users.filter(user => user.includes(typed));
+    d.listbox.textContent = '';
+    matches.forEach((user, i) => {
+      const option = document.createElement('div');
+      option.className = 'sidebar-share-user';
+      option.id = d.token + '-user-' + i;
+      option.setAttribute('role', 'option');
+      option.textContent = user;
+      // An address longer than the list is wide is cut short there.
+      option.title = user;
+      d.listbox.appendChild(option);
+    });
+    d.listbox.hidden = matches.length === 0;
+    d.box.setAttribute('aria-expanded', String(matches.length > 0));
+    d.note.hidden = matches.length > 0;
+    // One line each, short enough for the narrowest dialog (a row menu
+    // is 200px wide at least): the box does not grow under a note.
+    if (!d.asked) d.note.textContent = 'Loading...';
+    else if (d.users.length) d.note.textContent = 'No matching user';
+    else d.note.textContent = 'No other users yet';
+    d.listbox.parentElement.dataset.rows = String(
+      Math.max(1, Math.min(d.users.length, SHARE_USER_ROWS)),
+    );
+    const partial = typed !== '' && !ALLOWED_USER_EMAIL.test(typed);
+    setShareActive(matches.length > 0 && partial ? 0 : -1);
+  }
+
+  /**
+   * List, at the foot of the dialog, the users the item is shared
+   * with: each with its access, which can be changed, and a button
+   * that ends the share.  The keyboard stays on the control of the
+   * user it was on; the user gone, it goes to the box.
+   */
+  function paintShareList() {
+    const d = shareDialog;
+    const held = d.shares.contains(document.activeElement)
+      ? document.activeElement
+      : null;
+    d.shares.textContent = '';
+    let note = 'Loading...';
+    if (d.granted.length) note = 'Shared with';
+    else if (d.asked) note = 'Not shared with anyone yet';
+    d.shares.appendChild(sidebarPanelSpan('sidebar-inline-form-label', note));
+    for (const share of d.granted) {
+      const grantee = String(share.grantee);
+      const row = document.createElement('div');
+      row.className = 'sidebar-share-row';
+      row.appendChild(sidebarPanelSpan('sidebar-share-grantee', grantee));
+      // The access and the cross stay together: under an address too
+      // long to have them beside it.
+      const controls = sidebarPanelSpan('sidebar-share-row-controls', '');
+      const mode = document.createElement('select');
+      mode.className = 'sidebar-share-row-mode';
+      mode.dataset.grantee = grantee;
+      mode.setAttribute('aria-label', 'Access of ' + grantee);
+      for (const [value, name] of SHARE_MODES) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = name;
+        mode.appendChild(option);
+      }
+      mode.value = share.mode;
+      controls.appendChild(mode);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'sidebar-share-remove';
+      remove.dataset.grantee = grantee;
+      remove.setAttribute('aria-label', 'Stop sharing with ' + grantee);
+      remove.innerHTML = SIDEBAR_UNSHARE_SVG;
+      controls.appendChild(remove);
+      row.appendChild(controls);
+      d.shares.appendChild(row);
+    }
+    if (held) {
+      const again = Array.from(
+        d.shares.getElementsByClassName(held.className),
+      ).find(el => el.dataset.grantee === held.dataset.grantee);
+      (again || d.box).focus();
+    }
+  }
+
+  /**
+   * Take the address of a listed user into the dialog's box.
+   *
+   * @param {string} user The address.
+   */
+  function chooseShareUser(user) {
+    shareDialog.box.value = user;
+    paintShareUsers();
+  }
+
+  /**
+   * Have the daemon share the dialog's item with *grantee* in *mode*
+   * ('' = no longer).  Nothing is sent while the daemon is away: the
+   * command would wait in a queue, and the dialog for an answer; it
+   * says so instead.
+   *
+   * @param {string} grantee The user's address.
+   * @param {string} mode 'read', 'full' or ''.
+   * @param {string=} token The token the answer echoes: the dialog's,
+   *     unless the caller awaits its own answer (submitShare).
+   * @returns {boolean} Whether the command was sent.
+   */
+  function sendShare(grantee, mode, token = shareDialog.token) {
+    if (!daemonConnected) {
+      setShareError('Not connected. Try again when the connection is back.');
+      return false;
+    }
+    setShareError('');
+    sendShareCommand('setShare', {grantee: grantee, mode: mode, token: token});
+    return true;
+  }
+
+  /**
+   * The token of the dialog's Share: the daemon echoes it on the
+   * answer to that command, which alone frees Share and the box
+   * (onSharesReply).  The answer to another command of the dialog (who
+   * the item is shared with, a change of a listed user's access) may
+   * come while Share waits.
+   *
+   * @returns {string}
+   */
+  function shareAddToken() {
+    return shareDialog.token + '-add';
+  }
+
+  /**
+   * Share, or Enter: share the item with the address in the box, in
+   * the mode chosen.  What is no address stays in the box, with the
+   * reason under it (an address the machine does not know is the
+   * daemon's to refuse).  Share is spent until the answer comes.
+   */
+  function submitShare() {
+    const d = shareDialog;
+    if (d.save.disabled) return;
+    const grantee = d.box.value.trim().toLowerCase();
+    if (!ALLOWED_USER_EMAIL.test(grantee)) {
+      setShareError('That is not an e-mail address.');
+      return;
+    }
+    const mode = d.form.querySelector('input[name="mode"]:checked').value;
+    if (!sendShare(grantee, mode, shareAddToken())) return;
+    d.sent = grantee;
+    d.save.disabled = true;
+  }
+
+  /** The dialog's form is submitted (Share, or Enter on a mode). */
+  function onShareSubmit(e) {
+    e.preventDefault();
+    submitShare();
+  }
+
+  /** Typing in the dialog's box filters the users listed under it. */
+  function onShareBoxInput() {
+    paintShareUsers();
+  }
+
+  /**
+   * A key in the dialog's box: Down and Up walk the listed users (Up
+   * from the first one leaves the list), Enter takes the marked user's
+   * address into the box and, with no user marked, shares.
+   */
+  function onShareBoxKey(e) {
+    // The Enter that picks an IME candidate is not the user's choice.
+    if (e.isComposing || e.keyCode === 229) return;
+    const d = shareDialog;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setShareActive(Math.min(d.listbox.children.length - 1, d.active + 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setShareActive(Math.max(-1, d.active - 1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (d.active < 0) submitShare();
+      else chooseShareUser(d.listbox.children[d.active].textContent);
+    }
+  }
+
+  /** A press in the list of users must not take the keyboard off the box. */
+  function onShareUsersMouseDown(e) {
+    e.preventDefault();
+  }
+
+  /** A click on a listed user takes its address into the box. */
+  function onShareUserClick(e) {
+    const option = e.target.closest('.sidebar-share-user');
+    if (option) chooseShareUser(option.textContent);
+  }
+
+  /**
+   * Another access was picked for a user the item is shared with.  A
+   * change that could not be sent is undone on screen.
+   */
+  function onShareRowChange(e) {
+    if (!sendShare(e.target.dataset.grantee, e.target.value)) paintShareList();
+  }
+
+  /** The cross of a user the item is shared with ends the share. */
+  function onShareRowClick(e) {
+    const remove = e.target.closest('.sidebar-share-remove');
+    if (remove) sendShare(remove.dataset.grantee, '');
+  }
+
+  /**
+   * A key pressed in the share dialog is the dialog's: the menu around
+   * it would walk its lines with the arrows and close on Tab
+   * (onSidebarRowMenuKey).  Tab goes round the dialog's controls
+   * instead.  Escape was the dialog's Close already
+   * (onInlineConfirmKey), which leaves neither dialog nor open menu.
+   */
+  function onShareDialogKey(e) {
+    e.stopPropagation();
+    if (e.key !== 'Tab') return;
+    const stops = Array.from(
+      shareDialog.form.querySelectorAll('input, select, button:not(:disabled)'),
+    );
+    const first = stops[0];
+    const last = stops[stops.length - 1];
+    if (document.activeElement !== (e.shiftKey ? first : last)) return;
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  }
+
+  /**
+   * Take the share dialog out of its menu, which has its lines again.
+   */
+  function closeShareDialog() {
+    const strip = shareDialog.form.parentElement;
+    shareDialog.form.remove();
+    shareDialog = null;
+    strip.classList.remove('sharing');
+    placeShareMenu(strip);
+  }
+
+  /**
+   * Close, or Escape: the dialog goes and its menu with it, as after
+   * every other line of the menu.  The menu closes first, with the
+   * keyboard still in it: the browser then gives the keyboard back to
+   * the row's "…" button.
+   */
+  function onShareCloseClick() {
+    closeHistoryRowMenu();
+    closeShareDialog();
+  }
+
+  /**
+   * Open the share dialog of an item inside the row menu whose Share
+   * line was pressed, in place of the menu's lines: a box for the
+   * address of a user, with the users of the machine listed under it,
+   * the access to give, Share and Close, and the users the item is
+   * shared with.  The daemon is asked who they are (`getShares`); its
+   * answer, as the answer to every change the dialog makes, paints
+   * the dialog (onSharesReply).
+   *
+   * @param {HTMLButtonElement} entry The pressed Share line.
+   * @param {string} kind 'task', 'chat' or 'project'.
+   * @param {*} id The task's, the chat's or the project's id.
+   * @param {string} machine The registered machine the item is on
+   *     ('' = this daemon).
+   */
+  function openShareDialog(entry, kind, id, machine) {
+    if (shareDialog) closeShareDialog();
+    const token = 'share-' + ++shareDialogCount;
+    const form = document.createElement('form');
+    form.className = 'sidebar-inline-form sidebar-share-form';
+    // The dialog says what is wrong with an address itself.
+    form.noValidate = true;
+    const title = sidebarPanelSpan('sidebar-share-title', SHARE_TITLES[kind]);
+    title.id = token + '-title';
+    form.setAttribute('aria-labelledby', title.id);
+    form.appendChild(title);
+
+    const field = document.createElement('label');
+    const fieldName = 'Share with (e-mail address)';
+    field.appendChild(sidebarPanelSpan('sidebar-inline-form-label', fieldName));
+    const box = document.createElement('input');
+    box.type = 'text';
+    box.name = 'grantee';
+    box.maxLength = 254;
+    box.placeholder = 'name@example.com';
+    box.spellcheck = false;
+    box.setAttribute('inputmode', 'email');
+    box.setAttribute('autocomplete', 'off');
+    box.setAttribute('autocapitalize', 'off');
+    box.setAttribute('role', 'combobox');
+    box.setAttribute('aria-label', fieldName);
+    box.setAttribute('aria-autocomplete', 'list');
+    box.setAttribute('aria-controls', token + '-users');
+    field.appendChild(box);
+    form.appendChild(field);
+
+    const users = document.createElement('div');
+    users.className = 'sidebar-share-users';
+    const listbox = document.createElement('div');
+    listbox.className = 'sidebar-share-user-list';
+    listbox.id = token + '-users';
+    listbox.setAttribute('role', 'listbox');
+    listbox.setAttribute('aria-label', 'Users of this machine');
+    // The list is walked from the box (onShareBoxKey), which keeps the
+    // keyboard: a list that scrolls is otherwise a stop of Tab's.
+    listbox.tabIndex = -1;
+    const note = sidebarPanelSpan('sidebar-share-note', '');
+    note.setAttribute('role', 'status');
+    users.appendChild(listbox);
+    users.appendChild(note);
+    form.appendChild(users);
+
+    const modes = document.createElement('div');
+    modes.className = 'sidebar-share-modes';
+    modes.setAttribute('role', 'radiogroup');
+    modes.setAttribute('aria-label', 'Access');
+    for (const [value, name] of SHARE_MODES) {
+      const line = document.createElement('label');
+      line.className = 'sidebar-share-mode';
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'mode';
+      radio.value = value;
+      radio.checked = value === 'read';
+      line.appendChild(radio);
+      line.appendChild(sidebarPanelSpan('sidebar-share-mode-name', name));
+      line.appendChild(
+        sidebarPanelSpan('sidebar-share-mode-note', shareModeNote(value, kind)),
+      );
+      modes.appendChild(line);
+    }
+    form.appendChild(modes);
+
+    const error = document.createElement('div');
+    error.className = 'user-add-error sidebar-share-error';
+    error.setAttribute('role', 'alert');
+    error.hidden = true;
+    form.appendChild(error);
+
+    const buttons = document.createElement('div');
+    buttons.className = 'sidebar-inline-form-buttons';
+    const save = document.createElement('button');
+    save.type = 'submit';
+    save.className = 'sidebar-confirm-yes sidebar-inline-form-save';
+    save.textContent = 'Share';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'sidebar-confirm-no';
+    close.textContent = 'Close';
+    close.setAttribute('data-inline-cancel', 'true');
+    buttons.appendChild(save);
+    buttons.appendChild(close);
+    form.appendChild(buttons);
+
+    const shares = document.createElement('div');
+    shares.className = 'sidebar-share-list';
+    shares.setAttribute('role', 'group');
+    shares.setAttribute('aria-label', 'Shared with');
+    form.appendChild(shares);
+
+    box.addEventListener('input', onShareBoxInput);
+    box.addEventListener('keydown', onShareBoxKey);
+    listbox.addEventListener('mousedown', onShareUsersMouseDown);
+    listbox.addEventListener('click', onShareUserClick);
+    close.addEventListener('click', onShareCloseClick);
+    shares.addEventListener('change', onShareRowChange);
+    shares.addEventListener('click', onShareRowClick);
+    form.addEventListener('keydown', onInlineConfirmKey);
+    form.addEventListener('keydown', onShareDialogKey);
+    form.addEventListener('submit', onShareSubmit);
+
+    shareDialog = {
+      kind: kind,
+      id: id,
+      machine: machine,
+      token: token,
+      form: form,
+      box: box,
+      listbox: listbox,
+      note: note,
+      error: error,
+      save: save,
+      shares: shares,
+      users: [],
+      granted: [],
+      asked: false,
+      active: -1,
+      sent: '',
+    };
+    const strip = entry.parentElement;
+    strip.appendChild(form);
+    strip.classList.add('sharing');
+    paintShareUsers();
+    paintShareList();
+    placeShareMenu(strip);
+    box.focus();
+    sendShareCommand('getShares', {});
+  }
+
+  /**
+   * The daemon's answer to a command of the share dialog (`shares`):
+   * the users the item is shared with and those it can be shared
+   * with, and, when it refused, why.  An answer to another dialog (a
+   * closed one, or one of another item) says nothing here.  The answer
+   * to Share (shareAddToken), and no other, frees Share and the box
+   * for the next address; the address stays when the daemon refused it
+   * or the user typed on meanwhile.
+   *
+   * @param {Object} ev The `shares` event.
+   */
+  function onSharesReply(ev) {
+    const d = shareDialog;
+    if (!d || ev.kind !== d.kind || String(ev.id) !== String(d.id)) return;
+    const added = ev.token === shareAddToken();
+    if (!added && ev.token !== d.token) return;
+    d.asked = true;
+    if (Array.isArray(ev.users)) d.users = ev.users.map(String);
+    if (Array.isArray(ev.shares)) d.granted = ev.shares;
+    if (added) {
+      d.save.disabled = false;
+      const typed = d.box.value.trim().toLowerCase();
+      if (!ev.error && typed === d.sent) d.box.value = '';
+    }
+    paintShareUsers();
+    paintShareList();
+    setShareError(ev.error ? String(ev.error) : '');
+  }
+
+  /**
+   * The connection to the daemon dropped: the answer to a Share in
+   * flight may never come, so Share works again.
+   */
+  function releaseShareSave() {
+    if (shareDialog) shareDialog.save.disabled = false;
+  }
+
+  /**
+   * The window changed its size.  A row menu hangs from its row and
+   * would be left behind: it closes.  Not the one that holds the share
+   * dialog: a phone's keyboard, opening for the dialog's box, is such
+   * a change, so that menu is placed anew instead.
+   */
+  function onHistoryMenuResize() {
+    if (shareDialog) placeShareMenu(shareDialog.form.parentElement);
+    else closeHistoryRowMenu();
+  }
+
+  // The tab of a chat another user shared.  The daemon says on the
+  // `task_events` and `status` frames of a tab what its user may do in
+  // the chat shown there (`access`) and who shared it (`sharedBy`).
+  // The tab keeps both, so they hold while another tab is on screen
+  // and across an outage, until a frame of that tab says otherwise.
+
+  /**
+   * Whether *tab* shows a chat that was shared read-only: no message
+   * can be sent to it.
+   *
+   * @param {object} tab A tab.
+   * @returns {boolean}
+   */
+  function tabReadOnly(tab) {
+    return tab.access === 'read';
+  }
+
+  /**
+   * Whether the task *tab* shows is the user's own.  A task runs for
+   * the user who sent it, with that user's keys: the daemon lets them
+   * stop it, interrupt its tools and answer its question whatever the
+   * share of its chat says, and so does the composer of a chat shared
+   * read-only (renderStopButton; the answer box of its question:
+   * updateInputDisabled).  The daemon names the user in the task's
+   * settings (`task_settings`: `user`; none for a task that nobody
+   * signed in sent), and the machine the chat lives on says who the
+   * page's user is in its `users` event (onUsers), as for a question
+   * (questionAnswerer).  A guest's tasks are the ones sent under
+   * their address.  The owner of the machine signs in under an
+   * address, under another one later, or nowhere, and is the owner
+   * all the while: theirs is every task that is no guest's, whatever
+   * address it was sent under, as the daemon has it (access.py:
+   * Viewer.owns).  The guests are the users the event lists beside
+   * the owner.  Until both have come the task is not taken for the
+   * user's.
+   *
+   * @param {object} tab A chat tab.
+   * @returns {boolean}
+   */
+  function ownTask(tab) {
+    const settings =
+      tab.id === activeTabId ? currentTaskSettings : tab.taskSettings;
+    const listed = machineUsers.get(tabBoundMachine(tab.id));
+    if (!settings || !listed) return false;
+    const sender = settings.user || '';
+    if (!listed.isOwner) return !!sender && sender === listed.me;
+    return !listed.users.some(user => !user.owner && user.email === sender);
+  }
+
+  /**
+   * Whether the text box of *tab* is the answer box of a question of
+   * the user's own task: one the daemon asks of them by name
+   * (`answerer` on its askUser: questionAnswerer).  The daemon takes
+   * that answer whatever the share of the chat says, so a chat shared
+   * read-only takes it too (updateInputDisabled, sendMessage).  A
+   * question that names nobody is not known to be the user's.
+   *
+   * @param {object} tab A tab.
+   * @returns {boolean}
+   */
+  function answersOwnTask(tab) {
+    return tab.askPendingQuestion !== null && tab.answersNamed;
+  }
+
+  /**
+   * Record what the user may do in the chat *tab* shows, as a frame of
+   * that tab says it, and repaint the composer when it serves that
+   * chat.
+   *
+   * @param {object|null|undefined} tab The tab the frame is for, if
+   *   it is open.
+   * @param {*} access 'read' or 'full' for a chat another user shared;
+   *   anything else stands for a chat of the user's own.
+   * @param {*} sharedBy The address of the user who shared it.
+   */
+  function setTabAccess(tab, access, sharedBy) {
+    if (!tab) return;
+    const shared = sharedByOther(access);
+    tab.access = shared ? access : '';
+    tab.sharedBy = shared && sharedBy ? String(sharedBy) : '';
+    if (tab.id !== chatTargetTabId()) return;
+    syncTabAccess(tab);
+    // Only its owner moves a chat between projects and edits the tags
+    // of its tasks.
+    renderChatProject();
+    renderMetaTags();
+  }
+
+  /**
+   * Whether the chat the composer and the Task Info panel serve is
+   * one another user shared: what only its owner does is not offered
+   * there.
+   *
+   * @returns {boolean}
+   */
+  function chatShared() {
+    const tab = getTab(chatTargetTabId());
+    return !!tab && !!tab.access;
+  }
+
+  /**
+   * Paint the composer for the chat of *tab*, the one it serves: the
+   * chat on screen, or the one the file on screen stands for.  A chat
+   * another user shared says so above the text box.  One shared
+   * read-only takes no message: the text box, Send, Attach files,
+   * Inject promptlet and the mic are disabled, and so is Stop.  A task
+   * of the user's own that runs there stays theirs: Stop is not
+   * disabled for it (renderStopButton), and the text box and Send are
+   * not while it is the answer box of that task's question
+   * (updateInputDisabled).  A mic that is on is turned off first: it
+   * must not be left listening behind a button that cannot be pressed.
+   * Nor is the promptlet picker left open behind its button: it
+   * closes, so that no promptlet goes into a text box that takes the
+   * answer to a question and nothing else (renderTricks).
+   * The voice trigger stays as it is: the tasks spoken to it run in
+   * the voice chat.
+   *
+   * @param {object} tab The tab of the chat the composer serves.
+   */
+  function syncTabAccess(tab) {
+    const readOnly = tabReadOnly(tab);
+    let notice = '';
+    if (tab.access) {
+      notice = tab.sharedBy ? 'Shared by ' + tab.sharedBy : 'Shared with you';
+      if (readOnly) notice += ': read-only';
+    }
+    shareNotice.textContent = notice;
+    shareNotice.hidden = !notice;
+    document.body.classList.toggle('shared-read-only', readOnly);
+    if (readOnly && dictateBtn.getAttribute('aria-pressed') === 'true')
+      dictateBtn.click();
+    if (readOnly) closeTricksPanel();
+    uploadBtn.disabled = readOnly;
+    tricksBtn.disabled = readOnly;
+    dictateBtn.disabled = readOnly;
+    renderStopButton();
+    updateInputDisabled();
+  }
+
+  /**
+   * Words were dictated for the chat on screen (voice.js asks before it
+   * types them): one shared read-only takes none, so they are dropped.
+   *
+   * @param {Event} event The `kiss-voice-compose` event.
+   */
+  function onVoiceComposeShared(event) {
+    if (tabReadOnly(getTab(activeTabId))) event.preventDefault();
+  }
+
+  /**
+   * Who alone can answer the question of the `askUser` event *ev* in
+   * *tab*, when that is not the user.  The agent of a running task
+   * hears the user it runs for and nobody else, whoever owns the chat
+   * and whomever it is shared with: the daemon refuses the answer of
+   * anybody else, and says on the event who is asked (`answerer`: the
+   * address of one of the machine's users, '' for its owner).  The
+   * page's user is that one when the machine the chat lives on said
+   * so in its `users` event (onUsers): until then nobody is, and the
+   * question waits; and an open question is judged again by whatever
+   * the machine says later (showHeldQuestions).  What is typed
+   * meanwhile, or into a question that is another user's, goes out as
+   * a message, which is the answer still if the daemon hears its
+   * sender.  What a machine said of the user may be out of date: a
+   * question whose answer the daemon refused from this page is the
+   * asked user's (refusedAsks), whatever the machine said and before
+   * it has said anything, until it names the asked user after another
+   * one (refusalStands).  A daemon that does not share says nothing:
+   * its question is the user's.
+   *
+   * @param {Object} tab The chat tab.
+   * @param {{answerer?: string, questionId?: string}} ev The event.
+   * @returns {?string} '' for a question that is the user's to answer;
+   *     else who can answer it; null while that cannot be told.
+   */
+  function questionAnswerer(tab, ev) {
+    if (typeof ev.answerer !== 'string') return '';
+    if (refusalStands(tab, ev)) return askedUser(tab, ev.answerer);
+    const listed = machineUsers.get(tabBoundMachine(tab.id));
+    if (!listed) return null;
+    return isAsked(listed, ev.answerer) ? '' : askedUser(tab, ev.answerer);
+  }
+
+  /**
+   * Whether the user a machine names as the page's is the one a
+   * question of that machine asks.
+   *
+   * @param {{me: string, isOwner: boolean}} listed What the machine
+   *     said of the page's user (machineUsers).
+   * @param {string} answerer The `answerer` of the question's askUser:
+   *     the address of a user of the machine, '' for its owner.
+   * @returns {boolean} Whether the page's user is asked.
+   */
+  function isAsked(listed, answerer) {
+    return answerer ? answerer === listed.me : listed.isOwner;
+  }
+
+  /**
+   * Whether the daemon's refusal of an answer to the question of the
+   * `askUser` event *ev* (refusedAsks) holds in *tab* still.  The
+   * refusal was of the user the machine named then, or had yet to
+   * name.  It holds against a machine that names the asked user
+   * still, or first: that word may be out of date.  A machine that
+   * named a user who is not asked and named the asked one then, since
+   * the refusal, said that the user signed in again (userChanges):
+   * the refusal holds no longer.
+   *
+   * @param {Object} tab The chat tab.
+   * @param {{answerer: string, questionId?: string}} ev The event.
+   * @returns {boolean} Whether the question is the asked user's by
+   *     that refusal.
+   */
+  function refusalStands(tab, ev) {
+    if (!refusedAsks.has(ev.questionId)) return false;
+    const machine = tabBoundMachine(tab.id);
+    return !userChanges
+      .slice(refusedAsks.get(ev.questionId))
+      .some(
+        change =>
+          change.machine === machine &&
+          !isAsked(change.before, ev.answerer) &&
+          isAsked(change.now, ev.answerer),
+      );
+  }
+
+  /**
+   * The user the daemon says is asked by a question of *tab*, as the
+   * line under the question names them.
+   *
+   * @param {Object} tab The chat tab.
+   * @param {string} answerer The `answerer` of the question's askUser:
+   *     the address of a user of the machine the chat lives on, '' for
+   *     its owner.
+   * @returns {string} The address, or the owner by the machine's name.
+   */
+  function askedUser(tab, answerer) {
+    return (
+      answerer || 'the owner of ' + (tabBoundMachine(tab.id) || 'this machine')
+    );
+  }
+
+  /**
+   * The Question panel of the question the `askUser` event *ev* asks
+   * in *tab* (the tab's newest one, lastQuestionPanel) is told the id
+   * of that question and who is asked, when the daemon says so (it
+   * gives such a question an id): a refusal names the question it is
+   * about, which may not be the newest by then (restoreRefusedAnswer).
+   * A panel answers to its id while its question is open in the tab
+   * (endQuestionPanel).  The daemon asks one question at a time
+   * there: an earlier panel that answers to an id still is of a
+   * question that is over, whose close the page missed.
+   *
+   * @param {Object} tab The chat tab.
+   * @param {{questionId?: string, answerer?: string}} ev The askUser.
+   */
+  function stampQuestionPanel(tab, ev) {
+    const panel = lastQuestionPanel(tab);
+    if (!panel || typeof ev.answerer !== 'string') return;
+    const root = tab.id === activeTabId ? O : tab.outputFragment;
+    for (const asked of root.querySelectorAll('.tc-question[data-ask-id]')) {
+      if (asked !== panel) endQuestionPanel(asked);
+    }
+    panel.dataset.askId = ev.questionId;
+    panel.dataset.answerer = ev.answerer;
+  }
+
+  /**
+   * The daemon refused an answer (`error` with the code
+   * 'answer_refused'): it names the tab, the answer by the id the page
+   * sent it under, and the question.  It takes an answer from the user
+   * the asking task runs for alone and refuses every other one by
+   * name, never without a word; the page offered the answer box on
+   * what it was told of its user, and the text left the box when it
+   * was sent.
+   *
+   * The refusal is about the question it names and no other, in every
+   * tab of the page that shows that question (refuseQuestionIn): the
+   * page's user is the same in all of them.  That question is not the
+   * user's to answer: nobody's, when no question takes the answer any
+   * more (`closed`: it was answered or interrupted, or its task
+   * ended); else the asked user's (refusedAsks), until the machine
+   * says that the user signed in again as that one (refusalStands),
+   * on every page that shows the tab (a registered machine's refusal
+   * reaches each).  A refusal that names no question (its answer
+   * named none) touches none.
+   *
+   * The text of the refused answer comes back in the tab that sent
+   * it, if the page holds it still (sentAnswers), as message text:
+   * once, whatever is refused again.  The verdict stays with the
+   * answer (`refused`) until then: the tab may not be on the page yet
+   * (returnRefusedAnswers).
+   *
+   * @param {{answerId: string, questionId: string, closed?: boolean}} ev
+   *     The refusal.
+   */
+  function restoreRefusedAnswer(ev) {
+    if (ev.questionId) {
+      if (!ev.closed) refusedAsks.set(ev.questionId, userChanges.length);
+      for (const tab of tabs)
+        refuseQuestionIn(tab, ev.questionId, ev.closed === true);
+      syncAskComposer();
+      renderTabBar();
+    }
+    if (sentAnswers[ev.answerId]) sentAnswers[ev.answerId].refused = true;
+    returnRefusedAnswers();
+  }
+
+  /**
+   * The answers the daemon refused (restoreRefusedAnswer) go back to
+   * the tabs that sent them, as message text (returnAnswer), each
+   * when its tab is on the page: at once, or, for a refusal that came
+   * after a reload before the tab was back, when the daemon lists it
+   * (reconcileTabs) or announces it (a sub-agent's: the
+   * openSubagentTab case).
+   */
+  function returnRefusedAnswers() {
+    for (const answerId of Object.keys(sentAnswers)) {
+      const sent = sentAnswers[answerId];
+      const tab = sent.refused ? getTab(sent.tabId) : null;
+      if (tab) returnAnswer(tab, takeSentAnswer(answerId));
+    }
+  }
+
+  /**
+   * The daemon refused an answer to the question *questionId*: what
+   * that does in *tab*, which is left alone when it shows another
+   * question or none.  An answer box that is open for that question
+   * closes, with what is typed there kept as message text
+   * (retireAskForTab).  The question waits there no more for the
+   * machine to say who the user is: the daemon has said that it is
+   * not the user's to answer, so the tab takes it as the asked
+   * user's (heldAnswerer); and the answer the page kept for it comes
+   * back as message text (returnKeptAnswer).  Unless the question is
+   * closed, the line under its panel says who is asked, if the
+   * question is open in the tab still (its panel answers to the id:
+   * stampQuestionPanel).  A closed one is over in the tab: that line
+   * goes (endQuestionPanel), and the tab holds it no longer
+   * (heldAsk).
+   *
+   * @param {Object} tab A tab of the page.
+   * @param {string} questionId The id of the question; not ''.
+   * @param {boolean} closed Whether no question takes an answer to it
+   *     any more.
+   */
+  function refuseQuestionIn(tab, questionId, closed) {
+    if (tab.askPendingQuestion !== null && tab.askQuestionId === questionId)
+      retireAskForTab(tab);
+    const last = lastQuestionPanel(tab);
+    const panel = last && last.dataset.askId === questionId ? last : null;
+    if (closed) endQuestionPanel(panel);
+    else if (panel)
+      noteQuestionAnswerer(tab, askedUser(tab, panel.dataset.answerer));
+    const held = tab.heldAsk;
+    if (held && held.questionId === questionId) {
+      if (closed) tab.heldAsk = null;
+      else tab.heldAnswerer = askedUser(tab, held.answerer);
+    }
+    const kept = savedAskDrafts[tab.id];
+    if (kept && kept.questionId === questionId) returnKeptAnswer(tab);
+  }
+
+  /**
+   * The daemon closed the question *questionId* in a tab (its
+   * `askUserDone`, or the answer its tool returned there): the
+   * question is over in every tab of the page that shows it
+   * (refuseQuestionIn), also in one whose own close the page missed.
+   * None of them asks it again when a machine says who the user is
+   * (showHeldQuestions).
+   *
+   * @param {string} questionId The id of the question; not ''.
+   */
+  function closeQuestion(questionId) {
+    for (const tab of tabs) refuseQuestionIn(tab, questionId, true);
+    syncAskComposer();
+    renderTabBar();
+  }
+
+  /**
+   * Take the answer the page sent as *answerId* out of the ones it
+   * holds (sentAnswers).
+   *
+   * @param {string} answerId The id of an answer the page holds.
+   * @returns {string} The text of that answer.
+   */
+  function takeSentAnswer(answerId) {
+    const sent = sentAnswers[answerId];
+    delete sentAnswers[answerId];
+    return sent.text;
+  }
+
+  /**
+   * Take the answers *tab* sent to the question *questionId* that the
+   * page holds still (sentAnswers).  (A daemon that names its refusals
+   * gives every question an id; the page holds no answer sent to any
+   * other daemon.)
+   *
+   * @param {Object} tab The chat tab.
+   * @param {string} questionId The id of the question.
+   * @returns {string} Their texts, oldest first, one per line; ''
+   *     when the page holds none.
+   */
+  function takeSentAnswers(tab, questionId) {
+    return Object.keys(sentAnswers)
+      .filter(
+        id =>
+          sentAnswers[id].tabId === tab.id &&
+          sentAnswers[id].questionId === questionId,
+      )
+      .map(takeSentAnswer)
+      .join('\n');
+  }
+
+  /**
+   * Whether the answer *kept* for a tab (savedAskDrafts) is one to the
+   * question *question* that the daemon asks under the id
+   * *questionId*: the same words, under the same id when it was kept
+   * with one.
+   *
+   * @param {{question: string, questionId: string}} kept The answer.
+   * @param {string} question The words of the question asked.
+   * @param {string} questionId Its id; '' when the daemon gave none.
+   * @returns {boolean} Whether it is.
+   */
+  function keptFor(kept, question, questionId) {
+    return (
+      kept.question === question &&
+      (!kept.questionId || kept.questionId === questionId)
+    );
+  }
+
+  /**
+   * The daemon asks *question* in *tab* under the id *questionId*, so
+   * it took no answer to it.  What the page holds for that question
+   * becomes the answer kept for the tab (savedAskDrafts), which goes
+   * into the box the question gets once it is judged (the askUser
+   * case): the answers the tab sent to it (sentAnswers), above the
+   * one kept already when that is one to this question.  An answer
+   * kept for another question has none to wait for any more
+   * (returnKeptAnswer).
+   *
+   * @param {Object} tab The chat tab.
+   * @param {string} question The words of the question asked.
+   * @param {string} questionId Its id; '' when the daemon gave none.
+   */
+  function claimAnswers(tab, question, questionId) {
+    const kept = savedAskDrafts[tab.id];
+    if (kept && keptFor(kept, question, questionId)) kept.sent = false;
+    else returnKeptAnswer(tab);
+    const sent = takeSentAnswers(tab, questionId);
+    if (!sent) return;
+    const typed = savedAskDrafts[tab.id] || {answer: ''};
+    savedAskDrafts[tab.id] = {
+      question: question,
+      questionId: questionId,
+      answer: [sent, typed.answer].filter(Boolean).join('\n'),
+      sent: false,
+    };
+  }
+
+  /**
+   * The answer kept for *tab* (savedAskDrafts), if any, has no
+   * question to wait for: the daemon asks another one, or the task
+   * ended.  It comes back as message text; but one that was sent to
+   * a daemon that names no refusal (`sent`) and was not asked for
+   * again had been taken.
+   *
+   * @param {Object} tab The chat tab.
+   */
+  function returnKeptAnswer(tab) {
+    const kept = savedAskDrafts[tab.id];
+    delete savedAskDrafts[tab.id];
+    if (kept && !kept.sent) returnAnswer(tab, kept.answer);
+  }
+
+  /**
+   * Take the answer kept for the question *tab* is asked
+   * (claimAnswers).
+   *
+   * @param {Object} tab The chat tab.
+   * @returns {string} Its text; '' when the page keeps none for the
+   *     tab.
+   */
+  function takeKeptAnswer(tab) {
+    const kept = savedAskDrafts[tab.id] || {answer: ''};
+    delete savedAskDrafts[tab.id];
+    return kept.answer;
+  }
+
+  /**
+   * Give *text*, an answer of *tab* that the daemon did not take, back
+   * to the user as message text: above what is typed in the message
+   * box, which is the parked prompt while the composer is the answer
+   * box of a question (enterAnswerMode).
+   *
+   * @param {Object} tab The chat tab.
+   * @param {string} text The answer; '' when the page held none.
+   */
+  function returnAnswer(tab, text) {
+    if (!text) return;
+    if (tab.askPendingQuestion !== null) {
+      tab.promptDraft = tab.promptDraft ? text + '\n' + tab.promptDraft : text;
+      return;
+    }
+    const typed = composerTextOf(tab);
+    setComposerTextOf(tab, typed ? text + '\n' + typed : text);
+  }
+
+  /**
+   * The question the daemon asks in *tab* is another user's to answer.
+   * The composer is a message box: an answer box that the page offered
+   * on what it was told of its user closes, with what is typed there
+   * kept and the prompt that was parked back (clearAskForTab), and
+   * *text*, an answer the page holds for the question, comes back
+   * above that.  Nothing the user typed under the question is dropped.
+   *
+   * @param {Object} tab The chat tab.
+   * @param {string} text The answer; '' when the page held none.
+   */
+  function yieldQuestion(tab, text) {
+    if (tab.askPendingQuestion !== null) clearAskForTab(tab);
+    returnAnswer(tab, text);
+  }
+
+  /**
+   * The question *tab* is answering is asked again before the machine
+   * said (again) who the page's user is: it waits (the askUser case),
+   * so the composer is a message box meanwhile.  What is typed in the
+   * answer box is kept for the question as across a reload
+   * (savedAskDrafts; a tab whose answer box is open keeps no answer
+   * beside it: the askUser case) and goes into the box the question
+   * gets once it is judged; the parked prompt comes back
+   * (clearAskForTab).
+   *
+   * @param {Object} tab The chat tab, in answer mode.
+   */
+  function holdAnswerBox(tab) {
+    savedAskDrafts[tab.id] = {
+      question: tab.askPendingQuestion,
+      questionId: tab.askQuestionId,
+      answer: composerTextOf(tab),
+      sent: false,
+    };
+    setComposerTextOf(tab, '');
+    clearAskForTab(tab);
+  }
+
+  /**
+   * Machine *machine* said who the page's user is there (onUsers): the
+   * open questions of its tabs (heldAsk) are judged by that.  One
+   * that waited for it (askUser) is asked now, of the user or of the
+   * one who can answer it, and so is one that is another user's to
+   * answer than the tab took it for: the answer box of a question
+   * that is the user's no longer closes, and one that is theirs now
+   * gets it.  A question the tab judged as the machine says is left
+   * as it is.
+   *
+   * A machine that names another user than it named before is noted
+   * first (userChanges): the daemon's refusal of an answer to a
+   * question holds no longer once the user signed in again as the
+   * asked one (refusalStands), and the question is the user's.
+   *
+   * @param {string} machine The machine, '' for this daemon's.
+   * @param {{me: string, isOwner: boolean}|undefined} before What the
+   *     machine said of the page's user until now; undefined when it
+   *     had said nothing.
+   */
+  function showHeldQuestions(machine, before) {
+    const now = machineUsers.get(machine);
+    if (before && (before.me !== now.me || before.isOwner !== now.isOwner))
+      userChanges.push({machine: machine, before: before, now: now});
+    for (const tab of tabs) {
+      const held = tab.heldAsk;
+      if (!held || tabBoundMachine(tab.id) !== machine) continue;
+      // The answer box of a question that is the user's is closed
+      // when its answer was sent, from this tab or from another one
+      // that shows the question, or when the daemon closed the
+      // question in such a tab (clearAskForMatchingChatTabs).  The
+      // daemon alone says what becomes of it then.
+      if (tab.heldAnswerer === '' && tab.askPendingQuestion === null) continue;
+      if (questionAnswerer(tab, held) === tab.heldAnswerer) continue;
+      handleEvent(Object.assign({}, held, {tabId: tab.id}));
+    }
+  }
+
+  /**
+   * Say under the open question of *tab* that *who* alone can answer
+   * it.  The tab is not in answer mode: its composer stays a message
+   * box.  The line goes when the question is over or is judged anew
+   * (dropQuestionNote); a question that was answered meanwhile gets
+   * none.
+   *
+   * @param {Object} tab The chat tab whose task asks.
+   * @param {string} who What questionAnswerer gave.
+   */
+  function noteQuestionAnswerer(tab, who) {
+    const panel = lastQuestionPanel(tab);
+    if (
+      !panel ||
+      panel.classList.contains('tc-question-answered') ||
+      panel.querySelector(':scope > .tc-question-note')
+    )
+      return;
+    const note = mkEl('div', 'tc-question-note');
+    note.textContent = 'Only ' + who + ' can answer this question.';
+    // Not part of the question: the panel's Copy leaves it out.
+    note.dataset.rawText = '';
+    panel.querySelector(':scope > .tc-question-body').after(note);
+  }
+
+  /**
+   * A question was answered, or the daemon asks it again (the askUser
+   * case), or it is over (endQuestionPanel): the line that said who
+   * can answer it goes.
+   *
+   * @param {?Element} panel The Question panel; null for a transcript
+   *     that has none.
+   */
+  function dropQuestionNote(panel) {
+    const note = panel && panel.querySelector(':scope > .tc-question-note');
+    if (note) note.remove();
+  }
+
+  /**
+   * The question of *panel* is over in its tab (the daemon closed it
+   * or called it closed, asks the next one, or the task ended): the
+   * line that said who can answer it goes, and the panel answers to
+   * the question's id no longer (stampQuestionPanel), so that a
+   * refusal that names the question later writes no line under it.
+   *
+   * @param {?Element} panel The Question panel; null for a transcript
+   *     that has none.
+   */
+  function endQuestionPanel(panel) {
+    dropQuestionNote(panel);
+    if (!panel) return;
+    delete panel.dataset.askId;
+    delete panel.dataset.answerer;
+  }
+  // sharing-coverage:end
 
   // The chevron of a fold button (a project panel's and a chat
   // panel's): it points down, and main.css turns it over while the
@@ -37087,6 +38994,25 @@
     }
     syncHistoryGroupMachine(group);
     syncHistoryGroupFlags(group);
+    syncHistoryGroupSharing(group);
+  }
+
+  /**
+   * Say, on *group*'s header, with how many users the chat is shared
+   * or who shared it with the user: the mark beside the title says it
+   * to a pointer, the last line of the menu to everyone.  As the
+   * flags, it is read from the row the header opens.
+   */
+  function syncHistoryGroupSharing(group) {
+    const session = group._kissLastLocalSession || group._kissLastSession;
+    const access = itemAccess(session);
+    group.dataset.access = access;
+    const text = shareMarkText(access, session.shared_by, session.shared_with);
+    const header = group.querySelector(':scope > .history-chat-header');
+    paintShareMark(header.querySelector(':scope > .sidebar-item-shared'), text);
+    const line = header.querySelector('.history-chat-sharing');
+    line.textContent = text;
+    line.hidden = !text;
   }
 
   /**
@@ -37106,7 +39032,9 @@
     label.classList.add('history-chat-machine');
     const chip = actions.querySelector(':scope > .history-chat-machine');
     if (chip) chip.replaceWith(label);
-    else actions.appendChild(label);
+    // Before the menu's last line, which says who the chat is shared
+    // with or by.
+    else actions.insertBefore(label, actions.lastElementChild);
   }
 
   /**
@@ -37297,8 +39225,13 @@
    * launched ... ago" label.  Clicking the header brings the chat on
    * screen (its last task, as a task row click does); it never folds
    * the panel.  Double-clicking the title edits it, as the pencil does.
+   * The star, the pin, the pencil and the delete are the chat owner's:
+   * the header of a chat another user shared (*access* 'full' or
+   * 'read') has none of them.  Share is offered where the daemon says
+   * the chat is the user's (*access* 'owner').
    */
-  function historyGroupHeader(group, chatId) {
+  function historyGroupHeader(group, chatId, access) {
+    const own = !sharedByOther(access);
     const header = document.createElement('div');
     header.className = 'history-chat-header';
     header.tabIndex = 0;
@@ -37320,12 +39253,14 @@
     titleEl.addEventListener('dblclick', e => {
       e.stopPropagation();
       e.preventDefault();
-      startHistoryGroupRename(group, chatId);
+      if (own) startHistoryGroupRename(group, chatId);
     });
     header.appendChild(titleEl);
+    // Painted with the chat's rows (syncHistoryGroupSharing).
+    header.appendChild(makeShareMark(''));
     const actions = document.createElement('div');
     actions.className = 'sidebar-item-actions history-chat-actions';
-    if (chatId) {
+    if (chatId && own) {
       // Painted once the chat's rows say what is set
       // (syncHistoryGroupFlags).
       actions.appendChild(makeHistoryFlagButton('chat_is_favorite'));
@@ -37338,6 +39273,11 @@
           () => startHistoryGroupRename(group, chatId),
         ),
       );
+      if (access === 'owner') {
+        actions.appendChild(
+          makeShareEntry('chat', () => [chatId, historyGroupMachine(group)]),
+        );
+      }
       // Delete the chat (every task of it) from history.db.  The group
       // goes with the daemon's `tasks_updated` refetch; a delete refused
       // with a notice (one of its tasks runs) leaves it on screen.
@@ -37359,6 +39299,11 @@
     const launched = document.createElement('span');
     launched.className = 'history-chat-launched';
     actions.appendChild(launched);
+    // Last: with how many users the chat is shared, or by whom
+    // (syncHistoryGroupSharing); the machine's name goes before it.
+    actions.appendChild(
+      sidebarPanelSpan('sidebar-item-sharing history-chat-sharing', ''),
+    );
     header.appendChild(historyGroupDetailsToggle(group, chatId));
     header.appendChild(makeSidebarRowMenu(actions, 'Chat actions'));
     header.appendChild(actions);
@@ -37403,7 +39348,7 @@
     group.dataset.chatId = chatId;
     // The chat's latest task time decides its day bucket.
     group.dataset.ts = String(ts);
-    group.appendChild(historyGroupHeader(group, chatId));
+    group.appendChild(historyGroupHeader(group, chatId, itemAccess(session)));
     const body = document.createElement('div');
     body.className = 'history-chat-body';
     group.appendChild(body);
@@ -37458,14 +39403,18 @@
   }
 
   /**
-   * What the list's project panels are built from: the revision of the
-   * projects, their chats and their rows while the list groups by
-   * project, -1 while it does not (it then depends on none of them).
+   * What the list's project panels are built from: the Sharing filter,
+   * which says whose projects are listed (historyListedProjects), and
+   * the revision of the projects, their chats and their rows while the
+   * list groups by project; -1 while it does not (it then depends on
+   * none of them).
    *
-   * @returns {number}
+   * @returns {string|number}
    */
   function historyProjectsStamp() {
-    return historyProjectsShown() ? projectsRevision : -1;
+    return historyProjectsShown()
+      ? historyFilter('hf-sharing') + projectsRevision
+      : -1;
   }
 
   /**
@@ -37560,10 +39509,24 @@
     return el.closest('.history-project').dataset.projectId;
   }
 
-  /** A click on a project's header: a new chat in the project. */
+  /**
+   * A click on a project's header: a new chat in the project.  A
+   * project another user shared read-only takes no new chat: there the
+   * click shows or hides its chats.
+   */
   function onHistoryProjectClick(e) {
-    openNewChatInProject(historyProjectIdOf(e.currentTarget));
+    const panel = e.currentTarget.closest('.history-project');
+    if (panel.dataset.access === 'read') {
+      toggleHistoryProject(panel.dataset.projectId);
+      return;
+    }
+    openNewChatInProject(panel.dataset.projectId);
     closeSidebar();
+  }
+
+  /** The project a pressed Share line of a project's menu shares. */
+  function historyProjectShareTarget(entry) {
+    return [historyProjectIdOf(entry), ''];
   }
 
   /** The fold button of a project's header. */
@@ -37629,7 +39592,9 @@
    */
   function historyProjectNoteText(page) {
     if (!page) return 'Loading...';
-    return historyFilter('hf-workdir') ? 'No matching chats' : 'No chats yet';
+    return historyFilter('hf-workdir') || historyFilter('hf-sharing')
+      ? 'No matching chats'
+      : 'No chats yet';
   }
 
   // The gear of "Project settings" in a project's menu: the shapes of
@@ -37644,16 +39609,23 @@
    * and opens its settings) over the body its chats are listed in,
    * which ends with "Show more chats" while the daemon may hold more
    * of them.  A click on the header starts a new chat in the project.
+   * The pin is the project owner's; Share is offered where the daemon
+   * says the project is the user's; a shared project carries the mark
+   * of a shared row, and the last line of its menu says with how many
+   * users it is shared, or by whom.
    *
    * @param {Object} project A project of the daemon's list.
    * @returns {HTMLElement} The panel.
    */
   function makeHistoryProjectPanel(project) {
     const pinned = !!project.isPinned;
+    const access = itemAccess(project);
+    const shareText = projectShareText(project);
     const panel = document.createElement('div');
     panel.className = 'history-project';
     panel.setAttribute('role', 'group');
     panel.dataset.projectId = project.id;
+    panel.dataset.access = access;
     panel.dataset.pinned = pinned ? '1' : '0';
     // Listed by its newest row (noteHistoryProjectRow); a project
     // without one by its own age.
@@ -37662,8 +39634,13 @@
     header.className = 'history-project-header';
     header.tabIndex = 0;
     header.setAttribute('role', 'button');
-    header.setAttribute('aria-label', 'New chat in project ' + project.name);
-    header.dataset.tooltip = 'New chat in ' + project.name;
+    if (access === 'read') {
+      header.setAttribute('aria-label', 'Chats of project ' + project.name);
+      header.dataset.tooltip = shareText;
+    } else {
+      header.setAttribute('aria-label', 'New chat in project ' + project.name);
+      header.dataset.tooltip = 'New chat in ' + project.name;
+    }
     activateOnEnterSpace(header);
     header.addEventListener('click', onHistoryProjectClick);
     const icon = document.createElement('span');
@@ -37674,6 +39651,7 @@
     title.className = 'history-project-title';
     title.textContent = project.name;
     header.appendChild(title);
+    if (shareText) header.appendChild(makeShareMark(shareText));
     header.appendChild(
       historyProjectButton(
         'sidebar-item-collapse history-project-collapse',
@@ -37685,15 +39663,17 @@
     // reads what a press does, then the settings.
     const actions = document.createElement('div');
     actions.className = 'sidebar-item-actions history-project-actions';
-    const pin = historyProjectButton(
-      'sidebar-item-pin history-project-pin',
-      HISTORY_PIN_ICONS[Number(pinned)],
-      onHistoryProjectPinClick,
-    );
-    pin.classList.toggle('pinned', pinned);
-    pin.setAttribute('aria-label', pinned ? 'Unpin project' : 'Pin project');
-    pin.setAttribute('aria-pressed', String(pinned));
-    actions.appendChild(pin);
+    if (!sharedByOther(access)) {
+      const pin = historyProjectButton(
+        'sidebar-item-pin history-project-pin',
+        HISTORY_PIN_ICONS[Number(pinned)],
+        onHistoryProjectPinClick,
+      );
+      pin.classList.toggle('pinned', pinned);
+      pin.setAttribute('aria-label', pinned ? 'Unpin project' : 'Pin project');
+      pin.setAttribute('aria-pressed', String(pinned));
+      actions.appendChild(pin);
+    }
     const settings = historyProjectButton(
       'sidebar-item-edit history-project-settings',
       HISTORY_PROJECT_SETTINGS_SVG,
@@ -37701,6 +39681,12 @@
     );
     settings.setAttribute('aria-label', 'Project settings');
     actions.appendChild(settings);
+    if (access === 'owner') {
+      actions.appendChild(makeShareEntry('project', historyProjectShareTarget));
+    }
+    if (shareText) {
+      actions.appendChild(sidebarPanelSpan('sidebar-item-sharing', shareText));
+    }
     const more = makeSidebarRowMenu(actions, 'Project actions');
     more.classList.add('history-project-more');
     header.appendChild(more);
@@ -37804,20 +39790,22 @@
 
   /**
    * Start the project panels of a list that is being rebuilt: one per
-   * project while the list groups by project, none otherwise.  The
-   * folds of projects that are gone and the rows held for a panel that
-   * is not unfolded are dropped.
+   * project the Sharing filter lists (historyListedProjects) while the
+   * list groups by project, none otherwise.  The folds of projects
+   * that are gone or no longer listed and the rows held for a panel
+   * that is not unfolded are dropped.
    */
   function buildHistoryProjectPanels() {
     historyProjectPanels.clear();
+    const listed = historyListedProjects();
     for (const id of historyOpenProjects) {
-      if (!projectById(id)) historyOpenProjects.delete(id);
+      if (!listed.some(p => p.id === id)) historyOpenProjects.delete(id);
     }
     for (const id of historyProjectPages.keys()) {
       if (!historyOpenProjects.has(id)) historyProjectPages.delete(id);
     }
     if (!historyProjectsShown()) return;
-    for (const project of projects) {
+    for (const project of listed) {
       const panel = makeHistoryProjectPanel(project);
       historyProjectPanels.set(project.id, panel);
       historyList.appendChild(panel);
@@ -37826,10 +39814,11 @@
 
   /**
    * Ask the daemon for a page of the rows of project *id*'s chats,
-   * from row *offset* on, under the list's WORKDIR filter (a `history`
-   * reply that names its project: noteHistoryProjectPage).  The request
-   * is one of the list's view (`generation`, which the reply echoes):
-   * its answer is dropped once the view has changed.
+   * from row *offset* on, under the list's WORKDIR and sharing
+   * filters (a `history` reply that names its project:
+   * noteHistoryProjectPage).  The request is one of the list's view
+   * (`generation`, which the reply echoes): its answer is dropped once
+   * the view has changed.
    *
    * @param {string} id The project's id.
    * @param {number} offset How many of the project's rows come before
@@ -37840,6 +39829,7 @@
     api.getHistory({
       project: id,
       workDir: historyFilter('hf-workdir'),
+      scope: historyFilter('hf-sharing'),
       offset,
       limit,
       generation: historyGeneration,
@@ -38829,6 +40819,13 @@
       div.dataset.tags = typeof s.tags === 'string' ? s.tags : '';
       // '' for the local daemon's rows, else the remote machine's name.
       div.dataset.machine = sessionMachine(s);
+      // What the user may do with the task: 'owner', 'full' or 'read'
+      // ('' from a daemon that knows no sharing).  A task another user
+      // shared is not the user's to star, pin, delete or share.
+      const access = itemAccess(s);
+      div.dataset.access = access;
+      const own = !sharedByOther(access);
+      const shareText = shareMarkText(access, s.shared_by, s.shared_with);
       const itemText = historyRowText(s) || 'Untitled';
       div.dataset.tooltip = itemText;
 
@@ -38838,19 +40835,27 @@
       textSpan.className = 'sidebar-item-text';
       textSpan.textContent = itemText;
       div.appendChild(textSpan);
+      if (shareText) div.appendChild(makeShareMark(shareText));
 
       const actions = document.createElement('div');
       actions.className = 'sidebar-item-actions';
 
       if (s.task_id) {
-        ['is_favorite', 'is_pinned'].forEach(field => {
-          const flagBtn = makeHistoryFlagButton(field);
-          paintHistoryFlagButton(flagBtn, s);
-          actions.appendChild(flagBtn);
-        });
+        if (own) {
+          ['is_favorite', 'is_pinned'].forEach(field => {
+            const flagBtn = makeHistoryFlagButton(field);
+            paintHistoryFlagButton(flagBtn, s);
+            actions.appendChild(flagBtn);
+          });
+        }
         actions.appendChild(
           makeCopyButton(itemText, 'sidebar-item-copy', 'task'),
         );
+        if (access === 'owner') {
+          actions.appendChild(
+            makeShareEntry('task', () => [s.task_id, div.dataset.machine]),
+          );
+        }
       }
       // Last of the buttons, as the destructive line of a menu: delete
       // the task from history.db (its sub-tasks go with it).
@@ -38859,7 +40864,7 @@
       // removed here: the daemon's `tasks_updated` after the delete
       // refetches the history, and a refused delete (a sub-task still
       // running) leaves the row where it is.
-      if (s.task_id && !s.is_running) {
+      if (s.task_id && !s.is_running && own) {
         const rowMachine = div.dataset.machine;
         const del = makeSidebarDeleteConfirm({
           ariaLabel: 'Delete task',
@@ -38878,6 +40883,13 @@
       const launchedAgo = makeLaunchedAgoLabel(s);
       if (launchedAgo) actions.appendChild(launchedAgo);
       actions.appendChild(makeTaskMachineLabel(s));
+      // And, for a shared task, with how many users or by whom: the
+      // row's mark says it to a pointer only.
+      if (shareText) {
+        actions.appendChild(
+          sidebarPanelSpan('sidebar-item-sharing', shareText),
+        );
+      }
       div.appendChild(makeSidebarRowMenu(actions, 'Task actions'));
       div.appendChild(actions);
 
@@ -39616,6 +41628,7 @@
       hfTag: document.getElementById('hf-tag'),
       hfMachine: document.getElementById('hf-machine'),
       hfWorkDir: document.getElementById('hf-workdir'),
+      hfSharing: document.getElementById('hf-sharing'),
     };
   }
 
@@ -41675,6 +43688,13 @@
         div.appendChild(del.confirmWrap);
       }
       div.addEventListener('click', () => {
+        // sharing-coverage:start
+        // The picker types for its button.  A chat shared read-only
+        // disables the button and closes the picker (syncTabAccess):
+        // a click that lands on a promptlet while the sheet slides
+        // away inserts nothing.
+        if (tricksBtn.disabled) return;
+        // sharing-coverage:end
         const current = inp.value;
         const start =
           typeof inp.selectionStart === 'number'

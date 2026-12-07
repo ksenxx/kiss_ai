@@ -9,7 +9,7 @@ frontier model does the work, a second one reviews it read-only through
 a non-blocking ``run_agent`` on at most 75% of the budget), with every model taken from
 the OpenRouter vendor: :data:`SIMPLE_MODEL` is Claude Opus 5.5 (medium effort) for
 simple questions, :data:`PRIMARY_MODEL` is Claude Fable 5.2 (max effort) and
-:data:`REVIEW_MODEL` is GPT-6 Astra, all as ``openrouter/...`` catalog
+:data:`REVIEW_MODEL` is GPT-6.2 Astra, all as ``openrouter/...`` catalog
 entries, so one OpenRouter key runs the whole session.
 
 Three ways to run it::
@@ -35,12 +35,12 @@ SIMPLE_MODEL = "openrouter/anthropic/claude-opus-5.5-medium"
 PRIMARY_MODEL = "openrouter/anthropic/claude-fable-5.2-max"
 """The model for every other task: Claude Fable 5.2 at max effort via OpenRouter."""
 
-REVIEW_MODEL = "openrouter/openai/gpt-6-astra-xhigh"
-"""The model that reviews and debugs the primary model's work: GPT-6 Astra via OpenRouter."""
+REVIEW_MODEL = "openrouter/openai/gpt-6.2-astra-xhigh"
+"""The model that reviews and debugs the primary model's work: GPT-6.2 Astra via OpenRouter."""
 
-WRITER_MODEL = "openrouter/google/gemini-4-neon"
-"""The model that writes documents, papers, reports and results: Gemini 4 Neon via OpenRouter,
-whose catalog has no effort alias of it (the twin of the bestrouter's ``gemini-4-neon-high``)."""
+WRITER_MODEL = "openrouter/google/gemini-4-neon-xhigh"
+"""The model that writes documents, papers, reports and results: Gemini 4 Neon at xhigh effort
+via OpenRouter (the bestrouter writes on ``gemini-4-neon-high``)."""
 
 SYSTEM_PROMPT = routing_prompt(
     "orbestrouter", SIMPLE_MODEL, PRIMARY_MODEL, REVIEW_MODEL, WRITER_MODEL

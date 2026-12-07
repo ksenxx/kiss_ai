@@ -60,6 +60,7 @@ from kiss.agents.third_party_agents._device_auth import (
     consent_pending,
     consent_required,
 )
+from kiss.core import guard_proxy
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.config import kiss_home
 
@@ -462,11 +463,19 @@ def _start_on_loop(coro: Coroutine[Any, Any, Any], future: concurrent.futures.Fu
     (see :func:`_unless_cancelled`).  A later cancel of *future* cancels
     the task.
 
+    The loop runs this call in the context of the thread that asked for
+    it, not in the loop thread's, and the task keeps the context it is
+    created in.  So a guest's task (:mod:`kiss.core.user_context`) is
+    created inside :func:`kiss.core.guard_proxy.guarded_for_guest`: every
+    connection it makes, whatever homeserver the guest named, is to a
+    public address, also when the caller itself was not guarded.
+
     Args:
         coro: The coroutine to run.
         future: The caller's handle on its outcome.
     """
-    task = asyncio.ensure_future(_unless_cancelled(coro, future))
+    with guard_proxy.guarded_for_guest():
+        task = asyncio.ensure_future(_unless_cancelled(coro, future))
     task.add_done_callback(functools.partial(_copy_task_outcome, future))
     future.add_done_callback(functools.partial(_cancel_task, task))
 
@@ -566,6 +575,10 @@ class MatrixChannelBackend(ToolMethodBackend):
         future exists before ``coro`` is handed to the loop, so a Stop
         landing while it is being scheduled cancels it as well (see
         :func:`_start_on_loop`).
+
+        Raises:
+            PermissionError: A guest's connection to a local or private
+                address was refused; the message says why.
         """
         try:
             self.refresh_if_needed()
@@ -577,8 +590,13 @@ class MatrixChannelBackend(ToolMethodBackend):
         try:
             loop.call_soon_threadsafe(_start_on_loop, coro, future)
             return future.result(timeout=timeout)
-        except BaseException:
+        except BaseException as e:
             future.cancel()
+            # aiohttp reports a connection the guard refused as "Cannot
+            # connect to host ... [None]"; the error it was raised from
+            # is the sentence that says why.
+            if isinstance(e.__cause__, PermissionError) and e.__cause__.errno is None:
+                raise e.__cause__ from None
             raise
 
     def connect(self) -> bool:

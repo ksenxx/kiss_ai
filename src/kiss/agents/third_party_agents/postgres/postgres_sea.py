@@ -28,6 +28,13 @@ outbound-only: ``poll_messages`` always returns no messages and the
 ``--channel`` poll mode is disabled (``main`` passes
 ``make_backend=None`` to ``channel_main``).
 
+libpq connects from compiled code and fills in what a connection string
+leaves out from the environment and the home of the account it runs as.
+For the owner that is how PostgreSQL clients work.  A guest of the
+machine (:mod:`kiss.core.guest`) gets a connection made of
+:func:`_guest_parameters` only: a public address that was checked, and
+nothing of the machine's.
+
 Usage::
 
     agent = PostgresAgent()
@@ -38,9 +45,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import socket
 from typing import Any
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 
 from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.third_party_agents._channel_agent_utils import (
@@ -49,6 +59,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ToolMethodBackend,
     channel_main,
 )
+from kiss.core import guard_proxy, guest
 from kiss.core.config import kiss_home
 
 logger = logging.getLogger(__name__)
@@ -60,6 +71,41 @@ _MAX_CELL_CHARS = 2000
 
 _POSTGRES_DIR = kiss_home() / "third_party_agents" / "postgres"
 _config = ChannelConfig(_POSTGRES_DIR, ("database_uri",))
+
+_GUEST_MAY_SET = (
+    "host",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "sslmode",
+    "sslrootcert",
+    "channel_binding",
+    "options",
+    "application_name",
+)
+"""The parameters a guest's connection URI may carry.
+
+None of them names a file, a service or a credential store of the
+machine (``sslrootcert`` only as ``system``, the public authorities).
+"""
+
+_NOWHERE = os.path.join(os.devnull, "guest")
+"""A path at which no file can be, for the files libpq looks for in the account's home."""
+
+_GUEST_FIXED = {
+    "password": "",  # not PGPASSWORD
+    "passfile": _NOWHERE,  # not ~/.pgpass
+    "sslcertmode": "disable",  # no certificate of the account is shown to the server:
+    "sslcert": _NOWHERE,  # not ~/.postgresql/postgresql.crt
+    "sslkey": _NOWHERE,  # not ~/.postgresql/postgresql.key
+    "sslrootcert": _NOWHERE,  # not ~/.postgresql/root.crt
+    "sslcrl": _NOWHERE,  # not ~/.postgresql/root.crl
+    "sslcrldir": _NOWHERE,
+    "gssencmode": "disable",  # not the account's Kerberos tickets, to encrypt
+    "require_auth": "!gss,!sspi",  # or to sign in
+}
+"""What a guest's connection sets in place of what libpq finds on the machine."""
 
 
 class PostgresSea(ChannelSea):
@@ -152,6 +198,98 @@ def _cap_cells(row: tuple[Any, ...]) -> tuple[list[Any], bool]:
     return cells, cut
 
 
+def _guest_parameters(uri: str, **ours: Any) -> dict[str, Any]:
+    """Return every parameter of a guest's connection to *uri*: checked, with nothing left to libpq.
+
+    libpq connects where the guard of :mod:`kiss.core.guard_proxy` cannot
+    see it.  So the host is resolved here, every address it has is judged
+    with :func:`kiss.core.guard_proxy.refused` and those addresses are
+    what libpq connects to (``hostaddr``; the host then only names the
+    server for TLS).  What libpq would take from the machine is set
+    here: the files of the account's home point nowhere, and a parameter
+    the daemon's environment has a variable for gets libpq's built-in
+    default.
+
+    Args:
+        uri: The connection URI the guest gave.
+        **ours: The parameters the calling code sets itself.
+
+    Returns:
+        The keyword arguments for :func:`psycopg.connect`.
+
+    Raises:
+        guest.Refused: The URI sets a parameter a guest may not set, does
+            not name the user and one host of the network, names a host
+            with an address that is not public, or the daemon's
+            environment sets a libpq variable nothing can stand in for.
+    """
+    asked = conninfo_to_dict(uri)
+    extra = sorted(set(asked) - set(_GUEST_MAY_SET))
+    if extra or asked.get("sslrootcert", "system") != "system":
+        raise guest.Refused(
+            f"A guest's PostgreSQL connection may set only {', '.join(_GUEST_MAY_SET)} "
+            f"(sslrootcert only as 'system'), not {', '.join(extra) or 'a certificate file'}: "
+            "the rest names files and credentials of this machine."
+        )
+    host, port = str(asked.get("host", "")), str(asked.get("port", "5432"))
+    named = host and host[0] not in "/@" and "," not in host
+    if not (asked.get("user") and named and port.isdigit() and 0 < int(port) < 65536):
+        raise guest.Refused(
+            "A guest's PostgreSQL connection must name the user, one host of the network and "
+            "at most one port (postgresql://user:password@host:5432/database): what is left "
+            "out, libpq takes from this machine's account, and a path is one of its sockets."
+        )
+    try:
+        answers = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)
+    except (OSError, ValueError) as error:  # as the guard: the resolver or the IDNA encoding
+        raise guest.Refused(f"{host} cannot be resolved: {error}") from error
+    addresses = list(dict.fromkeys(str(answer[4][0]) for answer in answers))
+    for address in addresses:
+        why = guard_proxy.refused(address, int(port))
+        if why:
+            raise guest.Refused(why if address == host else f"{host} resolves to {address}: {why}")
+    parameters = {
+        **_GUEST_FIXED,
+        **asked,
+        "host": ",".join([host] * len(addresses)),
+        "hostaddr": ",".join(addresses),
+        "port": port,
+        "dbname": asked.get("dbname") or asked["user"],
+        **ours,
+    }
+    for option in psycopg.pq.Conninfo.parse(b""):  # libpq's parameters as built, without values
+        keyword, variable = option.keyword.decode(), (option.envvar or b"").decode()
+        if keyword in parameters or variable not in os.environ:
+            continue
+        if option.compiled is None:
+            raise guest.Refused(
+                "PostgreSQL is not available to guests while the environment of this machine's "
+                f"daemon sets {variable}: libpq would apply it to a guest's connection."
+            )
+        parameters[keyword] = option.compiled.decode()
+    return parameters
+
+
+def _open(uri: str, **ours: Any) -> psycopg.Connection[Any]:
+    """Connect to *uri* for whoever the calling code runs for.
+
+    Args:
+        uri: The connection URI.
+        **ours: Keyword arguments for :func:`psycopg.connect`.
+
+    Returns:
+        The owner's connection as libpq makes it from *uri*, the
+        environment and the account's home; a guest's from
+        :func:`_guest_parameters` alone.
+
+    Raises:
+        guest.Refused: A guest's connection is not one a guest may make.
+    """
+    if not guest.active():
+        return psycopg.connect(uri, **ours)
+    return psycopg.connect(**_guest_parameters(uri, **ours))
+
+
 class PostgresChannelBackend(ToolMethodBackend):
     """Channel backend for PostgreSQL via psycopg 3.
 
@@ -222,7 +360,7 @@ class PostgresChannelBackend(ToolMethodBackend):
         kwargs: dict[str, Any] = {"connect_timeout": _CONNECT_TIMEOUT, "autocommit": True}
         if options:
             kwargs["options"] = " ".join(options)
-        return psycopg.connect(self._database_uri, **kwargs)
+        return _open(self._database_uri, **kwargs)
 
     def pg_query(self, sql: str, params_json: str = "", max_rows: int = 100) -> str:
         """Run a SQL query and return the resulting rows.
@@ -527,7 +665,7 @@ class PostgresAgent(BaseChannelAgent):
             if not uri:
                 return "database_uri cannot be empty."
             try:
-                with psycopg.connect(uri, connect_timeout=_CONNECT_TIMEOUT) as conn:
+                with _open(uri, connect_timeout=_CONNECT_TIMEOUT) as conn:
                     with conn.cursor() as cur:
                         cur.execute("SELECT 1")
                         cur.fetchone()

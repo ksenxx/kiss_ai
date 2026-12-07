@@ -34,7 +34,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from kiss.agents.sorcar.git_worktree import _REPO_SCOPED_GIT_ENV
+from kiss.agents.sorcar.git_worktree import _REPO_SCOPED_GIT_ENV, _for_whoever
 from kiss.core import tool_interrupt
 from kiss.core.processes import start_process_group, terminate_process_group
 
@@ -123,11 +123,12 @@ def _git(
         ToolCallInterrupted: When the tool panel's Stop was pressed.
     """
     _raise_if_stopped(stop_event, f"git {args[0]}")
-    env = {k: v for k, v in os.environ.items() if k not in _REPO_SCOPED_GIT_ENV}
+    extra: dict[str, str] = {}
     if index is not None:
-        env["GIT_INDEX_FILE"] = str(index)
+        extra["GIT_INDEX_FILE"] = str(index)
     if is_git_dir:
-        env["GIT_DIR"] = str(root)
+        extra["GIT_DIR"] = str(root)
+    env = {k: v for k, v in os.environ.items() if k not in _REPO_SCOPED_GIT_ENV} | extra
     with (tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as out,
           tempfile.TemporaryFile() as err):
         given.write(os.fsencode(stdin))
@@ -138,10 +139,9 @@ def _git(
         process: subprocess.Popen[bytes] = object.__new__(subprocess.Popen)
         try:
             try:
-                start_process_group(
-                    process, ["git", "-C", str(root), *args],
-                    stdin=given, stdout=out, stderr=err, env=env,
-                )
+                # A guest's git runs in the guest's sandbox (git_worktree._for_whoever).
+                argv, env = _for_whoever(["git", "-C", str(root), *args], root, env, extra)
+                start_process_group(process, argv, stdin=given, stdout=out, stderr=err, env=env)
             except OSError as error:
                 raise CheckpointError(f"git {args[0]} failed: {error}") from error
             ended = _wait_for_git(process, stop_event)

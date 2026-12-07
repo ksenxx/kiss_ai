@@ -24,6 +24,7 @@ import yaml
 from kiss.agents.sorcar.handoff_digest import handoff_digest
 from kiss.agents.sorcar.useful_tools import remap_vanished_worktree
 from kiss.core import config as config_module
+from kiss.core import guest, user_context
 from kiss.core.base import Base
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import (
@@ -443,9 +444,11 @@ TASK_PROMPT = """
 """
 
 #: Everything up to the cache-break marker is identical for every task of a
-#: Sorcar daemon (the base system prompt precedes it); the work dir, PID,
-#: Task Settings and AGENTS.md that follow vary per task.  The Anthropic
-#: adapter caches the prefix as one block (see ``SYSTEM_CACHE_BREAK``).
+#: Sorcar daemon (the base system prompt precedes it); the work dir, PID
+#: and Task Settings that follow vary per task.  The Anthropic adapter
+#: caches the prefix as one block (see ``SYSTEM_CACHE_BREAK``);
+#: :meth:`RelentlessAgent._framework_instructions` says where the user's
+#: AGENTS.md goes.
 IMPORTANT_INSTRUCTIONS = (
     """
 # MOST IMPORTANT INSTRUCTIONS
@@ -635,19 +638,26 @@ def _host_settings() -> dict[str, str]:
     Returns:
         Label → value pairs for the unix user name, the machine's
         primary IP address, the OS name and release, and the machine's
-        hostname and hardware architecture.
+        hostname and hardware architecture.  For a guest of the machine
+        (:mod:`kiss.core.user_context`) the user is the guest's address,
+        not the OS account the daemon runs under, and the guest's home
+        folder is named.
     """
+    ctx = user_context.current()
     try:
-        user = getpass.getuser()
+        user = ctx.user if ctx is not None else getpass.getuser()
     except OSError:
         user = "unknown"
     uname = platform.uname()
-    return {
+    settings = {
         "User id": _nonempty(user),
         "IP address": default_route_ip() or "unknown",
         "OS": f"{_nonempty(uname.system)} {_nonempty(uname.release)}",
         "Machine info": f"{_nonempty(uname.node)} ({_nonempty(uname.machine)})",
     }
+    if ctx is not None:
+        settings["Home folder"] = str(ctx.home)
+    return settings
 
 
 def _capped_progress_text(summaries: list[str]) -> str:
@@ -1330,10 +1340,17 @@ class RelentlessAgent(Base):
     def _framework_instructions(self) -> str:
         """The framework's additions to the caller's system prompt.
 
-        :data:`IMPORTANT_INSTRUCTIONS` (the continuation contract, the
-        work dir and this process's PID), the ``# Task Settings`` section
-        and the user's ``AGENTS.md`` when it exists, in that order.  A
-        ``plain_io`` run gets none of it.
+        The user's ``AGENTS.md`` when it exists,
+        :data:`IMPORTANT_INSTRUCTIONS` (the continuation contract, then
+        the work dir and this process's PID) and the ``# Task Settings``
+        section.  What a task shares with other tasks comes first, each
+        part ending in a cache break: the caller's system prompt, which
+        every user of the account sends, then the user's standing
+        instructions with the continuation contract, then the per-task
+        tail.  With the ``order`` cache lever off
+        (``Config.cache_prompt_order``) ``AGENTS.md`` comes last, behind
+        the one cache break, so every task writes it to the prompt cache
+        again.  A ``plain_io`` run gets none of it.
 
         Returns:
             The text to append after the caller's system prompt.
@@ -1351,6 +1368,7 @@ class RelentlessAgent(Base):
             work_dir_line=work_dir_line, current_pid=str(os.getpid()),
         )
         instructions += self._task_settings_section()
+        user_instructions = ""
         agents_md = config_module.agents_md_path()
         if agents_md.is_file():
             # User-authored: a cp1252 byte from a Windows editor must
@@ -1358,8 +1376,10 @@ class RelentlessAgent(Base):
             # same tolerance ``skills.parse_frontmatter`` gives SKILL.md).
             # A ``/remember`` replacing the file at this instant must not
             # abort the task either (Windows denies the open mid-rename).
-            instructions += "\n" + read_text_waiting_for_writer(agents_md, errors="replace")
-        return instructions
+            user_instructions = "\n" + read_text_waiting_for_writer(agents_md, errors="replace")
+        if not config_module.DEFAULT_CONFIG.cache_prompt_order:
+            return instructions + user_instructions
+        return SYSTEM_CACHE_BREAK + user_instructions + instructions
 
     def _task_settings_section(self) -> str:
         """The "# Task Settings" system-prompt section for this run.
@@ -2030,6 +2050,12 @@ class RelentlessAgent(Base):
         self.task_description = substitute_prompt_args(prompt_template, args)
 
         if self.docker_image:
+            if guest.active():
+                # A container, like an exec bridge, is started by the daemon
+                # under the owner's account, outside any sandbox.
+                raise guest.Refused(
+                    "Docker mode and exec bridges are not available to a guest of this machine"
+                )
             from kiss.agents.sorcar.docker_manager import DockerManager
 
             # The work dir is bind-mounted at its host path and is the

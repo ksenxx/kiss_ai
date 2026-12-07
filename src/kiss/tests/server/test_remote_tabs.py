@@ -335,10 +335,18 @@ class RemoteTabsHarness(IsolatedAsyncioTestCase):
         return [str(s["title"]) for s in reply["sessions"]]
 
     async def _remote_tabs_state(self) -> list[str]:
-        """The tab ids the remote daemon's registry holds."""
+        """The tab ids the remote daemon's registry holds.
+
+        Asked with a minute to answer, not a request's usual 8 s: the
+        ``tabs_state`` of a ``ready`` follows its ``getModels``, and the
+        first one of a daemon imports the model backends and every SEA
+        script.  For a box no run has warmed up (a bind that never
+        forwarded) the answer took 1.7-1.8 s on an idle machine and 6.6
+        and 10.3 s on a busy one (250 busy loops on 80 cores).
+        """
         box = next(m for m in mach.load_machines() if m.name == "box")
         reply = await asyncio.to_thread(
-            mach.link_for(box).request, {"type": "ready"}, "tabs_state",
+            mach.link_for(box).request, {"type": "ready"}, "tabs_state", 60,
         )
         return [str(t["tabId"]) for t in reply["tabs"]]
 
@@ -578,9 +586,12 @@ class TestRemoteTabs(RemoteTabsHarness):
         self.assertNotIn("replay_deferred", types)
 
     async def _machine_pin(self, stream: RemoteTab) -> str:
-        """The task the machine's own registry pins *stream*'s tab to ("" for none)."""
+        """The task the machine's own registry pins *stream*'s tab to ("" for none).
+
+        Asked with a minute to answer, as :meth:`_remote_tabs_state` is.
+        """
         reply = await asyncio.to_thread(
-            mach.link_for(stream.machine).request, {"type": "ready"}, "tabs_state",
+            mach.link_for(stream.machine).request, {"type": "ready"}, "tabs_state", 60,
         )
         return next(str(t["taskId"]) for t in reply["tabs"] if t["tabId"] == stream.tab_id)
 

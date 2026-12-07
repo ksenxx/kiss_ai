@@ -586,8 +586,8 @@ MUSE_POLICY["services"]["nextcloud"] = {"write": "allow"}
 def _no_leftover_sessions() -> Any:
     """Cancel any consent session a test left behind."""
     yield
-    for service in list(ConsentSession._active):
-        ConsentSession.cancel_active(service)
+    while ConsentSession._active:
+        ConsentSession._active.popitem()[1].cancel()
 
 
 def _finish(tool: Any, attempts: int = 30) -> dict[str, Any]:

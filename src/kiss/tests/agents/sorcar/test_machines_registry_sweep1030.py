@@ -78,7 +78,7 @@ def _run(outcome: dict[str, object], fn: Any, *args: Any) -> None:
 
 def _staged(name: str) -> list[Path]:
     """Return the staged certificates of machine *name* still on disk."""
-    return sorted((mach.kiss_home() / mach.MACHINE_CERTS_DIR).glob(f".{name}.pem.*.new"))
+    return sorted((mach.machine_home() / mach.MACHINE_CERTS_DIR).glob(f".{name}.pem.*.new"))
 
 
 @pytest.mark.parametrize(

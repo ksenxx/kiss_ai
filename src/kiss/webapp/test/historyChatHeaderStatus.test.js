@@ -98,8 +98,9 @@ function assertMirrors(win, chatId, taskId, where) {
     r.getAttribute('aria-label'),
     'same label ' + where,
   );
-  // Before the title; then the fold button, the "…" button and the
-  // menu it opens (the action strip).
+  // Before the title; then the mark of a shared chat (hidden: these
+  // chats are not shared), the fold button, the "…" button and the menu
+  // it opens (the action strip).
   const btn = header(win, chatId);
   assert.strictEqual(btn.children[0], h, 'icon first ' + where);
   assert.deepStrictEqual(
@@ -108,11 +109,17 @@ function assertMirrors(win, chatId, taskId, where) {
       .map(el => el.classList[el.classList.length - 1]),
     [
       'history-chat-title',
+      'sidebar-item-shared',
       'history-chat-collapse',
       'sidebar-item-more',
       'history-chat-actions',
     ],
-    'title, fold button, "…" button and its menu ' + where,
+    'title, shared mark, fold button, "…" button and its menu ' + where,
+  );
+  assert.strictEqual(
+    btn.querySelector(':scope > .sidebar-item-shared').hidden,
+    true,
+    'a chat that is not shared shows no mark ' + where,
   );
   assert.strictEqual(
     win.getComputedStyle(h).marginRight,

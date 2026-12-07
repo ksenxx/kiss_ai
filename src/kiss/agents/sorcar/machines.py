@@ -100,7 +100,7 @@ from kiss.agents.sorcar.local_endpoint import (
 )
 from kiss.core import tls_certs
 from kiss.core.brand import HOME_DIR
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import LockTimeoutError, _race_delay, locked_call
 from kiss.core.processes import (
@@ -302,7 +302,7 @@ class Machine:
 
     def cert_file(self) -> Path:
         """Return the path of the certificate pinned for this machine."""
-        return kiss_home() / MACHINE_CERTS_DIR / f"{self.name}.pem"
+        return machine_home() / MACHINE_CERTS_DIR / f"{self.name}.pem"
 
 
 def ws_url(url: str) -> str:
@@ -321,7 +321,7 @@ class HistoryPage:
 
 def machines_file() -> Path:
     """Return the registry path, ``$KISS_HOME/machines.json``."""
-    return kiss_home() / MACHINES_FILE
+    return machine_home() / MACHINES_FILE
 
 
 def local_machine_name() -> str:
@@ -463,7 +463,7 @@ def save_machines(machines: list[Machine]) -> None:
     path = machines_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     registry = {"machines": [asdict(m) for m in machines]}
-    hosts_path = kiss_home() / HOSTS_FILE
+    hosts_path = machine_home() / HOSTS_FILE
     with exclusive_file_lock(hosts_path.with_suffix(".lock"), timeout=HOSTS_LOCK_TIMEOUT):
         # Bind legacy observations while the old registry is still available.
         # With no known old address, discard them rather than authorise a new daemon.
@@ -644,7 +644,7 @@ def pin_certificate(url: str) -> str:
 
 def _fetch_certificate(url: str) -> str:
     """Fetch the PEM for *url*: :func:`pin_certificate`'s work; it tells the bounds and errors."""
-    insecure = ssl.create_default_context()
+    insecure = tls_certs.apply_tls_policy(ssl.create_default_context())
     insecure.check_hostname = False
     insecure.verify_mode = ssl.CERT_NONE
     insecure.sslsocket_class = _BudgetedSocket
@@ -824,7 +824,7 @@ def client_cert_pair() -> tuple[Path, Path]:
         MachineError: When the lock is not free within
             :data:`TLS_LOCK_TIMEOUT` seconds.
     """
-    tls_dir = kiss_home() / "tls"
+    tls_dir = machine_home() / "tls"
     try:
         with exclusive_file_lock(tls_dir / tls_certs.TLS_LOCK_FILE, timeout=TLS_LOCK_TIMEOUT):
             return tls_certs.ensure_local_client_pair(tls_dir)
@@ -1482,7 +1482,9 @@ class MachineLink:
         if not machine.url:
             raise self._fail(f"{where} was registered before certificate enrollment{enroll_again}")
         try:
-            ctx = ssl.create_default_context(cafile=str(self._cert_file))
+            ctx = tls_certs.apply_tls_policy(
+                ssl.create_default_context(cafile=str(self._cert_file)),
+            )
         except OSError as exc:  # ssl.SSLError included
             raise self._fail(f"{where} has no usable pinned certificate: {exc}") from exc
         url, forward_refused = machine.url, ""
@@ -2285,7 +2287,7 @@ def _saved_records(*, locked: bool = False) -> dict[str, tuple[str, str]]:
     between reads. Unknown legacy registrations are discarded, not inherited.
     Callers already holding the host lock pass ``locked=True``.
     """
-    path = kiss_home() / HOSTS_FILE
+    path = machine_home() / HOSTS_FILE
     guard = nullcontext() if locked else exclusive_file_lock(
         path.with_suffix(".lock"), timeout=HOSTS_LOCK_TIMEOUT,
     )
@@ -2378,7 +2380,7 @@ def note_host(machine: Machine, host: Any) -> None:
     name, record = machine.name, (host, machine.address())
     if _hosts.get(name) == record and name not in _unsaved_hosts:
         return
-    path = kiss_home() / HOSTS_FILE
+    path = machine_home() / HOSTS_FILE
     try:
         with exclusive_file_lock(path.with_suffix(".lock"), timeout=HOSTS_LOCK_TIMEOUT):
             if _registered_elsewhere(machine):
@@ -2458,8 +2460,22 @@ def machine_label(machine: Machine) -> str:
     return machine.name
 
 
-def fetch_history(machine: Machine, query: str, tag: str, limit: int) -> HistoryPage:
+def fetch_history(
+    machine: Machine, query: str, tag: str, limit: int, user: str = "", scope: str = "",
+) -> HistoryPage:
     """Return up to *limit* history rows of *machine* matching *query* and *tag*.
+
+    The request names *user*, the address of whom the rows are for, as
+    every command forwarded to the machine names its sender: the
+    machine's daemon lists what that person may see there (all of it
+    for its owner; for a guest of it their own tasks and what is shared
+    with them) and says on each row what they may do with it.  *scope*
+    picks among those rows as on this daemon: ``"mine"``, ``"shared"``,
+    ``""`` for both.  An empty *user* names nobody: the machine answers
+    whoever holds its password or its SSH account, its owner.  A daemon
+    from before there were users knows neither field and sends all its
+    rows, which say nothing of access: they are its owner's, so for
+    ``"shared"`` such a machine has no rows.
 
     Asks the remote ``getHistory`` for all the rows still wanted in one
     request, and again while the machine sends as many as it grants: the
@@ -2482,9 +2498,13 @@ def fetch_history(machine: Machine, query: str, tag: str, limit: int) -> History
         reply = link.request({
             "type": "getHistory", "query": query, "tag": tag, "offset": len(page.rows),
             "limit": limit - len(page.rows), "machine": LOCAL_MACHINE,
+            "user": user, "scope": scope,
         }, "history")
         note_host(machine, reply.get("localMachine"))
         rows = [s for s in reply.get("sessions") or [] if isinstance(s, dict)]
+        if scope == "shared" and any("access" not in s for s in rows):
+            # A daemon from before there were users: every row is its owner's.
+            return HistoryPage()
         for session in rows:
             session["machine"] = machine.name
             session["machine_url"] = machine.url
@@ -2506,7 +2526,7 @@ def _float_or_none(value: Any) -> float | None:
 
 
 # The history page each registration of a machine last answered a view
-# with ((registration, query, tag) -> the page), shown while the
+# with ((registration, query, tag, user, scope) -> the page), shown while the
 # machine does not answer; of a registration's filtered views only the
 # latest answered is kept (see _fetch_quietly), and a registration's
 # pages go when it leaves the registry (close_links).  Read and written
@@ -2514,8 +2534,12 @@ def _float_or_none(value: Any) -> float | None:
 # once, and one pruning the dict while another inserts into it would
 # raise RuntimeError (dictionary changed size during iteration).
 # Reentrant for locked_call: close_links runs on task threads too.
-_last_pages: dict[tuple[str, str, str, str, str, str], HistoryPage] = {}
+_PageKey = tuple[str, str, str, str, str, str, str, str]
+_last_pages: dict[_PageKey, HistoryPage] = {}
 _last_pages_lock = threading.RLock()
+# Under the same lock: the signed-in user the pages are remembered
+# for, whoever asked last (_remember_for).
+_remembered_user = ""
 
 
 def _forget_pages(kept: set[_Registration]) -> None:
@@ -2537,31 +2561,118 @@ page it brings differs from the one served in its place, the reply's
 ``late`` callback asks the pages to refresh (:func:`merged_history`).
 """
 
-# The fetches under way, by (registration, query, tag, limit): a reply
+# The fetches under way, by (registration, query, tag, user, scope, limit): a reply
 # that comes while a machine's page is still being fetched for the same
 # view waits for that fetch instead of starting another.
-_FetchKey = tuple[str, str, str, str, str, str, int]
+_FetchKey = tuple[str, str, str, str, str, str, str, str, int]
 _fetches: dict[_FetchKey, Future[HistoryPage]] = {}
 _fetches_lock = threading.Lock()
 _fetch_pool = ThreadPoolExecutor(thread_name_prefix="chats-fan-out")
 
 
-def _last_page(machine: Machine, query: str, tag: str, limit: int) -> HistoryPage:
+def _last_page(
+    machine: Machine, query: str, tag: str, limit: int, user: str = "", scope: str = "",
+) -> HistoryPage:
     """Return the page *machine* last answered *query* and *tag* with, trimmed to *limit*.
 
     An empty page for a view the machine, as registered, has not
     answered (or not since another filtered view: see
     :func:`_fetch_quietly`), and so for a name registered again for
     another daemon (another address or login: another daemon's chats).
+    The page of one *user* is never another's, and each *scope* has a
+    page of its own, exactly what the machine last answered that view:
+    this is what a reply is given while a fetch outlasts
+    :data:`HISTORY_FANOUT_WAIT`, and what the fetch leaves here is
+    compared with it (:func:`_landed_late`).  A scope not answered
+    yet is read off the page of everything (:func:`_in_scope`).
     """
+    view = (*_registration(machine), query, tag, user)
     with _last_pages_lock:
-        last = _last_pages.get((*_registration(machine), query, tag))
+        last = _last_pages.get((*view, scope))
+        if last is None and scope:
+            last = _last_pages.get((*view, ""))
+            if last is not None:
+                rows = [row for row in last.rows if _in_scope(row, scope)]
+                last = HistoryPage(rows, last.date_min, last.date_max)
     if last is None:
         return HistoryPage()
     return HistoryPage(last.rows[:limit], last.date_min, last.date_max)
 
 
-def _fetch_quietly(machine: Machine, query: str, tag: str, limit: int) -> HistoryPage:
+def _in_scope(row: dict[str, Any], scope: str) -> bool:
+    """Whether *row* of a machine's page is of the list *scope* of the page's user.
+
+    By what the machine said the user may do with the row
+    (``access``): their own rows are of ``"mine"``, the others of
+    ``"shared"``, every row of ``""``.  A row that says nothing is its
+    machine's owner's (:func:`fetch_history`).
+    """
+    return not scope or (row.get("access", "owner") == "owner") == (scope == "mine")
+
+
+def _offline_page(
+    machine: Machine, query: str, tag: str, limit: int, user: str = "", scope: str = "",
+) -> HistoryPage:
+    """Return the page that stands in for *machine* when it cannot be queried.
+
+    Made of what the machine last said of each of the two parts of a
+    user's rows, their own (``"mine"``) and what is shared with them
+    (``"shared"``): of the pages remembered for the view, the part's
+    own and the one of everything, the one answered last holds the
+    part.  So a task the machine's newest answer no longer lists
+    (deleted, or no longer shared with the user) does not come back
+    from an older page, whatever the order and the length of the
+    pages; a row that answer did not reach is not shown either.  The
+    rows of one page stay in the machine's order, so a view answered
+    after every other is stood in for by its own page as it came;
+    those of two pages are ordered like the merged list
+    (:func:`_history_order`).  Trimmed to *limit*.
+    """
+    view = (*_registration(machine), query, tag, user)
+    with _last_pages_lock:
+        # In the order they were answered in (see _fetch_quietly).
+        answered = {key[7]: page for key, page in _last_pages.items() if key[:7] == view}
+    held = {
+        part: next((s for s in reversed(answered) if s in ("", part)), None)
+        for part in ("mine", "shared") if scope in ("", part)
+    }
+    holders = dict.fromkeys(holder for holder in held.values() if holder is not None)
+    rows = [
+        row
+        for holder in holders
+        for row in answered[holder].rows
+        if any(held[part] == holder and _in_scope(row, part) for part in held)
+    ]
+    if len(holders) > 1:
+        rows.sort(key=_history_order, reverse=True)
+    mins = [page.date_min for page in answered.values() if page.date_min is not None]
+    maxs = [page.date_max for page in answered.values() if page.date_max is not None]
+    return HistoryPage(rows[:limit], min(mins) if mins else None, max(maxs) if maxs else None)
+
+
+def _remember_for(user: str) -> None:
+    """Remember the machines' pages for *user* from now on, when *user* is somebody.
+
+    Only the owner of this daemon asks the machines, with the address
+    they are signed in with, and a program on this machine, as nobody
+    (``""``): the pages of an address the owner signed in with before
+    are of no use any more and would stay for the daemon's life.  They
+    go when another address asks, and a fetch of theirs that lands
+    after that is not remembered (:func:`_fetch_quietly`): by the
+    order the fetches end in, the page of a former user took the
+    place of the pages of the user signed in now.
+    """
+    global _remembered_user
+    with _last_pages_lock:
+        if user and user != _remembered_user:
+            _remembered_user = user
+            for key in [key for key in _last_pages if key[6] not in ("", user)]:
+                del _last_pages[key]
+
+
+def _fetch_quietly(
+    machine: Machine, query: str, tag: str, limit: int, user: str = "", scope: str = "",
+) -> HistoryPage:
     """Return *machine*'s history page, or its last one while it does not answer.
 
     A machine that cannot be queried (the host is down or asleep, the
@@ -2575,7 +2686,12 @@ def _fetch_quietly(machine: Machine, query: str, tag: str, limit: int) -> Histor
     callback asks for (:func:`merged_history`) would serve the empty
     fallback and fetch afresh, without end.  Only the latest filtered
     view answered is kept per registration (a page per query typed
-    would grow without bound), beside the unfiltered one.
+    would grow without bound), beside the unfiltered one.  A view has
+    a page per user and scope, which are few: three scopes, and the
+    owner of this daemon and nobody (:func:`_remember_for`; the page
+    of a user who is no longer the one remembered is returned and not
+    kept).  While the machine cannot be queried the view is shown what
+    its newest pages hold (:func:`_offline_page`).
 
     The page of a registration that left the registry while it was on
     its way is returned but not remembered: the sweep of that
@@ -2586,35 +2702,40 @@ def _fetch_quietly(machine: Machine, query: str, tag: str, limit: int) -> Histor
     a change either shows in that read or sweeps the page.
     """
     try:
-        page = fetch_history(machine, query, tag, limit)
+        page = fetch_history(machine, query, tag, limit, user, scope)
     except MachineError as exc:
         logger.warning("CHATS: %s", exc)
-        return _last_page(machine, query, tag, limit)
-    key = (*_registration(machine), query, tag)
+        return _offline_page(machine, query, tag, limit, user, scope)
+    key = (*_registration(machine), query, tag, user, scope)
     with _last_pages_lock:
-        if machine not in load_machines():
+        if machine not in load_machines() or user not in ("", _remembered_user):
             return page
         if query or tag:
-            kept = (("", ""), key[4:])
-            for other in [k for k in _last_pages if k[:4] == key[:4] and k[4:] not in kept]:
+            kept = (("", ""), key[4:6])
+            for other in [k for k in _last_pages if k[:4] == key[:4] and k[4:6] not in kept]:
                 _last_pages.pop(other, None)
+        # Put last: the dict keeps the pages in the order they were answered in.
+        _last_pages.pop(key, None)
         _last_pages[key] = page
     return page
 
 
-def _shared_fetch(machine: Machine, query: str, tag: str, limit: int) -> Future[HistoryPage]:
+def _shared_fetch(
+    machine: Machine, query: str, tag: str, limit: int, user: str = "", scope: str = "",
+) -> Future[HistoryPage]:
     """Return the fetch of *machine*'s page for this view under way, starting one if none is.
 
     The fetch is shared by registration (:func:`_registration`) as
     well as view: a name registered again for another daemon, or with
-    other credentials, does not join the fetch of the previous one.
+    other credentials, does not join the fetch of the previous one, and
+    the fetch for one *user* or *scope* is not another's.
     """
-    key = (*_registration(machine), query, tag, limit)
+    key = (*_registration(machine), query, tag, user, scope, limit)
     with _fetches_lock:
         future = _fetches.get(key)
         started = future is None
         if future is None:
-            future = _fetch_pool.submit(_fetch_quietly, machine, query, tag, limit)
+            future = _fetch_pool.submit(_fetch_quietly, machine, query, tag, limit, user, scope)
             _fetches[key] = future
     if started:
         # Outside the lock: a fetch already done (a failure cached in
@@ -2631,18 +2752,34 @@ def _forget_fetch(key: _FetchKey, future: Future[HistoryPage]) -> None:
 
 
 def _landed_late(
-    served: HistoryPage, late: Callable[[], None], future: Future[HistoryPage],
+    served: HistoryPage, late: Callable[[], None],
+    view: tuple[Machine, str, str, int, str, str], future: Future[HistoryPage],
 ) -> None:
-    """A page fetched after its reply went out: call *late* when it adds to what was served."""
-    if future.result().rows != served.rows:
+    """A fetch that ended after its reply went out: call *late* when it brought another page.
+
+    *served* is the page of *view* (the arguments of
+    :func:`_last_page`) the reply was given, and it is compared with
+    that page as it is now: the one the fetch left there.  A fetch
+    that failed left none and asks for nothing.  What it returns, to
+    the replies still waiting for it, is the offline page
+    (:func:`_fetch_quietly`), which differs from the view's last page
+    whenever a newer answer for another scope holds one of its parts:
+    compared with that, every failure of a busy machine asked the
+    pages to refresh again, with no new answer to show them.
+    """
+    if _last_page(*view).rows != served.rows:
         late()
 
 
 def merged_history(
     local: HistoryPage, machines: list[Machine], query: str, tag: str, offset: int, limit: int,
-    late: Callable[[], None] | None = None,
+    late: Callable[[], None] | None = None, user: str = "", scope: str = "",
 ) -> HistoryPage:
     """Return page *offset*..*offset+limit* of the union of all machines' history.
+
+    Each machine is asked for the rows of *user* and of *scope*, as
+    *local* holds this daemon's (:func:`fetch_history`); a *scope*
+    that is neither ``"mine"`` nor ``"shared"`` is ``""``, everything.
 
     *local* must hold the local rows ``0 .. offset+limit`` (not just the
     requested page) so the union can be re-paginated; its date range is
@@ -2666,17 +2803,21 @@ def merged_history(
     have the CHATS panels refresh.
     """
     need = offset + limit
-    futures = [_shared_fetch(m, query, tag, need) for m in machines]
+    if scope not in ("mine", "shared"):
+        scope = ""
+    _remember_for(user)
+    futures = [_shared_fetch(m, query, tag, need, user, scope) for m in machines]
     wait(futures, timeout=HISTORY_FANOUT_WAIT)
     pages = [local]
     for machine, future in zip(machines, futures, strict=True):
         if future.done():
             pages.append(future.result())
             continue
-        served = _last_page(machine, query, tag, need)
+        view = (machine, query, tag, need, user, scope)
+        served = _last_page(*view)
         pages.append(served)
         if late is not None:
-            future.add_done_callback(partial(_landed_late, served, late))
+            future.add_done_callback(partial(_landed_late, served, late, view))
     best: dict[str, tuple[tuple[int, float, int, int], dict[str, Any]]] = {}
     of_running_chat: set[str] = set()
     for source, page in enumerate(pages):

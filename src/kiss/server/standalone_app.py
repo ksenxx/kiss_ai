@@ -124,7 +124,7 @@ from typing import IO
 from xml.parsers.expat import ExpatError
 
 from kiss.core.brand import BRAND
-from kiss.core.config import kiss_home, read_remote_urls, remote_url_file
+from kiss.core.config import machine_home, read_remote_urls, remote_url_file
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.processes import run_process_group
 from kiss.core.utils import atomic_write_text
@@ -1364,7 +1364,7 @@ def install_launcher(
     id, its macOS bundle), by default :func:`find_browser`.
     """
     exe = exe or Path(sys.argv[0]).resolve()
-    state_dir = state_dir or kiss_home()
+    state_dir = state_dir or machine_home()
     if system == "Windows":  # pragma: no cover — Windows only
         shortcut = windows_launcher_path(home, brand)
         write_windows_launcher(shortcut, brand, icon, exe, state_dir)
@@ -1506,7 +1506,7 @@ def macos_launch_browser(
                 BRAND,
                 ICON_FILE,
                 Path(sys.argv[0]).resolve(),
-                kiss_home(),
+                machine_home(),
                 browser,
                 in_use,
             )
@@ -1723,7 +1723,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.print_command and not daemon_answers(daemon_url):
         url = start_page_url(url, daemon_url, popup=macos)
     command = app_command(
-        browser, url, kiss_home() / PROFILE_DIR_NAME, brand_slug(), sandbox=sandbox, popups=macos
+        browser, url, machine_home() / PROFILE_DIR_NAME, brand_slug(), sandbox=sandbox, popups=macos
     )
     if args.print_command:
         # Quoted for the platform's shell: a browser or profile path with
@@ -1740,7 +1740,7 @@ def main(argv: list[str] | None = None) -> int:
     ):
         print(f"{BRAND['product_name']} is already open; its window was brought to the front.")
         return 0
-    log = kiss_home() / "kiss-app.log"
+    log = machine_home() / "kiss-app.log"
     try:
         # macOS starts the clone under its bundle's lock; None: nothing started, the reason printed.
         started = (

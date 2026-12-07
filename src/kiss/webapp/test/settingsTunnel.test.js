@@ -919,10 +919,11 @@ function testPeopleWhoCanSignIn() {
     'allowed-users-label');
   assert.strictEqual(win.getComputedStyle(byId(win, 'allowed-users-list')).display, 'none',
     'an empty list takes no room');
-  assert.ok(new RegExp('sign in with their own Google or Okta account and can do everything on ' +
-    'this machine that you can, including reading its password and keys\\. Removing someone ' +
-    'ends their sessions; change the password too if they should not come back\\.')
-    .test(byId(win, 'allowed-users-note').textContent));
+  assert.strictEqual(byId(win, 'allowed-users-note').textContent,
+    'They sign in with their own Google or Okta account. Each of them gets their own chats, ' +
+    'settings, keys and connected apps and sees nothing of yours unless you share it. The ' +
+    'programs they start run confined to their own folders. Removing someone ends their ' +
+    'sessions.');
   assert.deepStrictEqual([error.hidden, error.getAttribute('aria-live')], [true, 'polite']);
 
   // A row per address, with a trash button that names it.  A status

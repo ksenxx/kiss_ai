@@ -69,7 +69,7 @@ from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.core.brand import HOME_DIR
-from kiss.core.config import kiss_home
+from kiss.core.config import kiss_home, machine_home
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.models.model_info import MODEL_INFO, get_available_models, get_default_model
 from kiss.core.utils import seed_file_atomically
@@ -161,7 +161,11 @@ Candidates = tuple[tuple[str, str], ...]
 
 MODELS: Candidates = (
     (
-        "openrouter/~z-ai/glm-latest",
+        "openrouter/minimax/minimax-m4",
+        "Best open weights and cheap model.",
+    ),
+    (
+        "openrouter/z-ai/glm-5.4",
         "Z.ai flash; #1 on OpenRouter by weekly tokens.  Good at security.",
     ),
     (
@@ -176,12 +180,12 @@ MODELS: Candidates = (
         "Anthropic small; 10x gpt-6-luna, only when Anthropic is required",
     ),
     (
-        "openrouter/google/gemini-4-neon",
+        "openrouter/google/gemini-4-neon-xhigh",
         "Google flagship; best for writing text",
     ),
     ("openrouter/~x-ai/grok-latest", "xAI"),
     (
-        "openrouter/openai/gpt-6.2-sol-xhigh",
+        "openrouter/openai/gpt-6.1-sol-xhigh",
         "OpenAI mid model, 400k context;",
     ),
     (
@@ -265,7 +269,7 @@ def evidence_path() -> Path:
     measures from the task history lives next to that history and travels
     with it.
     """
-    return kiss_home() / EVIDENCE_NAME
+    return machine_home() / EVIDENCE_NAME
 
 
 def observed_evidence() -> str:
@@ -647,7 +651,7 @@ def observed_call_costs(days: int = 7, model: str = "") -> str:
         cache_read_share, mean_seconds}``; an empty list when no calls
         were recorded in the window.
     """
-    db_path = kiss_home() / "history.db"
+    db_path = machine_home() / "history.db"
     if not db_path.exists():
         return "[]"
     cutoff = time.time() - max(1, int(days)) * 86400

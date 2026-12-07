@@ -77,7 +77,7 @@ def _clear_registry_and_pins() -> None:
     """
     mach.save_machines([])
     mach._last_pages.clear()
-    certs_dir = mach.kiss_home() / mach.MACHINE_CERTS_DIR
+    certs_dir = mach.machine_home() / mach.MACHINE_CERTS_DIR
     if certs_dir.is_dir():
         for pin in certs_dir.iterdir():
             pin.unlink(missing_ok=True)
@@ -693,7 +693,7 @@ def test_add_machine_rejects_bad_input_and_keeps_the_old_entry(
     with pytest.raises(mach.MachineError, match="Cannot reach"):
         mach.add_machine("box", f"https://127.0.0.1:{_closed_port()}", "")
     assert mach.load_machines() == []
-    assert not (mach.kiss_home() / mach.MACHINE_CERTS_DIR / "box.pem").exists()
+    assert not (mach.machine_home() / mach.MACHINE_CERTS_DIR / "box.pem").exists()
 
     # A failed replacement leaves the registered machine and its pin intact.
     box = mach.add_machine("box", remote.url, "secret-1")
@@ -819,6 +819,30 @@ def test_fetch_history_pages_filters_and_stamps(remote: RemoteDaemon) -> None:
     assert _titles(mach.fetch_history(machine, "alpha", "", 50)) == ["remote alpha"]
     assert _titles(mach.fetch_history(machine, "", "", 2)) == ["shared task", "remote beta"]
     assert mach.fetch_history(machine, "", "coding", 50).rows == []
+
+
+def test_the_pages_of_a_former_signed_in_user_are_not_kept(remote: RemoteDaemon) -> None:
+    """A machine's pages are remembered for nobody and for the user signed in last, no other."""
+    machine = mach.add_machine("box", remote.url, "secret-1")
+    mach.save_machines([machine])
+    empty = mach.HistoryPage()
+    for user in ("", "first@example.com", "second@example.com"):
+        for scope in ("", "mine"):
+            page = mach.merged_history(empty, [machine], "", "", 0, 50, user=user, scope=scope)
+            assert len(page.rows) == 3, "the machine, signed in nowhere, takes each for its owner"
+    assert {key[6:] for key in mach._last_pages} == {
+        ("", ""), ("", "mine"), ("second@example.com", ""), ("second@example.com", "mine"),
+    }
+    # A fetch of the first user's is still under way when the second asks again: the page
+    # it brings afterwards is not kept, and it takes none of the second user's away.
+    with Pause(mach.note_host.__code__, lambda _locals: True) as held:
+        late = mach.merged_history(empty, [machine], "", "", 0, 50, user="first@example.com")
+        assert held.paused.is_set() and late.rows == []
+        mach.merged_history(empty, [machine], "", "", 0, 50, user="second@example.com")
+    _wait_for_fetches_to_end()
+    assert {key[6:] for key in mach._last_pages} == {
+        ("", ""), ("", "mine"), ("second@example.com", ""),
+    }
 
 
 def test_link_survives_a_dropped_socket_and_reports_a_dead_machine(
@@ -1453,6 +1477,93 @@ def test_a_slow_filtered_page_reaches_the_refresh_its_late_callback_asked_for(
         daemon.close()
 
 
+def _listing_daemon(
+    tmp: Path, titles: list[str], asked: threading.Event, free: threading.Event,
+) -> _Daemon:
+    """A stand-in daemon answering ``getHistory`` with a row for each of *titles* as they then are.
+
+    Any other command sets *asked* and is answered once *free* is set:
+    until then the machine's link is busy with it.
+    """
+
+    async def handle(ws: ServerConnection) -> None:
+        try:
+            async for message in ws:
+                command: dict[str, Any] = json.loads(message)
+                reply: dict[str, Any] = {"type": "pong", "generation": command["generation"]}
+                if command["type"] == "getHistory":
+                    reply["type"] = "history"
+                    reply["sessions"] = [
+                        {"task_id": title.ljust(32, "0"), "title": title, "timestamp": 1.7e9}
+                        for title in titles
+                    ]
+                else:
+                    asked.set()
+                    while not free.is_set():
+                        await asyncio.sleep(0.02)
+                await ws.send(json.dumps(reply))
+        except ConnectionClosed:
+            return
+
+    return _Daemon(tmp, handle)
+
+
+def _keep_busy(link: mach.MachineLink) -> None:
+    """Thread body: a request that has the link's turn until the stand-in answers it."""
+    link.request({"type": "ping"}, "pong", timeout=60)
+
+
+def test_a_fetch_that_fails_late_asks_for_no_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fetch that gives up after its reply went out asks for no refresh.
+
+    The view of the user's own tasks was answered two rows, then the
+    view of everything, later, only one of them.  While the machine's
+    link is busy a reply goes out with the view's last page and its
+    fetch gives up afterwards.  It brought no answer, so there is
+    nothing to refresh for: what a failure is given, the newest
+    answers, differs from the page served, and asking for a refresh on
+    that account was repeated with every failure, without end.  A slow
+    fetch that does bring another page asks once.
+    """
+    titles = ["kept", "gone"]
+    asked, free = threading.Event(), threading.Event()
+    daemon = _listing_daemon(tmp_path, titles, asked, free)
+    empty = mach.HistoryPage()
+    nudges: list[float] = []
+    try:
+        box = _register_stand_in(daemon, "box")
+        ann = "ann@example.com"
+        mine = mach.merged_history(empty, [box], "", "", 0, 50, scope="mine", user=ann)
+        assert _titles(mine) == ["kept", "gone"]
+        del titles[1]
+        whole = mach.merged_history(empty, [box], "", "", 0, 50, user=ann)
+        assert _titles(whole) == ["kept"]
+        monkeypatch.setattr(mach, "HISTORY_FANOUT_WAIT", 0.2)
+        for brings_a_page in (False, True):
+            asked.clear()
+            free.clear()
+            busy = threading.Thread(target=_keep_busy, args=(mach.link_for(box),))
+            busy.start()
+            assert asked.wait(5)
+            served = mach.merged_history(
+                empty, [box], "", "", 0, 50, late=lambda: nudges.append(time.monotonic()),
+                scope="mine", user=ann,
+            )
+            assert _titles(served) == ["kept", "gone"], "the view's last page stands in"
+            if brings_a_page:
+                free.set()  # the link is free while the fetch still waits for its turn
+            _wait_for_fetches_to_end()
+            free.set()
+            busy.join(5)
+            assert len(nudges) == int(brings_a_page), brings_a_page
+    finally:
+        free.set()
+        mach.close_links()
+        daemon.close()
+
+
 def test_a_stale_registrations_late_page_does_not_hide_the_replacements(
     tmp_path: Path,
 ) -> None:
@@ -1617,7 +1728,7 @@ def test_a_page_stored_while_another_fetch_prunes_breaks_neither(tmp_path: Path)
             assert steps[0] >= 2, "the pruning fetch never reached its comprehension"
             assert _titles(pruning) == ["a chat"]
             assert _titles(storing.result(timeout=30)) == ["b chat"]
-        assert {k[:1] + k[4:] for k in mach._last_pages} == {
+        assert {k[:1] + k[4:6] for k in mach._last_pages} == {
             ("a", "new", ""), ("b", "warm", ""), ("b", "", ""),
         }, "the stale filtered view went, every other page stayed"
         # Both daemons gone: the pages stored under the race stand in for them.
@@ -1736,7 +1847,7 @@ def _trusted_files(daemon: RemoteDaemon) -> list[Path]:
 
 
 def _local_ca_pem() -> str:
-    return (mach.kiss_home() / "tls" / tls_certs.CA_CERT_FILE).read_text(encoding="utf-8")
+    return (mach.machine_home() / "tls" / tls_certs.CA_CERT_FILE).read_text(encoding="utf-8")
 
 
 def _http_status(url: str, client_cert: tuple[Path, Path] | None) -> int:
@@ -1797,7 +1908,7 @@ def test_ssh_enrollment_tunnels_the_daemon_port_and_the_client_certificate_is_ad
     ) == _trusted_files(lan_remote)[0].stem
     (trusted,) = _trusted_files(lan_remote)
     assert trusted.read_text(encoding="utf-8") == _local_ca_pem()
-    assert trusted.stem == tls_certs.ca_label(mach.kiss_home() / "tls" / "ca.pem")
+    assert trusted.stem == tls_certs.ca_label(mach.machine_home() / "tls" / "ca.pem")
     assert not list(trusted.parent.glob(".*.tmp"))
 
     page = mach.fetch_history(machine, "", "", 50)
@@ -1892,8 +2003,8 @@ def test_ssh_enrollment_failures_are_reported_and_store_nothing(
     with pytest.raises(mach.MachineError, match=r"ssh .* failed: .*refused"):
         mach.add_machine("", f"{user}@127.0.0.1:{_closed_port()}")
     assert mach.load_machines() == []
-    assert not list((mach.kiss_home() / mach.MACHINE_CERTS_DIR).glob("127.0.0.1.*"))
-    assert not list((mach.kiss_home() / mach.MACHINE_CERTS_DIR).glob(".127.0.0.1.*"))
+    assert not list((mach.machine_home() / mach.MACHINE_CERTS_DIR).glob("127.0.0.1.*"))
+    assert not list((mach.machine_home() / mach.MACHINE_CERTS_DIR).glob(".127.0.0.1.*"))
 
     # A machine with no running daemon, one whose daemon predates
     # enrollment, one whose endpoint file is junk, one whose daemon port
@@ -1920,7 +2031,7 @@ def test_ssh_enrollment_failures_are_reported_and_store_nothing(
         with pytest.raises(mach.MachineError, match="did not answer the enrollment as a Sorcar"):
             mach.add_machine("", idle.login)
         assert [p.name for p in trusted.iterdir()] == [
-            tls_certs.ca_label(mach.kiss_home() / "tls" / "ca.pem") + ".pem",
+            tls_certs.ca_label(mach.machine_home() / "tls" / "ca.pem") + ".pem",
         ]
         endpoint.write_text(_endpoint_json("wss://127.0.0.1/ws"), "utf-8")
         with pytest.raises(mach.MachineError, match="did not answer the enrollment as a Sorcar"):
@@ -1947,7 +2058,7 @@ def test_ssh_enrollment_failures_are_reported_and_store_nothing(
     finally:
         idle.stop()
     assert mach.load_machines() == []
-    assert not list((mach.kiss_home() / mach.MACHINE_CERTS_DIR).glob("*127.0.0.1*"))
+    assert not list((mach.machine_home() / mach.MACHINE_CERTS_DIR).glob("*127.0.0.1*"))
 
     # A machine registered before enrollment existed (no URL) says so;
     # the cached link backs off after a failure and reports the same.
@@ -1973,7 +2084,7 @@ def test_ssh_enrollment_failures_are_reported_and_store_nothing(
     box = mach.add_machine("box", sshd.login)
     mach.close_links()
     monkeypatch.setattr(mach, "TLS_LOCK_TIMEOUT", 0.2)
-    with exclusive_file_lock(mach.kiss_home() / "tls" / tls_certs.TLS_LOCK_FILE):
+    with exclusive_file_lock(mach.machine_home() / "tls" / tls_certs.TLS_LOCK_FILE):
         with pytest.raises(mach.MachineError, match="cannot issue the client certificate"):
             mach.client_cert_pair()
         assert "no usable client certificate: cannot issue" in mach.machine_status(box)
@@ -2096,7 +2207,7 @@ def test_ssh_enrollment_finds_the_daemon_whatever_its_brand_home(
     )
     assert enroll_via(None) == (f"https://127.0.0.1:{stale_port}", stale_ca)
     assert [p.name for p in (stale / "tls" / tls_certs.TRUSTED_CLIENTS_DIR).iterdir()] == [
-        tls_certs.ca_label(mach.kiss_home() / "tls" / "ca.pem") + ".pem",
+        tls_certs.ca_label(mach.machine_home() / "tls" / "ca.pem") + ".pem",
     ]
     # KISS_HOME wins over both.
     assert enroll_via(remote.home) == live
@@ -2933,7 +3044,7 @@ def test_failed_ssh_add_machine_closes_the_forward_it_opened(
     pid = int(pidfile.read_text(encoding="utf-8"))
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)  # the forward is reaped, not left running
-    assert not mach.load_machines() and not list((mach.kiss_home() / "machines").glob("*down*"))
+    assert not mach.load_machines() and not list((mach.machine_home() / "machines").glob("*down*"))
 
 
 @fake_ssh_only
@@ -3034,7 +3145,7 @@ def test_failed_ssh_re_registration_keeps_the_shared_forward_and_its_streams(
         (wrong / "tls" / tls_certs.TRUSTED_CLIENTS_DIR).mkdir(parents=True)
         (wrong / mach.LOCAL_ENDPOINT_FILE).write_text(_endpoint_json(
             f"wss://127.0.0.1:{daemon.port}/ws",
-            ca=str(mach.kiss_home() / "tls" / tls_certs.CA_CERT_FILE),
+            ca=str(mach.machine_home() / "tls" / tls_certs.CA_CERT_FILE),
         ), encoding="utf-8")
         monkeypatch.setenv("FAKE_SSH_HOME", str(wrong))
         with pytest.raises(mach.MachineError, match="refused the TLS handshake"):
@@ -3046,7 +3157,7 @@ def test_failed_ssh_re_registration_keeps_the_shared_forward_and_its_streams(
         assert mach.link_for(machine) is link
         assert link.request({"type": "ping"}, "pong")["type"] == "pong"
         assert mach.load_machines() == [machine]
-        assert not list((mach.kiss_home() / "machines").glob(".box*"))  # no staged pin left
+        assert not list((mach.machine_home() / "machines").glob(".box*"))  # no staged pin left
     finally:
         mach.close_links()
         daemon.stop()

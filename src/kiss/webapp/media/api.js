@@ -38,6 +38,10 @@
     'deleteProject',
     'setProjectPinned',
     'setChatProject',
+    // Sharing a task, a chat or a project with another user of the
+    // machine: both are answered by the `shares` event.
+    'getShares',
+    'setShare',
     'openExternal',
     'getInputHistory',
     'getSeaCommands',

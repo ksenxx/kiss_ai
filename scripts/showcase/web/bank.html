@@ -1,0 +1,202 @@
+<!doctype html>
+<!-- Author: Koushik Sen (ksen@berkeley.edu) -->
+<!-- A made-up card issuer's page that asks for a texted code before a payment goes
+     through, shown live in the Browser tab of the demo film (showcase/remote_browser.py).
+     Self-contained: no external resource, no real bank.  The store, the amount and the
+     card are the ones the docks task orders with (DOCKS_QUESTION in data_run.py).
+     The page has three steps, one <section> each: how to get the code, the code,
+     and the approval.  Every wait is a timer, so the film's clock moves it. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Verify this payment - Example Bank</title>
+<style>
+  :root {
+    --ink: #17202e; --muted: #5b6676; --line: #dfe3ea; --paper: #f3f5f9; --card: #ffffff;
+    --accent: #1f4fd8; --accent-soft: #e6edff; --good: #17804a; --good-soft: #e3f4ea;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: var(--ink); background: var(--paper); overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 9px; height: 48px; padding: 0 20px;
+    background: var(--card); border-bottom: 1px solid var(--line); font-weight: 700;
+    font-size: 16px;
+  }
+  header small { margin-left: auto; font-weight: 500; font-size: 12px; color: var(--muted);
+    display: flex; align-items: center; gap: 5px; }
+  main { max-width: 440px; margin: 0 auto; padding: 18px 20px 0; }
+  h1 { font-size: 20px; margin: 0 0 12px; letter-spacing: -0.01em; }
+  .payment {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 12px 14px; margin-bottom: 16px;
+  }
+  .payment b { font-size: 15px; }
+  .payment strong { font-size: 17px; text-align: right; }
+  .payment span { color: var(--muted); font-size: 12.5px; }
+  .payment span + span { text-align: right; }
+  section[hidden] { display: none; }
+  h2 { font-size: 14px; margin: 0 0 8px; font-weight: 650; }
+  label.way {
+    display: flex; align-items: center; gap: 10px; padding: 10px 12px; margin-bottom: 8px;
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+  }
+  label.way:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+  label.way input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+  label.way small { display: block; color: var(--muted); font-size: 12px; }
+  button {
+    width: 100%; height: 44px; margin-top: 8px; border: 0; border-radius: 10px;
+    background: var(--accent); color: #fff; font: inherit; font-weight: 650; font-size: 15px;
+  }
+  button:hover { background: #1a44bd; }
+  button:disabled { background: #9db2ee; }
+  .boxes { position: relative; display: flex; gap: 8px; margin: 10px 0 6px; }
+  .boxes span {
+    flex: 0 0 46px; height: 54px; display: grid; place-items: center; background: var(--card);
+    border: 1.5px solid var(--line); border-radius: 10px; font-size: 26px; font-weight: 650;
+  }
+  .boxes:hover span { border-color: #b8c2d6; }
+  .boxes span.on { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  /* The field itself lies over the boxes, unseen: a press anywhere on them puts
+     the keyboard in it, and the boxes show what it holds. */
+  .boxes input {
+    position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; border: 0;
+    font-size: 16px;
+  }
+  .hint { color: var(--muted); font-size: 12.5px; margin: 0; }
+  .hint b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  .approved { text-align: center; padding-top: 6px; }
+  .approved svg { display: block; margin: 0 auto 10px; }
+  .approved h2 { font-size: 19px; color: var(--good); margin-bottom: 4px; }
+  .approved p { margin: 0 0 14px; color: var(--muted); }
+  .bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--good); }
+  footer { position: absolute; bottom: 12px; left: 0; right: 0; text-align: center;
+    color: var(--muted); font-size: 11.5px; }
+</style>
+</head>
+<body>
+<header>
+  <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+    <rect width="24" height="24" rx="6" fill="#1f4fd8"/>
+    <path d="M12 5 5 9v1.6h14V9zM7 12v5M10.3 12v5M13.7 12v5M17 12v5M5.5 18.5h13"
+          fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>
+  </svg>
+  Example Bank
+  <small>
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+         stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+      <rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+    </svg>
+    Secure card check
+  </small>
+</header>
+<main>
+  <h1>Verify this payment</h1>
+  <div class="payment">
+    <b>Best Buy</b><strong>$319.98</strong>
+    <span>Company card ending 4821</span><span>Dec 1, 2026</span>
+  </div>
+
+  <section id="how">
+    <h2>How should we send your code?</h2>
+    <label class="way"><input type="radio" name="way" value="text" checked>
+      <span>Text message<small>to the phone ending 0121</small></span></label>
+    <label class="way"><input type="radio" name="way" value="email">
+      <span>Email<small>to m•••@northwind.dev</small></span></label>
+    <button type="button" id="send">Send code</button>
+  </section>
+
+  <section id="enter" hidden>
+    <h2>Enter the 6-digit code</h2>
+    <p class="hint">We texted it to the phone ending 0121.</p>
+    <form id="form">
+      <div class="boxes">
+        <span></span><span></span><span></span><span></span><span></span><span></span>
+        <input id="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code"
+               aria-label="6-digit code">
+      </div>
+      <p class="hint">The code expires in <b id="left">5:00</b>.</p>
+      <button type="submit" id="verify" disabled>Verify</button>
+    </form>
+  </section>
+
+  <section id="done" class="approved" hidden>
+    <svg width="56" height="56" viewBox="0 0 56 56" aria-hidden="true">
+      <circle cx="28" cy="28" r="28" fill="#e3f4ea"/>
+      <path d="m17 29 8 8 15-17" fill="none" stroke="#17804a" stroke-width="4.5"
+            stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <h2>Payment approved</h2>
+    <p>$319.98 to Best Buy. Returning to the store…</p>
+    <div class="bar"><i id="back"></i></div>
+  </section>
+</main>
+<footer>Having trouble? Call the number on the back of your card.</footer>
+<script>
+(function () {
+  'use strict';
+  const byId = id => document.getElementById(id);
+  const code = byId('code');
+  const boxes = Array.from(document.querySelectorAll('.boxes span'));
+  // How long a sent code is good for, the check of a typed one, and the way back to the store.
+  const CODE_LASTS_S = 300;
+  const CHECK_MS = 800;
+  const RETURN_MS = 2400;
+  let sentAt = 0;
+
+  function show(id) {
+    for (const section of document.querySelectorAll('section')) section.hidden = section.id !== id;
+  }
+  function showTimeLeft() {
+    const left = Math.max(0, CODE_LASTS_S - Math.floor((Date.now() - sentAt) / 1000));
+    byId('left').textContent = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
+  }
+  // The boxes show the field's digits; the next one to fill is marked while it has the keyboard.
+  function showCode() {
+    const digits = code.value;
+    const next = document.activeElement === code ? Math.min(digits.length, boxes.length - 1) : -1;
+    boxes.forEach((box, n) => {
+      box.textContent = digits[n] || '';
+      box.classList.toggle('on', n === next);
+    });
+    byId('verify').disabled = digits.length < boxes.length;
+  }
+  function approve() {
+    show('done');
+    const started = Date.now();
+    const timer = setInterval(() => {
+      const share = Math.min(1, (Date.now() - started) / RETURN_MS);
+      byId('back').style.width = 100 * share + '%';
+      if (share === 1) clearInterval(timer);
+    }, 50);
+  }
+
+  byId('send').addEventListener('click', () => {
+    sentAt = Date.now();
+    show('enter');
+    showTimeLeft();
+    setInterval(showTimeLeft, 1000);
+  });
+  code.addEventListener('input', () => {
+    code.value = code.value.replace(/\D/g, '');
+    showCode();
+  });
+  code.addEventListener('focus', showCode);
+  code.addEventListener('blur', showCode);
+  byId('form').addEventListener('submit', event => {
+    event.preventDefault();
+    byId('verify').disabled = true;
+    byId('verify').textContent = 'Checking…';
+    code.blur();
+    setTimeout(approve, CHECK_MS);
+  });
+})();
+</script>
+</body>
+</html>

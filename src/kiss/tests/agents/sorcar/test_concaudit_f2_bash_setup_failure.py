@@ -58,9 +58,14 @@ from kiss.core.processes import kill_process_tree, popen_process_group
 from kiss.tests.lock_injection import stop_as_it_takes_its_lock, stranded_threads
 from kiss.tests.server.pause import Pause
 
+# The standard library's ``Thread.start``, named before any test runs: a daemon
+# started in this process leaves a stand-in on ``threading.Thread.start`` for
+# good (``kiss.core.user_context.inherit_in_threads``), which calls this one.
+_THREAD_START = threading.Thread.start
+
 _WAIT_LINE = [
     first + i
-    for (lines, first) in [inspect.getsourcelines(threading.Thread.start)]
+    for (lines, first) in [inspect.getsourcelines(_THREAD_START)]
     for i, text in enumerate(lines)
     if "self._started.wait()" in text
 ]
@@ -90,7 +95,7 @@ def _run_bash_with_injection(
     Returns:
         ``{"injected": bool, "exc": BaseException | None, "result": str | None}``.
     """
-    start_code = threading.Thread.start.__code__
+    start_code = _THREAD_START.__code__
     outcome: dict[str, Any] = {"injected": False, "exc": None, "result": None}
 
     def tracer(frame: Any, event: str, arg: Any) -> Any:

@@ -152,8 +152,10 @@ def _writes_default_catalog() -> bool:
 _EXCLUDED_PREFIXES: tuple[str, ...] = (
     "minimax-",
     "MiniMaxAI/",
-    "openrouter/minimax/",
 )
+"""Name prefixes of a retired provider's own routes: MiniMax's API and Together's
+hosting of its models.  The provider's OpenRouter route (``openrouter/minimax/...``)
+is not excluded, as Z.AI's and Moonshot's are not: the autorouter runs a model of it."""
 
 _SSL_CTX = ssl.create_default_context()
 
@@ -4140,8 +4142,8 @@ def _run_scrub_only(dry_run: bool = False) -> None:
     any provider backends, drops every entry :func:`_is_excluded_model`
     rejects (excluded providers, OpenAI ``-pro`` models), then writes the
     trimmed JSON and refreshes the README's catalog totals and per-provider
-    model lists. Used to apply catalog-removal fixes (e.g. purging MiniMax
-    or ``o3-pro``) without requiring any vendor API keys.
+    model lists. Used to apply catalog-removal fixes (e.g. purging MiniMax's
+    own names or ``o3-pro``) without requiring any vendor API keys.
     """
     print("=" * 60)
     print("Model Info Updater (scrub-only mode)")

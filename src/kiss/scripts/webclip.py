@@ -65,7 +65,7 @@ from PIL import Image, ImageOps
 
 from kiss.core import tls_certs
 from kiss.core.brand import PRODUCT_NAME
-from kiss.core.config import kiss_home, read_remote_urls, remote_url_file
+from kiss.core.config import machine_home, read_remote_urls, remote_url_file
 from kiss.core.file_lock import exclusive_file_lock
 
 SIGNER_CERT_FILE = "profile-signer.pem"
@@ -278,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
         out.write_bytes(plist)
         print(f"Wrote unsigned web clip profile for {url} to {out}")
     else:
-        tls_dir = args.tls_dir or kiss_home() / "tls"
+        tls_dir = args.tls_dir or machine_home() / "tls"
         cert, key, ca_cert = signer_identity(tls_dir)
         out.write_bytes(sign_profile(plist, cert, key, ca_cert))
         signer = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value

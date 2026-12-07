@@ -252,7 +252,12 @@ repeated.
   a note block: after the last `write_knowledge_page`, run `index_repo(repo)` once more
   (3 s incremental), then do the verification searches (599e69c9 [119]-[121] and ddd88c66
   [106] discovered this after searches came back empty).
-"""
+- In UPDATE, size a `run_parallel` wave before launching it: each child gets about
+  (remaining budget - 15%) / (children + 1), so give a child at most two directories or
+  ten changed files and write the remaining pages yourself; a child that runs out of
+  budget writes nothing and its share is lost (e0432018 [44]-[46]: eight children at
+  $2.30 each left $7.50 of $25, and the reports/papers/website child d2c9a6ab failed
+  "budget exceeded" after $2.31 with no page written)."""
 
 _resolved: dict[str, Path] = {}
 

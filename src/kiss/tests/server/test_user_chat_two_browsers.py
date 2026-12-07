@@ -1219,8 +1219,13 @@ def test_the_own_row_opens_notes_that_nobody_else_reads(
     owner.locator("#content-tab-list .chat-tab-close").click()
     expect(rows(open_chat(world, owner, GUEST))).to_have_count(0)
 
-    # A page that starts over finds its notes again, and those alone.
+    # A page that starts over finds its notes again, and those alone.  The owner, who lets
+    # a guest sign in by now, is first told what the sandbox of the guest's programs cannot
+    # prevent: the notice lies over the Users subpanel until the owner closes it.
     owner.reload()
+    notice = owner.locator(".kiss-notification", has_text="run in a sandbox")
+    notice.get_by_role("button", name="Dismiss notification").click()
+    expect(notice).to_have_count(0)
     world.user_row(owner, OWNER).click()
     notes = owner.locator(".user-chat-tab-view .uc-view")
     expect(rows(notes).locator(".uc-text")).to_have_text(texts)

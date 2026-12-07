@@ -169,13 +169,75 @@ class TestScratchMergeDriverOps:
 
         attrs = self.repo / ".git" / "info" / "attributes"
         lines = attrs.read_text().splitlines()
-        assert lines.count("PROGRESS.md merge=kiss-scratch") == 1
+        assert lines.count("/PROGRESS.md merge=kiss-scratch") == 1
         assert lines.count("src/kiss/INJECTIONS.md merge=kiss-scratch") == 1
         driver = _git(
             "config", "merge.kiss-scratch.driver", cwd=self.repo
         ).stdout.strip()
         assert "%A" in driver and "%B" in driver
         assert not GitWorktreeOps.has_uncommitted_changes(self.repo)
+
+    def test_nested_progress_md_conflict_still_reported(self) -> None:
+        """Only the root PROGRESS.md is scratch (GitHub issue #73).
+
+        The unanchored ``PROGRESS.md`` attribute pattern also matched
+        ``docs/PROGRESS.md``, so a genuine conflict in that user file was
+        silently resolved to the incoming version.  A repo that already
+        carries the legacy unanchored line must be migrated too.
+        """
+        attrs = self.repo / ".git" / "info" / "attributes"
+        attrs.parent.mkdir(parents=True, exist_ok=True)
+        attrs.write_text("*.bin binary\nPROGRESS.md merge=kiss-scratch")
+        nested = self.repo / "docs" / "PROGRESS.md"
+        nested.parent.mkdir()
+        nested.write_text("status: draft\n")
+        _commit_all(self.repo, "add docs log")
+        wt_dir = _create_worktree(self.repo, "kiss/wt-test-nested")
+        (wt_dir / "docs" / "PROGRESS.md").write_text("status: DONE\n")
+        _commit_all(wt_dir, "agent edit")
+        nested.write_text("status: BLOCKED\n")
+        _commit_all(self.repo, "user edit")
+        GitWorktreeOps.ensure_scratch_merge_driver(self.repo)
+
+        assert attrs.read_text().splitlines() == [
+            "*.bin binary",
+            "/PROGRESS.md merge=kiss-scratch",
+            "src/kiss/INJECTIONS.md merge=kiss-scratch",
+        ]
+        check = _git("check-attr", "merge", "--", "PROGRESS.md", "docs/PROGRESS.md", cwd=self.repo)
+        assert check.stdout.splitlines() == [
+            "PROGRESS.md: merge: kiss-scratch",
+            "docs/PROGRESS.md: merge: unspecified",
+        ]
+        result = GitWorktreeOps.squash_merge_branch(self.repo, "kiss/wt-test-nested")
+
+        assert result == MergeResult.CONFLICT
+        assert nested.read_text() == "status: BLOCKED\n"
+
+    def test_legacy_rule_is_replaced_in_place(self) -> None:
+        """The migration keeps rule order and Git's own line splitting.
+
+        A user override after the legacy rule must still win, and a
+        comment holding U+2028 (a line break to Python, not to Git)
+        must stay one comment line.
+        """
+        attrs = self.repo / ".git" / "info" / "attributes"
+        attrs.parent.mkdir(parents=True, exist_ok=True)
+        original = "PROGRESS.md merge=kiss-scratch\n/PROGRESS.md -merge\n# x\u2028*.txt -diff\n"
+        attrs.write_text(original, encoding="utf-8")
+        GitWorktreeOps.ensure_scratch_merge_driver(self.repo)
+        GitWorktreeOps.ensure_scratch_merge_driver(self.repo)
+
+        assert attrs.read_text(encoding="utf-8") == (
+            "/" + original + "src/kiss/INJECTIONS.md merge=kiss-scratch\n"
+        )
+        check = _git("check-attr", "merge", "diff", "--", "PROGRESS.md", "notes.txt", cwd=self.repo)
+        assert check.stdout.splitlines() == [
+            "PROGRESS.md: merge: unset",
+            "PROGRESS.md: diff: unspecified",
+            "notes.txt: merge: unspecified",
+            "notes.txt: diff: unspecified",
+        ]
 
     def test_manual_cherry_pick_also_auto_resolves(self) -> None:
         """The manual resolution command from the error message works too."""

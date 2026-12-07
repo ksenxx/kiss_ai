@@ -8,6 +8,9 @@ The Messages app's AppleScript dictionary cannot read message history, so
 the iMessage tools that list conversations and messages query the SQLite
 database directly, opened read-only.  Reading it requires Full Disk Access
 for the process (Terminal, the IDE or the Python binary running the agent).
+
+The database is the Messages history of the OS account, the owner of the
+machine: for a guest (:mod:`kiss.core.guest`) it is never opened.
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from kiss.core import guest
 
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 
@@ -63,8 +68,21 @@ FULL_DISK_ACCESS_HINT = (
 )
 
 
+GUEST_REFUSAL = (
+    "iMessage is the owner's on this machine and is not available to a guest: the Messages "
+    "app and its message history are those of the OS account that runs the machine. "
+    "Nothing was started or read."
+)
+
+
 def _connect(db_path: Path) -> sqlite3.Connection:
-    """Open *db_path* read-only."""
+    """Open *db_path* read-only.
+
+    Raises:
+        kiss.core.guest.Refused: For a guest of the machine.
+    """
+    if guest.active():
+        raise guest.Refused(GUEST_REFUSAL)
     return sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
 
 

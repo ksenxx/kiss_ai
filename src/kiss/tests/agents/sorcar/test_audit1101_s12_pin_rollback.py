@@ -162,7 +162,7 @@ def test_a_first_registration_that_fails_leaves_no_pin(
         assert outcome == {"error": "KeyboardInterrupt"}
         assert mach.load_machines() == []
         assert not mach.Machine("box").cert_file().exists()
-        assert not any((mach.kiss_home() / mach.MACHINE_CERTS_DIR).glob(".*.new"))
+        assert not any((mach.machine_home() / mach.MACHINE_CERTS_DIR).glob(".*.new"))
     finally:
         mach.close_links()
         daemon.stop()

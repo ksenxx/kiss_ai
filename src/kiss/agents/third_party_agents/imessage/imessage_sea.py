@@ -7,6 +7,11 @@
 macOS only. Uses osascript to send/receive iMessages via the Messages app.
 Stores config in ``$KISS_HOME/third_party_agents/imessage/config.json``.
 
+The Messages app and its history are the OS account's, the owner's of the
+machine: for a guest (:mod:`kiss.core.guest`) every tool only answers
+``chat_db.GUEST_REFUSAL`` (``tools_for_current_user``), ``osascript``
+is not started and the database is not opened.
+
 Usage::
 
     agent = IMessageAgent()
@@ -27,8 +32,10 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    tools_for_current_user,
 )
 from kiss.agents.third_party_agents.imessage import chat_db
+from kiss.core import guest
 from kiss.core.config import kiss_home
 
 _IMESSAGE_DIR = kiss_home() / "third_party_agents" / "imessage"
@@ -65,7 +72,14 @@ class ImessageSea(ChannelSea):
 
 
 def _run_osascript(script: str) -> tuple[str, str]:
-    """Run an AppleScript and return (stdout, stderr)."""
+    """Run an AppleScript and return (stdout, stderr).
+
+    Raises:
+        kiss.core.guest.Refused: For a guest of the machine: the script
+            would drive the Messages app of the OS account.
+    """
+    if guest.active():
+        raise guest.Refused(chat_db.GUEST_REFUSAL)
     result = subprocess.run(
         ["osascript", "-e", script],
         capture_output=True,
@@ -147,8 +161,15 @@ class IMessageChannelBackend(ToolMethodBackend):
         self._connection_info: str = ""
         self._chat_db = chat_db.CHAT_DB
 
+    def get_tool_methods(self) -> list:
+        """Return the backend's tools; a guest's only answer that iMessage is the owner's."""
+        return tools_for_current_user(super().get_tool_methods(), chat_db.GUEST_REFUSAL)
+
     def connect(self) -> bool:
-        """Check macOS and Messages.app availability."""
+        """Check macOS and Messages.app availability; a guest is never connected."""
+        if guest.active():
+            self._connection_info = chat_db.GUEST_REFUSAL
+            return False
         if sys.platform != "darwin":  # pragma: no branch
             self._connection_info = "iMessage requires macOS."
             return False
@@ -272,8 +293,8 @@ class IMessageAgent(BaseChannelAgent):
             self._backend._enabled = True
 
     def _is_authenticated(self) -> bool:
-        """Return True if the backend is authenticated."""
-        return self._backend._enabled and sys.platform == "darwin"
+        """Return True if the backend is authenticated; never for a guest of the machine."""
+        return self._backend._enabled and sys.platform == "darwin" and not guest.active()
 
     def _get_auth_tools(self) -> list:
         """Return channel-specific authentication tool functions."""
@@ -324,7 +345,10 @@ class IMessageAgent(BaseChannelAgent):
             agent._backend._enabled = False
             return "iMessage configuration cleared."
 
-        return [check_imessage_auth, authenticate_imessage, clear_imessage_auth]
+        return tools_for_current_user(
+            [check_imessage_auth, authenticate_imessage, clear_imessage_auth],
+            chat_db.GUEST_REFUSAL,
+        )
 
 
 def main() -> None:

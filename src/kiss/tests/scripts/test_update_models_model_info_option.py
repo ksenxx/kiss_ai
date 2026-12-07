@@ -53,6 +53,11 @@ def _sample_catalog() -> dict[str, dict[str, object]]:
             "input_price_per_1M": 1.0,
             "output_price_per_1M": 2.0,
         },
+        "openrouter/minimax/minimax-m4": {
+            "context_length": 1500,
+            "input_price_per_1M": 0.8,
+            "output_price_per_1M": 3.1,
+        },
         "keep/me": {
             "context_length": 2000,
             "input_price_per_1M": 3.0,
@@ -73,6 +78,7 @@ def test_model_info_option_updates_only_the_target(tmp_path: Path) -> None:
 
     data = json.loads(target.read_text(encoding="utf-8"))
     assert "minimax-m2" not in data, "excluded provider not scrubbed"
+    assert "openrouter/minimax/minimax-m4" in data, "OpenRouter route of a retired provider lost"
     assert "keep/me" in data, "unrelated entry lost"
     assert _BUNDLED.read_bytes() == bundled_before, "repo catalog touched"
     assert _README.read_bytes() == readme_before, "README touched"

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -23,6 +24,8 @@ import yaml
 
 from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.sorcar.my_chrome import use_my_chrome
+from kiss.agents.third_party_agents._device_auth import sign_in_callback
+from kiss.core import guard_proxy, user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import lock_exclusive, unlock
@@ -429,10 +432,16 @@ class ChannelConfig:
         ``KISS_HOME`` set later is honoured (the test suite points it at a
         fresh per-process temp dir, isolating config state between
         parallel test runs and protecting the user's real configs) and a
-        white-label brand's home is used for every channel.
+        white-label brand's home is used for every channel.  Inside a
+        guest context ``kiss_home()`` is the guest's store, so every
+        user has their own file; a channel dir outside every KISS home
+        would be one file for all users, so a guest's is kept in the
+        store under the dir's name.
         """
         if self._kiss_relative_dir is not None:
             return kiss_home() / self._kiss_relative_dir / "config.json"
+        if user_context.current() is not None:
+            return kiss_home() / "third_party_agents" / self._channel_dir.name / "config.json"
         return self._channel_dir / "config.json"
 
     def load(self) -> dict[str, str] | None:
@@ -462,6 +471,31 @@ class ChannelConfig:
         if not isinstance(data, dict):
             return None
         return {str(k): str(v) for k, v in data.items()}
+
+    def load_secret(self, key: str) -> str:
+        """Return the secret stored under *key*, or ``""`` when there is none.
+
+        For a secret that stays in ``config.json`` (an inbound
+        webhook-verification key).  Only a JSON string is a secret:
+        :meth:`load_metadata` would turn ``null`` or ``false`` into the
+        texts ``"None"`` and ``"False"``, keys anyone can guess.
+
+        Args:
+            key: The config key of the secret.
+
+        Returns:
+            The stored string; ``""`` for a missing or unreadable file,
+            a missing key, a value that is not a string, or a string no
+            key can be made of (an escaped lone surrogate).
+        """
+        try:
+            value = json.loads(self.path.read_text(encoding="utf-8")).get(key)
+            if not isinstance(value, str):
+                return ""
+            value.encode()
+        except (OSError, ValueError, AttributeError, RecursionError):
+            return ""
+        return value
 
     def save(self, data: dict[str, str]) -> None:
         """Save *data* to the config file with restricted permissions.
@@ -560,6 +594,31 @@ def default_channel_state() -> dict[str, Any]:
         "thread_rotation": 0,
         "pending_envelopes": [],
     }
+
+
+def _pending_envelope(entry: dict[str, Any]) -> dict[str, Any]:
+    """Return the stored form of one parked envelope of a destructive-read backend.
+
+    ``ts``, ``user`` and ``text`` always; ``chat`` (the chat it was
+    written in, when that is not the sender's direct chat: a group) as a
+    string and ``own`` (written by the account's owner from another device)
+    as ``True`` only when present, so an envelope is delivered to the right
+    chat and its sender judged right on a later tick.
+
+    Args:
+        entry: A parked envelope whose ``text`` is a string.
+    """
+    stored: dict[str, Any] = {
+        "ts": str(entry.get("ts", "")),
+        "user": str(entry.get("user", "")),
+        "text": entry["text"],
+    }
+    chat = entry.get("chat")
+    if isinstance(chat, str) and chat:
+        stored["chat"] = chat
+    if entry.get("own") is True:
+        stored["own"] = True
+    return stored
 
 
 def _finite_float(value: Any, default: float = 0.0) -> float:
@@ -666,7 +725,7 @@ def _normalize_state(data: dict[str, Any]) -> dict[str, Any]:
     envelopes = data.get("pending_envelopes")
     if isinstance(envelopes, list):
         state["pending_envelopes"] = [
-            {"ts": str(e.get("ts", "")), "user": str(e.get("user", "")), "text": e["text"]}
+            _pending_envelope(e)
             for e in envelopes
             if isinstance(e, dict) and isinstance(e.get("text"), str)
         ]
@@ -968,6 +1027,62 @@ def agent_sea_path(agent_cls: type) -> str:
     return str(getattr(module, "__file__", "") or "")
 
 
+def _guarded_tool(tool: Callable[..., Any]) -> Callable[..., Any]:
+    """Return *tool* as a guest's run holds it: it connects to public addresses only.
+
+    A connector tool runs inside the daemon, so a server address a guest
+    typed (a homeserver, a webhook, a base URL) would be reached from
+    the machine itself.  :func:`kiss.core.guard_proxy.guarded` refuses a
+    local, private or own address at the moment a socket connects, on
+    the thread that calls the tool; a thread the connector starts must
+    enter the guard itself.
+
+    Args:
+        tool: A connector tool (a function or bound method).
+
+    Returns:
+        A function with *tool*'s name, docstring and signature.
+    """
+
+    @functools.wraps(tool)
+    def guarded_tool(*args: Any, **kwargs: Any) -> Any:
+        with guard_proxy.guarded():
+            return tool(*args, **kwargs)
+
+    return guarded_tool
+
+
+def tools_for_current_user(tools: list, refusal: str) -> list:
+    """Return *tools* for the owner, and stand-ins that only answer *refusal* for a guest.
+
+    For a connector that is the owner's alone (it works on the account
+    or the files of the machine's own user): a guest's run is offered
+    the same tools, and each one says why it does nothing.
+
+    Args:
+        tools: A connector's tools (authentication or backend tools).
+        refusal: The sentence a guest reads instead of a tool's answer.
+    """
+    if user_context.current() is None:
+        return tools
+    return [_refusing(tool, refusal) for tool in tools]
+
+
+def _refusing(tool: Callable[..., Any], refusal: str) -> Callable[..., str]:
+    """Return a stand-in with *tool*'s name, docstring and signature that only answers *refusal*.
+
+    Args:
+        tool: A connector tool; it is never called.
+        refusal: The answer, whatever the stand-in is given.
+    """
+
+    @functools.wraps(tool)
+    def refused(*args: Any, **kwargs: Any) -> str:
+        return refusal
+
+    return refused
+
+
 class BaseChannelAgent:
     """Base class for channel agents.
 
@@ -1046,13 +1161,24 @@ class BaseChannelAgent:
         answering a message a third party sent (the gateway), and what
         such a message says must not reach the user's browser.
 
+        A guest's channel (:mod:`kiss.core.user_context`) never holds
+        ``use_my_chrome``, which drives the owner's browser: it holds
+        ``sign_in_callback`` instead, the way a sign-in that ends on a
+        ``localhost`` address is completed from another machine, and
+        every one of its tools connects to public addresses only
+        (:func:`_guarded_tool`), as does the sign-in check made here.
+
         Returns:
             Combined list of channel tool callables.
         """
-        tools: list = list(self._get_auth_tools())
-        if self._is_authenticated():
+        with guard_proxy.guarded_for_guest():
+            tools: list = list(self._get_auth_tools())
+            signed_in = self._is_authenticated()
+        if signed_in:
             tools.extend(self._backend.get_tool_methods())
-        else:
+        if user_context.current() is not None:
+            return [_guarded_tool(tool) for tool in (*tools, sign_in_callback)]
+        if not signed_in:
             tools.append(use_my_chrome)
         return tools
 

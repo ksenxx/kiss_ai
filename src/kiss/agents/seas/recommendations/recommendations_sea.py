@@ -31,9 +31,10 @@ from kiss.agents.seas.base.base_sea import WorkerSea
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.cron_agent import PROMPT_PREAMBLE
 from kiss.agents.third_party_agents.auth_status import probe_statuses
-from kiss.core.config import kiss_home
+from kiss.core.config import kiss_home, machine_home
 from kiss.core.memoryfield.tools import MemoryTools
 from kiss.core.utils import atomic_write_text
+from kiss.server import access
 
 RECENT_HOURS = 24
 """Every task of the last this many hours is listed."""
@@ -166,7 +167,7 @@ def _is_automation(row: dict[str, object]) -> bool:
     prompt.
     """
     task = str(row["task"])
-    cron_dir = str(kiss_home() / "cron") + os.sep
+    cron_dir = str(machine_home() / "cron") + os.sep
     return (
         str(row["sea"]).startswith(OWN_SEA_PREFIXES)
         or task == PROMPT
@@ -192,7 +193,7 @@ def recent_tasks() -> str:
         The lines, or ``"No tasks in the last 30 days."``.
     """
     now = time.time()
-    rows = persistence.user_tasks_since(now - MAX_DAYS * 86400)
+    rows = persistence.user_tasks_since(now - MAX_DAYS * 86400, access.caller_rows_sql())
     recent_cutoff = now - RECENT_HOURS * 3600
     lines: list[str] = []
     completed = 0

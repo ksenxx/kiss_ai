@@ -310,6 +310,7 @@ os.environ["KISS_HOME"] = _test_kiss_home
 # the catalog, picker and user-config tests, 2026-11-04).
 from kiss.agents.sorcar import persistence as _th  # noqa: E402
 from kiss.core import stop_signal, tool_interrupt, user_config  # noqa: E402
+from kiss.core.file_lock import exclusive_file_lock  # noqa: E402
 from kiss.core.kiss_error import KISSError  # noqa: E402
 from kiss.core.processes import suppress_error_dialogs  # noqa: E402
 from kiss.tests import subprocess_reaper  # noqa: E402
@@ -485,6 +486,64 @@ def clear_classification_cache() -> None:
             task_classifier._cache_path().unlink()
 
 
+PORT_LEASE_SECONDS = 30.0
+"""How long a port :func:`find_free_port` handed out is handed out to no other test process."""
+
+
+def _port_lease_dir() -> str:
+    """The directory of the port leases: one for every test process of this user on the machine.
+
+    Not under the temp directory of the session, which each pytest
+    process has for itself, and on POSIX not under ``TMPDIR`` either,
+    which a run may set.
+    """
+    if os.name == "posix":
+        return f"/tmp/kiss-test-ports-{os.getuid()}"
+    return os.path.join(_START_TMP_DIR, "kiss-test-ports")
+
+
+def _lease_port(port: int) -> bool:
+    """Take the lease of *port* for :data:`PORT_LEASE_SECONDS`; ``False`` when it is taken.
+
+    The lease is an empty file named after the port, and as old as the
+    file.  Creating it is the taking (``O_EXCL``, so one process of two
+    wins).  A file older than the lease lasts is an ended lease: it is
+    looked at, removed and made anew under a lock every test process
+    shares, since two processes that both saw it ended would otherwise
+    each remove what they take for it, the second the first one's new
+    lease, and both be handed the port.  No descriptor stays open after
+    the call, so a test that counts its descriptors sees none of this.
+    Where the directory cannot be written, or the lock not be had in
+    ten seconds, the port is handed out without a lease, as it was
+    before there were any.
+    """
+    directory = _port_lease_dir()
+    path = os.path.join(directory, str(port))
+
+    def take() -> bool:
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            return False
+        return True
+
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        if take():
+            return True
+        with exclusive_file_lock(Path(directory) / ".lock", timeout=10):
+            try:
+                if time.time() - os.stat(path).st_mtime < PORT_LEASE_SECONDS:
+                    return False
+                os.unlink(path)
+            except FileNotFoundError:
+                pass  # removed by another hand (a cleaner of the temp directory)
+            # Not ours for sure yet: a process that found no file may have made one since.
+            return take()
+    except OSError:
+        return True
+
+
 def find_free_port() -> int:
     """Return a TCP port that is free on 127.0.0.1 right now.
 
@@ -495,9 +554,20 @@ def find_free_port() -> int:
     outgoing connections of the parallel runner's other processes,
     which the kernel assigns from that range, for the port it just
     gave back.  Port 0 (kernel's pick) is the fallback.
+
+    The port is free when it is returned and bound by the caller a
+    moment later.  In that moment another test process of a parallel
+    run could be handed the same random port, and the second of the
+    two servers then found the address in use (a full run of 98
+    processes: ``WSS bind to 127.0.0.1:20731 failed after 5
+    attempts``).  So a port handed out is leased
+    (:func:`_lease_port`): no other process gets it for
+    :data:`PORT_LEASE_SECONDS`, by when its caller has bound it.
     """
     for _ in range(20):
         port = random.randrange(20000, 32768)
+        if not _lease_port(port):
+            continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             try:
                 sock.bind(("127.0.0.1", port))

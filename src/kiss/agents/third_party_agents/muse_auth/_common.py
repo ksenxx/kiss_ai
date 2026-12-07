@@ -19,6 +19,7 @@ import socket
 from pathlib import Path
 from typing import Any
 
+from kiss.core import user_context
 from kiss.core.config import kiss_home
 
 _SERVICE_NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -374,12 +375,21 @@ def muse_auth_enabled() -> bool:
     string ("1", "true", "yes", "on") forces Muse-auth on even on
     unsupported platforms, preserving the historical opt-in behavior.
 
+    The credential daemon is the owner's: it trusts every process of
+    the OS account, which all users of a machine share.  For a guest
+    (:mod:`kiss.core.user_context`) Muse-auth is therefore off whatever
+    the variable says, and a guest's connectors keep their credentials
+    in the files of the guest's own store.
+
     Returns:
-        False when ``KISS_MUSE_AUTH`` is "0", "false", "no", or "off"
-        (case-insensitive, surrounding whitespace ignored); True when
-        it is "1", "true", "yes", or "on"; otherwise the platform
-        default (True where the daemon can run, False elsewhere).
+        False for a guest.  Otherwise False when ``KISS_MUSE_AUTH`` is
+        "0", "false", "no", or "off" (case-insensitive, surrounding
+        whitespace ignored); True when it is "1", "true", "yes", or
+        "on"; otherwise the platform default (True where the daemon can
+        run, False elsewhere).
     """
+    if user_context.current() is not None:
+        return False
     value = os.environ.get("KISS_MUSE_AUTH", "").strip().lower()
     if value in ("0", "false", "no", "off"):
         return False

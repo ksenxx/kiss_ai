@@ -16,6 +16,9 @@ Usage::
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -74,13 +77,33 @@ class LineSea(ChannelSea):
         return tools + LineAgent()._get_tools()
 
 
+def _signed_by_line(channel_secret: str, body: bytes, signature: str) -> bool:
+    """Return whether *signature* is LINE's ``X-Line-Signature`` header of *body*.
+
+    LINE signs every webhook request with the channel secret: the header
+    is Base64(HMAC-SHA256(channel secret, request body)).  Without a
+    channel secret nothing can be verified, so nothing is accepted.
+
+    Args:
+        channel_secret: The stored channel secret ("" when none is stored).
+        body: The raw request body.
+        signature: The request's ``X-Line-Signature`` header ("" when absent).
+    """
+    if not channel_secret:
+        return False
+    expected = base64.b64encode(hmac.new(channel_secret.encode(), body, hashlib.sha256).digest())
+    return hmac.compare_digest(expected, signature.encode())
+
+
 def _scrub_config_token() -> None:
     """Remove a vault-migrated ``channel_access_token`` from config.json.
 
     Finishes the Muse migration automatically: the ``channel_secret``
     (an inbound webhook-verification secret that never leaves this
     machine) is kept and the file is deleted when nothing but the
-    access token was stored.
+    access token was stored.  What is kept is written back as stored:
+    as text, a ``true`` or a number in the secret's place would become
+    a string, and so a secret anyone can guess.
     """
     try:
         cfg = json.loads(_config.path.read_text())
@@ -88,7 +111,7 @@ def _scrub_config_token() -> None:
         return
     if not isinstance(cfg, dict) or "channel_access_token" not in cfg:
         return
-    kept = {k: str(v) for k, v in cfg.items() if k != "channel_access_token" and v}
+    kept = {k: v for k, v in cfg.items() if k != "channel_access_token" and v}
     if kept:
         from kiss.agents.third_party_agents._channel_agent_utils import save_json_config
 
@@ -341,6 +364,12 @@ class LineChannelBackend(ToolMethodBackend):
                     self._connection_info = "No LINE config found."
                     return False
                 self._api = _SdkLineApi(cfg["channel_access_token"])
+            if not _config.load_secret("channel_secret"):
+                self._connection_info = (
+                    "No LINE channel secret stored, so webhook events cannot be verified: "
+                    "run authenticate_line(channel_access_token=..., channel_secret=...)."
+                )
+                return False
             self._connection_info = "Connected to LINE"
             if not self._start_webhook_server():  # pragma: no branch
                 return False
@@ -350,13 +379,25 @@ class LineChannelBackend(ToolMethodBackend):
             return False
 
     def _start_webhook_server(self, port: int = _DEFAULT_WEBHOOK_PORT) -> bool:
-        """Start webhook HTTP server."""
+        """Start the webhook HTTP server; it queues only events signed with the channel secret.
+
+        The secret is read from the config for each event, so replacing
+        or removing it holds for a running listener.
+        """
         backend = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", 0))
                 body = self.rfile.read(length)
+                if not _signed_by_line(
+                    _config.load_secret("channel_secret"),
+                    body,
+                    self.headers.get("X-Line-Signature", ""),
+                ):
+                    self.send_response(401)
+                    self.end_headers()
+                    return
                 try:
                     data = json.loads(body)
                     for event in data.get("events", []):  # pragma: no branch
@@ -628,7 +669,9 @@ class LineAgent(BaseChannelAgent):
                     "Not authenticated with LINE. Use authenticate_line(channel_access_token=...) "
                     "to configure. Get a token from https://developers.line.biz/console/\n"
                     "Create a Messaging API channel, then find the Channel access token "
-                    "on the channel's 'Messaging API' tab."
+                    "on the channel's 'Messaging API' tab. To receive messages, pass "
+                    "channel_secret=... (the 'Basic settings' tab) as well: webhook events "
+                    "are verified with it."
                     + "\n"
                     + portal_handoff("https://developers.line.biz/console/")
                 )
@@ -645,7 +688,8 @@ class LineAgent(BaseChannelAgent):
 
             Args:
                 channel_access_token: LINE channel access token from Developers Console.
-                channel_secret: LINE channel secret (optional, for webhook verification).
+                channel_secret: LINE channel secret; needed to receive messages (webhook
+                    events are verified with it), not to send them.
 
             Returns:
                 Validation result or error message.

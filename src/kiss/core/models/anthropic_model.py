@@ -197,10 +197,12 @@ def cache_creation_tokens(usage: Any) -> tuple[int, int]:
     split does not cover — no split at all, or an aggregate the SDK
     updated from a streamed ``message_delta`` while the ``message_start``
     split stayed behind — share the TTL of the split when it shows only
-    five-minute writes (a request's breakpoints all carry the same TTL,
-    and KISS requests the five-minute default); otherwise they go to the
-    one-hour bucket, the more expensive of the two, so an unknown TTL is
-    never under-billed.  The Claude Code CLI re-emits exactly this shape as JSON, so
+    five-minute writes (KISS asks for an hour on the shared system blocks
+    alone, which precede every five-minute breakpoint, so a request that
+    wrote none of them for an hour wrote nothing else for one either);
+    otherwise they go to the one-hour bucket, the more expensive of the
+    two, so an unknown TTL is never under-billed.  The Claude Code CLI
+    re-emits exactly this shape as JSON, so
     :mod:`kiss.core.models.claude_code_model` shares this parser —
     otherwise a change to Anthropic's cache tiers would have to be made
     twice.
@@ -666,36 +668,78 @@ def _check_streamed_tool_inputs(
             ) from exc
 
 
-def _system_param(system_instruction: str, enable_cache: bool) -> str | list[dict[str, Any]]:
+def _one_hour_prefix(model_name: str, bedrock: bool) -> bool:
+    """Return whether the shared system blocks of *model_name* are cached for an hour.
+
+    Lever ``ttl`` (``Config.cache_long_prefix``, read at request time) on a
+    model that takes ``"ttl": "1h"`` on a breakpoint: every Claude model on
+    the Anthropic API; on Bedrock the models whose row of its
+    prompt-caching table lists the lifetime, which are Claude 4.5 and
+    later without Sonnet 4.5 (a ``ttl`` on another one is a
+    ValidationException there).  A name outside the version grammar (a
+    custom catalog entry, an inference profile's ARN) keeps the
+    five-minute default.  The provider bills a one-hour write at twice the
+    input price instead of 1.25 times, and a task that starts within the
+    hour reads the shared parts whatever became of the conversation that
+    wrote them.
+
+    Args:
+        model_name: The catalog name of the model (``claude-*``).
+        bedrock: Whether Amazon Bedrock serves the model.
+    """
+    from kiss.core.config import DEFAULT_CONFIG
+
+    version = _claude_profile(model_name)[1] if DEFAULT_CONFIG.cache_long_prefix else None
+    if version is None:
+        return False
+    family, major, minor = version
+    return not bedrock or (major, minor or 0) >= ((4, 6) if family == "sonnet" else (4, 5))
+
+
+def _system_param(
+    system_instruction: str, enable_cache: bool, max_shared: int, one_hour: bool
+) -> str | list[dict[str, Any]]:
     """Shape the ``system`` request parameter from the merged instruction.
 
-    With prompt caching on, the instruction is sent as text blocks: the
-    part before :data:`~kiss.core.models.model.SYSTEM_CACHE_BREAK` (or
-    the whole instruction when there is no marker) carries an explicit
-    ``cache_control`` breakpoint, so ``tools`` plus that prefix form one
-    cache entry that every request with the same prefix reads — the
-    automatic top-level breakpoint alone writes an entry only at the
+    With prompt caching on, the instruction is sent as text blocks: each
+    of its shared parts
+    (:func:`~kiss.core.models.model.split_system_cache_break`; the whole
+    instruction when there is no marker) carries an explicit
+    ``cache_control`` breakpoint, so ``tools`` plus the parts up to it
+    form one cache entry that every request with the same prefix reads —
+    the automatic top-level breakpoint alone writes an entry only at the
     end of the prompt, which differs for every task, so a task's first
-    call never hit the cache.  The per-run tail after the marker follows
-    as a plain block.  With caching off the marker is dropped and the
-    instruction is sent as a single string.
+    call never hit the cache.  The per-run tail after the last marker
+    follows as a plain block.  With caching off the markers are dropped
+    and the instruction is sent as a single string.
 
     Args:
         system_instruction: The merged, non-empty system instruction.
         enable_cache: Whether prompt caching is on for this model.
+        max_shared: The most blocks that carry a breakpoint (shared parts
+            beyond that many travel in the last of them).
+        one_hour: Whether the provider keeps the shared parts for an hour
+            (:func:`_one_hour_prefix`) instead of its five minutes.
 
     Returns:
         The ``system`` value: a string, or a list of text blocks.
     """
-    prefix, tail = split_system_cache_break(system_instruction)
-    if not enable_cache or not prefix.strip():
+    shared, tail = split_system_cache_break(system_instruction, max_shared)
+    if not enable_cache or not shared:
         return strip_system_cache_break(system_instruction)
+    lifetime = {"ttl": "1h"} if one_hour else {}
     blocks: list[dict[str, Any]] = [
-        {"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}}
+        {"type": "text", "text": part, "cache_control": {"type": "ephemeral", **lifetime}}
+        for part in shared
     ]
     if tail.strip():
         blocks.append({"type": "text", "text": tail})
     return blocks
+
+
+_MAX_SHARED_SYSTEM_BLOCKS = 2
+"""Shared parts of a system instruction that get a cache breakpoint of their own:
+the framework's prompt and the user's standing instructions."""
 
 
 def _well_formed(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -760,6 +804,56 @@ def _count_cache_breakpoints(payload: dict[str, Any]) -> int:
         if isinstance(content, list):
             blocks.extend(content)
     return sum(1 for block in blocks if isinstance(block, dict) and "cache_control" in block)
+
+
+_CACHE_READ_FIELDS = ("tools", "system", "messages", "extra_body")
+"""Request fields the prompt cache reads, and the one whose fields replace theirs."""
+_FREE_FORM_FIELDS = ("input", "input_schema")
+"""Fields of a tool call and of a tool that hold JSON of the model's or the tool
+author's own (the arguments, the parameter schema): the provider reads no
+breakpoint in them."""
+_PLAIN_SCALARS = (str, int, float, bool, type(None))
+
+
+def _plain_without_cache_control(value: Any) -> bool:
+    """Tell whether *value* is plain JSON data that sets no cache breakpoint.
+
+    Only a ``dict`` with ``str`` keys and a ``list`` are looked into, and
+    types are compared exactly.  Anything else that can hold a breakpoint
+    (a tuple, a generator, a lazy proxy, a read-only mapping, a subclass
+    of a built-in type, a pydantic model) is the SDK's to serialize:
+    reading it here, or asking it what it is, could use it up or read it
+    differently, so it counts as holding one.  A ``cache_control`` key is
+    a breakpoint except inside the :data:`_FREE_FORM_FIELDS`, which are
+    not read.
+    """
+    if type(value) is dict:
+        return all(
+            type(key) is str
+            and key != "cache_control"
+            and (key in _FREE_FORM_FIELDS or _plain_without_cache_control(item))
+            for key, item in value.items()
+        )
+    if type(value) is list:
+        return all(map(_plain_without_cache_control, value))
+    return type(value) in _PLAIN_SCALARS
+
+
+def _caller_sets_cache_breakpoint(kwargs: dict[str, Any]) -> bool:
+    """Tell whether the request *kwargs* may hold a cache breakpoint of the caller's.
+
+    Asked before the adapter adds its own, so any ``cache_control`` is
+    his: the top-level field, or a key of that name in what the cache
+    reads (:data:`_CACHE_READ_FIELDS`).  A wrong yes costs nothing but
+    the levers: the request is then the one of before them.
+
+    Args:
+        kwargs: The ``messages.create`` keyword arguments, with the
+            system instruction still a string.
+    """
+    return "cache_control" in kwargs or not all(
+        _plain_without_cache_control(kwargs.get(field)) for field in _CACHE_READ_FIELDS
+    )
 
 
 _BEDROCK_DEFAULT_REGION = "us-east-1"
@@ -1148,11 +1242,16 @@ class AnthropicModel(Model):
         (:meth:`KISSAgent._maybe_clear_tool_uses`).  It does not ask the
         provider for its ``clear_tool_uses`` edit, whose boundary moved
         between requests (:func:`context_edits`).  Bedrock, which never had
-        that edit, keeps the thresholds of the Compaction settings.
+        that edit, keeps the thresholds of the Compaction settings unless
+        lever ``stub`` (``Config.cache_bulk_stubbing``) is on: its requests
+        read the conversation from the same cache at the same prices,
+        through the breakpoint on their last block.
         """
         from kiss.core.config import DEFAULT_CONFIG
 
-        return not self.bedrock and DEFAULT_CONFIG.context_edit_trigger_tokens > 0
+        if self.bedrock and not DEFAULT_CONFIG.cache_bulk_stubbing:
+            return False
+        return DEFAULT_CONFIG.context_edit_trigger_tokens > 0
 
     def keeps_newest_reasoning(self) -> bool:
         """Whether a clear leaves the newest reply's thinking: on a model before Claude 5.1.
@@ -1506,7 +1605,9 @@ class AnthropicModel(Model):
             }
         )
         if system_instruction:
-            kwargs["system"] = _system_param(system_instruction, enable_cache)
+            # Its place among the request fields; shaped below, once the
+            # whole request is known.
+            kwargs["system"] = system_instruction
         if tools:
             kwargs["tools"] = tools
             # Without fine-grained tool streaming the API buffers each tool
@@ -1519,6 +1620,22 @@ class AnthropicModel(Model):
             _add_beta(kwargs, "fine-grained-tool-streaming-2025-05-14")
             if "tool_choice" not in kwargs and "thinking" not in kwargs:
                 kwargs["tool_choice"] = {"type": "any"}
+        if system_instruction:
+            # What the cache levers ask for: a second shared system block
+            # (``order``) and an hour for the shared blocks (``ttl``).  They
+            # shape a request whose breakpoints are all the adapter's.  A
+            # caller who sets one himself gets the request of before the
+            # levers, so the four breakpoints a request may carry, and
+            # their order by lifetime, stay his to fill.  With both levers
+            # off nothing of the request is read.
+            from kiss.core.config import DEFAULT_CONFIG
+
+            max_shared = _MAX_SHARED_SYSTEM_BLOCKS if DEFAULT_CONFIG.cache_prompt_order else 1
+            one_hour = _one_hour_prefix(self._catalog_model_name, self.bedrock)
+            asked = enable_cache and (max_shared > 1 or one_hour)
+            if asked and _caller_sets_cache_breakpoint(kwargs):
+                max_shared, one_hour = 1, False
+            kwargs["system"] = _system_param(system_instruction, enable_cache, max_shared, one_hour)
 
         # Top-level ``cache_control`` (automatic prompt caching) and
         # ``service_tier`` (priority tier) exist only on the Anthropic

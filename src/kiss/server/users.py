@@ -14,14 +14,24 @@ the tunnel server confirms the address, the daemon hands that browser a
 exactly as it would send the remote password: in its ``auth`` frame and in
 every later frame.  The owner keeps getting the remote password.
 
-A token is 32 random bytes.  Only its SHA-256 is kept, with its user, in
+A token is 32 random bytes.  Only its SHA-384 is kept, with its user, in
 ``$KISS_HOME/users.json`` (mode 0600), so a restart of the daemon signs
-nobody out and the file gets nobody in.  A token works only while its user
+nobody out and the file gets nobody in.  A session started while tokens
+were kept under their SHA-256 stays good, and is kept under the SHA-384
+from the next time its token is presented (:meth:`Users.session_digest`).
+A token works only while its user
 is on ``allowed_users`` (:meth:`Users.session_user`): a connection admitted
 with it is shut out as soon as the user is taken off, as one with a wrong
 password is.  The transport also refuses every token while remote access is
 off (no remote password is set).  Changing the remote password ends no
 token session.
+
+A **guest** is an allowed user who is not the owner.  What a guest made on
+this machine stays theirs when the owner takes them off the list, so the
+daemon remembers who was ever allowed (:meth:`Users.guests_ever`):
+``users.json`` holds the allowed users as the daemon last read them and
+everybody taken off since, whichever way they were taken off (a command of
+the owner, ``config.json`` edited by hand, even while no daemon ran).
 
 The **roster** (:meth:`Users.roster`) is the owner, when there is one, and
 every allowed user, whether they signed in yet or not: a user the owner
@@ -39,18 +49,17 @@ import hashlib
 import json
 import logging
 import re
-import secrets
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar.sea_settings import file_stamp
-from kiss.core import user_config
-from kiss.core.config import kiss_home
+from kiss.core import pqc, user_config
+from kiss.core.config import machine_home
 from kiss.core.user_config import _read_stored_config, save_config
 from kiss.core.utils import atomic_write_text
-from kiss.server import tunnel_backends
+from kiss.server import relay_key, tunnel_backends
 
 logger = logging.getLogger(__name__)
 
@@ -189,26 +198,49 @@ def sign_in_providers() -> list[str]:
 
 
 def token_digest(token: str) -> str:
-    """Return the SHA-256 of the session token *token*, the only form a token is kept in.
+    """Return the SHA-384 of the session token *token*, the only form a token is kept in.
 
     A lone surrogate, which a JSON frame may carry where a token belongs, is
     hashed like any other character.
+    """
+    return pqc.digest(token.encode("utf-8", "surrogatepass"))
+
+
+def _sha256_token_digest(token: str) -> str:
+    """Return the SHA-256 of *token*, the form tokens were kept in before SHA-384.
+
+    Only looked up, to find a session of that time
+    (:meth:`Users.session_digest`); nothing is stored under it any more.
     """
     return hashlib.sha256(token.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _users_path() -> Path:
     """Return where the sessions and the roster are kept: ``$KISS_HOME/users.json``."""
-    return kiss_home() / "users.json"
+    return machine_home() / "users.json"
 
 
-def _stored_users() -> tuple[dict[str, int], dict[str, str]]:
-    """Return what ``users.json`` holds: the last sign-in of each user and the open sessions.
+def _stored_addresses(listed: object) -> frozenset[str]:
+    """Return the well-formed addresses of *listed*, a list ``users.json`` holds, normalized."""
+    return frozenset(_addresses(listed)) if isinstance(listed, list) else frozenset()
 
-    The file is ``{"lastLogin": {user: unix seconds}, "sessions": {SHA-256
-    of a token: user}}``, the oldest session first.  A missing or damaged
-    file holds nothing, and a damaged entry is left out: the next write
-    replaces the file.
+
+def _stored_users() -> tuple[dict[str, int], dict[str, str], frozenset[str], frozenset[str]]:
+    """Return what ``users.json`` holds.
+
+    The file is ``{"lastLogin": {user: unix seconds}, "sessions": {SHA-384
+    of a token: user}, "allowedUsers": [user], "formerUsers": [user]}``,
+    the oldest session first.  A session started before SHA-384 is still
+    under the SHA-256 of its token.  ``allowedUsers`` is the allowed users
+    as the daemon last read them from the settings and ``formerUsers``
+    everybody taken off them since.  A missing or damaged file holds
+    nothing, and a damaged entry is left out: the next write replaces the
+    file.
+
+    Returns:
+        The last sign-in of each user, the user of each session by its
+        token's digest, the allowed users as last read, and the former
+        users.
     """
     try:
         stored = json.loads(_users_path().read_text("utf-8"))
@@ -221,6 +253,8 @@ def _stored_users() -> tuple[dict[str, int], dict[str, str]]:
         if isinstance(last_login, dict) else {},
         {digest: user for digest, user in sessions.items() if user and isinstance(user, str)}
         if isinstance(sessions, dict) else {},
+        _stored_addresses(fields.get("allowedUsers")),
+        _stored_addresses(fields.get("formerUsers")),
     )
 
 
@@ -233,9 +267,13 @@ class Users:
         # each user, and the user of each session by its token's digest.
         self._last_login: dict[str, int] = {}
         self._sessions: dict[str, str] = {}
+        # Also of users.json: the allowed users as the settings last told
+        # them, and everybody taken off them since (see _note_listed).
+        self._listed: frozenset[str] = frozenset()
+        self._former: frozenset[str] = frozenset()
         self._loaded = False
         # The owner and the allowed users (None: the settings do not
-        # tell, see listed_users) with the revisions of the two files
+        # tell, see listed_users) with the revisions of the three files
         # they were read from, replaced in one assignment (as
         # RemoteAccessServer._remote_password_cache).
         self._settings: tuple[object, str, frozenset[str] | None] = (None, "", None)
@@ -246,31 +284,59 @@ class Users:
         # token that admitted it ("" for a connection of the owner).
         self._pages: dict[str, str] = {}
 
-    def settings_stamp(self) -> tuple[object, object]:
+    def settings_stamp(self) -> tuple[object, object, object]:
         """Return the revision of the files that name the owner and the allowed users.
 
-        ``config.json`` and the saved login of the tunnel server
-        (:func:`file_stamp` of each): another value once either was
-        written, by this daemon or by anything else.  Costs two ``stat``.
+        ``config.json``, the saved login of the tunnel server and that
+        server's pinned key, on whose word the login is believed
+        (:func:`file_stamp` of each): another value once one of them was
+        written, by this daemon or by anything else.  Costs three ``stat``.
         """
         return (
             file_stamp(Path(user_config.CONFIG_PATH)),
             file_stamp(tunnel_backends.saved_login_path()),
+            file_stamp(relay_key.pins_path()),
         )
 
     def _owner_and_listed(self) -> tuple[str, frozenset[str] | None]:
-        """Return the owner and the listed users as of now, for the cost of two ``stat``.
+        """Return the owner and the listed users as of now, for the cost of three ``stat``.
 
-        Both are read again only when ``config.json`` or the saved login of
-        the tunnel server changed (:meth:`settings_stamp`).
+        Both are read again only when ``config.json``, the saved login of
+        the tunnel server or its pinned key changed
+        (:meth:`settings_stamp`).  Who is taken off the allowed users is
+        noted then (:meth:`_note_listed`), before anybody is told the new
+        list.
         """
         stamp = self.settings_stamp()
         settings = self._settings
         if settings[0] != stamp:
             listed = listed_users()
             settings = (stamp, owner(), None if listed is None else frozenset(listed))
+            if settings[2] is not None:
+                self._note_listed(settings[2])
             self._settings = settings
         return settings[1], settings[2]
+
+    def _note_listed(self, listed: frozenset[str]) -> None:
+        """Remember that the settings name *listed* as the allowed users.
+
+        Whoever was listed at the last reading and is not any more becomes
+        a former user, and stays one.  The sessions of everybody who is
+        not listed end, as :meth:`set_allowed` ends them: a user who is
+        listed again signs in anew.  The last reading is kept in
+        ``users.json``, so a user taken off while no daemon ran is noticed
+        by the next one.  No user ever leaves the two sets together and no
+        session comes back, so two threads that read the settings at once
+        may note them in either order.  Must not be called with the lock
+        held.
+        """
+        with self._lock:
+            self._load()
+            former = self._former | (self._listed - listed)
+            sessions = {digest: user for digest, user in self._sessions.items() if user in listed}
+            if (listed, former, sessions) != (self._listed, self._former, self._sessions):
+                self._listed, self._former, self._sessions = listed, former, sessions
+                self._save()
 
     def _owner_and_allowed(self) -> tuple[str, frozenset[str]]:
         """Return the owner and the allowed users as of now (:meth:`_owner_and_listed`)."""
@@ -298,7 +364,7 @@ class Users:
     def _load(self) -> None:
         """Read ``users.json`` at the first call.  The caller holds the lock."""
         if not self._loaded:
-            self._last_login, self._sessions = _stored_users()
+            self._last_login, self._sessions, self._listed, self._former = _stored_users()
             self._loaded = True
 
     def _save(self) -> None:
@@ -307,7 +373,12 @@ class Users:
         A file that cannot be written costs the sessions their survival of
         a restart, nothing else: they stay good in this process.
         """
-        content = {"lastLogin": self._last_login, "sessions": self._sessions}
+        content = {
+            "lastLogin": self._last_login,
+            "sessions": self._sessions,
+            "allowedUsers": sorted(self._listed),
+            "formerUsers": sorted(self._former),
+        }
         try:
             atomic_write_text(_users_path(), json.dumps(content, indent=2), mode=0o600)
         except OSError as exc:
@@ -335,12 +406,12 @@ class Users:
 
         Returns:
             The session token, which this is the only chance to read (its
-            SHA-256 is what is kept); empty when *user* is not an allowed
+            SHA-384 is what is kept); empty when *user* is not an allowed
             user.
         """
         if user not in self._owner_and_allowed()[1]:
             return ""
-        token = secrets.token_urlsafe(32)
+        token = pqc.new_token()
         with self._lock:
             self._load()
             self._last_login[user] = int(time.time())
@@ -350,6 +421,35 @@ class Users:
                 del self._sessions[digest]
             self._save()
         return token
+
+    def session_digest(self, token: str) -> str:
+        """Return the digest of the session that *token* opens for a client.
+
+        The one look-up that is given the token itself, so the one that
+        finds a session started before SHA-384, which is kept under the
+        SHA-256 of its token: that session is kept under the SHA-384 from
+        this call on, in its place among the sessions.
+
+        Args:
+            token: What a client presented as its session token.
+
+        Returns:
+            The :func:`token_digest` of *token*, which names its session in
+            every other method; empty when no session has that token or
+            its user is no longer an allowed user.
+        """
+        digest = token_digest(token)
+        with self._lock:
+            self._load()
+            if digest not in self._sessions:
+                sha256 = _sha256_token_digest(token)
+                if sha256 in self._sessions:
+                    self._sessions = {
+                        digest if kept == sha256 else kept: user
+                        for kept, user in self._sessions.items()
+                    }
+                    self._save()
+        return digest if self.session_user(digest) else ""
 
     def session_user(self, digest: str) -> str:
         """Return the user of the session whose token hashes to *digest*.
@@ -369,7 +469,8 @@ class Users:
     def set_allowed(self, emails: list[str]) -> None:
         """Make *emails* the allowed users and end the sessions of everybody else.
 
-        A user no longer listed loses their tokens and leaves the roster.
+        A user no longer listed loses their tokens, leaves the roster and
+        is a former user from here on (:meth:`guests_ever`).
 
         Args:
             emails: The addresses, as :func:`checked_allowed_users` returns them.
@@ -380,6 +481,7 @@ class Users:
         """
         with self._allowed_lock:
             save_config({"allowed_users": emails})
+        # Reads the list just saved, which notes who is no longer on it.
         keep = {*emails, self.owner()}
         with self._lock:
             self._load()
@@ -503,3 +605,21 @@ class Users:
         """Whether *user* is the owner or an allowed user."""
         own, allowed = self._owner_and_allowed()
         return bool(user) and (user == own or user in allowed)
+
+    def guests_ever(self) -> list[str]:
+        """Return the guests of this machine, those taken off the allowed users included.
+
+        The allowed users and everybody taken off them since the daemon
+        keeps track (:meth:`_note_listed`): the people whose tasks, chats
+        and projects are their own, not the owner's.  While ``config.json``
+        cannot be read, the users it named last still count.
+
+        Returns:
+            The addresses, lower-cased and sorted, without the address the
+            owner is signed in with now.
+        """
+        own, allowed = self._owner_and_allowed()
+        with self._lock:
+            self._load()
+            guests = allowed | self._listed | self._former
+        return sorted(guests - {own})

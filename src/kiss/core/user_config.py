@@ -9,6 +9,16 @@ canonical API-key store ``$KISS_HOME/api_keys.env`` — the one file both
 local and remote installs load keys from at daemon startup
 (:func:`load_api_keys`) and the one file the settings panel writes them
 to (:func:`save_api_key`).
+
+The settings are the machine's: ``config.json`` is the one in the machine
+home (:func:`kiss.core.config.machine_home`) whoever the calling code runs
+for.  The API keys are each user's own: inside a guest context
+(:mod:`kiss.core.user_context`) :func:`api_keys_env_path` is the
+``api_keys.env`` of the guest's store, and :func:`save_api_key`,
+:func:`stored_api_keys` and :func:`get_current_api_keys` work on that file
+alone.  The process environment, ``DEFAULT_CONFIG`` and the shell RCs of
+the daemon's account belong to the machine: a guest's key is never written
+into them, and :func:`load_api_keys` imports the machine's store only.
 """
 
 from __future__ import annotations
@@ -31,8 +41,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from kiss.core import config as config_module
+from kiss.core import user_context
 from kiss.core.brand import HOME_DIR
-from kiss.core.config import DEFAULT_MAX_BUDGET, _env_flag, kiss_home
+from kiss.core.config import DEFAULT_MAX_BUDGET, _env_flag, kiss_home, machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
 from kiss.core.processes import bash_version, run_process_group
@@ -81,9 +92,9 @@ if TYPE_CHECKING:
 
 
 def _config_dir() -> Path:
-    """Return the config directory: test override or lazy $KISS_HOME."""
+    """Return the machine's settings directory: test override or the lazy machine home."""
     override = globals().get("CONFIG_DIR")
-    return override if override is not None else kiss_home()
+    return override if override is not None else machine_home()
 
 
 def _config_path() -> Path:
@@ -245,15 +256,20 @@ API_KEY_ENV_VARS: frozenset[str] = frozenset(
 
 
 def get_current_api_keys() -> dict[str, str]:
-    """Return the current API key values from the environment.
+    """Return the caller's current API key values.
 
-    Reads each key listed in :data:`API_KEY_ENV_VARS` from ``os.environ``,
-    returning an empty string for keys that are not set.
+    For the owner, each key listed in :data:`API_KEY_ENV_VARS` as
+    ``os.environ`` holds it (the machine's store is imported into it at
+    start-up).  Inside a guest context, each key as the guest's own store
+    holds it (:func:`stored_api_keys`): the keys of the environment are
+    the machine's and are not a guest's to see.  A key that is not set is
+    an empty string.
 
     Returns:
         A dict mapping each API key name to its current value (or ``""``).
     """
-    return {k: os.environ.get(k, "") for k in API_KEY_ENV_VARS}
+    source = os.environ if user_context.current() is None else stored_api_keys()
+    return {k: source.get(k, "") for k in API_KEY_ENV_VARS}
 
 
 def sanitize_config(data: dict[str, Any]) -> dict[str, Any]:
@@ -1696,12 +1712,17 @@ re-injected by systemd from a stale copy across a service restart.
 
 
 def api_keys_env_path() -> Path:
-    """Return the path of the canonical API-key store.
+    """Return the path of the caller's canonical API-key store.
 
-    Resolved through :func:`_config_dir` so tests (and ``$KISS_HOME``
-    overrides) redirect it together with ``config.json``.
+    The machine's store stands beside ``config.json``: it is resolved
+    through :func:`_config_dir`, so tests (and ``$KISS_HOME`` overrides)
+    redirect the two together.  Inside a guest context
+    (:mod:`kiss.core.user_context`) it is the ``api_keys.env`` of the
+    guest's own store instead.
     """
-    return _config_dir() / API_KEYS_ENV_FILE
+    if user_context.current() is None:
+        return _config_dir() / API_KEYS_ENV_FILE
+    return kiss_home() / API_KEYS_ENV_FILE
 
 
 _ENV_ASSIGNMENT_RE = re.compile(
@@ -1956,10 +1977,12 @@ def _parse_env_assignment(line: str) -> tuple[str, str] | None:
 def _remove_systemd_mirror() -> None:
     """Delete the legacy systemd mirror so keys live in exactly one file.
 
-    See :data:`SYSTEMD_ENV_FILE` for why removal is safe on machines
-    whose ``kiss-web`` unit still names the mirror.
+    The mirror stands beside the caller's key store
+    (:func:`api_keys_env_path`).  See :data:`SYSTEMD_ENV_FILE` for why
+    removal is safe on machines whose ``kiss-web`` unit still names the
+    mirror.
     """
-    mirror = _config_dir() / SYSTEMD_ENV_FILE
+    mirror = api_keys_env_path().with_name(SYSTEMD_ENV_FILE)
     try:
         mirror.unlink(missing_ok=True)
     except OSError:
@@ -2164,6 +2187,13 @@ def save_api_key(key_name: str, key_value: str) -> None:
     concurrent saver of the same key cannot leave the files and the
     environment disagreeing.
 
+    Inside a guest context (:mod:`kiss.core.user_context`) the key is the
+    guest's: it is written to, or deleted from, the ``api_keys.env`` of
+    the guest's own store and nothing else happens.  The shell RCs are
+    those of the daemon's account, and ``os.environ`` and
+    ``DEFAULT_CONFIG`` are read by every user's model calls and inherited
+    by every program the daemon starts, so none of them is touched.
+
     Args:
         key_name: Environment variable name (e.g. ``"GEMINI_API_KEY"``).
             Must be a valid POSIX identifier — anything else (the name
@@ -2197,7 +2227,16 @@ def save_api_key(key_name: str, key_value: str) -> None:
             key_name,
         )
         return
+    if user_context.current() is not None:
+        locked_call(_config_lock, _save_guest_api_key_locked, key_name, key_value)
+        return
     locked_call(_config_lock, _save_api_key_locked, key_name, key_value, _get_user_shell())
+
+
+def _save_guest_api_key_locked(key_name: str, key_value: str) -> None:
+    """The store edit of :func:`save_api_key` for a guest; the caller holds ``_config_lock``."""
+    with _api_keys_store_flock() as store:
+        _edit_api_keys_env_file_locked(store, {key_name: key_value or None})
 
 
 def _save_api_key_locked(key_name: str, key_value: str, user_shell: str) -> None:
@@ -2482,6 +2521,11 @@ def _parse_custom_headers(raw_headers: str) -> dict[str, str]:
 def get_custom_model_entry(cfg: dict[str, Any]) -> dict[str, Any] | None:
     """Build a model-list entry for a custom endpoint if configured.
 
+    The endpoint's key and headers are the machine's.  A list built for
+    a guest (:mod:`kiss.core.user_context`) names the endpoint without
+    them: a guest's run on the endpoint gets them inside the daemon
+    (:func:`build_model_config`), and they never travel to a guest's page.
+
     Args:
         cfg: The configuration dict.
 
@@ -2491,7 +2535,7 @@ def get_custom_model_entry(cfg: dict[str, Any]) -> dict[str, Any] | None:
     endpoint = cfg.get("custom_endpoint", "")
     if not endpoint:
         return None
-    headers = _parse_custom_headers(cfg.get("custom_headers", ""))
+    owner = user_context.current() is None
     entry: dict[str, Any] = {
         "name": f"custom/{endpoint.rstrip('/').split('/')[-1]}",
         "inp": 0,
@@ -2499,8 +2543,8 @@ def get_custom_model_entry(cfg: dict[str, Any]) -> dict[str, Any] | None:
         "uses": 0,
         "vendor": "Custom",
         "endpoint": endpoint,
-        "api_key": cfg.get("custom_api_key", ""),
-        "extra_headers": headers,
+        "api_key": cfg.get("custom_api_key", "") if owner else "",
+        "extra_headers": _parse_custom_headers(cfg.get("custom_headers", "")) if owner else {},
     }
     return entry
 
@@ -2542,10 +2586,46 @@ def load_api_keys_readonly() -> None:
     ``DEFAULT_CONFIG`` is refreshed, but the filesystem-writing steps
     (the legacy-RC migration and the systemd-mirror retirement) are
     skipped.  A store that cannot even be read is treated as empty,
-    exactly as in :func:`load_api_keys` (same importer).
+    exactly as in :func:`load_api_keys` (same importer, and the machine's
+    store whoever the caller runs for).
     """
-    with _config_lock:
+    with user_context.use(None), _config_lock:
         _import_api_keys_store()
+
+
+def _store_assignments() -> list[tuple[str, str]]:
+    """Return the assignments of the caller's key store, in the order of its lines.
+
+    The store (:func:`api_keys_env_path`) is parsed with
+    :func:`_parse_env_assignment`.  A missing store is empty; one that
+    cannot be read is logged and treated as empty too.
+    """
+    env_path = api_keys_env_path()
+    try:
+        text = _read_user_text(env_path)
+    except FileNotFoundError:
+        text = ""
+    except OSError:
+        logger.warning("Failed to read %s", env_path, exc_info=True)
+        text = ""
+    parsed = (_parse_env_assignment(line) for line in text.splitlines())
+    return [assignment for assignment in parsed if assignment is not None]
+
+
+def stored_api_keys() -> dict[str, str]:
+    """Return what the caller's key store assigns, without importing any of it.
+
+    Inside a guest context this is how the guest's own keys are read (the
+    settings panel, the model calls made for the guest): they are in no
+    environment.  For the owner it is the content of the machine's store,
+    which :func:`load_api_keys` has also imported into ``os.environ``.
+
+    Returns:
+        A dict mapping each variable the store assigns to its value; of
+        several assignments of one variable the last counts, as it does
+        for a shell that sources the store.
+    """
+    return dict(_store_assignments())
 
 
 def _import_api_keys_store() -> None:
@@ -2559,25 +2639,14 @@ def _import_api_keys_store() -> None:
     empty too, so a bad store never stops a daemon or CLI start.  The
     caller holds :data:`_config_lock`.
     """
-    env_path = api_keys_env_path()
-    try:
-        text = _read_user_text(env_path)
-    except FileNotFoundError:
-        text = ""
-    except OSError:
-        logger.warning("Failed to read %s", env_path, exc_info=True)
-        text = ""
-    for line in text.splitlines():
-        parsed = _parse_env_assignment(line)
-        if parsed is None:
-            continue
+    for name, value in _store_assignments():
         try:
-            os.environ[parsed[0]] = parsed[1]
+            os.environ[name] = value
         except ValueError:
             # A hand-edited (or historically poisoned) line whose value
             # embeds a NUL: os.environ refuses it.  One junk line must
             # not abort daemon startup and drop every following key.
-            logger.warning("Skipping unusable %s line for %s", env_path.name, parsed[0])
+            logger.warning("Skipping unusable %s line for %s", API_KEYS_ENV_FILE, name)
     _refresh_config()
 
 
@@ -2617,14 +2686,21 @@ def load_api_keys() -> None:
     The migration is best effort: a store lock another process holds past
     :data:`_LOCK_TIMEOUT_S` is logged and skipped, and the daemon starts
     with whatever the store already holds.
+
+    The store loaded is the machine's whoever the caller runs for: the
+    process environment and the shell RCs the migration reads are those
+    of the daemon's account, so inside a guest context nothing of the
+    guest's store is imported and no RC key is copied into it (a guest's
+    keys are read with :func:`stored_api_keys`).
     """
-    try:
-        _migrate_legacy_rc_keys()
-    except TimeoutError as exc:
-        logger.warning("Skipping legacy RC key migration: %s", exc)
-    _remove_systemd_mirror()
-    with _config_lock:
-        _import_api_keys_store()
+    with user_context.use(None):
+        try:
+            _migrate_legacy_rc_keys()
+        except TimeoutError as exc:
+            logger.warning("Skipping legacy RC key migration: %s", exc)
+        _remove_systemd_mirror()
+        with _config_lock:
+            _import_api_keys_store()
 
 
 _MIGRATION_TIMEOUT_S = 5.0

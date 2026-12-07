@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -40,9 +41,13 @@ from kiss.agents.third_party_agents._google_workspace_utils import (
     google_auth_prompt,
     make_google_auth_tools,
 )
+from kiss.core import guest
 from kiss.core.config import kiss_home
 
 _SERVICE = "googlechat"
+# The ``opener`` of a key file the agent names: ``os.open`` for the owner; a
+# guest's file (:mod:`kiss.core.guest`) is one the guest may read.
+_open_for_user = partial(guest.open_file, work_dir="")
 
 
 def connection_status() -> str:
@@ -55,7 +60,7 @@ def connection_status() -> str:
     Google refused the stored refresh token, or ``"UNKNOWN"`` when the
     check failed.
     """
-    if _service_account_credentials(_service_account_path()) is not None:
+    if _service_account_credentials(_stored_key()) is not None:
         return "ACTIVE"
     return google_connection_status(_SERVICE)
 
@@ -111,50 +116,70 @@ def _service_account_path() -> Path:
     return _gchat_dir() / "service_account.json"
 
 
-def _service_account_credentials(sa_file: Path) -> Any:
-    """Parse a service-account key file into credentials, without a network call.
+def _stored_key() -> str:
+    """Return the text of the stored service account JSON file, ``""`` when none can be read."""
+    try:
+        return _service_account_path().read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""
+
+
+def _named_key(sa_file: Path) -> str:
+    """Return the text of a service account JSON file the agent names, ``""`` when unreadable.
+
+    Raises:
+        guest.Refused: A guest named a file the guest may not read.
+    """
+    try:
+        with open(sa_file, encoding="utf-8", opener=_open_for_user) as key_file:
+            return key_file.read()
+    except (OSError, ValueError):
+        return ""
+
+
+def _service_account_credentials(key: str) -> Any:
+    """Parse the text of a service-account key into credentials, without a network call.
 
     Args:
-        sa_file: Path to a service account JSON file.
+        key: Text of a service account JSON file.
 
     Returns:
-        ``google.oauth2.service_account.Credentials``, or None when the
-        file is missing, unreadable or not a service-account key.
+        ``google.oauth2.service_account.Credentials``, or None when
+        *key* is empty or not a service-account key.
     """
-    if not sa_file.exists():
-        return None
     try:
         from google.oauth2 import service_account
 
-        return service_account.Credentials.from_service_account_file(str(sa_file), scopes=_SCOPES)
+        return service_account.Credentials.from_service_account_info(
+            json.loads(key), scopes=_SCOPES
+        )
     except Exception:
         return None
 
 
-def _load_service(sa_path: str = "") -> Any:
+def _load_service(key: str = "") -> Any:
     """Load a Google Chat API service from a service account or the user's sign-in.
 
-    A service account (Chat bot) wins when its JSON file exists;
+    A service account (Chat bot) wins when its key parses;
     otherwise the stored Google sign-in is used.
 
     Args:
-        sa_path: Path to a service account JSON file. If empty, the
-            default ``service_account.json`` is used when present.
+        key: Text of a service account JSON file. If empty, the stored
+            ``service_account.json`` is used when present.
 
     Returns:
         Google Chat API service resource, or None on failure.
     """
     from googleapiclient.discovery import build
 
-    sa_file = Path(sa_path) if sa_path else _service_account_path()
-    creds = _service_account_credentials(sa_file)
+    creds = _service_account_credentials(key or _stored_key())
     if creds is not None:
         try:
             return build("chat", "v1", credentials=creds)
         except Exception:
             pass
 
-    if sa_path or not is_connected(_SERVICE):
+    if key or not is_connected(_SERVICE):
         return None
     return build("chat", "v1", http=GoogleHttp(_SERVICE), static_discovery=True)
 
@@ -518,17 +543,21 @@ class GoogleChatAgent(BaseChannelAgent):
             Returns:
                 JSON with ok status, or an error message.
             """
-            source = Path(service_account_json_path) if service_account_json_path else (
-                _service_account_path()
-            )
-            service = _load_service(str(source))
+            stored = _service_account_path()
+            source = Path(service_account_json_path) if service_account_json_path else stored
+            try:
+                # Read once: the key that is checked is the key that is stored.
+                key = _named_key(source) if service_account_json_path else _stored_key()
+            except guest.Refused as e:
+                return json.dumps({"ok": False, "error": str(e)})
+            service = _load_service(key) if key else None
             if service is None:
                 return json.dumps({
                     "ok": False,
                     "error": f"Could not load a service account key from {source}.",
                 })
-            if source.resolve() != _service_account_path().resolve():
-                write_private_file(_service_account_path(), source.read_text())
+            if source.resolve() != stored.resolve():
+                write_private_file(stored, key)
             agent._backend._service = service
             return json.dumps({"ok": True, "message": "Google Chat service account loaded."})
 

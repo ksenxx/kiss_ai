@@ -63,7 +63,7 @@ else:  # pragma: no cover — Windows-only branch
     import _winapi
     import msvcrt
 
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.core.locked import locked_call
 from kiss.core.processes import (
     exited_unreaped,
@@ -110,7 +110,7 @@ StatusReply = Callable[[dict[str, Any]], None]
 
 def signin_hook() -> Path | None:
     """The sign-in hook's path when ``$KISS_HOME/signin`` is an executable file, else ``None``."""
-    hook = kiss_home() / SIGNIN_HOOK
+    hook = machine_home() / SIGNIN_HOOK
     if hook.is_file() and os.access(hook, os.X_OK):
         return hook
     return None
@@ -118,7 +118,7 @@ def signin_hook() -> Path | None:
 
 def _hook_env() -> dict[str, str]:
     """The hook's environment: the daemon's, with ``KISS_HOME`` spelled out."""
-    return {**os.environ, "KISS_HOME": str(kiss_home())}
+    return {**os.environ, "KISS_HOME": str(machine_home())}
 
 
 def _parse(line: str) -> dict[str, Any]:

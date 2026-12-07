@@ -337,12 +337,16 @@ def test_the_newest_reply_an_earlier_model_keeps_is_not_counted_as_cleared(
     # reply of 30,000 reasoning tokens among short ones: right after it
     # nothing else can go, so a clear would re-write the cache and leave the
     # context as large.  It is made one step later, when that reply is an old
-    # one, and takes the reasoning with it.
+    # one, and takes the reasoning with it.  The system prompt puts the first
+    # request above the 4,096 tokens this model caches at the least, so every
+    # call of the session reads and writes the cache and a re-write shows.
     big = {"thinking": "r" * 75_000, "output_tokens": 30_030}
     _agent, _requests, recorder = _session(
         monkeypatch, steps=16, model="claude-haiku-4-5", reply={"name": "note"},
-        replies={11: big},
+        replies={11: big}, system_prompt="Keep every note short. " * 420,
     )
+    first, *_rest = (e for e in recorder.events if e["type"] == "llm_call")
+    assert first["cache_write"] > 4096
     grown = next(e["step"] for e in recorder.events
                  if e["type"] == "llm_call" and e["output_tokens"] == 30_030)
     (clear,) = _clears(recorder)

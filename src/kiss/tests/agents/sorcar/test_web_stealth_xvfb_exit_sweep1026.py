@@ -71,7 +71,7 @@ def test_an_xvfb_that_exits_at_once_yields_no_display_and_no_wrapper(
         assert web_stealth.virtual_display() is None
         elapsed = time.monotonic() - started
         assert elapsed < web_stealth._XVFB_START_TIMEOUT_SECS, f"waited {elapsed:.1f}s"
-        assert web_stealth._XVFB_PROC is None and web_stealth._XVFB_DISPLAY is None
+        assert not web_stealth._XVFB
         # The wrapper shell was reaped: no child of ours still runs the fake.
         # The pattern is the wrapper's own ``sh -c`` text, anchored: a bare
         # ``xvfb`` also matched any forked-but-not-exec'd child of this

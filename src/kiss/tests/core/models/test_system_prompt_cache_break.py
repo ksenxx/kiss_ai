@@ -61,13 +61,30 @@ class RecordingPrinter(Printer):
         """Reset streaming state (no-op)."""
 
 
-def test_split_and_strip_helpers() -> None:
-    assert split_system_cache_break("plain") == ("plain", "")
-    assert split_system_cache_break(SYSTEM_WITH_BREAK) == (STATIC, TAIL)
+def test_split_and_strip_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert split_system_cache_break("plain") == (["plain"], "")
+    assert split_system_cache_break(" \n") == ([], " \n")
+    assert split_system_cache_break(SYSTEM_WITH_BREAK) == ([STATIC], TAIL)
     twice = STATIC + SYSTEM_CACHE_BREAK + "a" + SYSTEM_CACHE_BREAK + "b"
-    assert split_system_cache_break(twice) == (STATIC, "ab")
+    assert split_system_cache_break(twice) == ([STATIC, "a"], "b")
     assert strip_system_cache_break(SYSTEM_WITH_BREAK) == STATIC + TAIL
     assert strip_system_cache_break("plain") == "plain"
+    # The parts and the tail are the instruction without its markers, byte
+    # for byte: a blank part joins the text after it instead of vanishing
+    # (which made "ice", " ", "cream" read "icecream"), and the parts beyond
+    # the limit join the last one.  A limit of one is the split of before
+    # lever ``order``: the text in front of the first marker, if any.
+    spaced = SYSTEM_CACHE_BREAK.join(["Head", "Say ice", " ", "cream", " ", "End"])
+    assert split_system_cache_break(spaced, 3) == (["Head", "Say ice", " cream"], " End")
+    assert split_system_cache_break(spaced) == (["Head", "Say ice cream"], " End")
+    assert split_system_cache_break(spaced, 1) == (["Head"], "Say ice cream End")
+    assert split_system_cache_break(SYSTEM_CACHE_BREAK.join([" ", "a", "b"]), 1) == ([], " ab")
+    assert split_system_cache_break(SYSTEM_CACHE_BREAK.join([" ", "tail"])) == ([], " tail")
+    # Lever ``order`` off: only the first marker separates, as before the
+    # lever put a second one into the prompt.
+    monkeypatch.setattr(DEFAULT_CONFIG, "cache_prompt_order", False)
+    assert split_system_cache_break(twice) == ([STATIC], "ab")
+    assert split_system_cache_break(spaced) == (["Head"], "Say ice cream End")
 
 
 def _finish_script() -> list[dict[str, Any]]:
@@ -113,6 +130,25 @@ def test_anthropic_caches_static_prefix_and_sends_tail_uncached(
     assert shown == [STATIC + TAIL]
 
 
+def test_anthropic_caches_each_shared_part_as_a_block_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The framework's prompt, then the user's standing instructions, then the
+    # per-run tail: a user with other instructions still reads the first block.
+    user = "\nAnswer in haiku.\n"
+    requests, printer = _run_anthropic(
+        monkeypatch, STATIC + SYSTEM_CACHE_BREAK + user + SYSTEM_CACHE_BREAK + TAIL
+    )
+    cached = {"cache_control": {"type": "ephemeral"}}
+    assert requests[0]["system"] == [
+        {"type": "text", "text": STATIC, **cached},
+        {"type": "text", "text": user, **cached},
+        {"type": "text", "text": TAIL},
+    ]
+    shown = [text for etype, text in printer.events if etype == "system_prompt"]
+    assert shown == [STATIC + user + TAIL]
+
+
 def test_anthropic_without_marker_caches_the_whole_system_prompt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -149,6 +185,19 @@ def test_anthropic_marker_at_the_start_leaves_nothing_to_cache() -> None:
     m.model_config["system_instruction"] = STATIC + SYSTEM_CACHE_BREAK + "\n\n"
     assert m._build_create_kwargs()["system"] == [
         {"type": "text", "text": STATIC, "cache_control": {"type": "ephemeral"}},
+    ]
+    # A request may carry four breakpoints and the conversation needs one:
+    # the shared parts after the first travel as one block, and a blank one
+    # (a marker right after another) is no block of its own: its white
+    # space leads the part after it, so the blocks together are the
+    # instruction, character for character.
+    m.model_config["system_instruction"] = SYSTEM_CACHE_BREAK.join(
+        [STATIC, "\n", "b\n", "c\n", TAIL]
+    )
+    assert m._build_create_kwargs()["system"] == [
+        {"type": "text", "text": STATIC, "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "\nb\nc\n", "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": TAIL},
     ]
 
 

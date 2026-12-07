@@ -360,7 +360,8 @@ test('the Projects row, under the refresh button, opens the Projects page in a t
     'the keyboard is in the name box',
   );
 
-  // The rows, in order: the pin (set in the corner by main.css), the
+  // The rows, in order: the line that says a project is shared (a new
+  // one is not: hidden), the pin (set in the corner by main.css), the
   // name, the description, the budget with the model and the folder,
   // the check boxes, the keys, then Cancel and Save.
   installTokenisedCss(win, 'main.css');
@@ -371,6 +372,8 @@ test('the Projects row, under the refresh button, opens the Projects page in a t
   );
   const sheet = byId(win, 'settings-panel');
   const rows = Array.from(panel.children);
+  const sharing = rows.shift();
+  assert.ok(sharing.classList.contains('project-sharing') && sharing.hidden);
   assert.ok(rows[0].classList.contains('project-pin-btn'));
   assert.strictEqual(rows[0].getAttribute('aria-pressed'), 'false');
   assert.ok(rows[1].querySelector('input.project-name'));
@@ -1837,6 +1840,123 @@ test('a new chat\u2019s project pick outlives a reload and goes with its tab; a 
   const sent = submit(remote.win, remote.posted, 'run there');
   assert.strictEqual(sent.machine, 'gpu-box');
   assert.ok(!('projectId' in sent), 'a task for another machine names none');
+});
+
+test('a shared project says so on its panel; one another user shared is shown, not edited: no pin, no API keys, no Delete, Cancel and Save', () => {
+  const {win, posted} = openPage();
+  const host = openProjects(win);
+  const ALICE = 'alice@example.com';
+  const projects = [
+    project('p1', 'Paper', {access: 'owner', sharedBy: '', sharedWith: 2}),
+    project('p2', 'Site', {access: 'owner', sharedBy: '', sharedWith: 0}),
+    project('p3', 'Archive', {
+      access: 'read',
+      sharedBy: ALICE,
+      sharedWith: 0,
+      settings: {max_budget: 3},
+    }),
+    project('p4', 'Lab', {access: 'full', sharedBy: ALICE, sharedWith: 0}),
+    // A daemon that does not share says nothing: the user's own.
+    project('p5', 'Old'),
+  ];
+  send(win, {type: 'projects', projects, chatProjects: {}});
+  /** The line at the top of project `id`'s panel, null while hidden. */
+  const line = id => {
+    const el = panelOf(host, id).querySelector('.project-sharing');
+    assert.strictEqual(el, panelOf(host, id).firstElementChild, 'at the top');
+    return el.hidden ? null : el.textContent;
+  };
+  // The line of a panel that takes no edit says why.
+  const OWNERS = '. Only its owner can change its settings.';
+  assert.deepStrictEqual(['p1', 'p2', 'p3', 'p4', 'p5'].map(line), [
+    'Shared with 2 users',
+    null,
+    'Shared by ' + ALICE + ', read-only' + OWNERS,
+    'Shared by ' + ALICE + ', full access' + OWNERS,
+    null,
+  ]);
+  /** What the panel of project `id` offers its user. */
+  const offers = id => {
+    const panel = panelOf(host, id);
+    const shown = selector =>
+      Array.from(panel.querySelectorAll(selector)).filter(
+        el => !el.closest('[hidden]'),
+      );
+    return {
+      editable: shown('input, textarea, button').some(c => !c.disabled),
+      pin: shown('.project-pin-btn').length,
+      keyGroups: shown('.config-subpanel-toggle').length,
+      buttons: shown('.project-actions button').map(b => b.textContent),
+    };
+  };
+  const OWNER = {
+    editable: true,
+    pin: 1,
+    keyGroups: 4,
+    buttons: ['Delete', 'Cancel', 'Save'],
+  };
+  const GUEST = {editable: false, pin: 0, keyGroups: 0, buttons: []};
+  assert.deepStrictEqual(
+    ['p1', 'p2', 'p3', 'p4', 'p5'].map(offers),
+    [OWNER, OWNER, GUEST, GUEST, OWNER],
+  );
+  // The shared panel shows the project's settings, and every control of
+  // it is dead: a press that reaches a button sends nothing.
+  const archive = panelOf(host, 'p3');
+  assert.strictEqual(archive.querySelector('.project-name').value, 'Archive');
+  assert.strictEqual(archive.querySelector('.project-max-budget').value, '3');
+  assert.ok(archive.classList.contains('project-shared'));
+  const from = posted.length;
+  for (const cls of ['project-save', 'project-pin-btn', 'project-delete'])
+    press(win, archive, cls);
+  assert.deepStrictEqual(plain(posted.slice(from)), []);
+  assert.ok(archive.querySelector('.project-confirm').hidden);
+
+  // The lock follows the daemon: the panel of a project that is the
+  // user's own takes edits again.
+  projects[2] = project('p3', 'Archive', {access: 'owner', sharedWith: 1});
+  send(win, {type: 'projects', projects, chatProjects: {}});
+  assert.strictEqual(line('p3'), 'Shared with 1 user');
+  assert.deepStrictEqual(offers('p3'), OWNER);
+  assert.ok(!archive.classList.contains('project-shared'));
+  press(win, archive, 'project-pin-btn');
+  assert.deepStrictEqual(plain(lastMsg(posted, 'setProjectPinned')), {
+    type: 'setProjectPinned',
+    projectId: 'p3',
+    pinned: true,
+  });
+});
+
+test('the chat header\u2019s drop-down offers no project shared read-only, and the chat another user shared has none: only its owner moves a chat', () => {
+  const {win, posted} = openPage([]);
+  const tab = posted.find(m => m.type === 'ready').tabId;
+  const wrap = byId(win, 'chat-project-wrap');
+  const select = byId(win, 'chat-project');
+  const projects = [
+    project('p1', 'Paper', {access: 'owner'}),
+    project('p2', 'Lab', {access: 'full', sharedBy: 'alice@example.com'}),
+    project('p3', 'Archive', {access: 'read', sharedBy: 'alice@example.com'}),
+  ];
+  send(win, {type: 'projects', projects, chatProjects: {}});
+  assert.ok(!wrap.hidden);
+  assert.deepStrictEqual(optionLabels(select), ['Default', 'Paper', 'Lab']);
+  // A chat that is in a project now shared read-only still names it.
+  send(win, {type: 'task_events', tabId: tab, events: [], task: 't', chat_id: 'c1'});
+  send(win, {type: 'projects', projects, chatProjects: {c1: 'p3'}});
+  assert.deepStrictEqual(optionLabels(select), ['Default', 'Paper', 'Lab', 'Archive']);
+  assert.strictEqual(select.value, 'p3');
+  // The daemon says the chat is another user's: no drop-down, until it
+  // says the chat is the user's own.
+  send(win, {
+    type: 'status',
+    tabId: tab,
+    running: false,
+    access: 'full',
+    sharedBy: 'alice@example.com',
+  });
+  assert.ok(wrap.hidden && byId(win, 'chat-project-sep').hidden);
+  send(win, {type: 'status', tabId: tab, running: false, access: 'owner'});
+  assert.ok(!wrap.hidden && !byId(win, 'chat-project-sep').hidden);
 });
 
 test('the page names the product by its brand, and a panel is blank while the daemon has sent no settings: no folder and no model is shown, and the folder list offers the ways to pick one', () => {

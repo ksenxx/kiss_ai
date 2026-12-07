@@ -127,12 +127,14 @@ import time
 import urllib.request
 import zoneinfo
 from collections.abc import Callable
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse, urlsplit
 
+from kiss.core import guest, user_context
 from kiss.core.locked import locked
 from kiss.core.processes import exited_unreaped, pid_handed_on, terminate_process_group
 from kiss.core.tool_interrupt import call_without_injection, raise_if_interrupted
@@ -159,7 +161,9 @@ def playwright_api() -> ModuleType:
     Task threads call this concurrently; the lock makes the import and
     the dead-driver guard install one critical section, and the module
     is published only once it is guarded, so no caller drives an
-    unguarded API and ``SyncBase._sync`` is wrapped exactly once.
+    unguarded API and ``SyncBase._sync`` is wrapped exactly once.  The
+    way to give a driver an environment of its own is installed in the
+    same section (:func:`start_driver`).
 
     Returns:
         ``patchright.sync_api`` or ``playwright.sync_api``.
@@ -171,8 +175,92 @@ def playwright_api() -> ModuleType:
         except ImportError:  # pragma: no cover — patchright is a declared dependency
             api = import_module("playwright.sync_api")
         _guard_sync_api_against_dead_driver(api)
+        _hand_drivers_their_environment(api)
         _API_MODULE = api
     return _API_MODULE
+
+
+# The environment of the driver the calling thread is starting (``env``),
+# from :func:`start_driver` until the driver's start has taken it.  It is
+# per thread, not a context variable: the sync API spawns the driver in
+# its dispatcher greenlet, which runs on the calling thread but in an
+# empty ``contextvars`` context.
+_DRIVER_START = threading.local()
+
+
+def start_driver(start: Callable[[], Any], env: dict[str, str]) -> Any:
+    """Call *start*, the ``start`` of a sync Playwright manager, so that its driver gets *env*.
+
+    The package starts its Node driver with a copy of this process's
+    environment and takes no other.  The driver of a guest's browser
+    (:mod:`kiss.core.user_context`) must not carry the machine's API
+    keys, and its temporary files (downloads, a profile it makes itself)
+    belong in the guest's store, which it finds through ``TMPDIR``; the
+    browser the driver launches inherits what the driver has unless the
+    launch names an environment.
+
+    Args:
+        start: Starts the driver on the calling thread and returns the
+            Playwright object.
+        env: The driver's complete environment; the variables the
+            package adds for its driver are added to it.
+
+    Returns:
+        What *start* returned.
+
+    Raises:
+        RuntimeError: The driver started without taking *env* (a layout
+            of the package this module does not know): the caller must
+            stop it.
+    """
+    _DRIVER_START.env = env
+    try:
+        playwright = start()
+        if _DRIVER_START.env is not None:
+            raise RuntimeError("the Playwright driver did not take the environment it was given")
+        return playwright
+    finally:
+        _DRIVER_START.env = None
+
+
+def _hand_drivers_their_environment(api: ModuleType) -> None:
+    """Make a driver start of *api*'s package take the environment :func:`start_driver` names.
+
+    Wraps the function the package's transport builds the driver's
+    environment with (:func:`playwright_api` calls this once per
+    process): a start made through :func:`start_driver` gets that call's
+    environment plus what the package itself sets for its driver, every
+    other start what it got before.
+    """
+    pkg = api.__name__.split(".")[0]
+    try:
+        transport = import_module(f"{pkg}._impl._transport")
+        original = transport.get_driver_env
+    except (ImportError, AttributeError):  # pragma: no cover — another API layout
+        logger.debug("No driver environment to hand over in %s", pkg, exc_info=True)
+        return
+    setattr(transport, "get_driver_env", partial(_driver_env, original))
+
+
+def _driver_env(packages: Callable[[], dict[str, str]]) -> dict[str, str]:
+    """Return the environment of the driver the calling thread starts.
+
+    Args:
+        packages: Builds the environment the package gives a driver:
+            this process's, plus the package's own variables.
+
+    Returns:
+        The environment :func:`start_driver` named, with the package's
+        own variables added, and taken from it; *packages*' for a start
+        made any other way.
+    """
+    env = packages()
+    given = getattr(_DRIVER_START, "env", None)
+    if given is None:
+        return env
+    _DRIVER_START.env = None
+    own = {name: value for name, value in env.items() if os.environ.get(name) != value}
+    return {**given, **own}
 
 
 DRIVER_EXITED_MESSAGE = "Playwright driver exited; the browser must be relaunched"
@@ -691,8 +779,9 @@ def browser_timezone(cache: Path | None = None) -> str | None:
 # ---------------------------------------------------------------------------
 
 _XVFB_LOCK = threading.RLock()
-_XVFB_PROC: subprocess.Popen[bytes] | None = None
-_XVFB_DISPLAY: str | None = None
+# The running Xvfb of each user of this process, by the user's address
+# (``""`` for the owner): the wrapper's process and the display's name.
+_XVFB: dict[str, tuple[subprocess.Popen[bytes], str]] = {}
 _XVFB_START_TIMEOUT_SECS = 15.0
 # One blocking slice of the caller's wait for the display: where its Stop lands.
 _XVFB_WAIT_SLICE_SECS = 0.1
@@ -710,13 +799,18 @@ _XVFB_WRAPPER = (
 
 
 def virtual_display() -> str | None:
-    """Return the ``DISPLAY`` of a process-wide Xvfb, starting it on demand.
+    """Return the ``DISPLAY`` of the calling user's Xvfb in this process, starting it on demand.
 
     Chromium's headless mode is what most bot-protection vendors detect
     first, so on Linux the tool runs a *headed* Chromium on an invisible
     X server instead.  One Xvfb is shared by every browser this process
-    launches and is torn down at interpreter exit (or, if the process is
-    killed, by the wrapper shell loop within two seconds).
+    launches for one user and is torn down at interpreter exit (or, if
+    the process is killed, by the wrapper shell loop within two seconds).
+    A guest of the machine (:mod:`kiss.core.user_context`) has an Xvfb
+    of their own, started as a helper of the daemon
+    (:func:`kiss.core.guest.helper`): the windows of one X display share
+    its clipboard and can read each other.  On 5 Dec 2026 a Chromium
+    pasted what another Chromium on the same Xvfb had copied.
 
     The browser tools call this on the task thread, where the runner's
     Stop is an exception raised at any check point of the bytecode:
@@ -740,7 +834,11 @@ def virtual_display() -> str | None:
     """
     abandoned = threading.Event()
     provided: queue.SimpleQueue[str | BaseException | None] = queue.SimpleQueue()
-    provider = threading.Thread(target=_provide_display, args=(provided, abandoned), daemon=True)
+    provider = threading.Thread(
+        target=_provide_display,
+        args=(provided, abandoned, user_context.current()),
+        daemon=True,
+    )
     try:
         # The start waits on the one Python-level lock of this wait: a Stop
         # raised as it takes that lock would leave the thread never run.
@@ -781,25 +879,30 @@ def _await_display(
 
 
 def _provide_display(
-    provided: queue.SimpleQueue[str | BaseException | None], abandoned: threading.Event
+    provided: queue.SimpleQueue[str | BaseException | None],
+    abandoned: threading.Event,
+    user: user_context.UserContext | None,
 ) -> None:
-    """Thread body of :func:`virtual_display`: queue the shared display on *provided*.
+    """Thread body of :func:`virtual_display`: queue the display of *user* on *provided*.
 
     Args:
         provided: Receives the display, ``None``, or the error raised.
         abandoned: Set once the caller stopped waiting.
+        user: The guest the caller runs for; ``None`` for the owner.
     """
     try:
         with _XVFB_LOCK:
-            display = _shared_display(abandoned)
+            display = _shared_display(abandoned, user)
     except BaseException as error:  # the caller's to report
         provided.put(error)
     else:
         provided.put(display)
 
 
-def _shared_display(abandoned: threading.Event) -> str | None:
-    """Return the display of the running Xvfb, starting one when none runs.
+def _shared_display(
+    abandoned: threading.Event, user: user_context.UserContext | None
+) -> str | None:
+    """Return the display of the running Xvfb of *user*, starting one when none runs.
 
     Called with ``_XVFB_LOCK`` held, on the thread of :func:`_provide_display`.
 
@@ -807,19 +910,21 @@ def _shared_display(abandoned: threading.Event) -> str | None:
         abandoned: Set once the caller of :func:`virtual_display` stopped
             waiting: no Xvfb is started for it, and one that has not
             reported its display yet is given up.
+        user: The guest whose display it is; ``None`` for the owner's.
 
     Returns:
         What :func:`virtual_display` returns.
     """
-    global _XVFB_PROC, _XVFB_DISPLAY
-    if _XVFB_PROC is not None and not exited_unreaped(_XVFB_PROC):
-        return _XVFB_DISPLAY
-    exited, _XVFB_PROC, _XVFB_DISPLAY = _XVFB_PROC, None, None
-    if exited is not None and not pid_handed_on(exited):
+    name = "" if user is None else user.user
+    running = _XVFB.get(name)
+    if running is not None and not exited_unreaped(running[0]):
+        return running[1]
+    exited = _XVFB.pop(name, None)
+    if exited is not None and not pid_handed_on(exited[0]):
         # A wrapper killed from outside could not take its Xvfb along.  Only
         # watched here, it is not reaped yet, so its group id still names that
         # group (one somebody else reaped is forgotten without a signal).
-        terminate_process_group(exited)
+        terminate_process_group(exited[0])
     if abandoned.is_set() or not sys.platform.startswith("linux") or shutil.which("Xvfb") is None:
         return None
     read_fd = write_fd = -1
@@ -828,14 +933,18 @@ def _shared_display(abandoned: threading.Event) -> str | None:
     try:
         try:
             read_fd, write_fd = os.pipe()
-            proc = subprocess.Popen(
-                ["sh", "-c", _XVFB_WRAPPER, "xvfb", str(os.getpid()), str(write_fd)],
-                pass_fds=(write_fd,),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            # A helper of the daemon whoever it is for: the command is this
+            # module's own, and a guest's gets none of the machine's API keys.
+            with user_context.use(user), guest.helper():
+                proc = subprocess.Popen(
+                    ["sh", "-c", _XVFB_WRAPPER, "xvfb", str(os.getpid()), str(write_fd)],
+                    pass_fds=(write_fd,),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    env=guest.helper_env(),
+                )
             # Forgotten before it is closed: after an error at the close, the
             # ``finally`` must not close a number that may be another thread's by then.
             fd, write_fd = write_fd, -1
@@ -847,18 +956,17 @@ def _shared_display(abandoned: threading.Event) -> str | None:
             logger.warning("could not start Xvfb; falling back to headless", exc_info=True)
             return None
         if display is not None:
-            _XVFB_DISPLAY = display
-            _XVFB_PROC = proc
+            _XVFB[name] = (proc, display)
     finally:
         # Both pipe ends are ours to close whether or not Popen raised.
         if write_fd >= 0:
             os.close(write_fd)
         if read_fd >= 0:
             os.close(read_fd)
-        if proc is not None and _XVFB_PROC is not proc and not pid_handed_on(proc):
+        if proc is not None and name not in _XVFB and not pid_handed_on(proc):
             # Timed out, abandoned, failed or exited: the wrapper (and its
-            # Xvfb) must not outlive this call unowned, since ``_XVFB_PROC``
-            # is still ``None`` and nothing could reap it.  A wrapper that
+            # Xvfb) must not outlive this call unowned, since ``_XVFB``
+            # does not hold it and nothing could reap it.  A wrapper that
             # ``_read_display_number`` saw exit was only watched, not reaped:
             # its group id is still its own, and what it left running in the
             # group (its Xvfb, when it was killed from outside) goes too.
@@ -908,16 +1016,16 @@ def _read_display_number(
 
 
 def stop_virtual_display() -> None:
-    """Stop the process-wide Xvfb, if one is running.
+    """Stop every Xvfb of this process (the owner's and each guest's), if any is running.
 
     Registered once with :mod:`atexit` at import; also callable directly so
-    a test or a long-lived daemon can release the X server early.  The
+    a test or a long-lived daemon can release the X servers early.  The
     next :func:`virtual_display` call starts a fresh one.
     """
-    global _XVFB_PROC, _XVFB_DISPLAY
     with _XVFB_LOCK:
-        proc, _XVFB_PROC, _XVFB_DISPLAY = _XVFB_PROC, None, None
-    if proc is not None:
+        running = list(_XVFB.values())
+        _XVFB.clear()
+    for proc, _display in running:
         terminate_process_group(proc)
 
 

@@ -12,6 +12,7 @@ body (the last one repeats), so a test controls exactly which tool the
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 from collections.abc import Iterator
@@ -197,3 +198,106 @@ def serve(
         server.shutdown()
         server.server_close()
         thread.join(timeout=30)
+
+
+def responses_text_item(text: str) -> dict[str, Any]:
+    """Return the output item of a Responses-API reply that answers with plain *text*."""
+    return {
+        "type": "message",
+        "id": "msg_scripted",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+def responses_call_item(
+    name: str, arguments: dict[str, Any], call_id: str = "call_1"
+) -> dict[str, Any]:
+    """Return the output item of a Responses-API reply that calls tool *name*.
+
+    :class:`ScriptedHandler` renumbers the default *call_id* for every turn.
+    """
+    return {
+        "type": "function_call",
+        "call_id": call_id,
+        "name": name,
+        "arguments": json.dumps(arguments),
+        "status": "completed",
+    }
+
+
+def responses_body(
+    output: list[dict[str, Any]],
+    input_tokens: int = 500,
+    output_tokens: int = 100,
+    cached_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    status: str = "completed",
+) -> bytes:
+    """Build one Responses-API reply (``POST /v1/responses``) made of *output* items.
+
+    Args:
+        output: The output items (:func:`responses_text_item`,
+            :func:`responses_call_item`, or items of a test's own).
+        input_tokens: Reported input size, the cached and written tokens included.
+        output_tokens: Reported output size.
+        cached_tokens: The share of the input read from the prompt cache.
+        cache_write_tokens: The share of the input written to it.
+        status: ``completed``, or ``incomplete`` for a reply cut at its output cap.
+
+    Returns:
+        The JSON body.
+    """
+    return json.dumps({
+        "id": "resp_scripted",
+        "object": "response",
+        "created_at": 0,
+        "status": status,
+        "model": MODEL,
+        "output": output,
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {
+            "input_tokens": input_tokens,
+            "input_tokens_details": {
+                "cached_tokens": cached_tokens,
+                "cache_write_tokens": cache_write_tokens,
+            },
+            "output_tokens": output_tokens,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": input_tokens + output_tokens,
+        },
+    }).encode()
+
+
+class PingAnsweringHandler(ScriptedHandler):
+    """Answer a keep-alive ping apart from the script, which the other requests walk in order.
+
+    A ping is a request capped at one output token (the Responses adapter's
+    ``keep_prompt_cache_warm``).  It gets :attr:`ping_body` and is recorded
+    in :attr:`pings`, not in ``requests``, so a script does not depend on how
+    many pings a slow tool call saw.  A test serves with a subclass of its
+    own: ``type("Handler", (PingAnsweringHandler,), {"pings": [], "ping_body": body})``.
+    """
+
+    ping_body: bytes = b""
+    pings: list[dict[str, Any]] = []
+
+    def do_POST(self) -> None:  # noqa: N802
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        request = json.loads(raw)
+        if request.get("max_output_tokens") != 1:
+            # Not a ping: the scripted answer, from the request read again.
+            self.rfile = io.BytesIO(raw)
+            super().do_POST()
+            return
+        cls = type(self)
+        with cls.lock:
+            cls.pings.append(request)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(cls.ping_body)))
+        self.end_headers()
+        self.wfile.write(cls.ping_body)

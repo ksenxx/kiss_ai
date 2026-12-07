@@ -24,7 +24,7 @@ import time
 from typing import Any
 
 from kiss.core.brand import PRODUCT_NAME
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.server.install_problems import marker_is_fresh
 
 VSCODE_RETIRED_FLAG = ".vscode-retired"
@@ -48,9 +48,9 @@ def vscode_retired_notice(loopback_url: str) -> dict[str, Any] | None:
         loopback_url: The daemon's ``http://127.0.0.1:PORT`` URL the
             notice sends the user to.
     """
-    if (kiss_home() / VSCODE_RETIRED_DISMISSED).exists():
+    if (machine_home() / VSCODE_RETIRED_DISMISSED).exists():
         return None
-    if not marker_is_fresh(kiss_home() / VSCODE_RETIRED_FLAG):
+    if not marker_is_fresh(machine_home() / VSCODE_RETIRED_FLAG):
         return None
     return {
         "type": "notification",
@@ -72,7 +72,7 @@ def dismiss_vscode_retired_notice() -> None:
     Best-effort, like the tips opt-out: an unwritable ``$KISS_HOME``
     only means the notice may show again until the flag goes stale.
     """
-    marker = kiss_home() / VSCODE_RETIRED_DISMISSED
+    marker = machine_home() / VSCODE_RETIRED_DISMISSED
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n")

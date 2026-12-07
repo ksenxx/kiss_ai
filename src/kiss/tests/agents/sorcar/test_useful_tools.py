@@ -1128,6 +1128,11 @@ class TestBashUntil:
 
 _REWRITE_FILES = (str(useful_tools.__file__), os.path.dirname(str(pathlib.__file__)))
 
+# The standard library's ``Thread.start``, named before any test runs: a daemon
+# started in this process leaves a stand-in on ``threading.Thread.start`` for
+# good (``kiss.core.user_context.inherit_in_threads``), which calls this one.
+_THREAD_START = threading.Thread.start
+
 
 def _in_tool_code(frame: Any) -> bool:
     """Whether *frame* runs the tool's own code or ``pathlib`` (the in-place ``write_text``)."""
@@ -1310,11 +1315,11 @@ class TestInterruptedWrites:
         os.link(path, temp_test_dir / "other-name")  # the Write goes in place, through the link
         ut = UsefulTools(work_dir=str(temp_test_dir))
         ut.Read(str(path))
-        lines, first = inspect.getsourcelines(threading.Thread.start)
+        lines, first = inspect.getsourcelines(_THREAD_START)
         created = first + next(i for i, line in enumerate(lines) if "_started.wait()" in line)
 
         def thread_created(frame: Any) -> bool:
-            return frame.f_code is threading.Thread.start.__code__ and frame.f_lineno == created
+            return frame.f_code is _THREAD_START.__code__ and frame.f_lineno == created
 
         def run() -> str:
             return ut.Write(str(path), "new\n")

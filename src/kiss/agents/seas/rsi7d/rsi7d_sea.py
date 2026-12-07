@@ -152,7 +152,7 @@ from kiss.agents.sorcar.git_worktree import (
     strip_worktree_suffix,
 )
 from kiss.core.brand import HOME_DIR, render_brand
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.memoryfield.evaluate import TASK_ERROR_RE, is_failed_result
 from kiss.core.utils import rmtree_force
@@ -454,8 +454,7 @@ Read them with `sorcar_text(target)` (code with Read/grep). Change them only wit
 - A bucket attributed "(system prompt signature)" whose `sea_findings` tool_calls name tools
   the SEA lacks (`ask` with Bash/Edit/Read) is misattributed: the signature came from text
   shared with the plain prompt. Fix `_signatures` / `_distinctive_prefix` in rsi7d_sea.py,
-  never patch that SEA for those runs (2026-10-25 sweep 23b4cc21: 679 plain runs under
-  `ask`, 1 under `sorcar`).
+  never patch that SEA for those runs (sweep 23b4cc21: 679 plain runs under `ask`).
 - After `patch_sea_code("rsi7d", ...)` this session's own mining tools still run the code
   loaded at start: check the effect with `uv run python -c "from
   kiss.agents.seas.rsi7d.rsi7d_sea import ..."` printing counts only (never the full
@@ -464,41 +463,45 @@ Read them with `sorcar_text(target)` (code with Read/grep). Change them only wit
   cde195d4 [19]): quote the sweep's own cost as "final figure in task_history", never as a
   number from the running `Budget:` line (32d783fe [63] wrote "running estimate ~$1.9");
   quote every past run's and replay's cost from `run_findings(<finished id>)`.
-- In the `write_autorouter_evidence` table keep every row under 92 characters: name the
-  folded models in a bullet, not in the row (`| others | 5 | sub | 0/0 | - | - | - |`); a
-  longer row is refused and the whole block is re-sent (cde195d4 [10]).
 - Before adding a bullet about a framework mechanism (a gate, a refusal text), confirm it
   still exists in the current code (`grep -rn "<refusal text>" src/kiss`): the summary
-  gate was removed by 1509b8cc0 and restored two days later, so a bullet written against
-  either state alone would have been stale (sweep 23b4cc21).
+  gate was removed by 1509b8cc0 and restored two days later (sweep 23b4cc21); the routers'
+  summary bullets are stripped by `without_summary_rules` when summaries are off.
 - Before `cp` into `reports/`, run `git status --short reports/` and `ls
-  reports/rsi7d-*<date>*`:
-  when a same-day rsi7d report is already staged by a concurrent sweep (two cron
-  dispatches 52 s apart on 2026-10-31, 7a043448 and 8d51f3c8, both wrote
-  `reports/rsi7d-autorouter-2026-10-31.md`; 10-17 left `...-2026-10-17-b.md`), write
+  reports/rsi7d-*<date>*`: when a same-day rsi7d report is already staged by a concurrent
+  sweep (two cron dispatches 52 s apart on 2026-10-31, 7a043448 and 8d51f3c8), write
   `-b` instead of overwriting it.
-- `history.db` holds the runs of every registered machine (merged by
-  `sync_history_and_memory`): one cron job yields one run per machine, so the three
-  same-day autorouter sweeps of 2026-11-07 (3d81cb3f, d84560ab, e3703f57; distinct
-  `owner` ids, e3703f57 in `/Users/ksen/work/kiss`) are not a double dispatch. Check
-  `work_dir` in `task_history` before choosing a replay run: a run whose work dir is
-  another machine's path cannot be cloned or replayed here.
-- When `baseline.md` shows 0 runs for a SEA, do not call `sea_findings` on it: it errors
-  "no runs of SEA '<name>' in the last 7 days" (3d81cb3f [12], d84560ab [20],
-  e3703f57 [13]); write the zero-run note in the report instead.
-- A run whose work dir is a cron scratch dir (`~/.s10s/cron/runs/<job>-<id>`, e.g.
-  git_extract_knowledge 0a2b1cb8 [134]) is in no git repository: `replay_in_clone` and
-  `improve_sea_with_discover` refuse it (sweep 1027f9dc); use `replay_in_place` when the
+- `task_history` lives in `$KISS_HOME/history.db` only: `~/.s10s/sorcar.db` and
+  `~/.s10s/history.db` are 0-byte leftovers (ac362688 [26], [29], [32] spent three calls on
+  them). It holds the runs of every registered machine (merged by
+  `sync_history_and_memory`):
+  one cron job yields one run per machine (three same-day autorouter sweeps on 2026-11-07
+  are not a double dispatch), so check `work_dir` before choosing a replay run: a run whose
+  work dir is another machine's path (`/Users/ksen/work/kiss`) cannot be cloned here.
+- A run whose work dir is a cron scratch dir (`$KISS_HOME/cron/runs/<job>-<id>`, e.g.
+  git_extract_knowledge 0a2b1cb8 [134], e0432018) is in no git repository: `replay_in_clone`
+  and `improve_sea_with_discover` refuse it (sweep 1027f9dc); use `replay_in_place` when the
   task changes nothing on disk, else patch the prompt unverified.
-- `write_autorouter_evidence` counts its 66-character stamp line against the 2,500 cap:
-  write the block to `<scratch dir>/rsi7d/evidence.md`, `wc -c` it, and call the tool only
-  when the file is at most 2,430 bytes (8a8aacf9 [56] sent 2,529 and b4c5f863 [49] 2,560
-  characters, both refused and re-sent).
+- `write_autorouter_evidence` counts its 66-character stamp line against the 2,500 cap and
+  refuses any row of 92 characters or more: write the block to
+  `<scratch dir>/rsi7d/evidence.md`, name the folded models in a bullet (not in the `others`
+  row), `wc -c` it and `awk 'length>91'` it in one call, and send it only when the file is
+  at
+  most 2,430 bytes (8a8aacf9 [56] and b4c5f863 [49] were refused and re-sent; cde195d4 [10]
+  on a long row); check the live `observed_evidence()` length once, not twice (ac362688
+  [84], [87]).
 - For the baseline, run `_sea_runs(7)` from `rsi7d_sea` in one `uv run python` script
-  that writes `<scratch dir>/rsi7d/baseline.md` (per-SEA stats table) and
-  `<scratch dir>/rsi7d/runs-detail.md` (failed, unsuccessful and costliest runs) and prints
-  only the table: the raw `sea_runs()` JSON is about 220k characters (02fd7869, 8a8aacf9 and
-  b4c5f863 each pulled it into context for a 3-run SEA).
+  that writes `<scratch dir>/rsi7d/baseline.md` (per-SEA stats table, `median_s_per_step`
+  from `stats`) and `<scratch dir>/rsi7d/runs-detail.md` (failed, unsuccessful and costliest
+  runs) and prints only the table: the raw `sea_runs()` JSON is about 220k characters
+  (02fd7869, 8a8aacf9 and b4c5f863 each pulled it into context for a 3-run SEA). A SEA the
+  table shows with 0 runs gets no `sea_findings` call (it errors; 3d81cb3f [12]).
+- Pick the discover replay by cost and signal: `improve_sea_with_discover` spends
+  `rounds` + 2 replays, so with a replay cap in the task text ($40) only a run under a
+  tenth of it fits (sweep 87139c83 took bestrouter's 92be133f at $1.94, not ea079249 at
+  $76.40, both carrying the same refusals). A replay clone sits at a detached commit, so
+  `create_worktree` cannot run there: bullets about worktree paths or `commit_and_merge`
+  come back "not exercised" (abcf9bc1 edited in place); say so in the report.
 - A SEA whose `prompt_constant` is empty in `indexed_seas()` (gepa: `system_prompt`
   returns `... + GEPA_INSTRUCTIONS + "\\n"`) takes no `patch_sea_prompt`; do not splice
   prompt text with `patch_sea_code` either (test_gepa_sea asserts the text ends with the
@@ -2513,7 +2516,7 @@ def tune_sea_settings(name: str, days: float = DEFAULT_DAYS) -> str:
 
 def _change_log() -> Path:
     """Return the settings change log (under the Sorcar home, so it outlives this checkout)."""
-    return sea_tuning.change_log_path(kiss_home())
+    return sea_tuning.change_log_path(machine_home())
 
 
 def _tools_used(task_ids: list[str]) -> Counter[str]:
@@ -2732,7 +2735,7 @@ def write_autorouter_evidence(text: str) -> str:
             f"autorouter prompt takes at most {EVIDENCE_MAX_CHARS}. Drop the rows of models "
             "with fewer than 10 tasks, keep at most 5 bullets, and shorten the prose."
         )
-    path = kiss_home() / EVIDENCE_NAME
+    path = machine_home() / EVIDENCE_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     with rename_lock(str(path)):
         replace_note(str(path), content)

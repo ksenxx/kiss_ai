@@ -26,12 +26,23 @@ The server certificate follows the constraints Apple documents for
 locally trusted certificates (validity at most 825 days, a SAN, the
 ``serverAuth`` extended key usage, an RSA >= 2048 or ECC key, SHA-2
 signature); Safari and iOS refuse certificates that violate them even
-when the root is trusted.  Both keys are ECDSA P-256: generating one
-takes milliseconds, so re-issuing the server certificate on a LAN IP
-change never stalls the daemon (an RSA key generation would hold the
-GIL for a noticeable fraction of a second).  The CA carries a Common
-Name because iOS lists trusted roots by it under Settings > General >
-About > Certificate Trust Settings.
+when the root is trusted.  Every key made here is ECDSA P-384 and signs
+with SHA-384: the strongest pair browsers accept in a certificate (CNSA
+1.0; no browser takes an ML-DSA certificate yet).  Generating one takes
+milliseconds, so re-issuing the server certificate on a LAN IP change
+never stalls the daemon (an RSA key generation would hold the GIL for a
+noticeable fraction of a second).  A CA or a certificate that an earlier
+version made with a P-256 key stays in use until it is renewed for
+another reason: replacing a CA would undo the trust of every browser and
+enrolled machine.  Such a CA goes on signing with SHA-256, the hash that
+belongs to its curve.  The CA carries a Common Name because iOS lists
+trusted roots by it under Settings > General > About > Certificate Trust
+Settings.
+
+:func:`apply_tls_policy` is the TLS policy of every first-party
+connection (the daemon's listener, its local clients, machine links,
+the requests to the KISS relay): the one place that names a TLS version,
+a key-exchange group or a cipher suite.
 """
 
 from __future__ import annotations
@@ -42,6 +53,7 @@ import logging
 import os
 import re
 import socket
+import ssl
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -81,8 +93,57 @@ CA_VALIDITY_DAYS = 3650
 SERVER_CERT_VALIDITY_DAYS = 820
 RENEWAL_THRESHOLD_DAYS = 30
 
+TLS_GROUPS = "MLKEM1024:SecP384r1MLKEM1024/X25519MLKEM768/secp384r1"
+"""The key-exchange groups of a first-party TLS context, most wanted first.
+
+In the syntax of OpenSSL 3.5: ``/`` separates classes of preference.  The
+first class is ML-KEM-1024 alone and with P-384 (CNSA 2.0); then the
+X25519 and ML-KEM-768 hybrid, the post-quantum group browsers offer; then
+P-384 for a peer that knows no ML-KEM at all.  A server takes a group of
+the first class the client lists, asking the client for another key share
+when it sent none for it (one more round trip), so two endpoints that
+both know ML-KEM-1024 always use it.  A client sends its one key share
+for the first group.  A peer that offers X25519 or P-256 only is refused."""
+
+TLS_SUITES = "TLS_AES_256_GCM_SHA384"
+"""The TLS 1.3 cipher suites of a first-party TLS context: the one of CNSA."""
+
 _CA_COMMON_NAME_PREFIX = f"{PRODUCT_NAME} Local CA"
 _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
+
+
+def apply_tls_policy(ctx: ssl.SSLContext) -> ssl.SSLContext:
+    """Bring *ctx* to the TLS policy of first-party connections and return it.
+
+    TLS 1.3 becomes the oldest version *ctx* speaks, for a server and for
+    a client context alike.  Where the interpreter can name them (Python
+    3.15: ``SSLContext.set_ciphersuites`` and ``set_groups``) the TLS 1.3
+    suites become :data:`TLS_SUITES` and the key-exchange groups
+    :data:`TLS_GROUPS`.  An OpenSSL that does not know the groups (before
+    3.5) keeps its own, and so does every older Python, whose ``ssl``
+    module cannot name a group: OpenSSL 3.5 then offers and prefers the
+    X25519 and ML-KEM-768 hybrid with ``TLS_AES_256_GCM_SHA384`` by
+    itself.  Nothing *ctx* already refuses is admitted.
+
+    Args:
+        ctx: A context that connects two parts of KISS.  Not one that
+            dials an outside server: one that offers X25519 or P-256 only
+            would be refused.
+
+    Returns:
+        *ctx*.
+    """
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    set_suites = getattr(ctx, "set_ciphersuites", None)
+    if set_suites:
+        set_suites(TLS_SUITES)
+    set_groups = getattr(ctx, "set_groups", None)
+    if set_groups:
+        try:
+            set_groups(TLS_GROUPS)
+        except ssl.SSLError:
+            logger.debug("This OpenSSL knows no ML-KEM group; its own groups stay", exc_info=True)
+    return ctx
 
 
 def _now() -> datetime.datetime:
@@ -141,13 +202,24 @@ def _load_certificate(path: Path) -> x509.Certificate:
 
 
 def _generate_key() -> ec.EllipticCurvePrivateKey:
-    return ec.generate_private_key(ec.SECP256R1())
+    """Return a new private key for a certificate this module issues: ECDSA P-384."""
+    return ec.generate_private_key(ec.SECP384R1())
+
+
+def _signing_hash(key: ec.EllipticCurvePrivateKey) -> hashes.SHA256 | hashes.SHA384:
+    """Return the hash *key* signs a certificate with: SHA-384.
+
+    SHA-256 for the P-256 key of a CA that an earlier version made: the
+    hash that belongs to that curve, and what every certificate of that
+    CA was signed with so far.
+    """
+    return hashes.SHA256() if isinstance(key.curve, ec.SECP256R1) else hashes.SHA384()
 
 
 def generate_local_ca(
     ca_cert_path: Path, ca_key_path: Path,
 ) -> tuple[x509.Certificate, ec.EllipticCurvePrivateKey]:
-    """Generate the machine-local root CA (ECDSA P-256, 10 years).
+    """Generate the machine-local root CA (ECDSA P-384 with SHA-384, 10 years).
 
     The Common Name embeds the hostname so a phone that trusts CAs from
     several machines can tell them apart.  ``pathlen 0`` means the CA
@@ -195,7 +267,7 @@ def generate_local_ca(
             x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
             critical=False,
         )
-        .sign(key, hashes.SHA256())
+        .sign(key, _signing_hash(key))
     )
     _write_private_key(ca_key_path, key)
     _write_certificate(ca_cert_path, cert)
@@ -247,7 +319,7 @@ def issue_server_cert(
 ) -> None:
     """Issue the server certificate signed by the local CA.
 
-    ECDSA P-256 key, 820-day validity, ``digitalSignature`` key usage
+    ECDSA P-384 key, 820-day validity, ``digitalSignature`` key usage
     (RFC 5480 forbids ``keyEncipherment`` on EC keys), ``serverAuth``
     extended key usage, SAN listing *dns_names* and *ips* (see
     :func:`server_cert_names`).  The key is written before the
@@ -284,7 +356,9 @@ def issue_leaf[Key: (ec.EllipticCurvePrivateKey, rsa.RSAPrivateKey)](
     """Write an end-entity certificate for *key* signed by the CA, and *key* (key file first).
 
     Valid for :data:`SERVER_CERT_VALIDITY_DAYS`, with the
-    ``digitalSignature`` key usage and one extended key usage.
+    ``digitalSignature`` key usage and one extended key usage.  The CA
+    signs with SHA-384 (SHA-256 while its key is still a P-256 key of an
+    earlier version).
 
     Args:
         cert_path: Where to write the PEM certificate.
@@ -340,7 +414,7 @@ def issue_leaf[Key: (ec.EllipticCurvePrivateKey, rsa.RSAPrivateKey)](
             x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
             critical=False,
         )
-        .sign(ca_key, hashes.SHA256())
+        .sign(ca_key, _signing_hash(ca_key))
     )
     _write_private_key(key_path, key)
     _write_certificate(cert_path, cert)

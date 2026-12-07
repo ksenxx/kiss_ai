@@ -247,7 +247,7 @@ def test_scratch_merge_driver_is_not_rewritten_when_present(repo: Path) -> None:
     assert config.stat().st_mtime_ns == 0, ".git/config was rewritten"
     assert _run(repo, "config", "merge.kiss-scratch.driver").strip() == "cp -f %B %A"
     attributes = (repo / ".git" / "info" / "attributes").read_text().splitlines()
-    assert attributes.count("PROGRESS.md merge=kiss-scratch") == 1
+    assert attributes.count("/PROGRESS.md merge=kiss-scratch") == 1
 
 
 def test_scratch_merge_driver_is_repaired_when_changed(repo: Path) -> None:

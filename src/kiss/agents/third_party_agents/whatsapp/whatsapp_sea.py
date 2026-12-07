@@ -22,6 +22,12 @@ Pairing renders the bridge's QR code into a local HTML page
 it in the browser for the user to scan with their phone (WhatsApp →
 Settings → Linked devices → Link a device).
 
+The bridge is one program per machine: it listens on one fixed local
+port, pairs with one phone and lives in a folder the user names.  So in
+this version WhatsApp is the owner's: for a guest of the machine
+(:mod:`kiss.core.guest`) every tool only answers :data:`_GUEST_REFUSAL`
+(``tools_for_current_user``) and the backend does not connect.
+
 Usage::
 
     agent = WhatsAppAgent()
@@ -53,7 +59,9 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
     ToolMethodBackend,
     channel_main,
+    tools_for_current_user,
 )
+from kiss.core import guest
 from kiss.core.browser_handoff import BROWSER_TAB, DEFAULT_BROWSER, open_for_user
 from kiss.core.config import kiss_home
 from kiss.core.processes import kill_process_group, popen_process_group
@@ -73,6 +81,11 @@ _QR_TIMEOUT_MARKER = "Timeout waiting for QR code scan"
 # modules are full/half blocks, so a QR line contains only these 4 chars.
 _QR_LINE_CHARS = frozenset("█▀▄ ")
 _config = ChannelConfig(_WHATSAPP_DIR, ())
+_GUEST_REFUSAL = (
+    "WhatsApp is the owner's on this machine in this version and is not available to a "
+    "guest: its bridge is one program per machine, on one fixed local port and paired "
+    "with one phone. Nothing was started, read or deleted."
+)
 
 
 class WhatsappSea(ChannelSea):
@@ -365,12 +378,22 @@ class WhatsAppChannelBackend(ToolMethodBackend):
     # Channel protocol
     # ------------------------------------------------------------------
 
+    def get_tool_methods(self) -> list:
+        """Return the backend's tools; a guest's only answer that WhatsApp is the owner's."""
+        return tools_for_current_user(super().get_tool_methods(), _GUEST_REFUSAL)
+
     def connect(self) -> bool:
         """Verify the device is paired and the bridge is reachable.
+
+        A guest of the machine is never connected: no database is read
+        and the bridge is not asked.
 
         Returns:
             True on success, False (with ``connection_info``) otherwise.
         """
+        if guest.active():
+            self._connection_info = _GUEST_REFUSAL
+            return False
         _apply_config(self)
         if not self._is_paired():
             self._connection_info = (
@@ -1205,8 +1228,11 @@ class WhatsAppAgent(BaseChannelAgent):
         _apply_config(self._backend)
 
     def _is_authenticated(self) -> bool:
-        """Return True if a WhatsApp device session exists (QR pairing done)."""
-        return bool(self._backend._is_paired())
+        """Return True if a WhatsApp device session exists (QR pairing done).
+
+        Never for a guest of the machine, for whom no database is read.
+        """
+        return not guest.active() and bool(self._backend._is_paired())
 
     def _get_auth_tools(self) -> list:
         """Return WhatsApp bridge setup, pairing, and lifecycle tool functions."""
@@ -1589,15 +1615,18 @@ class WhatsAppAgent(BaseChannelAgent):
                 "WhatsApp -> Settings -> Linked devices."
             )
 
-        return [
-            check_whatsapp_auth,
-            authenticate_whatsapp,
-            start_whatsapp_bridge,
-            get_whatsapp_qr_code,
-            wait_for_whatsapp_pairing,
-            stop_whatsapp_bridge,
-            clear_whatsapp_auth,
-        ]
+        return tools_for_current_user(
+            [
+                check_whatsapp_auth,
+                authenticate_whatsapp,
+                start_whatsapp_bridge,
+                get_whatsapp_qr_code,
+                wait_for_whatsapp_pairing,
+                stop_whatsapp_bridge,
+                clear_whatsapp_auth,
+            ],
+            _GUEST_REFUSAL,
+        )
 
 
 def _make_backend() -> WhatsAppChannelBackend:

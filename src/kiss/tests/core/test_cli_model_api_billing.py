@@ -1097,8 +1097,12 @@ def test_codex_default_model_ends_the_app_server_when_its_reader_cannot_start(
 
     def fail_the_reader_start(frame: FrameType, event: str, arg: Any) -> None:
         caller = frame.f_back
-        # The reader is started with the task's Stop held back.
-        if caller and caller.f_code is tool_interrupt.call_without_injection.__code__:
+        # The reader is started with the task's Stop held back, and through
+        # the stand-in a daemon started in this process leaves on
+        # ``threading.Thread.start`` (``user_context.inherit_in_threads``).
+        while caller and caller.f_code in (
+            tool_interrupt.call_without_injection.__code__, threading.Thread.start.__code__,
+        ):
             caller = caller.f_back
         if event == "return" and frame.f_code is processes.popen_process_group.__code__:
             spawned.append(arg)

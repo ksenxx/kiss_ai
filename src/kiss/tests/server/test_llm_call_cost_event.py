@@ -128,7 +128,7 @@ class TestAgentEmitsLlmCall:
         assert call["input_tokens"] == 1000
         assert call["output_tokens"] == 100
         assert call["cache_read"] == 300
-        assert call["cache_write"] == 20
+        assert call["cache_write"] == 20 and "cache_write_long" not in call
         assert call["cost"] == pytest.approx(expected_cost)
         assert call["cost"] == pytest.approx(agent.budget_used)
         assert isinstance(call["duration_ms"], int) and call["duration_ms"] >= 0
@@ -143,6 +143,20 @@ class TestAgentEmitsLlmCall:
             # when the response names no reason, as the stub does).
             "stop_reason": None,
         }
+
+    def test_long_lived_cache_writes_are_recorded_beside_the_total(self) -> None:
+        # ``cache_write`` stays the total, so a reader that knows nothing of
+        # lifetimes still counts every written token; the part written for
+        # the provider's long lifetime (an hour on Anthropic, twelve on
+        # OpenAI), billed at its own price, is recorded when there is one.
+        printer = _recording_printer()
+        agent = _agent(_ScriptedModel((1000, 100, 300, 20, 500)), printer)
+        agent._execute_step()
+        (call,) = [e for e in printer.stop_recording() if e["type"] == "llm_call"]
+        assert (call["cache_write"], call["cache_write_long"]) == (520, 500)
+        assert call["cost"] == pytest.approx(calculate_cost("gpt-4o-mini", 1000, 100, 300, 20, 500))
+        assert agent.last_call_usage is not None
+        assert agent.last_call_usage["cache_write_long"] == 500
 
     def test_seven_field_usage_and_no_printer(self) -> None:
         agent = _agent(_ScriptedModel((10, 5, 0, 0, 0, 7, 3)), None)

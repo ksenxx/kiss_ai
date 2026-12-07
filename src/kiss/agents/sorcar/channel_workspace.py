@@ -29,6 +29,13 @@ finish (or its timeout expires), because overwriting the exported
 value would hand the running launches the wrong account's
 credentials.
 
+That variable is the owner's.  A guest's run
+(:mod:`kiss.core.user_context`) keeps its workspace on its own thread
+and nowhere else: it is neither exported nor counted, so one user's
+choice never reaches another user's run and no user waits for another.
+A channel's ``tools()`` asks :func:`active_workspace`, which answers
+from the thread for a guest and from the variable for the owner.
+
 The helpers live in the sorcar layer so the daemon and the dispatch
 tool can use them without importing
 ``kiss.agents.third_party_agents`` (see the layering invariant in
@@ -42,6 +49,7 @@ import os
 import threading
 import time
 
+from kiss.core import user_context
 from kiss.core.locked import locked_call
 
 logger = logging.getLogger(__name__)
@@ -71,7 +79,21 @@ _HELD = threading.local()
 
 def held_workspace() -> str:
     """Return the workspace the calling thread entered and has not exited yet, else ``""``."""
-    return str(getattr(_HELD, "workspace", "") or "")
+    return str(getattr(_HELD, "private", "") or getattr(_HELD, "workspace", "") or "")
+
+
+def active_workspace() -> str:
+    """Return the workspace a channel's ``tools()`` built on this thread loads.
+
+    Returns:
+        For a guest's run the workspace its thread entered, for the
+        owner's the exported one; ``"default"`` when there is none.  A
+        guest's run never reads the exported value, which is the choice
+        of a run of the owner.
+    """
+    if user_context.current() is not None:
+        return str(getattr(_HELD, "private", "") or "default")
+    return os.environ.get(WORKSPACE_ENV_VAR, "default") or "default"
 
 
 def enter_workspace(workspace: str, timeout: float = WORKSPACE_WAIT_TIMEOUT_SECONDS) -> bool:
@@ -83,7 +105,8 @@ def enter_workspace(workspace: str, timeout: float = WORKSPACE_WAIT_TIMEOUT_SECO
     ``tools()`` read THIS launch's workspace and load the wrong
     account's credentials.  This call therefore blocks until no other
     workspace is active (same-workspace launches overlap freely via
-    the reference count) or *timeout* expires.
+    the reference count) or *timeout* expires.  A guest's launch is
+    entered at once and only recorded on its thread (module docstring).
 
     Args:
         workspace: The launching agent's workspace identifier.
@@ -98,6 +121,9 @@ def enter_workspace(workspace: str, timeout: float = WORKSPACE_WAIT_TIMEOUT_SECO
         active (nothing was entered — the caller must not launch, and
         must not call :func:`exit_workspace`).
     """
+    if user_context.current() is not None:
+        _HELD.private = workspace
+        return True
     deadline = time.monotonic() + timeout
     return locked_call(_WORKSPACE_COND, _enter_workspace_locked, workspace, deadline)
 
@@ -149,11 +175,16 @@ def exit_workspace(workspace: str) -> None:
     """Mark a launch's workspace inactive and clean up the env var.
 
     When the last active launch finishes the env var is removed and
-    launches blocked in :func:`enter_workspace` are woken up.
+    launches blocked in :func:`enter_workspace` are woken up.  A
+    guest's hold, which was never exported, is only taken off its
+    thread (whether or not the guest context is still current).
 
     Args:
         workspace: The workspace passed to :func:`enter_workspace`.
     """
+    if workspace and getattr(_HELD, "private", "") == workspace:
+        _HELD.private = ""
+        return
     locked_call(_WORKSPACE_COND, _exit_workspace_locked, workspace)
 
 

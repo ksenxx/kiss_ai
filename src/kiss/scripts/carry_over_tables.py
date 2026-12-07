@@ -21,8 +21,10 @@ and two more that record what the user deleted (``deleted_tasks`` and
 ``deleted_chats``, see ``sync_db.py``), which a sync moves but a
 replacement that skipped the sync -- the old database could not be
 merged from -- would lose.  The projects of the Projects page
-(``projects``: name, description, settings, pin) are the machine's own
-too and are carried the same way.
+(``projects``: name, description, settings, pin, creator) are the
+machine's own too and are carried the same way, and so is what the
+machine's users share with each other (``shares``) and whose each chat
+is (``chat_owners``).
 
 When a deploy has to replace a database wholesale instead of merging
 into it, those tables would be replaced along with it -- the
@@ -38,9 +40,14 @@ over the same chats, in place of what came with the replacement.  The
 deletions carried over are then carried out on the new database, as a sync
 would: a task the old database had deleted does not come back in the
 new one, nor does what the web app deletes with it -- the tasks of a
-deleted chat, the sub-tasks of a deleted task.  Nothing else is ever
-lowered or deleted, so running it twice changes nothing the second
-time.
+deleted chat, the sub-tasks of a deleted task, the shares of either,
+what a share of a deleted task in full mode allowed its grantee and
+the record of whose a deleted chat was.  A share that so ends as soon
+as it has been carried over is recorded in the new database
+(``ended_shares``), because the old one, which is only read, goes on
+holding it: a repeat of the run does not carry it again.  Nothing else
+is ever lowered or deleted, so running it twice changes nothing the
+second time.
 
 Usage:
     python3 carry_over_tables.py OLD_DATABASE NEW_DATABASE
@@ -49,9 +56,10 @@ The number of rows inserted and raised is printed.  An old database that
 cannot be opened is not an error -- that is exactly why it was replaced
 -- and leaves the new one untouched.  It is stdlib-only and
 self-contained so that it can be piped straight into a remote
-``python3`` over ssh.  ``sync_db.py`` runs :func:`spread_deletions` of
-this file too, so that a merge and a replacement take the same tasks
-with a deletion, and ships the file with itself for that.
+``python3`` over ssh.  ``sync_db.py`` runs :func:`spread_deletions`,
+:func:`end_follow_up_shares` and :func:`forget_deleted` of this file
+too, so that a merge and a replacement take the same tasks, shares and
+owners with a deletion, and ships the file with itself for that.
 """
 
 from __future__ import annotations
@@ -62,15 +70,17 @@ import sqlite3
 import sys
 from pathlib import Path
 
-# The tables no sync moves, each with the column that identifies a row.
+# The tables no sync moves, each with the columns that identify a row.
+# (``shares`` and ``chat_owners`` are carried too, once the deletions are
+# carried out: :func:`carry_over_shares`, :func:`carry_over_chat_owners`.)
 CARRIED_TABLES = {
-    "model_usage": "model",
-    "file_usage": "path",
-    "frequent_tasks": "task",
-    "steer_inputs": "text",
-    "deleted_tasks": "id",
-    "deleted_chats": "chat_id",
-    "projects": "id",
+    "model_usage": ("model",),
+    "file_usage": ("path",),
+    "frequent_tasks": ("task",),
+    "steer_inputs": ("text",),
+    "deleted_tasks": ("id",),
+    "deleted_chats": ("chat_id",),
+    "projects": ("id",),
 }
 # The columns of ``chat_summaries`` that hold what the user set on a chat
 # (its title, its favourite star, its pin, its project), each with the SQL
@@ -98,7 +108,107 @@ PROJECTS_DDL = (
     ' "settings" TEXT NOT NULL DEFAULT \'{}\','
     ' "is_pinned" INTEGER NOT NULL DEFAULT 0,'
     ' "created_at" REAL NOT NULL DEFAULT 0,'
-    ' "updated_at" REAL NOT NULL DEFAULT 0)'
+    ' "updated_at" REAL NOT NULL DEFAULT 0,'
+    ' "user" TEXT DEFAULT \'\')'
+)
+# Who created a project, added to a new database from before projects
+# recorded it (``history_columns.ADDED_PROJECT_COLUMNS`` adds it the same way).
+PROJECT_USER_DDL = 'ALTER TABLE main."projects" ADD COLUMN "user" TEXT DEFAULT \'\''
+# What the machine's users share with each other, created in a new database
+# from before it existed (``persistence._init_tables`` declares it the same way).
+SHARES_DDL = (
+    'CREATE TABLE IF NOT EXISTS main."shares"'
+    ' ("kind" TEXT NOT NULL, "object_id" TEXT NOT NULL, "grantee" TEXT NOT NULL,'
+    ' "mode" TEXT NOT NULL, "granted_by" TEXT NOT NULL, "created_at" REAL NOT NULL,'
+    ' PRIMARY KEY ("kind", "object_id", "grantee"))',
+    'CREATE INDEX IF NOT EXISTS main."idx_shares_grantee" ON "shares" ("grantee", "kind")',
+)
+# Whose each chat is (``history_columns.OWNER_DDL`` declares it the same way).
+OWNERS_DDL = (
+    'CREATE TABLE IF NOT EXISTS main."chat_owners"'
+    ' ("chat_id" TEXT PRIMARY KEY, "user" TEXT NOT NULL DEFAULT \'\')'
+)
+# The row ``o`` of the old database's ``shares`` names a task, a chat or a
+# project the new database holds; the same of a row of its ``chat_owners``.
+SHARED_THING_IS_THERE = (
+    ' AND CASE o."kind"'
+    " WHEN 'task' THEN EXISTS"
+    ' (SELECT 1 FROM main."task_history" t WHERE t."id" = o."object_id")'
+    " WHEN 'chat' THEN EXISTS"
+    ' (SELECT 1 FROM main."task_history" t WHERE t."chat_id" = o."object_id")'
+    " WHEN 'project' THEN EXISTS"
+    ' (SELECT 1 FROM main."projects" p WHERE p."id" = o."object_id")'
+    " ELSE 0 END"
+)
+OWNED_CHAT_IS_THERE = (
+    ' AND EXISTS (SELECT 1 FROM main."task_history" t WHERE t."chat_id" = o."chat_id")'
+)
+# What ends with a share of a task in full mode: the shares in full mode that
+# its grantee (the first two parameters) got on the tasks they added to the
+# task's chat (the third) after it.  The web app's rule for a share that is
+# lowered or removed and for one that goes with its task
+# (``persistence._end_follow_up_shares``).
+END_FOLLOW_UP_SHARES = (
+    'DELETE FROM main."shares" WHERE "kind" = \'task\' AND "mode" = \'full\' AND "grantee" = ?'
+    ' AND "object_id" IN'
+    ' (SELECT "id" FROM main."task_history" WHERE "user" = ? AND "chat_id" = ?)'
+)
+# The same in a new database from before tasks recorded their user: the old
+# one says whose each task is, the new one still says which chat it is in.
+# The old row speaks for its own task only: under a reused id
+# (``temp."_reused_ids"``, :func:`_note_reused_ids`) the new database holds
+# another task, and whose that one is nobody says.
+END_FOLLOW_UP_SHARES_OLD_SAYS_WHOSE = (
+    'DELETE FROM main."shares" WHERE "kind" = \'task\' AND "mode" = \'full\' AND "grantee" = ?'
+    ' AND "object_id" IN'
+    ' (SELECT t."id" FROM main."task_history" t JOIN old."task_history" o ON o."id" = t."id"'
+    ' WHERE o."user" = ? AND t."chat_id" = ?'
+    ' AND t."id" NOT IN (SELECT "id" FROM temp."_reused_ids"))'
+)
+# The reused ids: a recorded deletion dates the old database's row ``o`` and
+# not the new one's ``t`` (``{old_started}``, ``{new_started}``:
+# :func:`_started`), so the two are different tasks.
+REUSED_IDS = (
+    'SELECT t."id" FROM main."task_history" t JOIN old."task_history" o ON o."id" = t."id"'
+    ' JOIN main."deleted_tasks" x ON x."id" = t."id"'
+    ' WHERE x."deleted_ts" > {old_started} AND x."deleted_ts" <= {new_started}'
+)
+# The old database at hand, as SQLite names its file: the same name however
+# the command line named the file, another name for a copy of it.
+OLD_DATABASE = '(SELECT "file" FROM pragma_database_list WHERE "name" = \'old\')'
+# The shares in full mode of an old database that ended as soon as they were
+# carried over (:func:`carry_over_shares`), each told by the file it was read
+# from and the moment it was made.  That file, which is only read, goes on
+# holding them: the table keeps a repeat of the run from bringing them back.
+# It bars nothing else: a share of the same task with the same user in
+# another mode, made at another moment or held by another old database is
+# another share, and what the new database or a later replacement shares
+# itself stays shared.  The table is created with its first row, and only
+# this script reads it.
+ENDED_DDL = (
+    'CREATE TABLE IF NOT EXISTS main."ended_shares"'
+    ' ("old_database" TEXT NOT NULL, "kind" TEXT NOT NULL, "object_id" TEXT NOT NULL,'
+    ' "grantee" TEXT NOT NULL, "created_at" REAL NOT NULL,'
+    ' PRIMARY KEY ("old_database", "kind", "object_id", "grantee", "created_at"))'
+)
+# The row ``o`` of the old database's ``shares`` is none of them.
+NOT_ENDED_BEFORE = (
+    ' AND (o."mode" != \'full\' OR NOT EXISTS (SELECT 1 FROM main."ended_shares" e'
+    f' WHERE e."old_database" = {OLD_DATABASE} AND e."kind" = o."kind"'
+    ' AND e."object_id" = o."object_id" AND e."grantee" = o."grantee"'
+    ' AND e."created_at" = o."created_at"))'
+)
+# Records them, once the shares are carried and what was to end has ended: the
+# shares in full mode that the old database holds of tasks that are there, and
+# the new one does not hold.
+RECORD_ENDED = (
+    'INSERT OR IGNORE INTO main."ended_shares"'
+    f' SELECT {OLD_DATABASE}, o."kind", o."object_id", o."grantee", o."created_at"'
+    ' FROM old."shares" o'
+    " WHERE o.\"kind\" = 'task' AND o.\"mode\" = 'full'"
+    + SHARED_THING_IS_THERE
+    + ' AND NOT EXISTS (SELECT 1 FROM main."shares" m WHERE m."kind" = o."kind"'
+    ' AND m."object_id" = o."object_id" AND m."grantee" = o."grantee")'
 )
 NUMERIC_TYPES = ("INT", "REAL", "FLOA", "DOUB", "NUM", "DEC")
 # How long after it began a sub-task younger than its parent's deletion is
@@ -155,50 +265,60 @@ def _is_numeric(declared_type: str) -> bool:
     return any(marker in declared_type for marker in NUMERIC_TYPES)
 
 
-def carry_over_table(con: sqlite3.Connection, table: str, key: str) -> tuple[int, int]:
+def carry_over_table(
+    con: sqlite3.Connection, table: str, key: tuple[str, ...], only: str = ""
+) -> tuple[int, int]:
     """Insert the rows one table lacks and raise its numeric columns.
+
+    A column only the new table has -- one a later release added, like
+    the creator of a project -- holds its default in the rows inserted.
+    A table the old database has a column of that the new one cannot
+    hold is left alone.
 
     Args:
         con: Connection to the new database with the old one attached as
             ``old``.
         table: Table to carry over.
-        key: Column that identifies a row in it.
+        key: The columns that together identify a row in it.
+        only: SQL led by ``AND`` that a row ``o`` of the old table must
+            meet to be inserted or raised from; empty for every row.
 
     Returns:
         The number of rows inserted and the number of rows raised.
     """
     new_columns = _columns(con, "main", table)
-    old_columns = _columns(con, "old", table)
-    if not new_columns or [c[0] for c in new_columns] != [c[0] for c in old_columns]:
+    old_names = {name for name, _, _ in _columns(con, "old", table)}
+    if not old_names or not old_names <= {name for name, _, _ in new_columns}:
         return 0, 0
-    names = [name for name, _, is_rowid in new_columns if not is_rowid]
-    if key not in names:
+    names = [name for name, _, is_rowid in new_columns if not is_rowid and name in old_names]
+    if not set(key) <= set(names):
         return 0, 0
     selection = ", ".join(quote(name) for name in names)
     # A row whose key is NULL cannot be matched against anything -- SQL equality
     # never holds for NULL -- so it would be inserted again on every run, and
     # would be refused outright by a schema that has since made the column NOT
     # NULL.  It is a tally of nothing in particular; it stays where it is.
+    keyed = " AND ".join(f"o.{quote(column)} IS NOT NULL" for column in key)
+    same_row = " AND ".join(f"o.{quote(column)} = m.{quote(column)}" for column in key)
     inserted = con.execute(
         f"INSERT INTO main.{quote(table)} ({selection})"
         f" SELECT {', '.join('o.' + quote(name) for name in names)}"
-        f" FROM old.{quote(table)} o WHERE o.{quote(key)} IS NOT NULL"
-        f" AND NOT EXISTS (SELECT 1 FROM main.{quote(table)} m"
-        f" WHERE m.{quote(key)} = o.{quote(key)})"
+        f" FROM old.{quote(table)} o WHERE {keyed}{only}"
+        f" AND NOT EXISTS (SELECT 1 FROM main.{quote(table)} m WHERE {same_row})"
     ).rowcount
     raisable = [
         name
         for name, declared, _ in new_columns
-        if name != key and name in names and _is_numeric(declared)
+        if name not in key and name in names and _is_numeric(declared)
     ]
     if not raisable:
         return max(inserted, 0), 0
     assignments, conditions = [], []
+    this_row = " AND ".join(
+        f"o.{quote(column)} = main.{quote(table)}.{quote(column)}" for column in key
+    )
     for name in raisable:
-        incoming = (
-            f"(SELECT o.{quote(name)} FROM old.{quote(table)} o"
-            f" WHERE o.{quote(key)} = main.{quote(table)}.{quote(key)})"
-        )
+        incoming = f"(SELECT o.{quote(name)} FROM old.{quote(table)} o WHERE {this_row}{only})"
         larger = f"COALESCE({incoming}, 0) > COALESCE({quote(name)}, 0)"
         assignments.append(
             f"{quote(name)} = CASE WHEN {larger} THEN {incoming} ELSE {quote(name)} END"
@@ -269,6 +389,84 @@ def carry_over_chat_column(con: sqlite3.Connection, column: str, unset: str) -> 
         ' AND EXISTS (SELECT 1 FROM main."task_history" t WHERE t."chat_id" = o."chat_id")'
     ).rowcount
     return replaced + added
+
+
+def carry_over_shares(con: sqlite3.Connection) -> tuple[int, int]:
+    """Put back what the machine's users shared with each other.
+
+    Only a share of a task, a chat or a project the new database holds
+    is carried, and the deletions are carried out before this: what a
+    deletion took, and what the replacement never had, stays unshared
+    rather than waiting for something of the same id to appear.  A
+    share of a task in full mode that stays behind so takes with it
+    what it allowed its grantee (:func:`end_follow_up_shares`): that
+    ends in the new database before the carry-over, and again after
+    it for what was just carried, together with what the share of a
+    deleted task had allowed.  What ends after it is not counted, and
+    is recorded (:data:`ENDED_DDL`) so that a repeat of the run does
+    not carry it again.
+
+    Args:
+        con: Connection to the new database with the old one attached as
+            ``old``, its projects carried over and its deletions
+            carried out.
+
+    Returns:
+        The number of shares that came back and the number of rows raised.
+    """
+    if not {"id", "chat_id"} <= {name for name, _, _ in _columns(con, "main", "task_history")}:
+        return 0, 0
+    gone = 'NOT EXISTS (SELECT 1 FROM main."task_history" m WHERE m."id" = s."object_id")'
+    end_follow_up_shares(con, "old", gone)
+    kept = NOT_ENDED_BEFORE if _columns(con, "main", "ended_shares") else ""
+    inserted, raised = carry_over_table(
+        con, "shares", ("kind", "object_id", "grantee"), SHARED_THING_IS_THERE + kept
+    )
+    ended = end_follow_up_shares(con, "old", gone)
+    if ended:
+        con.execute(ENDED_DDL)
+        con.execute(RECORD_ENDED)
+    return inserted - ended, raised
+
+
+def carry_over_chat_owners(con: sqlite3.Connection) -> None:
+    """Carry whose each chat is, and work it out for the chats no row says it of.
+
+    ``chat_owners`` names the user each chat belongs to: the user of
+    its first task.  The web app takes a table it finds in place to be
+    complete, so the new database gets the table only together with a
+    row for every chat it holds: the old database's rows first -- they
+    remember who began a chat even when that task is gone -- then, for
+    each chat still without one, the user of its oldest task that is
+    no sub-agent's, as the web app works it out
+    (``history_columns.record_chat_owners``).  The rows are an index of
+    the tasks, not something the user made, so they are not counted as
+    restored, and none is carried for a chat the new database has no
+    task of.  A new database from before tasks recorded their user is
+    left without the table: the web app adds the column and the table,
+    with its rows, when it opens such a database.
+
+    Args:
+        con: Connection to the new database with the old one attached as
+            ``old``, its deletions carried out.
+    """
+    present = {name for name, _, _ in _columns(con, "main", "task_history")}
+    if not {"chat_id", "user", "parent_task_id", "timestamp"} <= present:
+        return
+    con.execute(OWNERS_DDL)
+    carry_over_table(con, "chat_owners", ("chat_id",), OWNED_CHAT_IS_THERE)
+    chats = con.execute(
+        'SELECT DISTINCT "chat_id" FROM main."task_history"'
+        " WHERE \"chat_id\" IS NOT NULL AND \"chat_id\" != ''"
+        ' AND "chat_id" NOT IN (SELECT "chat_id" FROM main."chat_owners")'
+    ).fetchall()
+    con.executemany(
+        'INSERT OR IGNORE INTO main."chat_owners" ("chat_id", "user")'
+        ' SELECT "chat_id", COALESCE("user", \'\') FROM main."task_history"'
+        " WHERE \"chat_id\" = ? AND (\"parent_task_id\" IS NULL OR \"parent_task_id\" = '')"
+        ' ORDER BY "timestamp" ASC, rowid ASC LIMIT 1',
+        chats,
+    )
 
 
 def _started(alias: str, columns: set[str]) -> str:
@@ -373,6 +571,164 @@ def spread_deletions(con: sqlite3.Connection, columns: dict[str, set[str]]) -> N
     con.execute('DROP TABLE temp."_spread_frontier"')
 
 
+def _note_reused_ids(con: sqlite3.Connection, present: set[str], theirs: set[str]) -> None:
+    """Note the ids under which the new database holds another task than the old one.
+
+    A recorded deletion that dates the old database's row and not the
+    new one's tells two tasks of one id apart: a reused id is a new
+    task.  A row is dated by the deletion of its task, of its chat or
+    of its parent task, so the deletions are spread over the old
+    database's rows as they were over the new one's
+    (:func:`spread_deletions`) -- and taken back once the ids are
+    read: those rows are not the new database's, and a record of them
+    is not its to keep.  The ids are left in ``temp."_reused_ids"``
+    for :data:`END_FOLLOW_UP_SHARES_OLD_SAYS_WHOSE`.
+
+    Args:
+        con: Connection to the new database with the old one attached as
+            ``old``, its deletion records spread over its own rows.
+        present: The columns of the new database's ``task_history``.
+        theirs: The columns of the old database's ``task_history``.
+    """
+    con.execute("SAVEPOINT reused_ids")
+    spread_deletions(con, {"old": theirs})
+    reused = con.execute(
+        REUSED_IDS.format(old_started=_started("o", theirs), new_started=_started("t", present))
+    ).fetchall()
+    con.execute("ROLLBACK TO reused_ids")
+    con.execute("RELEASE reused_ids")
+    con.execute('CREATE TEMP TABLE IF NOT EXISTS "_reused_ids" ("id")')
+    con.execute('DELETE FROM temp."_reused_ids"')
+    con.executemany('INSERT INTO temp."_reused_ids" VALUES (?)', reused)
+
+
+def _ends_follow_ups(con: sqlite3.Connection) -> str:
+    """Return the statement that ends follow-up shares in the new database.
+
+    The new database says which tasks are in a chat, and whose each is
+    (:data:`END_FOLLOW_UP_SHARES`).  One from before tasks recorded
+    their user cannot say whose a task is, and the database it
+    replaced can, of the tasks that are its own
+    (:func:`_note_reused_ids`), when it is attached and its tasks
+    record it (:data:`END_FOLLOW_UP_SHARES_OLD_SAYS_WHOSE`).
+
+    Args:
+        con: Connection to the new database, the old one attached as
+            ``old`` or not.
+
+    Returns:
+        The statement, or the empty string when the new database
+        cannot say the chat of a task or neither can say whose it is.
+    """
+    present = {name for name, _, _ in _columns(con, "main", "task_history")}
+    if not {"id", "chat_id"} <= present:
+        return ""
+    if "user" in present:
+        return END_FOLLOW_UP_SHARES
+    if "old" not in {str(row[1]) for row in con.execute("PRAGMA database_list")}:
+        return ""
+    theirs = {name for name, _, _ in _columns(con, "old", "task_history")}
+    if not {"id", "user"} <= theirs:
+        return ""
+    _note_reused_ids(con, present, theirs)
+    return END_FOLLOW_UP_SHARES_OLD_SAYS_WHOSE
+
+
+def end_follow_up_shares(con: sqlite3.Connection, schema: str, gone: str) -> int:
+    """End what the shares of tasks in full mode that are going allowed their grantees.
+
+    Whoever was shared a task in full mode, and not its chat, got a
+    share in full mode of each task they added to the chat after it
+    (``persistence._share_follow_up``).  The web app ends those with
+    the share, so that they cannot write on; what they added stays
+    theirs to read.  The same is done here (:data:`END_FOLLOW_UP_SHARES`)
+    for each share that goes with its task.  The chat is read from the
+    task's row: this comes before a deletion removes it.
+
+    Whose shares ended, and in which chat, is remembered for as long
+    as the connection is open, and every call ends them all again: a
+    share carried in after the one that allowed it went
+    (:func:`carry_over_shares`) ends as well.
+
+    Each database is asked only for what is read from it.  The one
+    that holds the going shares says the chat of each task; without
+    shares, or from before tasks recorded their chat, it has none
+    going.  Which tasks are in that chat the new database says, and
+    whose each is -- or the old one says whose, when the new one is
+    from before tasks recorded their user (:func:`_ends_follow_ups`);
+    when neither can, nothing ends.
+
+    Args:
+        con: Connection whose ``main`` database holds the shares to end.
+        schema: The database that holds the shares that are going and
+            the rows of their tasks: ``main``, or the attached ``old``.
+        gone: SQL condition that a share ``s`` of *schema* is going.
+
+    Returns:
+        The number of shares ended.
+    """
+    con.execute('CREATE TEMP TABLE IF NOT EXISTS "_follow_ups_ended" ("grantee", "chat_id")')
+    if _columns(con, schema, "shares") and {"id", "chat_id"} <= {
+        name for name, _, _ in _columns(con, schema, "task_history")
+    }:
+        con.execute(
+            'INSERT INTO temp."_follow_ups_ended" SELECT DISTINCT s."grantee", b."chat_id"'
+            f' FROM {schema}."shares" s JOIN {schema}."task_history" b ON b."id" = s."object_id"'
+            f" WHERE s.\"kind\" = 'task' AND s.\"mode\" = 'full' AND {gone}"
+        )
+    statement = _ends_follow_ups(con)
+    if not statement or not _columns(con, "main", "shares"):
+        return 0
+    return con.executemany(
+        statement,
+        con.execute(
+            'SELECT DISTINCT "grantee", "grantee", "chat_id" FROM temp."_follow_ups_ended"'
+        ).fetchall(),
+    ).rowcount
+
+
+def forget_deleted(con: sqlite3.Connection) -> None:
+    """Drop the shares and the owner record of every task and chat a deletion removed.
+
+    The web app deletes the shares of a task with the task, and the
+    shares of a chat and the record of whose it is with the chat
+    (``persistence._delete_task_rows``).  The same is done here for a
+    task in ``deleted_tasks`` and a chat in ``deleted_chats`` once no
+    row of it is left: a task the deletion spared (a reused id, a task
+    still running) keeps its shares, and so does a chat that merely
+    lost a task or was started again after its deletion.  A database
+    from before the tables has nothing to drop.
+
+    Args:
+        con: Connection whose ``main`` database holds the deletion
+            records, the deletions already carried out.
+    """
+    tables = {
+        str(row[0])
+        for row in con.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'")
+    }
+    if "shares" in tables:
+        con.execute(
+            'DELETE FROM main."shares" WHERE "kind" = \'task\''
+            ' AND "object_id" IN (SELECT "id" FROM main."deleted_tasks")'
+            ' AND NOT EXISTS (SELECT 1 FROM main."task_history" t'
+            ' WHERE t."id" = "shares"."object_id")'
+        )
+    if "chat_id" not in {name for name, _, _ in _columns(con, "main", "task_history")}:
+        return
+    for table, column, of_a_chat in (
+        ("shares", "object_id", ' AND "kind" = \'chat\''),
+        ("chat_owners", "chat_id", ""),
+    ):
+        if table in tables:
+            con.execute(
+                f'DELETE FROM main.{quote(table)} WHERE {quote(column)} IN'
+                f' (SELECT "chat_id" FROM main."deleted_chats"){of_a_chat}'
+                ' AND NOT EXISTS (SELECT 1 FROM main."task_history" t'
+                f' WHERE t."chat_id" = {quote(table)}.{quote(column)})'
+            )
+
+
 def apply_deletions(con: sqlite3.Connection) -> int:
     """Carry out the deletions a database records on the rows it holds.
 
@@ -384,8 +740,11 @@ def apply_deletions(con: sqlite3.Connection) -> int:
     the row said of its tasks: the web app works that out again when the
     chat's next task finishes, and ``backfill_task_metadata.py`` does
     for every such chat.  A chat in ``deleted_chats`` loses the row once
-    none of its tasks is left.  Nothing runs out of a database being
-    replaced, so no row is a running task's.
+    none of its tasks is left.  What was shared of a deleted task or
+    chat goes with it (:func:`forget_deleted`), and so does what a
+    share of a deleted task in full mode allowed its grantee
+    (:func:`end_follow_up_shares`).  Nothing runs out of a
+    database being replaced, so no row is a running task's.
 
     Args:
         con: Connection to the new database, with its deletion records
@@ -429,6 +788,7 @@ def apply_deletions(con: sqlite3.Connection) -> int:
                 f'UPDATE main."chat_summaries" SET {", ".join(cleared)}'
                 f' WHERE "chat_id" IN (SELECT t."chat_id" {doomed}{listable})'
             )
+    end_follow_up_shares(con, "main", f's."object_id" IN (SELECT t."id" {doomed})')
     if "events" in tables:
         con.execute(f'DELETE FROM main."events" WHERE "task_id" IN (SELECT t."id" {doomed})')
     deleted = con.execute(
@@ -450,6 +810,7 @@ def apply_deletions(con: sqlite3.Connection) -> int:
             ' AND NOT EXISTS (SELECT 1 FROM main."task_history" t'
             ' WHERE t."chat_id" = "chat_summaries"."chat_id")'
         )
+    forget_deleted(con)
     return max(deleted, 0)
 
 
@@ -571,8 +932,13 @@ def carry_over(old_database: str, new_database: str) -> tuple[int, int, int]:
         try:
             make_private_for_keys(con, os.path.expanduser(new_database))
             with con:
-                for ddl in (*DELETED_DDL, PROJECTS_DDL):
+                for ddl in (*DELETED_DDL, PROJECTS_DDL, *SHARES_DDL):
                     con.execute(ddl)
+                # A new database from before projects recorded their creator
+                # gets the column, as the web app adds it: the projects carried
+                # over stay their creators'.
+                if "user" not in {name for name, _, _ in _columns(con, "main", "projects")}:
+                    con.execute(PROJECT_USER_DDL)
                 for table, key in CARRIED_TABLES.items():
                     added, lifted = carry_over_table(con, table, key)
                     inserted += added
@@ -580,6 +946,10 @@ def carry_over(old_database: str, new_database: str) -> tuple[int, int, int]:
                 for column, unset in CARRIED_CHAT_COLUMNS.items():
                     inserted += carry_over_chat_column(con, column, unset)
                 deleted = apply_deletions(con)
+                added, lifted = carry_over_shares(con)
+                inserted += added
+                raised += lifted
+                carry_over_chat_owners(con)
         finally:
             con.execute("DETACH DATABASE old")
     finally:

@@ -305,9 +305,17 @@ con.close()' "$DB" "$SNAPSHOT" \
 # upload, on the remote for a first sync's download.  ``secure_delete`` has
 # the deleted rows overwritten with zeros; without it their bytes, keys
 # included, would stay in the file's free pages.
+#
+# So is what the people who sign in to a machine share with each other
+# (``shares``): the other machine has guests of its own, and a grant that
+# travelled would let in, there, somebody its owner never shared the chat
+# with.  Whose each chat is (``chat_owners``) goes with it, the table and
+# not just its rows: the web app takes a table it finds to be complete, and
+# gives a database without one a row per chat from the user of the chat's
+# first task, which is what a delta's chats get as well (sync_db.py).
 # ---------------------------------------------------------------------------
 cat > "$OMIT_PROJECTS" <<'PY'
-"""Take the sending machine's projects out of the snapshot named by argv[1]."""
+"""Take the sending machine's projects and shares out of the snapshot named by argv[1]."""
 import sqlite3
 import sys
 
@@ -318,6 +326,9 @@ with con:
         con.execute("DELETE FROM projects")
     if any(c[1] == "project_id" for c in con.execute("PRAGMA table_info(chat_summaries)")):
         con.execute("UPDATE chat_summaries SET project_id = ''")
+    if con.execute("PRAGMA table_info(shares)").fetchall():
+        con.execute("DELETE FROM shares")
+    con.execute("DROP TABLE IF EXISTS chat_owners")
 con.close()
 PY
 

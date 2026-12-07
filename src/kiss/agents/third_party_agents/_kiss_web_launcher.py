@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from kiss.agents.third_party_agents._channel_agent_utils import BaseChannelAgent
+from kiss.core import user_context
 
 if TYPE_CHECKING:
     from kiss.server.web_server import RemoteAccessServer
@@ -346,9 +347,20 @@ def run_agent_via_kiss_web(
         ValueError: When ``agent.sea_path`` is not the path of an
             existing Python file.
         ConnectionError: When the daemon cannot be reached.
+        PermissionError: When called for a guest
+            (:mod:`kiss.core.user_context`): the launcher's server and
+            its endpoint are one for the process and submit every task
+            as the owner, so only the owner's channel programs (a
+            gateway tick, a channel CLI) launch through it.
     """
     from kiss.agents.sorcar.agent_dispatch import result_summary
     from kiss.server import sorcar
+
+    if user_context.current() is not None:
+        raise PermissionError(
+            "a channel agent's launcher runs tasks as the owner of this machine: "
+            "it is not available to a guest"
+        )
 
     prompt = prompt_template
     if not prompt.strip():

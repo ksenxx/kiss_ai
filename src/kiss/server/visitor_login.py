@@ -17,6 +17,14 @@ then authenticates with as if it had been typed, and an allowed user's
 browser a session token of that user; any other account is turned away.
 How the password is checked does not change.
 
+A tunnel server that has a signing key signs that answer, and the daemon
+holds it to the key it pinned at first use (:mod:`kiss.server.relay_key`):
+the answer must carry the key's signature for this sign-in, this
+machine's token and the account named, be made while the sign-in was
+open, and say whether the account is the owner's.  An older tunnel
+server, which has no key, is believed as before, for as long as no key is
+pinned for it.
+
 The web server serves this as two routes that it answers before any
 authentication, ``GET /api/sign-in/start`` and ``GET /api/sign-in/poll``
 (``RemoteAccessServer._visitor_sign_in``); :class:`VisitorLogins` is their
@@ -26,19 +34,17 @@ is ever logged.
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import json
 import logging
-import secrets
 import threading
 import time
-import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from kiss.server import http_deadline, tunnel_backends, users
+from kiss.core import pqc
+from kiss.server import http_deadline, relay_key, tunnel_backends, users
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +80,11 @@ _UNREADABLE = f"The tunnel server's answer was not understood; {_USE_PASSWORD}"
 _TOO_MANY = "Too many sign-ins were started for this machine; try again later."
 _ENDED = "This sign-in has ended; start again."
 _DENIED = "That account is not the one this machine is signed in with."
+_UNSIGNED = (
+    "The tunnel server's answer does not carry the signature of the key this machine "
+    f"saved for it; {_USE_PASSWORD}"
+)
+_STALE = "The tunnel server's answer was not made for this sign-in; start again."
 
 
 @dataclass
@@ -86,7 +97,14 @@ class _Visit:
         interval: The least seconds between two questions about it.
         expires: When it ends unanswered (``time.monotonic``).
         next_ask: When the tunnel server may be asked again.
+        started: When the tunnel server was asked to start it (``time.time``):
+            a signed answer cannot be older.
         asking: Whether a question is in flight.
+        keyless: Whether the tunnel server said, during this sign-in,
+            that it has no signing key.
+        repeated: Whether ``login_id`` was the name of another sign-in
+            that the daemon holds, or held a moment ago: a signed answer
+            about it may be that one's, played again.
     """
 
     relay: str
@@ -94,15 +112,22 @@ class _Visit:
     interval: float
     expires: float
     next_ask: float
+    started: float
     asking: bool = False
+    keyless: bool = False
+    repeated: bool = False
 
 
 class VisitorLogins:
     """The visitor sign-ins of one daemon.
 
     A sign-in is known to its visitor by a ticket of 256 random bits, of
-    which only the SHA-256 is kept.  A ticket is good for one outcome: it is
+    which only the SHA-384 is kept.  A ticket is good for one outcome: it is
     forgotten when the sign-in ends, whichever way, and when it expires.
+    The tunnel server's name for a sign-in counts once: for a sign-in
+    that was given a name the daemon holds, or held a moment ago, no
+    signed answer counts, so a recorded answer cannot be played into a
+    second sign-in.
     All methods block (they ask the tunnel server) and are thread-safe.
     """
 
@@ -110,6 +135,7 @@ class VisitorLogins:
         """Create the store; it holds no sign-in."""
         self._lock = threading.Lock()
         self._visits: dict[str, _Visit] = {}  # by the ticket's digest
+        self._login_ids: dict[str, float] = {}  # the tunnel server's names, until they may recur
         self._starting = 0  # the starts in flight, which count as pending
         self._starts: dict[str, list[float]] = {}  # when each address started one
         self._calls = threading.BoundedSemaphore(RELAY_CALLS)
@@ -156,13 +182,16 @@ class VisitorLogins:
                 return 429, {"error": error, "retryAfter": BUSY_RETRY_SECONDS}
             self._starts[ip] = [*starts, now]
             self._starting += 1
-        ticket = secrets.token_urlsafe(32)
+        ticket = pqc.new_token()
         visit = None
+        asked_at = time.time()
         try:
             status, answer = self._ask(relay, token, "/v1/visit/start", asked)
             if status == 429:  # the tunnel server's limit for this machine's visitors
                 return 429, {"error": _TOO_MANY, "retryAfter": BUSY_RETRY_SECONDS}
-            visit, reply = _started(relay, status, answer)
+            visit, reply = _started(relay, status, answer, asked_at)
+            if visit is not None:
+                self._note_name(visit)
             return (200, {"ticket": ticket, **reply}) if visit is not None else (502, reply)
         finally:
             with self._lock:
@@ -210,16 +239,43 @@ class VisitorLogins:
                     self._visits.pop(key, None)
         return outcome
 
+    def _note_name(self, visit: _Visit) -> None:
+        """Note the tunnel server's name for *visit*, and on *visit* whether the daemon knew it.
+
+        The name is remembered for as long as an answer about *visit*
+        could pass for a fresh one: until *visit* ends, and twice the
+        allowance for two clocks that differ.  A tunnel server whose
+        clock is ahead by the allowance dates its last answer that long
+        after the end, and a sign-in started the allowance after that
+        date still takes the answer for one of its time
+        (:func:`_made_during`).
+        """
+        until = visit.expires + 2 * relay_key.CLOCK_ALLOWANCE_SECONDS
+        with self._lock:
+            known = self._login_ids.get(visit.login_id)
+            visit.repeated = known is not None
+            self._login_ids[visit.login_id] = max(until, known or 0.0)
+
     def _outcome(self, visit: _Visit) -> dict[str, Any]:
         """Ask the tunnel server about *visit* and return the answer of :meth:`poll`.
 
-        A tunnel server that confirms only the owner's account (an older
-        one) names no ``owner`` in its answer: the account it confirmed is
-        the owner's.
+        The answer of a tunnel server with a pinned key counts only with
+        that key's signature for this sign-in (:func:`relay_key.signed
+        <kiss.server.relay_key.signed>`), made between the sign-in's start
+        and now and named as no other sign-in was (:meth:`_note_name`),
+        and says itself whether the account is the owner's.  A
+        tunnel server without a key (an older one) confirms only the
+        owner's account when it names no ``owner`` in its answer; it is
+        believed while no key is pinned for it at the moment its answer
+        is read.
         """
         relay, token = tunnel_backends.relay_token()
         if relay != visit.relay:  # signed out, or in to another tunnel server, meanwhile
             return {"status": "expired", "error": _ENDED}
+        try:
+            self._learn_key(visit)
+        except OSError:  # not known yet whether this tunnel server signs: ask again
+            return {"status": "pending"}
         status, answer = self._ask(relay, token, "/v1/visit/poll", {"login_id": visit.login_id})
         if status == 200:
             email = answer.get("email")
@@ -229,7 +285,20 @@ class VisitorLogins:
             # the sign-in ended, while it was awaited.
             if tunnel_backends.relay_token() != (relay, token) or time.monotonic() >= visit.expires:
                 return {"status": "expired", "error": _ENDED}
-            owner = answer.get("owner", True) is True
+            pin = relay_key.pinned(relay)
+            if pin is None:
+                owner = answer.get("owner", True) is True
+            elif not relay_key.signed(pin, relay_key.VISIT_ROUTE, visit.login_id, token, answer):
+                logger.warning(
+                    "Visitor sign-in: the answer of %s lacks the signature of its key pinned in %s",
+                    relay, relay_key.pins_path(),
+                )
+                return {"status": "error", "error": _UNSIGNED}
+            elif visit.repeated or not _made_during(visit, answer["issued_at"]):
+                logger.warning("Visitor sign-in: the answer of %s may be another sign-in's", relay)
+                return {"status": "error", "error": _STALE}
+            else:
+                owner = answer["owner"]
             return {"status": "ok", "user": email.strip().lower(), "owner": owner}
         if status in (0, 428, 429) or status >= 500:
             return {"status": "pending"}
@@ -242,6 +311,29 @@ class VisitorLogins:
         if status == 410:
             return {"status": "expired", "error": _ENDED}
         return {"status": "error", "error": _REFUSED.format(status=status) + "."}
+
+    def _learn_key(self, visit: _Visit) -> None:
+        """Pin the key the tunnel server of *visit* signs with, if it has one and none is pinned.
+
+        A tunnel server without a pinned key is asked for it at the first
+        poll of each sign-in (:func:`tunnel_backends.relay_pin
+        <kiss.server.tunnel_backends.relay_pin>`, its first use), as one
+        of the :data:`RELAY_CALLS`.
+
+        Raises:
+            OSError: The tunnel server could not be asked for its key yet.
+        """
+        if visit.keyless or relay_key.pinned(visit.relay) is not None:
+            return
+        if not self._calls.acquire(blocking=False):
+            raise OSError("too many requests to the tunnel server are in flight")
+        try:
+            visit.keyless = tunnel_backends.relay_pin(visit.relay) is None
+        except OSError as exc:  # its text names the tunnel server and the failure, no secret
+            logger.warning("Visitor sign-in: %s", exc)
+            raise
+        finally:
+            self._calls.release()
 
     def _ask(
         self, relay: str, token: str, path: str, body: dict[str, Any]
@@ -275,6 +367,8 @@ class VisitorLogins:
         """Drop the sign-ins that ended unanswered and the starts that left the window."""
         for key in [key for key, visit in self._visits.items() if now >= visit.expires]:
             del self._visits[key]
+        for login_id in [name for name, until in self._login_ids.items() if now >= until]:
+            del self._login_ids[login_id]
         for ip in list(self._starts):
             recent = [at for at in self._starts[ip] if now - at < START_WINDOW_SECONDS]
             if recent:
@@ -284,14 +378,26 @@ class VisitorLogins:
 
 
 def _digest(ticket: str) -> str:
-    """Return the SHA-256 of *ticket*, the key its sign-in is kept under."""
-    return hashlib.sha256(ticket.encode("utf-8", "surrogatepass")).hexdigest()
+    """Return the SHA-384 of *ticket*, the key its sign-in is kept under."""
+    return pqc.digest(ticket.encode("utf-8", "surrogatepass"))
+
+
+def _made_during(visit: _Visit, issued_at: int) -> bool:
+    """Return whether the tunnel server's clock read *issued_at* while *visit* was open.
+
+    Between the moment the daemon asked for the sign-in and now, each
+    with :data:`relay_key.CLOCK_ALLOWANCE_SECONDS
+    <kiss.server.relay_key.CLOCK_ALLOWANCE_SECONDS>` for two clocks that
+    differ.  An answer from before is another sign-in's, played again.
+    """
+    allowance = relay_key.CLOCK_ALLOWANCE_SECONDS
+    return visit.started - allowance <= issued_at <= time.time() + allowance
 
 
 def _started(
-    relay: str, status: int, answer: dict[str, Any]
+    relay: str, status: int, answer: dict[str, Any], asked_at: float
 ) -> tuple[_Visit | None, dict[str, Any]]:
-    """Read the tunnel server's answer to ``/v1/visit/start``.
+    """Read the tunnel server's answer to ``/v1/visit/start``, asked at *asked_at* (``time.time``).
 
     Returns:
         The sign-in and what its visitor is told of it (the answer of
@@ -318,7 +424,7 @@ def _started(
     # Never asked more often than the tunnel server said, however long that is.
     interval = _seconds(answer.get("interval"), DEFAULT_INTERVAL_SECONDS, expires_in)
     now = time.monotonic()
-    visit = _Visit(relay, str(login_id), interval, now + expires_in, now)
+    visit = _Visit(relay, str(login_id), interval, now + expires_in, now, asked_at)
     return visit, {
         "url": url,
         "code": code,
@@ -349,16 +455,16 @@ def _post(relay: str, token: str, path: str, body: dict[str, Any]) -> tuple[int,
     """POST *body* as JSON to *path* of *relay*, an ``http(s)`` URL, with the bearer *token*.
 
     The request has :data:`RELAY_TIMEOUT_SECONDS` in all, however slowly
-    the answer comes: at their end, or as soon after it as its thread
-    gets to run, a timer (:class:`kiss.server.http_deadline.Deadline`)
-    shuts the request's connection down, so that nothing more is sent on
-    it, and an answer is returned only if the timer had not run when it
-    had been read.  No redirect is followed: the token goes to the tunnel
-    server signed in to, nowhere else.  The steps before a connection
-    exists are not cut short: the lookup of the name ends when the
-    system's resolver gives up, and each address is tried with that
-    number of seconds as its timeout.  A connection made after the
-    deadline's time is closed unused.
+    the answer comes (:func:`kiss.server.http_deadline.fetch`): at their
+    end, or as soon after it as its thread gets to run, a timer shuts the
+    request's connection down, so that nothing more is sent on it, and an
+    answer is returned only if the timer had not run when it had been
+    read.  No redirect is followed: the token goes to the tunnel server
+    signed in to, nowhere else.  The steps before a connection exists are
+    not cut short: the lookup of the name ends when the system's resolver
+    gives up, and each address is tried with that number of seconds as
+    its timeout.  A connection made after the deadline's time is closed
+    unused.
 
     Returns:
         The HTTP status and the JSON object answered; an answer that is
@@ -382,19 +488,7 @@ def _post(relay: str, token: str, path: str, body: dict[str, Any]) -> tuple[int,
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         method="POST",
     )
-    deadline = http_deadline.Deadline(RELAY_TIMEOUT_SECONDS)
-    try:
-        opener = http_deadline.opener(deadline)
-        try:
-            with opener.open(request, timeout=RELAY_TIMEOUT_SECONDS) as response:
-                status, raw = int(response.status), response.read(ANSWER_MAX_BYTES + 1)
-        except urllib.error.HTTPError as refused:
-            with refused:
-                status, raw = refused.code, refused.read(ANSWER_MAX_BYTES + 1)
-    finally:
-        deadline.close()
-    if deadline.expired:  # the bytes that came before the cut may even parse
-        raise TimeoutError("the tunnel server did not finish its answer in time")
+    status, raw = http_deadline.fetch(request, RELAY_TIMEOUT_SECONDS, ANSWER_MAX_BYTES)
     try:
         answer = json.loads(raw) if len(raw) <= ANSWER_MAX_BYTES else {}
     except (ValueError, RecursionError):

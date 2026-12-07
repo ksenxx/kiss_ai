@@ -88,7 +88,7 @@ def last_step(film: Film, phase: str) -> int:
 def step_at(film: Film, seconds: float) -> int:
     """Return the index of the last step within the first ``seconds`` of the task's story."""
     index: int = film.app.evaluate(
-        "s => window.__daemon.data.run.live.steps.filter(step => step.at <= s).length - 1",
+        f"s => {RUN}.script().filter(step => step.at <= s).length - 1",
         seconds,
     )
     return index
@@ -103,7 +103,7 @@ def story(film: Film, last: int, pause_cap: int = 300) -> None:
     """
     app = film.app
     steps = app.evaluate(
-        "() => window.__daemon.data.run.live.steps.map(step => [step.storyMs, step.pauseMs])"
+        f"() => {RUN}.script().map(step => [step.storyMs, step.pauseMs])"
     )
     position: int = app.evaluate(f"() => {RUN}.position()")
     for index in range(position + 1, last + 1):

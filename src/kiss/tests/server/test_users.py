@@ -20,21 +20,28 @@ import stat
 import struct
 import sys
 import threading
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar import machines
-from kiss.core import user_config
+from kiss.core import guard_proxy, user_config
 from kiss.core.user_config import load_config, save_config
 from kiss.server import tunnel_backends, users, web_server
-from kiss.server.commands import _CommandsMixin
 from kiss.tests.conftest import IS_WINDOWS, is_root
 from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.parallel_agent_harness import StandInModelServer, tool_call_response
 from kiss.tests.server.test_audit1101r10_link_answer_is_its_own import _stand_in
 from kiss.tests.server.test_visitor_login import PASSWORD, START
-from kiss.tests.server.users_harness import EVENT_SECONDS, GUEST, OWNER, Page, UsersCase
+from kiss.tests.server.users_harness import (
+    EVENT_SECONDS,
+    GUEST,
+    OWNER,
+    Page,
+    UsersCase,
+    needs_sandbox,
+)
 
 WRONG = {"type": "error", "code": "auth_failed", "text": "Wrong password."}
 """What a page whose credential is no longer good is told before its socket is closed."""
@@ -64,6 +71,13 @@ argument as the remote password and lets the lock go.
 
 AUTH_OK = {"type": "auth_ok", "local": False, "echoesGeneration": True}
 """How a daemon stand-in lets this daemon's link in."""
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _stop_the_guard_proxy() -> Iterator[None]:
+    """End the proxy helper that the programs of this module's guests ran behind."""
+    yield
+    guard_proxy._stop()
 
 
 def daemon_without_users(cmd: dict[str, Any]) -> list[dict[str, Any]]:
@@ -177,20 +191,22 @@ class TestUsers(UsersCase):
         for secret in (token, PASSWORD, "tenant-token"):
             self.assertNotIn(secret, self.caplog.text)
 
+    @needs_sandbox
     async def test_only_the_owner_changes_who_gets_in(self) -> None:
         """A guest is refused the owner's commands and is never shown the remote password."""
         owner = await self.open_page(PASSWORD)
         guest = await self.guest_page(owner)
-        for command in (
-            {"kind": "setAllowedUsers", "emails": []},
-            {"kind": "setTunnelMode", "mode": "quick"},
-            {"kind": "startTunnelLogin", "provider": "google"},
-            {"kind": "tunnelLogout"},
-            {"kind": "saveConfig", "config": {"remote_password": "Another-Horse-2"}},
-            {"kind": "saveConfig", "config": {"allowed_users": ["x@example.net"], "max_budget": 3}},
-        ):
-            await guest.send(**command)
-            self.assertEqual(await guest.event("error"), OWNER_ONLY, command)
+        commands: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("setAllowedUsers", {"emails": []}),
+            ("setTunnelMode", {"mode": "quick"}),
+            ("startTunnelLogin", {"provider": "google"}),
+            ("tunnelLogout", {}),
+            ("saveConfig", {"config": {"remote_password": "Another-Horse-2"}}),
+            ("saveConfig", {"config": {"allowed_users": ["x@example.net"], "max_budget": 3}}),
+        )
+        for kind, fields in commands:
+            await guest.send(kind, **fields)
+            self.assertEqual(await guest.event("error"), OWNER_ONLY, (kind, fields))
         await guest.send("tunnelLogout", tabId="tab-1")
         self.assertEqual(await guest.event("error"), {**OWNER_ONLY, "tabId": "tab-1"})
         config = load_config()
@@ -198,25 +214,29 @@ class TestUsers(UsersCase):
         self.assertNotEqual(config["max_budget"], 3)
         self.assertEqual(tunnel_backends.account(), OWNER)
 
-        # What is a guest's to save is saved, and the settings a guest is shown carry no password.
+        # The settings of the machine are its owner's: a guest's save changes none of them,
+        # and the settings a guest is shown carry no password.
         await guest.send("getConfig")
         self.assertEqual((await guest.event("configData"))["config"]["remote_password"], "")
-        await guest.send("saveConfig", config={"max_budget": 7})
-        saved = (await guest.event("configData"))["config"]
-        self.assertEqual((saved["max_budget"], saved["remote_password"]), (7, ""))
-        await guest.send("saveConfig", config="no settings")
-        self.assertEqual((await guest.event("configData"))["config"]["max_budget"], 7)
-        # Nor do settings sent to every page at once while a guest is connected.
+        budget = config["max_budget"]
+        for sent in ({"max_budget": 7}, "no settings"):
+            await guest.send("saveConfig", config=sent)
+            shown = (await guest.event("configData"))["config"]
+            self.assertEqual((shown["max_budget"], shown["remote_password"]), (budget, ""))
+        self.assertEqual(load_config()["max_budget"], budget)
+        # Settings sent to every page at once are the owner's: no page of a guest gets them.
         self.server._printer.broadcast({"type": "configData", "config": {"remote_password": "x"}})
-        for page in (guest, owner):
-            self.assertEqual((await page.event("configData"))["config"]["remote_password"], "")
+        self.assertEqual((await owner.event("configData"))["config"]["remote_password"], "x")
+        await guest.send("getConfig")  # answered after whatever was sent to the page before
+        shown = (await guest.event("configData"))["config"]
+        self.assertEqual((shown["max_budget"], shown["remote_password"]), (budget, ""))
         # The owner's own carry it as before.
         await owner.send("getConfig")
         self.assertEqual((await owner.event("configData"))["config"]["remote_password"], PASSWORD)
 
         # A page whose save finds another password stored than before is told the new one.
-        # Not a guest's: here another process stores one while a save of the guest's, which
-        # has read the old one, waits for the lock of ``config.json``.
+        # Not a guest's, whose save stores nothing of the machine's: here another process
+        # has stored one since the guest's page was last shown the settings.
         writer = await asyncio.create_subprocess_exec(
             sys.executable, "-c", PASSWORD_WRITER, "Another-Horse-2",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -227,19 +247,16 @@ class TestUsers(UsersCase):
         self.addCleanup(to_writer.close)
         # (the line ends as the platform's text streams end one: ``\r\n`` on Windows)
         self.assertEqual((await from_writer.readline()).strip(), b"locked")
-        await guest.send("saveConfig", config={"max_budget": 8})
-        async with asyncio.timeout(EVENT_SECONDS):
-            while not _CommandsMixin._save_config_lock.locked():
-                await asyncio.sleep(0.01)
-        await asyncio.sleep(0.2)  # the save reads the stored password as it takes that lock
         to_writer.write(b"\n")
+        self.assertEqual(await writer.wait(), 0)
+        await guest.send("saveConfig", config={"max_budget": 8})
         heard: list[dict[str, Any]] = []
         async with asyncio.timeout(EVENT_SECONDS):
             while not heard or heard[-1]["type"] != "configData":
                 heard.append(json.loads(await guest.socket.recv()))
         self.assertNotIn("remotePasswordChanged", [event["type"] for event in heard])
-        saved = heard[-1]["config"]
-        self.assertEqual((saved["max_budget"], saved["remote_password"]), (8, ""))
+        shown = heard[-1]["config"]
+        self.assertEqual((shown["max_budget"], shown["remote_password"]), (budget, ""))
         # The owner's page that saves a password is told it, as before; the guest stays in.
         owner = await self.open_page("Another-Horse-2")
         await owner.send("saveConfig", config={"remote_password": "Third-Horse-3"})
@@ -269,8 +286,9 @@ class TestUsers(UsersCase):
         owner = await self.open_page(PASSWORD)
         guest = await self.guest_page(owner)
         token = guest.credential
-        # The token is good wherever the password is: the trajectory data, asked over HTTP.
-        self.assertEqual(await self.jobs_status(token), 200)
+        # The token opens its user's own pages and nothing else: the trajectory data, asked
+        # over HTTP, is of every job on the machine, so the owner's password alone gets it.
+        self.assertEqual(await self.jobs_status(token), 403)
         self.assertEqual(await self.jobs_status("no-such-token", "203.0.113.70"), 401)
 
         # Taken off the list, the user leaves it and their page is shut out, unasked.
@@ -307,13 +325,73 @@ class TestUsers(UsersCase):
         for page in pages:
             await page.users((OWNER, True), (GUEST, False))
         # Taken off the list while no page of theirs is open, so no connection ends with it.
+        # Their session does, as when the owner's command takes them off.
         save_config({"allowed_users": []})
         for page in pages:
             await page.users((OWNER, True))
+        self.assertEqual(json.loads((self.home / "users.json").read_text())["sessions"], {})
         # Listed again, the user is back on the roster: when they last signed in is still known.
         save_config({"allowed_users": [GUEST]})
         for page in pages:
             await page.users((OWNER, True), (GUEST, False))
+        # The token of before stays ended: the user signs in anew.
+        self.assertEqual((await self.refused(guest.credential))["type"], "auth_required")
+
+        # The events of two changes go out in the order of the changes: a roster is read where
+        # it is sent.  The owner adds a user while somebody else is sending (the test holds that
+        # place), and the list is emptied by hand before the add's turn comes.  What the add
+        # tells the pages then, up to its own reply, is the list of now and not the one it left.
+        late = "late@example.org"
+        with self.server._users_sent_lock:
+            await owner.send("addAllowedUser", email=late)
+            while late not in load_config().get("allowed_users", []):
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.3)
+            save_config({"allowed_users": []})
+        told: dict[str, Any] = {}
+        while told.get("email") != late:
+            told = await owner.event("users")
+            self.assertEqual([row["email"] for row in told["users"]], [OWNER])
+
+    async def test_a_user_taken_off_the_list_is_still_known_as_a_guest(self) -> None:
+        """``guests_ever``: the allowed users and everybody taken off since, however that was."""
+        other, third = "other@example.net", "third@example.net"
+        stored = self.home / "users.json"
+        self.assertEqual(self.server._users.guests_ever(), [])
+        owner = await self.open_page(PASSWORD)
+        # The address the owner is signed in with is no guest's, listed or taken off.
+        await owner.send("setAllowedUsers", emails=[OWNER, GUEST, other])
+        await owner.event("tunnelStatus", allowedUsers=[GUEST, other, OWNER])
+        self.assertEqual(self.server._users.guests_ever(), [GUEST, other])
+        # Taken off by the owner's command,
+        await owner.send("setAllowedUsers", emails=[other])
+        await owner.event("tunnelStatus", allowedUsers=[other])
+        kept = json.loads(stored.read_text())
+        self.assertEqual((kept["allowedUsers"], kept["formerUsers"]), ([other], [GUEST, OWNER]))
+        # in the settings file by something else while the daemon runs,
+        save_config({"allowed_users": [third]})
+        await owner.users((OWNER, True), (third, False))
+        self.assertEqual(self.server._users.guests_ever(), [GUEST, other, third])
+        # or while no daemon runs, which the next one notices: a guest stays one.
+        await self.server.stop_async()
+        save_config({"allowed_users": [GUEST]})
+        await self.start_daemon()
+        self.assertEqual(self.server._users.guests_ever(), [GUEST, other, third])
+        kept = json.loads(stored.read_text())
+        self.assertEqual(
+            (kept["allowedUsers"], kept["formerUsers"]), ([GUEST], [GUEST, other, OWNER, third]),
+        )
+        self.assertTrue(IS_WINDOWS or stat.S_IMODE(stored.stat().st_mode) == 0o600)
+
+        # A settings file that cannot be read names nobody and takes nobody off.  It does not
+        # tell who the owner is either, so the owner's address is one that was listed.
+        await self.server.stop_async()
+        user_config.CONFIG_PATH.write_text("{")
+        self.assertEqual(users.Users().guests_ever(), [GUEST, other, OWNER, third])
+        self.assertEqual(json.loads(stored.read_text()), kept)
+        # What is no address in users.json is left out.
+        stored.write_text(json.dumps({"allowedUsers": "all", "formerUsers": [" A@B.org ", 7, "x"]}))
+        self.assertEqual(users.Users().guests_ever(), ["a@b.org"])
 
     async def test_every_frame_of_a_guest_carries_a_token_of_that_guest(self) -> None:
         """Another token of the user is as good; the password and another user's are not."""
@@ -559,8 +637,8 @@ class TestUsers(UsersCase):
         for page, text in told:
             self.assertEqual((await page.event("notice"))["text"], text)
 
-    async def test_a_registered_machine_answers_a_guest_as_a_guest(self) -> None:
-        """A registered machine's settings reach a guest without its password, and say so."""
+    async def test_a_registered_machine_answers_the_owner_alone(self) -> None:
+        """The registered machines are the owner's: what a guest sends to one is refused here."""
         remote = await asyncio.to_thread(
             start_remote_daemon, self.tmp_path / "remote-home", password="pw-remote",
         )
@@ -573,38 +651,50 @@ class TestUsers(UsersCase):
         )
         self.assertEqual((await owner.event("machines"))["error"], "")
         # The machine answers this daemon, which it takes for its owner.
-        for page, password, is_owner in ((owner, "pw-remote", True), (guest, "", False)):
-            await page.send("getConfig", machine="box")
-            config = await page.event("configData", forwarded=True)
-            self.assertEqual(config["config"]["remote_password"], password)
-            await page.send("getTunnelStatus", machine="box")
-            status = await page.event("tunnelStatus", forwarded=True)
-            self.assertIs(status["isOwner"], is_owner)
-        # Its other answers are the same for both.
-        await guest.send("getBrandLogos", machine="box")
-        self.assertIn("logo", await guest.event("brandLogos"))
-        # What only the owner may change is refused here, before it is forwarded.
-        await guest.send("setTunnelMode", machine="box", mode="tailscale")
-        self.assertEqual(await guest.event("error"), OWNER_ONLY)
+        await owner.send("getConfig", machine="box")
+        config = await owner.event("configData", forwarded=True)
+        self.assertEqual(config["config"]["remote_password"], "pw-remote")
+        await owner.send("getTunnelStatus", machine="box")
+        self.assertIs((await owner.event("tunnelStatus", forwarded=True))["isOwner"], True)
+        # So a guest of this daemon would be its owner there too: whatever a guest sends
+        # to the machine, to read or to change, is refused here, before it is forwarded.
+        asked: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("getConfig", {}), ("getTunnelStatus", {}), ("getBrandLogos", {}),
+            ("setTunnelMode", {"mode": "tailscale"}),
+        )
+        for kind, fields in asked:
+            await guest.send(kind, machine="box", **fields)
+            self.assertEqual(await guest.event("error"), OWNER_ONLY, kind)
+        # A sidebar subpanel's command is refused in that panel's own reply, which is
+        # empty and carries the reason: the panel shows it where it shows its list.  The
+        # Users panel's names the sender as this daemon stamped their command, as ever.
+        await guest.send("getUsers", machine="box")
+        self.assertEqual(
+            await guest.event("users", error=users.OWNER_ONLY),
+            {
+                "type": "users", "me": GUEST, "isOwner": False, "chat": False, "users": [],
+                "error": users.OWNER_ONLY,
+            },
+        )
 
         # The machine's users are its own, asked through this daemon: nobody is signed in
-        # to the tunnel server there.  A guest of this daemon is not its owner.
+        # to the tunnel server there.  It says who the page's user is to it, as it takes
+        # that user's commands: by the address this daemon forwards them with, its owner.
         nobody = {
             "type": "users", "me": "", "chat": False, "users": [], "machine": "box",
             "forwarded": True,
         }
-        for page, is_owner in ((owner, True), (guest, False)):
-            await page.send("getUsers", machine="box")
-            self.assertEqual(
-                await page.event("users", forwarded=True), {**nobody, "isOwner": is_owner},
-            )
-        # The owner adds a user there, and the machine says why not; a guest's command is
-        # refused here, by this daemon's own event.
+        await owner.send("getUsers", machine="box")
+        self.assertEqual(
+            await owner.event("users", forwarded=True), {**nobody, "me": OWNER, "isOwner": True},
+        )
+        # The owner adds a user there, and the machine says why not, to the same user as it
+        # named before; a guest's command is refused here, by this daemon's own event.
         friend = "friend@example.net"
         await owner.send("addAllowedUser", machine="box", email=friend)
         self.assertEqual(
             await owner.event("users", forwarded=True),
-            {**nobody, "isOwner": True, "email": friend, "error": users.NO_OWNER},
+            {**nobody, "me": OWNER, "isOwner": True, "email": friend, "error": users.NO_OWNER},
         )
         await guest.send("addAllowedUser", machine="box", email=friend)
         refused = await guest.event("users", email=friend)
@@ -646,18 +736,22 @@ class TestUsers(UsersCase):
         )
 
     @pytest.mark.skipif(web_server.simpleapp is None, reason="this installation has no Baby TV")
-    async def test_a_call_of_the_baby_tv_page_is_a_guests_while_their_session_lasts(self) -> None:
-        """A guest's call carries the token; one whose session ended meanwhile is not answered."""
+    async def test_the_baby_tv_page_calls_for_the_owner_alone(self) -> None:
+        """The app works as the owner: a guest's call is refused before the app hears of it."""
         owner = await self.open_page(PASSWORD)
         token = (await self.guest_page(owner)).credential
+        refused = {"error": users.OWNER_ONLY}
         dance = {"method": "dance", "params": {}}
-        for credential, answer in ((token, {"error": "unknown call: dance"}), (PASSWORD, WRONG)):
-            tv = await self.open_page(token, "203.0.113.80", BABY_TV)
+        for admitted, credential, answer in (
+            (PASSWORD, PASSWORD, {"error": "unknown call: dance"}),  # the app's own answer
+            (token, token, refused),
+            (token, PASSWORD, WRONG),
+        ):
+            tv = await self.open_page(admitted, "203.0.113.80", BABY_TV)
             await tv.socket.send(json.dumps({**dance, "password": credential}))
             self.assertEqual(await tv.shut_out(), answer)
 
-        # The owner takes the user off the list while a call of theirs runs (a recording
-        # the model is still listening to): its answer is not handed over any more.
+        # A guest's recording is not transcribed with the owner's key: the model never hears it.
         model = _HeldModel()
         self.addCleanup(model.stop)
         self.addCleanup(model.released.set)
@@ -665,14 +759,24 @@ class TestUsers(UsersCase):
         environment.setenv("OPENAI_API_KEY", "k")
         environment.setenv("OPENAI_BASE_URL", model.url)
         noise = base64.b64encode(struct.pack("<2h", 12000, -12000) * 8000).decode()
+        voice = {"method": "voice", "params": {"audio": noise}}
         tv = await self.open_page(token, "203.0.113.80", BABY_TV)
-        voice = {"method": "voice", "params": {"audio": noise}, "password": token}
-        await tv.socket.send(json.dumps(voice))
+        await tv.socket.send(json.dumps({**voice, "password": token}))
+        self.assertEqual(await tv.shut_out(), refused)
+        self.assertFalse(model.holding.is_set())
+        # The owner's is.
+        tv = await self.open_page(PASSWORD, "203.0.113.80", BABY_TV)
+        await tv.socket.send(json.dumps({**voice, "password": PASSWORD}))
         heard = await asyncio.to_thread(model.holding.wait, 60)
-        self.assertTrue(heard, "the recording never reached the model")
+        self.assertTrue(heard, "the owner's recording never reached the model")
+        model.released.set()
+        self.assertEqual(await tv.shut_out(), {"result": {"text": ""}})
+
+        # A guest the owner took off the list is no guest any more: wrong, not refused.
+        tv = await self.open_page(token, "203.0.113.80", BABY_TV)
         await owner.send("setAllowedUsers", emails=[])
         await owner.users((OWNER, True))
-        model.released.set()
+        await tv.socket.send(json.dumps({**dance, "password": token}))
         self.assertEqual(await tv.shut_out(), WRONG)
 
     async def test_the_page_loads_the_view_of_a_chat_between_users(self) -> None:

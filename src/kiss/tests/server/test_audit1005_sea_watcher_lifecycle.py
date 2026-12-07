@@ -221,7 +221,7 @@ class SeaWatcherLifecycleTest(_PrivateHomeCase):
         await asyncio.to_thread(sea_commands.refresh_registry)
         reader, writer = await open_local_connection(self.server)
         try:
-            with Pause(WebPrinter.broadcast.__code__, _on_broadcast_thread) as pause:
+            with Pause(WebPrinter.broadcast_to_user.__code__, _on_broadcast_thread) as pause:
                 # A notification on the loop (a rescan made there) starts
                 # the detached broadcaster; it is held at its send, after
                 # its last registry check.

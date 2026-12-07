@@ -294,3 +294,57 @@ class TestSteerInputs:
 
     def test_load_input_history_empty_db(self) -> None:
         assert _input_history() == []
+
+    def test_the_composer_history_of_one_user_leaves_the_others_out(self) -> None:
+        """``own`` keeps what the asker typed, into a running task too (``access.own_rows_sql``)."""
+        texts = {"add ann's": "ann@example.org", "add bob's": "bob@example.org", "add old": ""}
+        for age, (text, user) in enumerate(texts.items()):
+            task_id, _chat = th._add_task(text, extra={"user": user})
+            _set_task_timestamp(task_id, 10.0 * (age + 1))
+        th._record_steer_input("add while it runs")
+        _set_steer_timestamp("add while it runs", 40.0)
+        th._record_steer_input("/ask ann's question", "ann@example.org")
+        th._record_steer_input("add while ann's runs", "ann@example.org")
+        _set_steer_timestamp("add while ann's runs", 50.0)
+        ann = ("AND user = ? ", ["ann@example.org"])
+        # The owner's rows are those of no guest, whatever address they carry.
+        owner = ("AND COALESCE(user, '') NOT IN (?,?) ", ["ann@example.org", "bob@example.org"])
+        nobody = ("AND 0 ", ())
+
+        assert th._prefix_match_tasks("add", own=ann) == ["add while ann's runs", "add ann's"]
+        assert th._prefix_match_tasks("add", own=owner) == ["add while it runs", "add old"]
+        assert th._prefix_match_tasks("add", own=nobody) == []
+        assert th._load_input_texts(since=5.0, own=ann)[1:] == [
+            ("add while ann's runs", 50.0), ("add ann's", 10.0),
+        ]
+        assert th._load_input_texts(since=25.0, own=owner) == [
+            ("add while it runs", 40.0), ("add old", 30.0),
+        ]
+        assert th._load_input_texts(since=55.0, own=owner) == []
+        assert th._load_input_texts(own=nobody) == []
+        assert list(th._load_slash_command_usage(ann)) == ["ask"]
+        assert th._load_slash_command_usage(owner) == th._load_slash_command_usage(nobody) == {}
+        # Asked for nobody in particular, the readers give everybody's, as they did.
+        everything = [
+            "add while ann's runs", "add while it runs", "add old", "add bob's", "add ann's",
+        ]
+        assert th._prefix_match_tasks("add") == _input_history()[1:] == everything
+        assert list(th._load_slash_command_usage()) == ["ask"]
+
+        # A text is offered again to the one who typed it last.
+        th._record_steer_input("add while ann's runs")
+        assert th._prefix_match_tasks("add", own=ann) == ["add ann's"]
+        assert th._prefix_match_tasks("add", own=owner)[0] == "add while ann's runs"
+
+    def test_a_database_from_before_steer_texts_had_a_user_gets_the_column(self) -> None:
+        """Its texts are the machine owner's, and the next one records who typed it."""
+        th._get_db().executescript(
+            "DROP TABLE steer_inputs;"
+            "CREATE TABLE steer_inputs (text TEXT PRIMARY KEY, timestamp REAL NOT NULL DEFAULT 0);"
+            "INSERT INTO steer_inputs VALUES ('from before', 5.0);"
+        )
+        th._close_thread_db()  # the next connection migrates, as a daemon's first does
+
+        th._record_steer_input("ann's", "ann@example.org")
+        rows = th._get_db().execute("SELECT text, user FROM steer_inputs ORDER BY timestamp")
+        assert [tuple(row) for row in rows] == [("from before", ""), ("ann's", "ann@example.org")]

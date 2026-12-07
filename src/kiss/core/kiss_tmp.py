@@ -12,6 +12,11 @@ The operating system cannot be relied on for that (macOS and Windows keep
 their temp directories across a reboot, Linux distributions differ), so
 the first use after a reboot empties the directory (:func:`kiss_tmp_dir`;
 on Windows the first use after a shutdown or restart, see :func:`_boot_id`).
+
+A guest of the machine (:mod:`kiss.core.user_context`) has a temp directory
+of their own, ``tmp/kiss-tmp`` of the guest's home (:func:`_guest_tmp_dir`):
+the guest's programs run in a sandbox that reaches no other temp directory,
+and no other user's sandbox reaches this one.
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from kiss.core import user_context
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.utils import rmtree_force
 
@@ -66,10 +72,17 @@ def kiss_tmp_dir() -> Path:
     the call fails rather than hand out a directory that the next call
     would empty of what is made now.
 
+    In a guest context the directory is the guest's own
+    (:func:`_guest_tmp_dir`).
+
     Raises:
-        PermissionError: When the directory belongs to another user (see :func:`_own_dir`).
+        PermissionError: When the directory belongs to another user (see
+            :func:`_own_dir`), or a guest's cannot be made in the guest's home.
         OSError: When an earlier boot's marker stays in the directory.
     """
+    ctx = user_context.current()
+    if ctx is not None:
+        return _guest_tmp_dir(ctx.home)
     path = _own_dir(_os_temp_dir())
     boot = _boot_id()
     marker = path / _BOOT_MARKER
@@ -82,6 +95,33 @@ def kiss_tmp_dir() -> Path:
                 raise
             # A temp directory that takes no lock or marker keeps what it has.
             logger.warning("Could not record the boot in %s", path, exc_info=True)
+    return path
+
+
+def _guest_tmp_dir(home: Path) -> Path:
+    """Return a guest's temp directory, ``tmp/kiss-tmp`` of the guest's *home*, made when missing.
+
+    The path is the real one: a sandbox policy names its folders by
+    their real paths (:func:`kiss.core.guest.policy`).  The guest's
+    programs write in that home, so the folders are made one inside the
+    other, never through a symbolic link
+    (:func:`kiss.core.guest.make_dirs`), and whoever writes a file there
+    for the daemon opens it the same way
+    (:func:`kiss.core.guest.open_file`).  Nothing is emptied at a
+    reboot: the marker and its lock would be files the daemon writes by
+    their path in a folder the guest's programs control.
+
+    Raises:
+        PermissionError: When the directory cannot be made inside the guest's home.
+    """
+    from kiss.core import guest  # it imports the sandbox, which this module's users do not need
+
+    path = Path(os.path.realpath(home), "tmp", KISS_TMP_NAME)
+    if path.is_symlink() or not path.is_dir():
+        try:
+            guest.make_dirs(path, "", 0o700)
+        except guest.Refused as e:
+            raise PermissionError(str(e)) from e
     return path
 
 

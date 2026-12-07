@@ -23,6 +23,18 @@ need a pre-registered app: set ``KISS_MCP_<NAME>_CLIENT_ID`` (and
 :data:`MCP_REDIRECT_URI` with it.  ``KISS_MCP_CLIENT_METADATA_URL`` sets
 the HTTPS URL of a hosted Client ID Metadata Document to prefer CIMD.
 
+A guest of the machine (:mod:`kiss.core.user_context`) has sign-ins of
+their own: one pending sign-in per user, which no other user can
+replace, finish, see or cancel; the server, its tokens and the settings
+above in the guest's own store (the settings in their ``api_keys.env``,
+never the daemon's environment); only servers at public addresses
+(:func:`~kiss.agents.sorcar.mcp_servers._guard_guest`).  A guest's
+browser runs on another computer, where the redirect to ``localhost``
+reaches nothing, so for a guest nothing listens: the browser ends on an
+address that does not load, the guest pastes that address, and
+``finish_mcp_server_connect(name, callback_url)`` hands it to the
+sign-in (:meth:`MCPLoginSession.deliver`).
+
 Command line: ``python -m kiss.agents.sorcar.mcp_oauth <name> [url]``.
 """
 
@@ -39,20 +51,21 @@ import threading
 import time
 from collections.abc import AsyncGenerator
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any
+from pathlib import Path
+from typing import Any, ClassVar
 from urllib.parse import parse_qsl, urlsplit
 
 from kiss.agents.sorcar.mcp_servers import (
-    _LOCK_TIMEOUT_S,
     CONNECT_TIMEOUT,
     FileTokenStorage,
     MCPServerConfig,
     _enter_transport,
+    _guest_store,
     describe_exception,
     load_mcp_servers,
     save_mcp_server,
 )
-from kiss.core import tool_interrupt
+from kiss.core import tool_interrupt, user_context
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.browser_handoff import (
     BROWSER_TAB,
@@ -63,8 +76,8 @@ from kiss.core.browser_handoff import (
     open_for_user,
     release_loopback_port,
 )
-from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
+from kiss.core.user_config import stored_api_keys
 
 #: Well-known remote MCP servers: name -> (transport, URL).
 KNOWN_MCP_SERVERS: dict[str, tuple[str, str]] = {
@@ -107,6 +120,19 @@ def _env_name(server: str) -> str:
     return "".join(c if c.isalnum() else "_" for c in server).upper()
 
 
+def _setting(name: str) -> str:
+    """Return the sign-in setting *name* of whoever is current, stripped; ``''`` when unset.
+
+    The owner's is a variable of the daemon's environment.  A guest's
+    is an assignment of their own ``api_keys.env``: the daemon's
+    variables are the owner's (a pre-registered client's secret would
+    be sent to a server the guest named).
+    """
+    if user_context.current() is None:
+        return os.environ.get(name, "").strip()
+    return stored_api_keys().get(name, "").strip()
+
+
 def _registered(storage: FileTokenStorage, data: dict[str, Any]) -> str | None:
     """Return the id of the client registered in *data*, the payload of *storage*, if any."""
     from mcp.shared.auth import OAuthClientInformationFull
@@ -116,7 +142,7 @@ def _registered(storage: FileTokenStorage, data: dict[str, Any]) -> str | None:
 
 
 def seed_preregistered_client(storage: FileTokenStorage, server: str) -> bool:
-    """Store a pre-registered client for *server* from the environment.
+    """Store a pre-registered client for *server* from the user's settings (:func:`_setting`).
 
     The grant stored for another client is forgotten in the write that
     replaces the registration: it is not this client's to present, and
@@ -136,17 +162,17 @@ def seed_preregistered_client(storage: FileTokenStorage, server: str) -> bool:
     from mcp.shared.auth import OAuthClientInformationFull
 
     prefix = f"KISS_MCP_{_env_name(server)}_CLIENT"
-    client_id = os.environ.get(f"{prefix}_ID", "").strip()
+    client_id = _setting(f"{prefix}_ID")
     if not client_id:
         return False
-    secret = os.environ.get(f"{prefix}_SECRET", "").strip()
+    secret = _setting(f"{prefix}_SECRET")
     info = OAuthClientInformationFull.model_validate({
         **client_metadata().model_dump(mode="json", exclude_none=True),
         "client_id": client_id,
         "client_secret": secret or None,
         "token_endpoint_auth_method": "client_secret_basic" if secret else "none",
     })
-    with exclusive_file_lock(storage._lock_path, timeout=_LOCK_TIMEOUT_S):
+    with storage._write_lock():
         data = storage._read()
         if _registered(storage, data) not in (None, client_id):
             data["tokens"] = data["expires_at"] = None
@@ -199,7 +225,7 @@ class _GrantStorage(FileTokenStorage):
         if key == "oauth_metadata" or refreshed:
             super().put(key, value, refreshed)
             return
-        with exclusive_file_lock(self._lock_path, timeout=_LOCK_TIMEOUT_S):
+        with self._write_lock():
             data = self._read()
             if _registered(self, data) != self._client_id:
                 raise RuntimeError("the stored OAuth client was replaced meanwhile; sign in again")
@@ -341,7 +367,7 @@ def build_provider(cfg: MCPServerConfig, redirect_handler: Any, callback_handler
         storage=_GrantStorage(cfg.name, cfg.url),
         redirect_handler=redirect_handler,
         callback_handler=callback_handler,
-        client_metadata_url=os.environ.get("KISS_MCP_CLIENT_METADATA_URL", "").strip() or None,
+        client_metadata_url=_setting("KISS_MCP_CLIENT_METADATA_URL") or None,
     )
 
 
@@ -368,6 +394,33 @@ def drop_stale_registration(storage: FileTokenStorage) -> bool:
     return True
 
 
+def _record_redirect(receiver: _RedirectServer | _PastedRedirect, target: str) -> int:
+    """Record the redirect *target* in *receiver* when it is the one its sign-in waits for.
+
+    The one check of a redirect, however it arrives: received by the
+    listener or pasted by the user.
+
+    Args:
+        receiver: What the sign-in waits on; its ``state`` is that of
+            the authorization URL the session opened.
+        target: The redirect: a URL, or the path and query of one.
+
+    Returns:
+        200 when it was recorded in ``receiver.query``; 404 for another
+        path than ``/callback``; 400 for another ``state``: an earlier
+        sign-in's page (the port is fixed), or no OAuth redirect at
+        all, and the session keeps waiting for its own.
+    """
+    parts = urlsplit(target)
+    if parts.path != "/callback":
+        return 404
+    query = dict(parse_qsl(parts.query))
+    if query.get("state") != receiver.state:
+        return 400
+    receiver.query = query
+    return 200
+
+
 class _RedirectHandler(BaseHTTPRequestHandler):
     """Records the OAuth redirect for the login session."""
 
@@ -378,17 +431,10 @@ class _RedirectHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - http.server naming
         """Record the redirect query and show a completion page."""
-        parts = urlsplit(self.path)
-        if parts.path != "/callback":
-            self.send_error(404)
+        status = _record_redirect(self.server, self.path)
+        if status != 200:
+            self.send_error(status, "This sign-in page is out of date" if status == 400 else None)
             return
-        query = dict(parse_qsl(parts.query))
-        if query.get("state") != self.server.state:
-            # An earlier sign-in's page (the port is fixed), or no OAuth
-            # redirect at all: the session keeps waiting for its own.
-            self.send_error(400, "This sign-in page is out of date")
-            return
-        self.server.query = query
         body = b"Sign-in received. You can close this tab and return to the chat."
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -400,12 +446,15 @@ class _RedirectHandler(BaseHTTPRequestHandler):
         """Silence per-request logging."""
 
 
+_REDIRECT_POLL_SECONDS = 0.25
+"""How long one wait for the redirect lasts: how quickly the login thread notices a cancel."""
+
+
 class _RedirectServer(HTTPServer):
     """Loopback server receiving the authorization redirect."""
 
-    # Poll interval of ``handle_request``: how quickly the login thread
-    # notices a cancel.
-    timeout = 0.25
+    # Poll interval of ``handle_request``.
+    timeout = _REDIRECT_POLL_SECONDS
 
     def __init__(self) -> None:
         self.query: dict[str, str] | None = None
@@ -446,11 +495,37 @@ class _RedirectServer(HTTPServer):
                 accepted.shutdown(socket.SHUT_RDWR)
 
 
+class _PastedRedirect:
+    """What a guest's sign-in waits on in place of the redirect listener.
+
+    A guest's browser runs on another computer: its redirect to
+    ``localhost`` reaches nothing there, and no program of the guest
+    reaches this machine's loopback ports.  So nothing listens and no
+    port is bound (guests and the owner never compete for one).  The
+    browser ends on an address that does not load, the guest pastes it,
+    and :meth:`MCPLoginSession.deliver` records it here.
+    """
+
+    def __init__(self) -> None:
+        self.query: dict[str, str] | None = None
+        self.state = ""
+
+    def handle_request(self) -> None:
+        """Wait as long as the listener waits for a connection: one poll of the sign-in."""
+        time.sleep(_REDIRECT_POLL_SECONDS)
+
+    def server_close(self) -> None:
+        """Nothing to close."""
+
+
 class MCPLoginSession:
     """One background OAuth sign-in to a remote MCP server.
 
-    At most one session runs at a time (the redirect port is fixed);
-    starting a new one cancels the previous one.
+    At most one session per user runs at a time; starting a new one
+    cancels that user's previous one.  The owner's receives its
+    redirect on the fixed port, a guest's has it pasted
+    (:class:`_PastedRedirect`).  A session works for the user who
+    started it, on its own thread too.
 
     Args:
         cfg: The remote server configuration.
@@ -464,10 +539,14 @@ class MCPLoginSession:
     # runner's Stop injection would leak a plain ``with`` (CPython
     # gh-74174) and refuse every later sign-in.
     _active: MCPLoginSession | None = None
+    #: The sessions of the guests, each by the guest's store; written
+    #: and read as ``_active``, the owner's, is.
+    _guest_active: ClassVar[dict[Path, MCPLoginSession]] = {}
     _start_lock = threading.RLock()
 
     def __init__(self, cfg: MCPServerConfig) -> None:
         self.cfg = cfg
+        self._user = user_context.current()
         self.auth_url = ""
         self.opened_in = ""  # where open_for_user() put the sign-in page
         self.url_shown = False
@@ -476,7 +555,7 @@ class MCPLoginSession:
         self._cancelled = False
         self._url_ready = threading.Event()
         self._finished = threading.Event()
-        self._server: _RedirectServer | None = None
+        self._server: _RedirectServer | _PastedRedirect | None = None
         # The flow's loop and task, set by ``_login`` so ``cancel`` can
         # cancel the flow from another thread.
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -522,24 +601,44 @@ class MCPLoginSession:
         return session
 
     @classmethod
+    def _mine(cls) -> MCPLoginSession | None:
+        """Return the session of whoever is current, if they have one."""
+        store = _guest_store()
+        return cls._active if store is None else cls._guest_active.get(store)
+
+    @classmethod
+    def _publish(cls, session: MCPLoginSession | None) -> None:
+        """Make *session* the session of whoever is current; ``None`` leaves them without one."""
+        store = _guest_store()
+        if store is None:
+            cls._active = session
+        elif session is None:
+            cls._guest_active.pop(store, None)
+        else:
+            cls._guest_active[store] = session
+
+    @classmethod
     def _replace_active(cls, cfg: MCPServerConfig) -> MCPLoginSession:
-        """Cancel the active session, if any, and start one for *cfg* (under ``_start_lock``)."""
-        previous = cls._active
+        """Cancel the current user's session, if any, and start one for *cfg*.
+
+        The caller holds ``_start_lock``.
+        """
+        previous = cls._mine()
         if previous is not None:
             previous.cancel()
             previous.wait(5.0)
         session = cls(cfg)
         try:
-            session._server = _RedirectServer()
+            session._server = _RedirectServer() if session._user is None else _PastedRedirect()
         except BaseException:
             # The previous session stays published until the new one
             # replaces it, so ``active()`` never answers ``None`` in the
             # middle of a replacement; should the bind fail, no caller
             # must find the cancelled session still active.
-            cls._active = None
+            cls._publish(None)
             raise
         try:
-            cls._active = session
+            cls._publish(session)
             tool_interrupt.call_without_injection(session._thread.start)
         except BaseException:
             # A Stop landing here (the tool runs on the task thread), or
@@ -548,15 +647,42 @@ class MCPLoginSession:
             session.cancel()
             session.error = "sign-in cancelled"
             session._finished.set()
-            cls._active = None
+            cls._publish(None)
             raise
         return session
 
     @classmethod
     def active(cls, name: str) -> MCPLoginSession | None:
-        """Return the running session for server *name*, if any."""
-        session = cls._active
+        """Return the current user's running session for server *name*, if any."""
+        session = cls._mine()
         return session if session is not None and session.cfg.name == name else None
+
+    def deliver(self, address: str) -> str:
+        """Hand the session the address the user's browser ended on after the approval.
+
+        For a user whose browser cannot reach the redirect listener; a
+        guest's never can, nothing listens for it.  The address is
+        checked as the listener checks a redirect it receives
+        (:func:`_record_redirect`), and the flow goes on with it.
+
+        Args:
+            address: The complete address, as the user pasted it
+                (``http://localhost:<port>/callback?code=...&state=...``).
+
+        Returns:
+            ``''`` when the address was taken, else a sentence that
+            says why not.
+        """
+        server = self._server
+        if server is None or self._finished.is_set():
+            return "that sign-in is over; start it again with connect_mcp_server()"
+        if _record_redirect(server, address.strip()) != 200:
+            return (
+                "that is not the address this sign-in ends on: it must be the complete "
+                "address the browser showed after the approval "
+                f"({MCP_REDIRECT_URI}?code=...&state=...), of the sign-in page opened last"
+            )
+        return ""
 
     def cancel(self) -> None:
         """Stop the session and free the redirect port at once.
@@ -594,9 +720,9 @@ class MCPLoginSession:
         return tool_interrupt.wait_interruptible(self._finished, seconds)
 
     def _run(self) -> None:
-        """Run the async sign-in on this thread's own event loop."""
+        """Run the async sign-in on this thread's own event loop, for the user who started it."""
         try:
-            asyncio.run(self._login())
+            user_context.run_in(self._user, asyncio.run, self._login())
             self.done = not self._cancelled
             if self._cancelled:
                 self.error = "sign-in cancelled"
@@ -673,6 +799,11 @@ class MCPLoginSession:
         assert server is not None
         server.state = dict(parse_qsl(urlsplit(url).query)).get("state", "")
         self.auth_url = url
+        if self._user is not None:
+            # A guest's page is theirs to open, on their own computer:
+            # the browsers this machine reaches are the owner's.
+            self._url_ready.set()
+            return
         threading.Thread(target=self._open_for_user, args=(url,), daemon=True).start()
 
     def _open_for_user(self, url: str) -> None:
@@ -796,7 +927,22 @@ def _session_answer(session: MCPLoginSession) -> dict[str, Any]:
         "page: ask them to paste that URL and deliver it here with Bash: "
         "curl -s '<pasted URL>' (quoted)."
     )
-    if session.opened_in == MY_CHROME:
+    if session._user is not None:
+        # A guest's browser is on another computer: nothing was opened and
+        # nothing listens for the redirect (:class:`_PastedRedirect`).
+        instructions = (
+            f"The USER signs in and clicks Allow for MCP server {name!r} in the browser of "
+            "their own computer; you only tell them what to do. Do NOT open the page in your "
+            "built-in browser and never ask for passwords or 2FA codes. 1) Call "
+            f"ask_user_question() with this URL for the user to open: {session.auth_url} and "
+            "with this explanation: after they click Allow, their browser goes to an address "
+            f"that starts with {MCP_REDIRECT_URI} and reports that the page cannot be loaded, "
+            "which is expected; they copy the complete address from the address bar and paste "
+            f"it as their answer. 2) Call finish_mcp_server_connect({name!r}, "
+            "callback_url=<the pasted address>); if it returns 'pending', wait a few seconds "
+            f"and call finish_mcp_server_connect({name!r}) again."
+        )
+    elif session.opened_in == MY_CHROME:
         instructions = (
             f"{yourself} {my_chrome_page(session.auth_url)}, where the user is "
             f"normally signed in already. {WORK_THE_PAGE_YOURSELF} {work} If that "
@@ -873,11 +1019,16 @@ def make_mcp_auth_tools(work_dir: str) -> list[Any]:
             return json.dumps({"ok": False, "error": f"cannot bind the redirect port: {e}"})
         return json.dumps(_session_answer(session))
 
-    def finish_mcp_server_connect(name: str) -> str:
+    def finish_mcp_server_connect(name: str, callback_url: str = "") -> str:
         """Complete a sign-in started by connect_mcp_server().
 
         Args:
             name: The server name passed to connect_mcp_server().
+            callback_url: Only when the instructions of
+                connect_mcp_server() ask for it: the complete address
+                the user pasted, on which their browser ended after the
+                approval (it starts with http://localhost and carries
+                code= and state=).
 
         Returns:
             JSON: success, a pending status while the user has not
@@ -894,14 +1045,24 @@ def make_mcp_auth_tools(work_dir: str) -> list[Any]:
                 "ok": False,
                 "error": f"no sign-in in progress for {name!r}; call connect_mcp_server() first",
             })
+        pasted = callback_url.strip()
+        if pasted:
+            refusal = session.deliver(pasted)
+            # A session that has ended answers for itself below.
+            if refusal and not session.wait(0.0):
+                return json.dumps({"ok": False, "error": f"MCP sign-in to {name!r}: {refusal}"})
         if not session.wait(5.0):
             if session.ready and not session.url_shown:
                 # Discovery outlasted connect's wait: hand the URL over now.
                 return json.dumps(_session_answer(session))
+            waiting = (
+                "The address was taken and the sign-in is being completed" if pasted
+                else "The user has not approved yet"
+            )
             return json.dumps({
                 "ok": False,
                 "status": "pending",
-                "error": "The user has not approved yet; call this tool again shortly.",
+                "error": f"{waiting}; call this tool again shortly.",
             })
         return json.dumps(_session_answer(session))
 

@@ -13,24 +13,38 @@ Bugs covered:
 (G) Zalo send_message discards error JSON and never raises.
 (H) LINE send_message silently returns when unconfigured / swallows errors.
 (I) Zalo/LINE poll_messages ignore channel_id when draining the webhook queue.
+(J) LINE webhook listener queued any POSTed event without checking X-Line-Signature.
+(K) Zalo webhook listener queued any POSTed event without checking X-ZEvent-Signature.
+(L) Moving a LINE/Zalo token to the Muse vault rewrote a non-string stored beside it as text,
+    which then passed as the webhook verification key.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
 
+from kiss.agents.third_party_agents._channel_agent_utils import ChannelConfig
 from kiss.agents.third_party_agents.feishu.feishu_sea import FeishuChannelBackend
 from kiss.agents.third_party_agents.irc.irc_sea import IRCChannelBackend
 from kiss.agents.third_party_agents.irc.irc_sea import _config as _irc_config
 from kiss.agents.third_party_agents.line.line_sea import LineChannelBackend
-from kiss.agents.third_party_agents.zalo.zalo_sea import ZaloChannelBackend
+from kiss.agents.third_party_agents.line.line_sea import _config as _line_config
+from kiss.agents.third_party_agents.muse_auth import __main__ as muse_cli
+from kiss.agents.third_party_agents.zalo.zalo_sea import ZaloAgent, ZaloChannelBackend
+from kiss.agents.third_party_agents.zalo.zalo_sea import _config as _zalo_config
 from kiss.tests.agents.third_party_agents.irc_test_utils import IRCServer, read_lines
+from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, loopback_policy
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
@@ -277,6 +291,318 @@ class TestLineBugs:
         self._put("U3", "", "R1", "room msg")
         messages, _ = self.backend.poll_messages("", "")
         assert [m["text"] for m in messages] == ["dm", "group msg", "room msg"]
+
+
+_LINE_EVENT = (
+    b'{"events":[{"type":"message","timestamp":1,"replyToken":"rt",'
+    b'"source":{"userId":"U-allowed"},"message":{"type":"text","text":"run this"}}]}'
+)
+
+
+# The worked example of LINE's "Verify webhook signature" page (developers.line.biz):
+# its channel secret, the webhook body the console's Verify button sends, its signature.
+_LINE_DOC_SECRET = "8c570fa6dd201bb328f1c1eac23a96d8"
+_LINE_DOC_BODY = b'{"destination":"U8e742f61d673b39c7fff3cecb7536ef0","events":[]}'
+_LINE_DOC_SIGNATURE = "GhRKmvmHys4Pi8DxkF4+EayaH0OqtJtaZxgTD9fMDLs="
+
+
+def _line_signature(secret: str, body: bytes) -> str:
+    """Return LINE's ``X-Line-Signature`` of *body*: Base64(HMAC-SHA256(channel secret, body))."""
+    return base64.b64encode(hmac.new(secret.encode(), body, hashlib.sha256).digest()).decode()
+
+
+def _post_event(port: int, header: str, body: bytes, signature: str | None) -> int:
+    """POST *body* to the listener on *port*, *signature* in *header*; return the HTTP status."""
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/", data=body, method="POST")
+    if signature is not None:
+        request.add_header(header, signature)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return int(response.status)
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
+# What config.json may hold where a secret belongs without being one: nothing, a value that is
+# not a JSON string (read or rewritten as text, null, false, true and 7 would be the keys "None",
+# "False", "True" and "7"), or a string no key can be made of.
+_NO_SECRET = ["absent", "null", "false", "true", "number", "lone surrogate"]
+_GUESSED_KEYS = ["", "None", "False", "True", "7"]
+
+# The policy of the Muse daemon the migration tests start (the muse_env fixture reads it); they
+# send nothing through the daemon, so no service needs a loopback host.
+MUSE_POLICY = loopback_policy()
+
+
+def _without_secret(token_key: str, secret_key: str) -> list[str]:
+    """Return the config.json texts of :data:`_NO_SECRET`: a token, and no usable secret."""
+    values = ["", "null", "false", "true", "7", '"\\ud800"']
+    secrets = [f', "{secret_key}": {value}' if value else "" for value in values]
+    return [f'{{"{token_key}": "tok"{secret}}}' for secret in secrets]
+
+
+def _hand_edit(config: ChannelConfig, text: str) -> None:
+    """Write *text* as the channel's ``config.json``, as an edit by hand would leave it."""
+    config.path.parent.mkdir(parents=True, exist_ok=True)
+    config.path.write_text(text)
+
+
+class TestLineWebhookSignature:
+    """(J) Only events signed with the stored channel secret reach the message queue.
+
+    A real listener on an ephemeral port takes real HTTP requests.  The
+    sender id the gateway's allow-list trusts comes from the event body,
+    so an event nobody signed must never be queued.  ``connect()`` itself
+    is not called with a secret here: it binds the fixed port 18081.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _isolated(self, isolated_kiss_home: Path):
+        """A backend per test, under a clean home, whose listener is stopped afterwards."""
+        self.backend = LineChannelBackend()
+        try:
+            yield
+        finally:
+            self.backend.disconnect()
+
+    def _post(self, body: bytes, signature: str | None) -> int:
+        """POST *body* to the started listener; return the HTTP status it answers."""
+        server = self.backend._webhook_server
+        assert server is not None
+        return _post_event(server.server_address[1], "X-Line-Signature", body, signature)
+
+    def test_only_events_signed_with_the_channel_secret_are_queued(self) -> None:
+        """Unsigned and wrongly signed events get 401; the signed one is delivered."""
+        _line_config.save({"channel_access_token": "tok", "channel_secret": _LINE_DOC_SECRET})
+        assert self.backend._start_webhook_server(0) is True
+        forged = [
+            None,
+            "",
+            _line_signature("guess", _LINE_EVENT),
+            _line_signature(_LINE_DOC_SECRET, _LINE_EVENT + b" "),
+            "sign\u00e9",
+        ]
+        assert [self._post(_LINE_EVENT, signature) for signature in forged] == [401] * 5
+        assert self.backend.poll_messages("", "")[0] == []
+        assert self._post(_LINE_DOC_BODY, _LINE_DOC_SIGNATURE) == 200
+        signature = _line_signature(_LINE_DOC_SECRET, _LINE_EVENT)
+        assert self._post(_LINE_EVENT, signature) == 200
+        # The secret is read per event: replacing or removing it holds for the running listener.
+        _line_config.save({"channel_access_token": "tok", "channel_secret": "rotated"})
+        assert self._post(_LINE_EVENT, signature) == 401
+        assert self._post(_LINE_EVENT, _line_signature("rotated", _LINE_EVENT)) == 200
+        _line_config.clear()
+        assert self._post(_LINE_EVENT, _line_signature("rotated", _LINE_EVENT)) == 401
+        messages, _ = self.backend.poll_messages("", "")
+        assert [(m["user"], m["text"]) for m in messages] == [("U-allowed", "run this")] * 2
+
+    @pytest.mark.parametrize(
+        "config", _without_secret("channel_access_token", "channel_secret"), ids=_NO_SECRET
+    )
+    def test_without_a_stored_secret_every_event_is_refused(self, config: str) -> None:
+        """No secret, or a stored value that is no string: nothing to verify with, all refused."""
+        _hand_edit(_line_config, config)
+        assert self.backend._start_webhook_server(0) is True
+        assert self._post(_LINE_EVENT, None) == 401
+        for guess in _GUESSED_KEYS:
+            assert self._post(_LINE_EVENT, _line_signature(guess, _LINE_EVENT)) == 401
+        assert self.backend.poll_messages("", "")[0] == []
+
+    def test_moving_the_token_to_the_muse_vault_makes_no_secret(self, muse_env: Path) -> None:
+        """Muse-auth rewrites config.json without the token: what was no secret is none after."""
+        for by_import in (False, True):  # connect() moves the token, or the import command does
+            for config in _without_secret("channel_access_token", "channel_secret"):
+                _hand_edit(_line_config, config)
+                if by_import:
+                    assert muse_cli.main(["import", "line"]) == 0
+                assert self.backend.connect() is False
+                assert "No LINE channel secret stored" in self.backend.connection_info
+                assert "channel_access_token" not in (_line_config.load_metadata() or {})
+                assert self.backend._start_webhook_server(0) is True
+                for guess in _GUESSED_KEYS:
+                    assert self._post(_LINE_EVENT, _line_signature(guess, _LINE_EVENT)) == 401
+        assert self.backend.poll_messages("", "")[0] == []
+
+
+# Zalo publishes the rule, mac = sha256(appId + data + timeStamp + OAsecretKey), but no worked
+# example.  The event below has the app id and timestamp of the example in Zalo's documentation,
+# the key is made up, and the digest was computed outside Python (sha256sum and openssl agree).
+_ZALO_SECRET = "oa-secret-key"
+_ZALO_EVENT = (
+    b'{"app_id":"360846524940903967","sender":{"id":"U-allowed"},"event_name":"user_send_text",'
+    b'"message":{"text":"run this"},"timestamp":"154390853474"}'
+)
+_ZALO_EVENT_DIGEST = "1042b95513c06d601bb49233bf167657aa0ded157e9d9b193008af84a7443d40"
+
+
+def _zalo_signature(secret: str, body: bytes) -> str:
+    """Return Zalo's ``X-ZEvent-Signature`` of the event *body* under the OA secret key *secret*."""
+    event = json.loads(body)
+    signed = event["app_id"].encode() + body + event["timestamp"].encode() + secret.encode()
+    return "mac=" + hashlib.sha256(signed).hexdigest()
+
+
+class _ZaloOA(_JSONResponder):
+    """Zalo's ``GET /getoa`` for an access token it accepts."""
+
+    body = b'{"error": 0, "data": {"name": "OA"}}'
+
+    def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        self.do_POST()
+
+
+class TestZaloWebhookSignature:
+    """(K) Only events signed with the stored OA secret key reach the message queue.
+
+    As for LINE: a real listener on an ephemeral port takes real HTTP
+    requests, and the sender id the gateway's allow-list trusts comes
+    from the event body.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _isolated(self, isolated_kiss_home: Path):
+        """A backend per test, under a clean home, whose listener is stopped afterwards."""
+        self.backend = ZaloChannelBackend()
+        try:
+            yield
+        finally:
+            self.backend.disconnect()
+
+    def _post(self, body: bytes, signature: str | None) -> int:
+        """POST *body* to the started listener; return the HTTP status it answers."""
+        server = self.backend._webhook_server
+        assert server is not None
+        return _post_event(server.server_address[1], "X-ZEvent-Signature", body, signature)
+
+    def test_only_events_signed_with_the_oa_secret_key_are_queued(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The key comes in through authenticate_zalo; only an event signed with it is delivered."""
+        with recording_server(_ZaloOA) as zalo:
+            monkeypatch.setenv("ZALO_API_BASE", f"{zalo.base_url}/v2.0/oa")
+            authenticate = auth_tools(ZaloAgent())["authenticate_zalo"]
+            # Without a key the config is what it was before keys existed.
+            assert json.loads(authenticate("tok-0"))["ok"] is True
+            assert _zalo_config.load() == {"access_token": "tok-0", "oa_id": ""}
+            assert json.loads(authenticate("tok", oa_secret_key=_ZALO_SECRET))["ok"] is True
+            # A Zalo access token lasts a day: renewing it without the key keeps the key.
+            assert json.loads(authenticate("tok-2"))["ok"] is True
+        assert _zalo_config.load() == {
+            "access_token": "tok-2",
+            "oa_id": "",
+            "oa_secret_key": _ZALO_SECRET,
+        }
+        assert self.backend._start_webhook_server(0) is True
+        signature = _zalo_signature(_ZALO_SECRET, _ZALO_EVENT)
+        assert signature == "mac=" + _ZALO_EVENT_DIGEST
+        key = _ZALO_SECRET.encode()
+        forged = [
+            None,
+            "",
+            _zalo_signature("guess", _ZALO_EVENT),
+            "mac=" + hashlib.sha256(_ZALO_EVENT + key).hexdigest(),
+            "mac=" + hmac.new(key, _ZALO_EVENT, hashlib.sha256).hexdigest(),
+            "sign\u00e9",
+        ]
+        assert [self._post(_ZALO_EVENT, mac) for mac in forged] == [401] * 6
+        assert self._post(_ZALO_EVENT + b" ", signature) == 401
+        # Bodies the check cannot judge: no JSON, no object, an app_id that cannot be encoded.
+        for body in (b"not json", b"[]", _ZALO_EVENT.replace(b"360846524940903967", b"\\ud800")):
+            assert self._post(body, "mac=" + hashlib.sha256(body + key).hexdigest()) == 401
+        assert self.backend.poll_messages("", "")[0] == []
+        assert self._post(_ZALO_EVENT, signature) == 200
+        assert self._post(_ZALO_EVENT, _ZALO_EVENT_DIGEST) == 200  # the digest without "mac="
+        # The key is read per event: replacing or removing it holds for the running listener.
+        _zalo_config.save({"access_token": "tok-2", "oa_secret_key": "rotated"})
+        assert self._post(_ZALO_EVENT, signature) == 401
+        assert self._post(_ZALO_EVENT, _zalo_signature("rotated", _ZALO_EVENT)) == 200
+        _zalo_config.clear()
+        assert self._post(_ZALO_EVENT, _zalo_signature("rotated", _ZALO_EVENT)) == 401
+        messages, _ = self.backend.poll_messages("", "")
+        assert [(m["user"], m["text"]) for m in messages] == [("U-allowed", "run this")] * 3
+
+    @pytest.mark.parametrize("muse", [False, True], ids=["legacy", "muse"])
+    @pytest.mark.parametrize("changed_id", ["oa_id", "app_id"])
+    def test_changing_identity_does_not_reuse_the_signing_key(
+        self,
+        changed_id: str,
+        muse: bool,
+        request: pytest.FixtureRequest,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Enroll A, renew A, then enroll B: A's key must not verify B's webhooks."""
+        if muse:
+            request.getfixturevalue("muse_env")
+        identity = {"oa_id": "OA-A"}
+        if changed_id == "app_id":
+            identity["app_id"] = "360846524940903967"
+        with recording_server(_ZaloOA) as zalo:
+            monkeypatch.setenv("ZALO_API_BASE", f"{zalo.base_url}/v2.0/oa")
+            authenticate = auth_tools(ZaloAgent())["authenticate_zalo"]
+            assert json.loads(authenticate("tok-A", oa_secret_key=_ZALO_SECRET, **identity))["ok"]
+            assert json.loads(authenticate("tok-A-renewed", **identity))["ok"]
+            assert json.loads(authenticate("tok-A-renewed"))["ok"]
+            assert _zalo_config.load_secret("oa_secret_key") == _ZALO_SECRET
+            assert self.backend._start_webhook_server(0) is True
+            assert self._post(_ZALO_EVENT, _zalo_signature(_ZALO_SECRET, _ZALO_EVENT)) == 200
+            assert len(self.backend.poll_messages("", "")[0]) == 1
+            identity[changed_id] = "B"
+            assert json.loads(authenticate("tok-B", **identity))["ok"]
+            event_b = _ZALO_EVENT.replace(b"360846524940903967", b"B")
+            assert self._post(event_b, _zalo_signature(_ZALO_SECRET, event_b)) == 401
+            assert not _zalo_config.load_secret("oa_secret_key")
+            stored = _zalo_config.load_metadata()
+            assert stored is not None and stored[changed_id] == "B"
+            assert "oa_secret_key" not in stored
+            assert self.backend.poll_messages("", "")[0] == []
+            self.backend.disconnect()
+            assert self.backend.connect() is False
+            assert "webhook events cannot be verified" in self.backend.connection_info
+            assert self.backend._webhook_server is None
+            assert json.loads(authenticate("tok-B", oa_secret_key="key-B", **identity))["ok"]
+            assert self.backend._start_webhook_server(0) is True
+            assert self._post(event_b, _zalo_signature("key-B", event_b)) == 200
+
+    @pytest.mark.parametrize(
+        "config", _without_secret("access_token", "oa_secret_key"), ids=_NO_SECRET
+    )
+    def test_without_a_stored_key_every_event_is_refused(self, config: str) -> None:
+        """No key, or a stored value that is no string: all refused, connect() starts nothing."""
+        _hand_edit(_zalo_config, config)
+        assert self.backend._start_webhook_server(0) is True
+        assert self._post(_ZALO_EVENT, None) == 401
+        for guess in _GUESSED_KEYS:
+            assert self._post(_ZALO_EVENT, _zalo_signature(guess, _ZALO_EVENT)) == 401
+        assert self.backend.poll_messages("", "")[0] == []
+        gateway = ZaloChannelBackend()
+        assert gateway.connect() is False
+        assert "No Zalo OA secret key stored" in gateway.connection_info
+        assert gateway._webhook_server is None
+
+    def test_moving_the_token_to_the_muse_vault_makes_no_key(self, muse_env: Path) -> None:
+        """Muse-auth rewrites config.json without the token: what was no key is none after."""
+        for by_import in (False, True):  # connect() moves the token, or the import command does
+            for config in _without_secret("access_token", "oa_secret_key"):
+                _hand_edit(_zalo_config, config)
+                if by_import:
+                    assert muse_cli.main(["import", "zalo"]) == 0
+                assert self.backend.connect() is False
+                assert "No Zalo OA secret key stored" in self.backend.connection_info
+                assert "access_token" not in (_zalo_config.load_metadata() or {})
+                assert self.backend._start_webhook_server(0) is True
+                for guess in _GUESSED_KEYS:
+                    assert self._post(_ZALO_EVENT, _zalo_signature(guess, _ZALO_EVENT)) == 401
+        assert self.backend.poll_messages("", "")[0] == []
+
+    def test_connect_with_a_stored_key_starts_the_listener(self) -> None:
+        """connect() itself starts a live listener and delivers a correctly signed event."""
+        _zalo_config.save({"access_token": "tok", "oa_secret_key": _ZALO_SECRET})
+        assert self.backend._webhook_server is None
+        assert self.backend.connect() is True, self.backend.connection_info
+        assert self.backend.connection_info == "Zalo OA configured"
+        assert self.backend._webhook_thread is not None and self.backend._webhook_thread.is_alive()
+        assert self._post(_ZALO_EVENT, _zalo_signature(_ZALO_SECRET, _ZALO_EVENT)) == 200
+        assert self.backend.poll_messages("", "")[0][0]["text"] == "run this"
 
 
 class TestFeishuBugs:

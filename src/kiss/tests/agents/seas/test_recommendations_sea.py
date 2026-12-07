@@ -194,7 +194,14 @@ def test_recent_tasks_lists_the_last_day_and_twenty_completed_tasks(
         work_dir=str(sea.kiss_home() / "cron" / "runs" / "abc-xyz"),
         extra={"sea": "good_morning_sea"},
     )
-    _persist("Deploy the site", 40 * 60, result="Build broke", success=False, work_dir="/srv/site")
+    _persist(
+        "Deploy the site",
+        40 * 60,
+        result="Build broke",
+        success=False,
+        work_dir="/srv/site",
+        extra={"user": "ann@example.org"},
+    )
     # A run that finished with an empty summary is still a finished, successful run.
     _persist("Nothing to report", 35 * 60, result="", success=True)
     _persist("Still running " + "x" * 400, 30)
@@ -248,6 +255,15 @@ def test_recent_tasks_lists_the_last_day_and_twenty_completed_tasks(
         False,
     ]
     assert sea._is_automation({"task": sea.PROMPT, "sea": "", "workDir": "/x"})
+    # Asked for the tasks of one user (``access.own_rows_sql``), the query
+    # leaves the others' out; a task that is no guest's is the machine owner's.
+    since = time.time() - 24 * 3600
+    anns = th.user_tasks_since(since, ("AND user = ? ", ["ann@example.org"]))
+    assert [r["task"] for r in anns] == ["Deploy the site"]
+    owners = th.user_tasks_since(
+        since, ("AND COALESCE(user, '') NOT IN (?) ", ["ann@example.org"]),
+    )
+    assert owners == [r for r in rows if r not in anns] and len(owners) == len(rows) - 1
     # With 19 completed tasks in the last day (three so far) the day-old
     # one still shows; the 20th pushes it out, while the unfinished one stays.
     for i in range(sea.MIN_COMPLETED - 4):

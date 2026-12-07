@@ -302,7 +302,7 @@ def test_indexed_seas_reports_editable_paths_and_prompt_shapes(checkout: Path) -
         (
             bestrouter_sea,
             orbestrouter_sea,
-            ("Use '{PRIMARY_MODEL}' model for all other complex tasks",),
+            ("Use '{PRIMARY_MODEL}' model for all other tasks",),
         ),
         # The ksrouter keeps its own copy of the protocol, so it is tunable like the bestrouter.
         (ksrouter_sea, orbestrouter_sea, ("Use '{PRIMARY_MODEL}' model for all other tasks",)),

@@ -27,15 +27,21 @@ import os
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar import channel_workspace
 from kiss.agents.sorcar.channel_workspace import (
     WORKSPACE_ENV_VAR,
+    active_workspace,
     enter_workspace,
     exit_workspace,
+    held_workspace,
 )
+from kiss.core import user_context
+from kiss.core.user_context import UserContext
 
 
 @pytest.fixture(autouse=True)
@@ -132,4 +138,75 @@ def test_refcounted_exit_keeps_env_until_last_exit() -> None:
     exit_workspace("ws")
     assert os.environ[WORKSPACE_ENV_VAR] == "ws"
     exit_workspace("ws")
+    assert WORKSPACE_ENV_VAR not in os.environ
+
+
+def _guest_run(
+    guest: UserContext, workspace: str, inside: threading.Barrier, done: threading.Event,
+    seen: list[Any],
+) -> None:
+    """A guest's channel run on a thread of its own; what it reads on the way goes to *seen*.
+
+    It enters *workspace* without waiting, meets the other runs at
+    *inside*, holds the workspace until *done*, and releases what its
+    thread holds after the guest's context ended, as the task runner's
+    final cleanup does.
+    """
+    with user_context.use(guest):
+        seen.append(active_workspace())
+        seen.append(enter_workspace(workspace, timeout=0.0))
+        inside.wait(timeout=30)
+        seen.append((active_workspace(), held_workspace(), os.environ.get(WORKSPACE_ENV_VAR)))
+        done.wait(timeout=30)
+    held = held_workspace()
+    exit_workspace(held)
+    seen.append((held, held_workspace()))
+
+
+def test_a_guests_workspace_stays_on_its_thread(tmp_path: Path) -> None:
+    a, b = (
+        UserContext(f"{name}@example.com", tmp_path / name / "store", tmp_path / name / "home")
+        for name in "ab"
+    )
+    assert enter_workspace("o") is True
+    inside, done = threading.Barrier(3), threading.Event()
+    seen: dict[str, list[Any]] = {"a": [], "b": []}
+    runs = [
+        threading.Thread(
+            target=_guest_run, args=(guest, name, inside, done, seen[name]), daemon=True,
+        )
+        for name, guest in (("a", a), ("b", b))
+    ]
+    for run in runs:
+        run.start()
+    try:
+        # The owner and both guests hold "o", "a" and "b" at once: the
+        # exported workspace and the one count are the owner's.
+        inside.wait(timeout=30)
+        assert (active_workspace(), held_workspace()) == ("o", "o")
+        assert os.environ[WORKSPACE_ENV_VAR] == "o"
+        assert channel_workspace._ACTIVE_WORKSPACES == {"o": 1}
+    finally:
+        done.set()
+    for run in runs:
+        run.join(timeout=30)
+    # Each guest read "default" before entering (not the owner's "o"),
+    # entered at once, read its own workspace, and released it.
+    assert seen == {
+        "a": ["default", True, ("a", "a", "o"), ("a", "")],
+        "b": ["default", True, ("b", "b", "o"), ("b", "")],
+    }
+    assert channel_workspace._ACTIVE_WORKSPACES == {"o": 1}
+
+    # A guest's hold of the workspace the owner holds is the guest's own
+    # as well: releasing it takes nothing from the owner.
+    with user_context.use(a):
+        assert active_workspace() == "default"
+        assert enter_workspace("o", timeout=0.0) is True
+        assert active_workspace() == "o"
+        exit_workspace("o")
+        assert active_workspace() == "default"
+    assert channel_workspace._ACTIVE_WORKSPACES == {"o": 1}
+    assert (held_workspace(), os.environ[WORKSPACE_ENV_VAR]) == ("o", "o")
+    exit_workspace("o")
     assert WORKSPACE_ENV_VAR not in os.environ

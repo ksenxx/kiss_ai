@@ -20,6 +20,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from kiss.core import user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.context_compaction import (
     COMPACTION_START_TOKENS,
@@ -73,6 +74,30 @@ def _env_int(name: str, default: int) -> int:
         return int(raw) if raw else default
     except ValueError:
         return default
+
+
+def _cache_lever(name: str, default: bool) -> bool:
+    """Read one prompt-cache lever from ``KISS_CACHE_LEVERS``.
+
+    The variable lists the levers that are on, comma-separated
+    (``order,ttl``).  ``all`` (or ``1``, ``on``, ``true``, ``yes``) turns
+    every lever on and ``none`` (or any other word that names no lever)
+    every lever off, which is how the requests were built before the
+    levers existed: the control arm of an A/B, whose other arm names the
+    levers it tests.
+
+    Args:
+        name: The lever's name in the variable.
+        default: Value when the variable is unset or empty.
+
+    Returns:
+        Whether the lever is on.
+    """
+    raw = os.environ.get("KISS_CACHE_LEVERS", "").strip().lower()
+    if not raw:
+        return default
+    names = {part.strip() for part in raw.split(",")}
+    return name in names or not names.isdisjoint(("all", "1", "on", "true", "yes"))
 
 
 DEFAULT_MAX_BUDGET = 100.0
@@ -129,22 +154,41 @@ def get_jobs_root() -> Path:
     return _PROJECT_DIR / _ARTIFACTS_DIR_NAME / "jobs"
 
 
-def kiss_home() -> Path:
-    """Return the KISS home directory ($KISS_HOME or the brand's default).
+def machine_home() -> Path:
+    """Return the KISS home directory of this machine ($KISS_HOME or the brand's default).
 
     The default is ``~/<home_dir>`` with ``home_dir`` from ``brand.json``
     (``~/.kiss`` for stock KISS Sorcar; a white-label brand names its own
     directory so it never shares state with a stock install).  Resolved
     lazily on every call so that ``KISS_HOME`` set after module import
     (as the test suite's conftest does) is honored.
+
+    It is the same directory whoever the calling code runs for: what
+    belongs to the machine rather than to one of its users (the task
+    history, ``config.json``, ``users.json``, the keys and the stores of
+    the users) is kept under it.
     """
     env = os.environ.get("KISS_HOME")
     return Path(env) if env else Path.home() / HOME_DIR
 
 
+def kiss_home() -> Path:
+    """Return the KISS home directory of whoever the calling code runs for.
+
+    For the owner of the machine, and for code that runs for no user,
+    it is :func:`machine_home`.  In a guest context
+    (:mod:`kiss.core.user_context`: a guest's task, the handler of a
+    guest's command) it is that guest's private store, so code that
+    keeps its files under the KISS home never reads or writes the
+    owner's or another guest's files there.
+    """
+    ctx = user_context.current()
+    return machine_home() if ctx is None else ctx.store
+
+
 def remote_url_file() -> Path:
     """Return the file the kiss-web daemon publishes its URLs in: ``$KISS_HOME/remote-url.json``."""
-    return kiss_home() / "remote-url.json"
+    return machine_home() / "remote-url.json"
 
 
 def read_remote_urls(url_file: Path) -> dict[str, Any]:
@@ -745,6 +789,83 @@ class Config(BaseModel):
             "which at the default is the larger of the two on those four models; with "
             "0 that share is the only minimum, and clearings are at least ten steps "
             "apart (KISS_CONTEXT_EDIT_CLEAR_AT_LEAST)."
+        ),
+    )
+    # Prompt-cache levers (reports/2026-12-06-prompt-cache-write-audit.html
+    # proposed them, reports/2026-12-06-prompt-cache-levers.html has what
+    # each one measured).  One variable, KISS_CACHE_LEVERS, lists the ones
+    # that are on (see _cache_lever): unset, each has the default below.
+    # ``none`` is the request of before; an A/B of the cache savings names
+    # its levers (``order,prefix,pings,ttl``) rather than ``all``, which
+    # also turns on ``stub``, a trade and not a saving.
+    cache_prompt_order: bool = Field(
+        default_factory=lambda: _cache_lever("order", True),
+        description=(
+            "Lever ``order``: the system prompt keeps what changes from task to task "
+            "behind what does not. The file open in the editor is a line of Task "
+            "Settings instead of a line in front of the cache break, and the user's "
+            "AGENTS.md sits between the framework's prompt and the per-task tail as a "
+            "cache block of its own instead of after Task Settings, where every task "
+            "wrote it to the cache again."
+        ),
+    )
+    cache_prefix_breakpoint: bool = Field(
+        default_factory=lambda: _cache_lever("prefix", True),
+        description=(
+            "Lever ``prefix``: for a Claude model through OpenRouter and for GPT-5.6 "
+            "and later (OpenAI, OpenRouter, Bedrock) the shared parts of the system "
+            "prompt are sent as a leading message whose blocks end in explicit cache "
+            "breakpoints, as the Anthropic route sends them, so the first call of a "
+            "task reads them from the cache; a Claude request also marks the end of "
+            "its conversation. DeepSeek, Grok, Kimi and GLM requests through "
+            "OpenRouter carry a prompt_cache_key naming the shared prompt, which "
+            "keeps the tasks that share it on one upstream cache. Off, the prompt is "
+            "the top-level ``instructions`` string, which can carry no breakpoint."
+        ),
+    )
+    cache_gateway_pings: bool = Field(
+        default_factory=lambda: _cache_lever("pings", True),
+        description=(
+            "Lever ``pings``: a Claude model reached through OpenRouter gets the "
+            "keep-alive requests of the Anthropic route while a tool runs longer than "
+            "the five minutes its cache entries live."
+        ),
+    )
+    cache_long_prefix: bool = Field(
+        default_factory=lambda: _cache_lever("ttl", False),
+        description=(
+            "Lever ``ttl``: the shared parts of the system prompt are cached for the "
+            "provider's long lifetime (Claude on the Anthropic API, on Bedrock and in "
+            "the Claude Code CLI billed to an API key: one hour at 2x the input price "
+            "instead of five minutes at 1.25x; GPT-5.6 and later on api.openai.com, "
+            "not through OpenRouter or Bedrock: twelve hours at 2.5x instead of "
+            "thirty minutes at 1.25x); the conversation keeps the short one. Pays "
+            "when tasks follow each other within the long lifetime but not within "
+            "the short one."
+        ),
+    )
+    cache_bulk_stubbing: bool = Field(
+        default_factory=lambda: _cache_lever("stub", False),
+        description=(
+            "Lever ``stub``: a Claude model on Bedrock or through OpenRouter and "
+            "GPT-5.6 and later (OpenAI, OpenRouter, Bedrock; not a gateway of the "
+            "user's own) have their old tool calls stubbed rarely and in bulk "
+            "(context_edit_trigger_tokens, context_edit_clear_at_least), as a Claude "
+            "model on the Anthropic API already has, instead of at the thresholds of "
+            "the Compaction settings. A trade, not a saving: replayed on 108 "
+            "recorded Claude Fable 5.2 agent runs the bulk rule wrote 25% more cache "
+            "tokens and cost 9% more in model calls than the thresholds, and handed "
+            "off to a new session 62 times instead of 160. The only lever that "
+            "changes what the model reads back."
+        ),
+    )
+    cache_small_model_summaries: bool = Field(
+        default_factory=lambda: _cache_lever("summary", False),
+        description=(
+            "Lever ``summary``: the summary of every ten steps is written by the "
+            "provider's small model from a digest of those steps instead of by the "
+            "task's model in a step of its own. A task that starts on a Gemini "
+            "model keeps its own summary tool: the note cost it the prompt cache."
         ),
     )
     routine_turn_effort: str = Field(

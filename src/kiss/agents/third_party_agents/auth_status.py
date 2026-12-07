@@ -37,6 +37,21 @@ asks the vault once which services are enrolled, then builds the agents
 with Muse-auth switched off (``KISS_MUSE_AUTH=0``, which only reads the
 legacy credential files); a channel counts as connected when either
 source has its credential.
+
+The subprocess works for whoever the caller works for
+(:mod:`kiss.core.user_context`): it is started as a trusted helper of
+the daemon (:func:`kiss.core.guest.helper`) with ``KISS_HOME`` naming
+the caller's store, so a guest's panel shows and forgets the guest's own
+sign-ins.  For a guest it runs with Muse-auth off (the credential daemon
+is the owner's, and none is started for a guest) and with ``--guest``:
+whatever a connector's status check or clear tool connects to, it is a
+public address (:func:`kiss.core.guard_proxy.guard_process`), and every
+connector is built and asked in the guest's context, as in the daemon.
+A connector that is the owner's on this machine (WhatsApp) therefore
+shows no guest as connected, and a guest's Disconnect deletes nothing
+of it.  The guest's e-mail address and home reach the subprocess in its
+environment (:data:`_GUEST_USER`, :data:`_GUEST_HOME`), not on its
+command line, which every program of the machine can read.
 """
 
 from __future__ import annotations
@@ -50,13 +65,22 @@ import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, wait
+from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar.agent_dispatch import available_channels
 from kiss.agents.third_party_agents import _google_oauth
 from kiss.agents.third_party_agents._channel_agent_utils import BaseChannelAgent
+from kiss.core import guard_proxy, guest, user_context
+from kiss.core.config import kiss_home
+from kiss.core.user_context import UserContext
 
 logger = logging.getLogger(__name__)
+
+# Environment variables of a ``--guest`` subprocess: the e-mail address
+# of the guest it works for, and the home of that guest's programs.
+_GUEST_USER = "KISS_GUEST_USER"
+_GUEST_HOME = "KISS_GUEST_HOME"
 
 # Per-run deadline for the whole probe; channels still running when it
 # expires are reported as unknown.
@@ -70,6 +94,9 @@ PROBE_PROCESS_TIMEOUT_SECONDS = 45.0
 def _run_module(*args: str) -> Any:
     """Run this module as a subprocess and return the JSON of its last output line.
 
+    The subprocess is a helper of the daemon working on the store of
+    whoever is current (module docstring).
+
     Args:
         *args: The command-line arguments (none: the status probe).
 
@@ -78,13 +105,21 @@ def _run_module(*args: str) -> Any:
             subprocess did not start, did not finish in
             :data:`PROBE_PROCESS_TIMEOUT_SECONDS`, or printed no JSON.
     """
-    proc = subprocess.run(
-        [sys.executable, "-m", "kiss.agents.third_party_agents.auth_status", *args],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=PROBE_PROCESS_TIMEOUT_SECONDS,
-        check=False,
-    )
+    env = guest.helper_env()
+    for_guest = []
+    ctx = user_context.current()
+    if ctx is not None:
+        for_guest = ["--guest"]
+        env[_GUEST_USER], env[_GUEST_HOME] = ctx.user, str(ctx.home)
+    with guest.helper():
+        proc = subprocess.run(
+            [sys.executable, "-m", "kiss.agents.third_party_agents.auth_status", *for_guest, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=PROBE_PROCESS_TIMEOUT_SECONDS,
+            check=False,
+            env=env,
+        )
     return json.loads(proc.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
 
 
@@ -342,15 +377,30 @@ def main() -> None:
     With the arguments ``--disconnect <channel>`` it forgets that
     channel's sign-in instead (:func:`disconnect_channel`, with
     Muse-auth as configured, so the vault entry goes too) and prints
-    ``{"error": "..."}``.
+    ``{"error": "..."}``.  A first argument ``--guest`` says the
+    process works for a guest, the one its environment names
+    (:data:`_GUEST_USER`, :data:`_GUEST_HOME`; ``KISS_HOME`` is that
+    guest's store): it then connects to public addresses only and does
+    all of the above in that guest's context, with the backstops of a
+    daemon that serves guests (:func:`kiss.core.guest.install`), so the
+    probe threads run in the context too.  Without the two variables it
+    ends without an answer.
     """
+    args = sys.argv[1:]
+    ctx = None
+    if args[:1] == ["--guest"]:
+        guard_proxy.guard_process()
+        guest.install()
+        ctx = UserContext(os.environ[_GUEST_USER], kiss_home(), Path(os.environ[_GUEST_HOME]))
+        args = args[1:]
     answer: Any
-    if len(sys.argv) == 3 and sys.argv[1] == "--disconnect":
-        answer = {"error": disconnect_channel(sys.argv[2])}
-    else:
-        enrolled = vault_services()
-        os.environ["KISS_MUSE_AUTH"] = "0"
-        answer = all_channel_statuses(enrolled=enrolled)
+    with user_context.use(ctx):
+        if len(args) == 2 and args[0] == "--disconnect":
+            answer = {"error": disconnect_channel(args[1])}
+        else:
+            enrolled = vault_services()
+            os.environ["KISS_MUSE_AUTH"] = "0"
+            answer = all_channel_statuses(enrolled=enrolled)
     sys.stdout.write(json.dumps(answer) + "\n")
     sys.stdout.flush()
     os._exit(0)

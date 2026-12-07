@@ -62,9 +62,12 @@
   #dots { display: flex; gap: 6px; }
   #dots i { width: 6px; height: 6px; border-radius: 50%; background: #ffffff59; display: block; }
   #dots i.on { background: #fff; }
+  /* Clipped, not hidden: under a close-up the window reaches past the picture,
+     and a box that hides its overflow is still scrolled to an element of the
+     chat page that takes the focus out there (the Browser tab's screen). */
   #camera {
     position: absolute; left: 0; right: 0; top: var(--caption-h); bottom: 0;
-    overflow: hidden; z-index: 1;
+    overflow: clip; z-index: 1;
   }
   #window {
     position: absolute; left: 0; top: 0;

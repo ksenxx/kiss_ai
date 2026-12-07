@@ -361,7 +361,7 @@ class AppendInfoLineCrossProcessTest(unittest.TestCase):
         self.assertEqual(
             Counter(lines),
             Counter([
-                "PROGRESS.md merge=kiss-scratch",
+                "/PROGRESS.md merge=kiss-scratch",
                 "src/kiss/INJECTIONS.md merge=kiss-scratch",
             ]),
         )

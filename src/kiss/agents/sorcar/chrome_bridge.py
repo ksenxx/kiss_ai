@@ -64,6 +64,11 @@ and takes the config file over; any other KISS process starts it lazily
 on the first ``use_my_chrome`` call and leaves the file alone while the
 bridge it names is still alive, so a CLI run beside the daemon never
 steals the extension from it.
+
+The bridge is one per process and leads into the Chrome of the machine's
+owner.  Code that runs for a guest of the machine
+(:mod:`kiss.core.user_context`) neither starts nor gets it
+(:func:`start_if_enabled`, :meth:`ChromeBridge.instance`).
 """
 
 from __future__ import annotations
@@ -90,9 +95,9 @@ from typing import Any
 from websockets.sync.client import connect
 from websockets.sync.server import Server, ServerConnection, serve
 
-from kiss.core import tool_interrupt
+from kiss.core import guest, tool_interrupt
 from kiss.core.brand import BRAND, PRODUCT_NAME, chrome_extension_dir_name, render_brand
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import ACQUIRE_SLICE_SECONDS, LockTimeoutError, locked_call
 from kiss.core.user_config import load_config
@@ -158,7 +163,7 @@ def extension_dir() -> Path:
     Returns:
         Absolute path of the extension directory (may not exist yet).
     """
-    state = kiss_home()
+    state = machine_home()
     # Not Path.home(), which raises for a user without a home directory.
     home = Path(os.path.expanduser("~"))
     if state.parent == home:
@@ -237,7 +242,7 @@ def _link_legacy_dir() -> None:
     and only an extension loaded from the old one has to be loaded
     again.
     """
-    legacy, target = kiss_home() / "chrome_extension", extension_dir()
+    legacy, target = machine_home() / "chrome_extension", extension_dir()
     aside = legacy.with_name(f".{legacy.name}.old")  # the old folder, on its way out
     linked = legacy.resolve() == target.resolve()  # also where the folder never moved
     if (linked or not os.path.lexists(legacy)) and not aside.exists():
@@ -389,12 +394,15 @@ def start_if_enabled(enabled: bool | None = None) -> None:
     installation that stored the setting as off (the default until
     2026-11-28) would otherwise never get it.
 
+    Called for a guest of the machine (a guest's task, a guest's
+    settings) it does nothing: the bridge and its files are the owner's.
+
     Args:
         enabled: The setting's value for the caller (the task of a
             project that switches the bridge on); ``None`` reads the
             product's setting.
     """
-    if ChromeBridge._instance is not None:
+    if ChromeBridge._instance is not None or guest.active():
         return
     try:
         install_extension()
@@ -471,8 +479,14 @@ class ChromeBridge:
             The running :class:`ChromeBridge`.
 
         Raises:
-            ChromeBridgeError: if the server cannot start (see :meth:`start`).
+            ChromeBridgeError: if the server cannot start (see :meth:`start`),
+                or the calling code runs for a guest of the machine.
         """
+        if guest.active():
+            raise ChromeBridgeError(
+                "the Chrome bridge leads into the Chrome of the machine's owner: "
+                "it is not for a guest of this machine"
+            )
         return locked_call(cls._instance_lock, cls._instance_locked, takeover)
 
     @classmethod

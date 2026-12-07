@@ -31,12 +31,27 @@ and so it does in the Browser tab, in front of the user; in the default
 browser, or when nothing could be opened, the user does.  The user's
 password or second factor is never requested: where a page asks for
 one, the user types it into the page.
+
+Several users share one daemon (:mod:`kiss.core.user_context`), so a
+pending sign-in belongs to the user who started it: a guest's is
+registered under the guest's store as well as the service, the poll
+thread runs in that user's context, and what it stores lands in that
+user's files.  A guest's sign-in differs in three ways.  Its page is
+opened nowhere on this machine
+(:func:`~kiss.core.browser_handoff.open_for_user`), the guest opens the
+URL themselves.  Its requests reach public addresses only
+(:func:`kiss.core.guard_proxy.guarded_for_guest`), whatever server URL
+the guest typed.  And a loopback redirect is not listened for: the port
+is one per machine and the guest's browser is elsewhere, so the guest
+pastes the address their browser ended on and the agent hands it over
+with :func:`sign_in_callback`.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import math
 import secrets
 import threading
@@ -44,10 +59,11 @@ import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
 
 import requests
 
+from kiss.core import guard_proxy, user_context
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.browser_handoff import (
     BROWSER_TAB,
@@ -59,6 +75,7 @@ from kiss.core.browser_handoff import (
     open_for_user,
     release_loopback_port,
 )
+from kiss.core.config import kiss_home
 
 DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 USER_AGENT = PRODUCT_NAME
@@ -103,7 +120,7 @@ def _post_form(url: str, form: dict[str, str] | None = None) -> tuple[int, dict[
     forward the form to another origin.  Like the Muse boundary, the
     request ignores ambient proxy and netrc configuration (the form
     carries the device code and, on success, the answer carries the
-    credential).
+    credential).  A guest's request connects to a public address only.
 
     Args:
         url: Endpoint URL.
@@ -114,11 +131,13 @@ def _post_form(url: str, form: dict[str, str] | None = None) -> tuple[int, dict[
         or ``{}`` when the answer carries no JSON object.
 
     Raises:
-        requests.RequestException: On a transport failure.
+        requests.RequestException: On a transport failure; for a guest
+            also when *url* names a local or private address (the
+            message ends with the reason).
     """
     session = requests.Session()
     session.trust_env = False
-    with session:
+    with session, guard_proxy.guarded_for_guest():
         resp = session.post(
             url,
             data=form,
@@ -131,6 +150,31 @@ def _post_form(url: str, form: dict[str, str] | None = None) -> tuple[int, dict[
     except ValueError:
         body = {}
     return resp.status_code, body if isinstance(body, dict) else {}
+
+
+def _guard_refusal(error: BaseException) -> str:
+    """Return why the guard refused the connection of a guest's failed request, else ``""``.
+
+    ``requests`` reports a connection the guard refused
+    (:func:`kiss.core.guard_proxy.guarded_for_guest`) as a connection
+    error like any other, with the guard's :class:`PermissionError` as
+    its cause.  Unlike a network that is down, a refusal does not pass:
+    a poll loop that took it for one would retry until its sign-in
+    expired and never tell the guest why.
+
+    Args:
+        error: What the request raised.
+
+    Returns:
+        The guard's sentence (the address and what is wrong with it),
+        or ``""`` for the owner's request and for any other failure.
+    """
+    if user_context.current() is None:
+        return ""
+    cause: BaseException | None = error
+    while cause is not None and not isinstance(cause, PermissionError):
+        cause = cause.__cause__ or cause.__context__
+    return str(cause or "")
 
 
 def _bounded(value: Any, default: float, low: float, high: float) -> float:
@@ -160,15 +204,18 @@ class ConsentSession:
     Subclasses implement :meth:`_poll_once` (one provider round trip
     returning the credential result or ``None`` while pending) and set
     ``verification_uri``/``user_code`` in their constructor.  At most
-    one session per service is active: starting a new one cancels the
-    previous one, so abandoned sessions never accumulate threads.
+    one session per user and service is active: starting a new one
+    cancels the previous one, so abandoned sessions never accumulate
+    threads, and no user can collect or cancel another user's sign-in.
     """
 
-    _active: dict[str, ConsentSession] = {}
+    _active: dict[str | tuple[str, str], ConsentSession] = {}
     _registry_lock = threading.Lock()
 
     def __init__(self, service: str, lifetime: float, interval: float) -> None:
         self.service = service
+        # Whose sign-in this is: the store of the user who started it.
+        self.store = str(kiss_home())
         self.verification_uri = ""
         self.user_code = ""
         # True when ``verification_uri`` already carries the code.
@@ -186,7 +233,27 @@ class ConsentSession:
         self._interval = interval
         self._deadline = time.monotonic() + lifetime
         self._cancelled = False
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(
+            target=user_context.run_in,
+            args=(user_context.current(), self._run_guarded),
+            daemon=True,
+        )
+
+    @staticmethod
+    def _key(service: str) -> str | tuple[str, str]:
+        """Return the registry key of *service*'s sign-in of whoever is current.
+
+        The owner's is the service name.  A guest's adds the guest's
+        store, where that guest's connector files live, so two users'
+        sign-ins to the same service are two entries.
+        """
+        ctx = user_context.current()
+        return service if ctx is None else (str(ctx.store), service)
+
+    def _run_guarded(self) -> None:
+        """Run the poll loop; a guest's polls connect to public addresses only."""
+        with guard_proxy.guarded_for_guest():
+            self._run()
 
     def _poll_once(self) -> dict[str, Any] | None:
         """Ask the provider once whether the user has approved.
@@ -208,7 +275,12 @@ class ConsentSession:
                     return
                 try:
                     result = self._poll_once()
-                except (requests.ConnectionError, requests.Timeout):
+                except (requests.ConnectionError, requests.Timeout) as error:
+                    refusal = _guard_refusal(error)
+                    if refusal:
+                        # No wait makes the address a public one.
+                        self.error = refusal
+                        return
                     # RFC 8628 section 3.5: after a connection timeout
                     # keep polling at a reduced frequency.
                     self.slow_down()
@@ -239,12 +311,13 @@ class ConsentSession:
     def register(self) -> None:
         """Make this the active session of its service and start polling.
 
-        A previously started, still-pending session for the same
-        service is cancelled first.
+        A previously started, still-pending session of the same user
+        for the same service is cancelled first.
         """
+        key = self._key(self.service)
         with ConsentSession._registry_lock:
-            previous = ConsentSession._active.pop(self.service, None)
-            ConsentSession._active[self.service] = self
+            previous = ConsentSession._active.pop(key, None)
+            ConsentSession._active[key] = self
         if previous is not None:
             previous.cancel()
         self._thread.start()
@@ -253,7 +326,7 @@ class ConsentSession:
     def finish(
         cls, service: str, wait_seconds: float | None = None
     ) -> tuple[ConsentSession | None, str]:
-        """Collect *service*'s active session once the user approved.
+        """Collect the current user's active session of *service* once they approved.
 
         Args:
             service: Connector service name.
@@ -268,8 +341,9 @@ class ConsentSession:
             when no session is active or the session failed (the
             session is dropped in that case).
         """
+        key = cls._key(service)
         with cls._registry_lock:
-            session = cls._active.get(service)
+            session = cls._active.get(key)
         if session is None:
             return None, f"no sign-in in progress; call authenticate_{service}() first"
         session._thread.join(timeout=_FINISH_WAIT_S if wait_seconds is None else wait_seconds)
@@ -278,18 +352,18 @@ class ConsentSession:
         with cls._registry_lock:
             # Compare-and-pop: a newer session registered meanwhile
             # must stay active, and this stale one must not be handed out.
-            if cls._active.get(service) is not session:
+            if cls._active.get(key) is not session:
                 return None, "pending"
-            del cls._active[service]
+            del cls._active[key]
         if session.result is None:
             return None, session.error or "sign-in failed"
         return session, "ok"
 
     @classmethod
     def cancel_active(cls, service: str) -> None:
-        """Cancel and forget *service*'s active session, if any."""
+        """Cancel and forget the current user's active session of *service*, if any."""
         with cls._registry_lock:
-            session = cls._active.pop(service, None)
+            session = cls._active.pop(cls._key(service), None)
         if session is not None:
             session.cancel()
 
@@ -458,7 +532,12 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         if parts.path != self.server.callback_path:
             self.send_error(404)
             return
-        self.server.session._callback = dict(parse_qsl(parts.query))
+        # Every sign-in of an app redirects to this one port, a guest's
+        # too when the guest's browser runs on this machine: a redirect
+        # goes to the sign-in in progress whose state it carries, and
+        # only one that none claims is this listener's own to refuse.
+        if not any(session.deliver(self.path) for session in _pending_loopback()):
+            self.server.session._callback = dict(parse_qsl(parts.query))
         body = b"Sign-in received. You can close this tab and return to the chat."
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -498,8 +577,13 @@ class LoopbackPkceSession(ConsentSession):
     Google's token endpoint also demands their (non-confidential)
     client secret, which *client_secret* sends with the code.
 
-    At most one loopback session runs at a time because every KISS app
-    registers the same fixed redirect port.
+    At most one loopback session listens at a time because every KISS
+    app registers the same fixed redirect port.  That port is the
+    owner's: a guest's session binds nothing (its user's browser is on
+    another machine, and one guest's sign-in must not end another's),
+    and the pasted callback URL reaches it through :meth:`deliver`.  So
+    does the redirect of a guest whose browser runs on this machine
+    when it lands on the owner's listener, which keeps its own sign-in.
     """
 
     loopback = True
@@ -531,7 +615,8 @@ class LoopbackPkceSession(ConsentSession):
                 ``""`` for a client without one.
 
         Raises:
-            OSError: When the redirect port cannot be bound.
+            OSError: When the redirect port cannot be bound (the owner's
+                session only: a guest's binds none).
         """
         super().__init__(service, lifetime, 0.5)
         self.provider = provider
@@ -546,18 +631,9 @@ class LoopbackPkceSession(ConsentSession):
             .decode()
         )
         self._state = secrets.token_urlsafe(24)
-        redirect = urlsplit(redirect_uri)
-        with LoopbackPkceSession._port_lock:
-            owner = LoopbackPkceSession._port_owner
-            if owner is not None:
-                owner.cancel()
-            self._server = _LoopbackServer(redirect.port or 80, redirect.path or "/", self)
-            self._server.timeout = 0.25
-            self._server_thread = threading.Thread(target=self._serve, daemon=True)
-            self._server_thread.start()
-            # Published only once fully set up: a concurrent constructor
-            # cancels the owner, which joins its serving thread.
-            LoopbackPkceSession._port_owner = self
+        self._server: _LoopbackServer | None = None
+        if user_context.current() is None:
+            self._listen(urlsplit(redirect_uri))
         query = {
             **params,
             "response_type": "code",
@@ -569,7 +645,24 @@ class LoopbackPkceSession(ConsentSession):
         }
         self.verification_uri = f"{provider.authorize_url}?{urlencode(query)}"
 
-    def _serve(self) -> None:
+    def _listen(self, redirect: SplitResult) -> None:
+        """Take the redirect port from its previous owner and serve it."""
+        with LoopbackPkceSession._port_lock:
+            owner = LoopbackPkceSession._port_owner
+            if owner is not None:
+                owner.cancel()
+            server = _LoopbackServer(redirect.port or 80, redirect.path or "/", self)
+            server.timeout = 0.25
+            self._server = server
+            self._server_thread = threading.Thread(
+                target=self._serve, args=(server,), daemon=True
+            )
+            self._server_thread.start()
+            # Published only once fully set up: a concurrent constructor
+            # cancels the owner, which joins its serving thread.
+            LoopbackPkceSession._port_owner = self
+
+    def _serve(self, server: _LoopbackServer) -> None:
         """Answer redirect requests until the session stops, then close the socket.
 
         The socket is closed here, on the serving thread: closing it from
@@ -579,9 +672,32 @@ class LoopbackPkceSession(ConsentSession):
         """
         try:
             while not self._cancelled and self.result is None and not self.error:
-                self._server.handle_request()
+                server.handle_request()
         finally:
-            self._server.server_close()
+            server.server_close()
+
+    def deliver(self, callback_url: str) -> bool:
+        """Take the redirect the user's browser could not deliver itself.
+
+        Args:
+            callback_url: The address the browser ended on after the
+                approval (``http://localhost:PORT/callback?code=...``),
+                as the user pasted it.
+
+        Returns:
+            ``True`` when the address carries this session's ``state``
+            (the redirect is then recorded exactly as the loopback
+            server records one), ``False`` when it belongs to another
+            sign-in or is no such address.
+        """
+        try:
+            query = dict(parse_qsl(urlsplit(callback_url.strip()).query))
+        except ValueError:
+            return False
+        if not secrets.compare_digest(query.get("state", "").encode(), self._state.encode()):
+            return False
+        self._callback = query
+        return True
 
     def cancel(self) -> None:
         """Stop polling and release the redirect port."""
@@ -593,8 +709,10 @@ class LoopbackPkceSession(ConsentSession):
 
         Every caller has already set a stop condition (cancel, result or
         error), so the serving loop exits within one ``handle_request``
-        timeout.
+        timeout.  A guest's session has no server to close.
         """
+        if self._server is None:
+            return
         with LoopbackPkceSession._port_lock:
             if LoopbackPkceSession._port_owner is self:
                 LoopbackPkceSession._port_owner = None
@@ -630,6 +748,21 @@ class LoopbackPkceSession(ConsentSession):
         if status == 200 and not data.get("error") and data.get("ok", True) is not False:
             return data
         raise RuntimeError(_describe_failure(status, data, "code exchange"))
+
+
+def _pending_loopback(store: str = "") -> list[LoopbackPkceSession]:
+    """Return the loopback sign-ins in progress.
+
+    Args:
+        store: The store of the user whose sign-ins are wanted
+            (``ConsentSession.store``); ``""`` for every user's.
+    """
+    with ConsentSession._registry_lock:
+        return [
+            session
+            for session in ConsentSession._active.values()
+            if isinstance(session, LoopbackPkceSession) and (not store or session.store == store)
+        ]
 
 
 def _origin(url: str) -> tuple[str, str, int | None]:
@@ -677,8 +810,11 @@ def consent_instructions(
         Browser tab the agent completes the page itself and asks the
         user only for a secret.  Elsewhere the USER signs in and
         approves, and the agent shows the URL and code.  Then it calls
-        the finish tool.
+        the finish tool.  A guest's loopback sign-in has one more step
+        (:func:`_pasted_callback_instructions`).
     """
+    if getattr(session, "loopback", False) and user_context.current() is not None:
+        return _pasted_callback_instructions(service, label, session)
     if opened_in in (MY_CHROME, BROWSER_TAB):
         return _agent_instructions(service, label, session, opened_in)
     code_step = ""
@@ -758,6 +894,40 @@ def _agent_instructions(
         "if it returns 'pending', wait a few seconds and call it again. Nothing "
         "has to be pasted back."
         + _loopback_step(session, opened_in)
+    )
+
+
+def _pasted_callback_instructions(service: str, label: str, session: ConsentSession) -> str:
+    """Build the hand-off text of a loopback sign-in started for a guest.
+
+    No redirect port is bound for a guest (:class:`LoopbackPkceSession`),
+    so the approval always ends on a ``localhost`` page that does not
+    load: the user pastes its address back and the agent hands it over
+    with :func:`sign_in_callback`.
+
+    Args:
+        service: Connector service name (used in the finish tool name).
+        label: Human-readable service label.
+        session: The started loopback session.
+
+    Returns:
+        Step-by-step instructions for the agent.
+    """
+    minutes = max(session.expires_in // 60, 1)
+    return (
+        f"Connect {label}: the USER signs in and approves in their own browser; you "
+        "relay the link and hand back the address their browser ends on. Do NOT open "
+        f"this URL or any {label} sign-in page in your built-in browser, and never ask "
+        "for or type the user's password or 2FA code. Steps: 1) Call "
+        "ask_user_question() giving the user this exact URL to open in their OWN "
+        f"browser: {session.verification_uri} — tell them to sign in to {label} and "
+        "approve the access request; their browser then ends on a page that does not "
+        "load, whose address starts with http://localhost (that is expected), and "
+        "they copy that complete address from the address bar and paste it as their "
+        f"reply (the link is valid for about {minutes} minutes). 2) Call "
+        "sign_in_callback() with the pasted address. 3) Call "
+        f"finish_{service}_auth(); if it returns 'pending', wait a few seconds and "
+        "call it again."
     )
 
 
@@ -844,6 +1014,39 @@ def consent_pending() -> dict[str, Any]:
         "'instructions' said (yourself in the user's Chrome or in the Browser "
         "tab, else ask the user to finish it), then call this tool again.",
     }
+
+
+def sign_in_callback(callback_url: str) -> str:
+    """Hand over the address the user's browser ended on after approving a sign-in.
+
+    Some services end their sign-in by sending the browser to an address on
+    localhost, which does not load in the user's browser. When the instructions
+    of an authenticate_<service>() tool say so, ask the user to paste that
+    complete address and pass it here, then call the service's finish tool.
+
+    Args:
+        callback_url: The complete address the user pasted (it starts with
+            http://localhost and carries code= and state=).
+
+    Returns:
+        JSON: ok and the finish tool to call next, or ok false and why the
+        address was not taken.
+    """
+    for session in _pending_loopback(str(kiss_home())):
+        if session.deliver(callback_url):
+            return json.dumps(
+                {"ok": True, "next": f"call finish_{session.service}_auth() now"}
+            )
+    return json.dumps(
+        {
+            "ok": False,
+            "error": "That address belongs to no sign-in of yours that is waiting: it "
+            "must be the complete address the browser ended on after the approval "
+            "(http://localhost..., with code= and state=), of a sign-in started with "
+            "an authenticate tool in the last minutes. Start the sign-in again if it "
+            "has expired.",
+        }
+    )
 
 
 @dataclass

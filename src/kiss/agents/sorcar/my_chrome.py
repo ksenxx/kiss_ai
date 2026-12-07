@@ -24,6 +24,11 @@ uses it goes through this module:
 The bridge module is imported where it is used: it pulls in the
 WebSocket server, which the modules importing this one (the browser
 tool, every channel agent) must not pay for at import.
+
+That Chrome is the machine owner's.  Code that runs for a guest of the
+machine (:mod:`kiss.core.user_context`) gets none of it: :func:`call`
+and :func:`call_here` raise, :func:`open_here` opens nothing and the
+tool answers with its refusal.
 """
 
 from __future__ import annotations
@@ -37,10 +42,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from kiss.core import guest
 from kiss.core.browser_handoff import MY_CHROME, NOT_OPENED, Opened
 from kiss.core.kiss_tmp import kiss_tmp_dir
 
 logger = logging.getLogger(__name__)
+
+NOT_FOR_A_GUEST = "it drives the Chrome of the machine's owner"
+"""Why ``use_my_chrome`` is not for a guest of the machine: the second half of its refusal."""
 
 # How long a call waits for the extension when the bridge has no
 # connection yet: the extension's service worker retries every 3 s while
@@ -104,6 +113,16 @@ def set_relay(relay: Callable[[str, dict[str, Any], float], Any] | None) -> None
     _relay = relay
 
 
+def _refuse_guest() -> None:
+    """Raise when the calling code runs for a guest of the machine.
+
+    Raises:
+        guest.Refused: In a guest context.
+    """
+    if guest.active():
+        raise guest.Refused(f"my Chrome is not for a guest of this machine: {NOT_FOR_A_GUEST}")
+
+
 def call_here(action: str, args: dict[str, Any], timeout: float) -> Any:
     """Run *action* in the Chrome connected to this machine's bridge.
 
@@ -126,7 +145,9 @@ def call_here(action: str, args: dict[str, Any], timeout: float) -> Any:
         BridgeNotStartedError: The bridge cannot start.
         ChromeBridgeError: No extension is connected (the message says
             where to load it from), or the action failed.
+        guest.Refused: The calling code runs for a guest.
     """
+    _refuse_guest()
     # deferred: websockets import cost
     from kiss.agents.sorcar import chrome_bridge, chrome_mirror
 
@@ -158,7 +179,9 @@ def call(action: str, args: dict[str, Any], timeout: float) -> Any:
         BridgeNotStartedError: This machine's bridge cannot start.
         ChromeBridgeError: As :func:`call_here` raises it, here or on
             the user's machine.
+        guest.Refused: The calling code runs for a guest.
     """
+    _refuse_guest()
     relay = _relay
     if relay is not None:
         try:
@@ -187,11 +210,12 @@ def open_here(url: str) -> Opened:
 
     Returns:
         ``(MY_CHROME, <tab id>)``, or ``(NOT_OPENED, 0)`` when *url* is
-        no web page, no extension is connected or the tab did not open.
+        no web page, no extension is connected, the tab did not open or
+        the calling code runs for a guest.
     """
     from kiss.agents.sorcar import chrome_bridge  # deferred: websockets import cost
 
-    if not _is_web_page(url) or not chrome_bridge.extension_connected():
+    if guest.active() or not _is_web_page(url) or not chrome_bridge.extension_connected():
         return NOT_OPENED, 0
     try:
         tab = call_here("open_tab", {"url": url}, _OPEN_WAIT_SECS)
@@ -290,10 +314,13 @@ def run_action(
         shot_dir: Where a screenshot is saved.
 
     Returns:
-        The action result, or "Error ..." explaining what to do.
+        The action result, or "Error ..." explaining what to do; for a
+        guest of the machine the refusal, whatever the action.
     """
     from kiss.agents.sorcar import chrome_bridge  # deferred: websockets import cost
 
+    if guest.active():
+        return f"Error: use_my_chrome is not for a guest of this machine: {NOT_FOR_A_GUEST}."
     needed = ACTIONS.get(action)
     if needed is None:
         return f"Error: unknown action '{action}'. Use one of: {', '.join(ACTIONS)}."

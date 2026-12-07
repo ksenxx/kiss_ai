@@ -42,6 +42,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from kiss.core import guest
 from kiss.core.locked import locked
 from kiss.core.processes import run_capped
 
@@ -101,31 +102,39 @@ def fs_action(
             folder of the entry renamed, deleted, copied or moved and
             the destination folder must lie in it on disk, and the
             action works in them as it resolved them (see
-            :func:`_pinned`).  Empty: no such limit.
+            :func:`_pinned`).  Empty: no such limit.  A guest's is the
+            folder that name leads to when the action begins, whatever
+            it leads to later (:func:`_workspace`).
 
     Returns:
         ``{"ok": True, "path": <resulting path>}`` (plus ``"text"`` for
         ``findInFolder`` / ``compare``, ``"exists": True`` when a paste
         was refused because the destination exists) or
-        ``{"error": <message>}``.
+        ``{"error": <message>}``; the latter for a guest of the machine
+        whose *root* is not a folder the guest may work in
+        (:func:`_guest_refusal`).
     """
+    refusal = _guest_refusal(path, dest, root)
+    if refusal:
+        return {"error": refusal}
     try:
-        if action == "newFile":
-            return _new_entry(path, name, False, root)
-        if action == "newFolder":
-            return _new_entry(path, name, True, root)
-        if action == "rename":
-            return _rename(path, dest, overwrite, root)
-        if action == "delete":
-            return _delete(path, root)
-        if action == "copy":
-            return _paste(path, dest, False, overwrite, root)
-        if action == "move":
-            return _paste(path, dest, True, overwrite, root)
         if action == "findInFolder":
             return find_in_folder(path, query)
         if action == "compare":
             return compare_files(path, dest)
+        with _workspace(root) as root:
+            if action == "newFile":
+                return _new_entry(path, name, False, root)
+            if action == "newFolder":
+                return _new_entry(path, name, True, root)
+            if action == "rename":
+                return _rename(path, dest, overwrite, root)
+            if action == "delete":
+                return _delete(path, root)
+            if action == "copy":
+                return _paste(path, dest, False, overwrite, root)
+            if action == "move":
+                return _paste(path, dest, True, overwrite, root)
     except FileExistsError as exc:
         return {
             "error": f"A file or folder {Path(exc.filename or dest).name} already exists",
@@ -136,6 +145,59 @@ def fs_action(
         # answers False to and the creating call then refuses.
         return {"error": f"{action} failed: {exc}"}
     return {"error": f"Unknown file action: {action}"}
+
+
+@contextlib.contextmanager
+def _workspace(root: str) -> Iterator[str]:
+    """Yield the name an action that changes the tree knows the workspace *root* by.
+
+    The owner's is *root* itself.  A guest's request names the
+    workspace, and a program of the guest can make that name lead
+    elsewhere at any moment: checked by its name and found again by its
+    name, the workspace may be two folders, the second one the owner's.
+    So a guest's is opened once, following no link
+    (:func:`_open_folder`), what was opened must be a folder the guest
+    may work in, and the action gets the descriptor's name
+    (``/proc/self/fd/N``): every later look at the workspace
+    (:func:`_resolved`) finds the folder that was opened.
+
+    Raises:
+        OSError: A guest's workspace cannot be opened, is not a folder
+            the guest may work in (``PermissionError``), or this system
+            pins no folder (:data:`_PINS`): the action would work by
+            names that a guest's program can lead elsewhere meanwhile.
+    """
+    if not guest.active():
+        yield root
+        return
+    if not _PINS:  # pragma: no cover — macOS and Windows; Linux pins (see the test module)
+        raise PermissionError("a guest's files cannot be changed from the Explorer on this system")
+    fd = _open_folder(os.path.realpath(root))
+    try:
+        pinned = f"/proc/self/fd/{fd}"
+        refusal = _no_workspace(os.path.realpath(pinned))
+        if refusal:
+            raise PermissionError(refusal)
+        yield pinned
+    finally:
+        os.close(fd)
+
+
+def _no_workspace(folder: str) -> str:
+    """Return why the folder at the real path *folder* is no workspace of the current guest's.
+
+    ``''`` for a folder the guest may work in
+    (:func:`kiss.core.guest.work_dir`: ``work`` of their home, a folder
+    granted to them, the folders inside those) that the guest's programs
+    may write as their work folder (:func:`kiss.core.guest.writable`,
+    which refuses a granted folder that would open the machine home or a
+    credential folder of the owner).  The second alone is not enough: a
+    guest's programs may write all of the guest's home, and the rest of
+    that home is no workspace.
+    """
+    if guest.work_dir(folder) != folder:
+        return f"{folder} is not a folder a guest of this machine may work in"
+    return guest.writable(folder, folder)
 
 
 def _safe_name(name: str) -> str:
@@ -744,6 +806,33 @@ def _finish_move(copied: Path | OSError | None) -> None:
 #: Stderr bytes :func:`find_in_folder` and :func:`compare_files` keep
 #: for their error reply.
 _STDERR_KEEP_BYTES = 65536
+
+
+def _guest_refusal(path: str, dest: str, root: str) -> str:
+    """Return why a guest of the machine may not run an action on *path* and *dest*, else ``''``.
+
+    Always ``''`` for the owner.  A guest's actions need the workspace
+    *root*, a folder the guest may work in (:func:`_no_workspace`): the
+    actions that change files are confined to it (:func:`_pinned`) as
+    it is opened for them (:func:`_workspace`: the answer here is about
+    the name, which may lead elsewhere a moment later), and a search or
+    a comparison runs in the guest's sandbox.  *path* and *dest* must be
+    spelled inside *root*: nothing outside it is looked at, so no answer
+    tells a guest what exists elsewhere on the machine.
+    """
+    if not guest.active():
+        return ""
+    if not root:
+        return "A guest's file actions need a workspace folder"
+    refusal = _no_workspace(os.path.realpath(root))
+    if refusal:
+        return refusal
+    base = os.path.normpath(root)
+    for name in (path, dest):
+        spelled = os.path.normpath(name) if name else base
+        if spelled != base and not spelled.startswith(base.rstrip(os.sep) + os.sep):
+            return f"Not inside the workspace: {name}"
+    return ""
 
 
 def find_in_folder(folder: str, query: str) -> dict[str, Any]:

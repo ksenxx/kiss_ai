@@ -77,7 +77,7 @@ def test_sea_methods_follow_the_contract_and_name_the_models_literally() -> None
         "queries.",
         "Use 'bedrock/global.anthropic.claude-opus-5-5' for writing any documents, papers, "
         "reports, results which will be read by a human.",
-        "Use 'bedrock/global.anthropic.claude-fable-5-2' model for all other complex tasks, "
+        "Use 'bedrock/global.anthropic.claude-fable-5-2' model for all other tasks, "
         "including software development and analysis.",
         "Call `set_model(\"bedrock/global.anthropic.claude-opus-5-5\")` before you write "
         "the final summary.",

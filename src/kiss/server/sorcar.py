@@ -100,7 +100,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeVar
+from typing import Any, Literal, NamedTuple, Protocol, TypeVar
 from urllib.parse import urlsplit
 
 from kiss.agents.sorcar import cron_agent, package_install, skill_install
@@ -118,16 +118,28 @@ from kiss.agents.sorcar.daemon_client import (
 from kiss.agents.sorcar.daemon_client import (
     run as run,
 )
-from kiss.agents.sorcar.machines import default_name, local_machine_name
+from kiss.agents.sorcar.machines import LOCAL_MACHINE, default_name, local_machine_name
+from kiss.agents.sorcar.persistence import _task_user
+from kiss.core import pqc, sandbox, user_context
 from kiss.core.brand import PRODUCT_NAME
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.core.remote_password import password_accepted
 from kiss.core.user_config import load_config
 from kiss.core.utils import is_root_dir
-from kiss.server import machine_brand, sidebar_panels, users
-from kiss.server.commands import broadcast_to_conn, request_generation, str_field
+from kiss.server import access, machine_brand, sidebar_panels, user_store, users
+from kiss.server.commands import (
+    PROMPT_COMMANDS,
+    broadcast_to_conn,
+    mode_of,
+    refusal_event,
+    request_generation,
+    sender_of,
+    str_field,
+)
 from kiss.server.remote_tabs import ROUTED_COMMANDS, RemoteTabs
 from kiss.server.remote_views import VIEW_COMMANDS, RemoteViews
+from kiss.server.sandbox_limits import NOTICE_ID as SANDBOX_LIMITS_NOTICE_ID
+from kiss.server.sandbox_limits import dismiss_sandbox_limits_notice
 from kiss.server.signin import SigninLogin
 from kiss.server.tab_registry import peer_user
 from kiss.server.tips import TIPS_OPT_OUT_MARKER
@@ -159,7 +171,7 @@ def _write_tips_opt_out_marker(opt_out: bool) -> None:
     Args:
         opt_out: True to record the opt-out, False to forget it.
     """
-    marker = kiss_home() / TIPS_OPT_OUT_MARKER
+    marker = machine_home() / TIPS_OPT_OUT_MARKER
     try:
         if opt_out:
             marker.parent.mkdir(parents=True, exist_ok=True)
@@ -204,6 +216,23 @@ def _job_dir_is_contained(
     return resolved.parent in allowed_roots
 
 
+class Need(NamedTuple):
+    """What the sender of a command must be allowed to do with something the command names.
+
+    Attributes:
+        field: The command's field that holds the id of a task, a chat
+            or a project; or a list of ids, of which the daemon then
+            keeps the ones the sender may use.
+        kind: ``"task"``, ``"chat"`` or ``"project"``.
+        mode: What the sender needs on it: ``access.READ``,
+            ``access.FULL`` or ``access.OWNER``.
+    """
+
+    field: str
+    kind: str
+    mode: str
+
+
 @dataclass(frozen=True)
 class ApiCommand:
     """One command of the Sorcar server API.
@@ -216,94 +245,165 @@ class ApiCommand:
             the command — the actual code API entry point a client
             command invokes.  ``"forward"`` (the default) routes the
             command to the backend agent server unchanged.
+        guest: Whether a guest (an allowed user who signed in, not the
+            owner of the machine) may send the command.  ``False``
+            unless a guest needs it: what is about the machine (its
+            settings, users, tunnel, machines, updates, skills,
+            packages, schedule, browser and default folder) is the
+            owner's.
+        needs: What the sender must be allowed to do with what the
+            command names by id, checked before the handler runs
+            (:meth:`ServerApi._access_refusal`).  A command that acts on what
+            a tab shows, or names its object some other way, is checked
+            by its handler instead.
+        store: Whether the command works on its sender's own files
+            (settings, keys, folders, programs).  A guest's then runs
+            while the guest's store is held open, and is refused while
+            this machine cannot keep stores or confine programs.  A
+            command that only shows history needs no store.
     """
 
     name: str
     required: tuple[str, ...] = ()
     handler: str = "forward"
+    guest: bool = False
+    needs: tuple[Need, ...] = ()
+    store: bool = False
+
+
+_TASK_READ = Need("taskId", "task", access.READ)
+_TASK_OWNER = Need("taskId", "task", access.OWNER)
+_CHAT_READ = Need("chatId", "chat", access.READ)
+_CHAT_OWNER = Need("chatId", "chat", access.OWNER)
+_PROJECT_OWNER = Need("projectId", "project", access.OWNER)
 
 
 API: dict[str, ApiCommand] = {c.name: c for c in (
-    ApiCommand("run", required=("prompt",)),
-    ApiCommand("submit", required=("prompt",), handler="submit"),
-    ApiCommand("appendUserMessage", required=("prompt",)),
-    ApiCommand("stop"),
-    ApiCommand("interruptTool", required=("tabId",)),
-    ApiCommand("deleteSteerMessage", required=("tabId", "promptIds")),
-    ApiCommand("forceSteerMessage", required=("tabId", "promptIds")),
-    ApiCommand("userAnswer", required=("answer",)),
-    ApiCommand("newChat"),
-    ApiCommand("openTab", required=("tabId",)),
-    ApiCommand("closeTab", required=("tabId",)),
-    ApiCommand("resumeSession", handler="resume_session"),
-    ApiCommand("ready", handler="ready"),
-    ApiCommand("getHistory", handler="get_history"),
-    ApiCommand("getTaskUsage", required=("taskIds",)),
-    ApiCommand("getAdjacentTask", required=("direction",)),
-    ApiCommand("setFavorite", required=("taskId", "isFavorite")),
-    ApiCommand("setChatSummary", required=("chatId", "summary")),
-    ApiCommand("setChatFavorite", required=("chatId", "isFavorite")),
-    ApiCommand("setPinned", required=("taskId", "isPinned")),
-    ApiCommand("setChatPinned", required=("chatId", "isPinned")),
-    ApiCommand("getTaskTags", required=("taskId",)),
-    ApiCommand("setTaskTags", required=("taskId", "tags")),
-    ApiCommand("getTaskResult", required=("taskId",)),
-    ApiCommand("deleteTask", required=("taskId",)),
-    ApiCommand("deleteChat", required=("chatId",)),
-    ApiCommand("getProjects"),
-    ApiCommand("saveProject", required=("project",)),
-    ApiCommand("deleteProject", required=("projectId",)),
-    ApiCommand("setProjectPinned", required=("projectId", "pinned")),
-    ApiCommand("setChatProject", required=("chatId", "projectId")),
+    # A message to a chat: its handler checks what the tab shows, and
+    # the chat, the task and the project the command names
+    # (``kiss.server.commands``).
+    ApiCommand("run", required=("prompt",), guest=True, store=True),
+    ApiCommand("submit", required=("prompt",), handler="submit", guest=True, store=True),
+    ApiCommand("appendUserMessage", required=("prompt",), guest=True),
+    ApiCommand("stop", guest=True),
+    ApiCommand("interruptTool", required=("tabId",), guest=True),
+    ApiCommand("deleteSteerMessage", required=("tabId", "promptIds"), guest=True),
+    ApiCommand("forceSteerMessage", required=("tabId", "promptIds"), guest=True),
+    ApiCommand("userAnswer", required=("answer",), guest=True),
+    ApiCommand("newChat", guest=True),
+    ApiCommand("openTab", required=("tabId",), guest=True),
+    ApiCommand("closeTab", required=("tabId",), guest=True),
+    # Its handler checks the chat and the task it names
+    # (``_cmd_resume_session``): the resumes the daemon builds at
+    # ``ready`` do not pass through here, and a refused replay is to
+    # end with ``replayDone``.
+    ApiCommand("resumeSession", handler="resume_session", guest=True),
+    ApiCommand("ready", handler="ready", guest=True),
+    ApiCommand("getHistory", handler="get_history", guest=True),
+    ApiCommand(
+        "getTaskUsage", required=("taskIds",), guest=True,
+        needs=(Need("taskIds", "task", access.READ),),
+    ),
+    ApiCommand("getAdjacentTask", required=("direction",), guest=True),
+    ApiCommand(
+        "setFavorite", required=("taskId", "isFavorite"), guest=True, needs=(_TASK_OWNER,),
+    ),
+    ApiCommand(
+        "setChatSummary", required=("chatId", "summary"), guest=True, needs=(_CHAT_OWNER,),
+    ),
+    ApiCommand(
+        "setChatFavorite", required=("chatId", "isFavorite"), guest=True, needs=(_CHAT_OWNER,),
+    ),
+    ApiCommand("setPinned", required=("taskId", "isPinned"), guest=True, needs=(_TASK_OWNER,)),
+    ApiCommand(
+        "setChatPinned", required=("chatId", "isPinned"), guest=True, needs=(_CHAT_OWNER,),
+    ),
+    ApiCommand("getTaskTags", required=("taskId",), guest=True, needs=(_TASK_READ,)),
+    ApiCommand("setTaskTags", required=("taskId", "tags"), guest=True, needs=(_TASK_OWNER,)),
+    ApiCommand("getTaskResult", required=("taskId",), guest=True, needs=(_TASK_READ,)),
+    ApiCommand("deleteTask", required=("taskId",), guest=True, needs=(_TASK_OWNER,)),
+    ApiCommand("deleteChat", required=("chatId",), guest=True, needs=(_CHAT_OWNER,)),
+    ApiCommand("getProjects", guest=True),
+    # The project is named inside ``project``: its handler checks it,
+    # and reads the sender's own API keys to tell which the project
+    # overrides.
+    ApiCommand("saveProject", required=("project",), guest=True, store=True),
+    ApiCommand("deleteProject", required=("projectId",), guest=True, needs=(_PROJECT_OWNER,)),
+    ApiCommand(
+        "setProjectPinned", required=("projectId", "pinned"), guest=True,
+        needs=(_PROJECT_OWNER,),
+    ),
+    ApiCommand(
+        "setChatProject", required=("chatId", "projectId"), guest=True,
+        needs=(_CHAT_OWNER, Need("projectId", "project", access.FULL)),
+    ),
     ApiCommand("openExternal", required=("url",)),
-    ApiCommand("getInputHistory"),
-    ApiCommand("getSeaCommands"),
-    ApiCommand("getWelcomeInfo", handler="get_welcome_info"),
-    ApiCommand("getBrandLogos", handler="get_brand_logos"),
-    ApiCommand("activeTasksQuery", handler="active_tasks_query"),
-    ApiCommand("getModels"),
-    ApiCommand("selectModel", required=("model",)),
-    ApiCommand("getConfig"),
-    ApiCommand("saveConfig", required=("config",)),
+    ApiCommand("getInputHistory", guest=True),
+    ApiCommand("getSeaCommands", guest=True),
+    ApiCommand("getWelcomeInfo", handler="get_welcome_info", guest=True),
+    ApiCommand("getBrandLogos", handler="get_brand_logos", guest=True),
+    ApiCommand("activeTasksQuery", handler="active_tasks_query", guest=True),
+    ApiCommand("getModels", guest=True, store=True),
+    ApiCommand("selectModel", required=("model",), guest=True),
+    ApiCommand("getConfig", guest=True, store=True),
+    ApiCommand("saveConfig", required=("config",), guest=True, store=True),
     ApiCommand("getMyModels"),
     ApiCommand("getClaudeCodeStatus"),
     ApiCommand("getClaudeCodeUsage"),
     ApiCommand("getCodexStatus"),
     ApiCommand("startCodexLogin"),
-    ApiCommand("getTunnelStatus", handler="get_tunnel_status"),
+    ApiCommand("getTunnelStatus", handler="get_tunnel_status", guest=True),
     ApiCommand("setTunnelMode", required=("mode",), handler="set_tunnel_mode"),
     ApiCommand("startTunnelLogin", required=("provider",), handler="start_tunnel_login"),
     ApiCommand("tunnelLogout", handler="tunnel_logout"),
-    ApiCommand("getUsers", handler="get_users"),
+    ApiCommand("getUsers", handler="get_users", guest=True),
     ApiCommand("setAllowedUsers", required=("emails",), handler="set_allowed_users"),
     ApiCommand("addAllowedUser", required=("email",), handler="add_allowed_user"),
     # The chat between the users of this machine, kept on the KISS
     # tunnel server; see ``kiss.server.user_chat``.
-    ApiCommand("userChatList", handler="user_chat"),
-    ApiCommand("userChatOpen", required=("peer",), handler="user_chat"),
-    ApiCommand("userChatHistory", required=("conversation",), handler="user_chat"),
-    ApiCommand("userChatSend", required=("conversation",), handler="user_chat"),
-    ApiCommand("userChatEdit", required=("conversation", "message"), handler="user_chat"),
-    ApiCommand("userChatDelete", required=("conversation", "message"), handler="user_chat"),
+    ApiCommand("userChatList", handler="user_chat", guest=True),
+    ApiCommand("userChatOpen", required=("peer",), handler="user_chat", guest=True),
+    ApiCommand(
+        "userChatHistory", required=("conversation",), handler="user_chat", guest=True,
+    ),
+    ApiCommand("userChatSend", required=("conversation",), handler="user_chat", guest=True),
+    ApiCommand(
+        "userChatEdit", required=("conversation", "message"), handler="user_chat", guest=True,
+    ),
+    ApiCommand(
+        "userChatDelete", required=("conversation", "message"), handler="user_chat",
+        guest=True,
+    ),
     ApiCommand(
         "userChatReact",
         required=("conversation", "message", "emoji", "on"),
         handler="user_chat",
+        guest=True,
     ),
-    ApiCommand("userChatRead", required=("conversation", "message"), handler="user_chat"),
-    ApiCommand("userChatTyping", required=("conversation",), handler="user_chat"),
+    ApiCommand(
+        "userChatRead", required=("conversation", "message"), handler="user_chat", guest=True,
+    ),
+    ApiCommand(
+        "userChatTyping", required=("conversation",), handler="user_chat", guest=True,
+    ),
     ApiCommand(
         "userChatUpload",
         required=("conversation", "uploadId", "name", "mime", "size", "seq", "data", "last"),
         handler="user_chat",
+        guest=True,
     ),
-    ApiCommand("userChatUploadCancel", required=("uploadId",), handler="user_chat"),
-    ApiCommand("userChatDownload", required=("conversation", "file"), handler="user_chat"),
+    ApiCommand(
+        "userChatUploadCancel", required=("uploadId",), handler="user_chat", guest=True,
+    ),
+    ApiCommand(
+        "userChatDownload", required=("conversation", "file"), handler="user_chat", guest=True,
+    ),
     ApiCommand("saveMyModel", required=("name",)),
     ApiCommand("deleteMyModel", required=("name",)),
-    ApiCommand("addTrick", required=("text",)),
-    ApiCommand("deleteTrick", required=("text",)),
-    ApiCommand("editTrick", required=("text", "newText")),
+    # A guest's own, in the guest's store (``MY_INJECTION.md``).
+    ApiCommand("addTrick", required=("text",), guest=True, store=True),
+    ApiCommand("deleteTrick", required=("text",), guest=True, store=True),
+    ApiCommand("editTrick", required=("text", "newText"), guest=True, store=True),
     ApiCommand("browserOpen"),
     ApiCommand("browserClose", required=("tab_id",)),
     ApiCommand("browserNavigate", required=("tab_id", "action")),
@@ -311,47 +411,65 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("browserViewport", required=("tab_id",)),
     ApiCommand("browserFrameAck", required=("tab_id",)),
     ApiCommand("browserList"),
-    ApiCommand("terminalOpen", required=("tab_id",), handler="terminal_open"),
+    # A guest's shell, files and git run confined (``kiss.core.guest``).
     ApiCommand(
-        "terminalInput", required=("tab_id", "data"), handler="terminal_input"
+        "terminalOpen", required=("tab_id",), handler="terminal_open", guest=True, store=True,
+    ),
+    ApiCommand(
+        "terminalInput", required=("tab_id", "data"), handler="terminal_input",
+        guest=True, store=True,
     ),
     ApiCommand(
         "terminalResize",
         required=("tab_id", "cols", "rows"),
         handler="terminal_resize",
+        guest=True,
+        store=True,
     ),
-    ApiCommand("terminalClose", required=("tab_id",), handler="terminal_close"),
+    ApiCommand(
+        "terminalClose", required=("tab_id",), handler="terminal_close", guest=True, store=True,
+    ),
     ApiCommand("setWorkDir", required=("workDir",), handler="set_work_dir"),
-    ApiCommand("pickWorkDir", required=("tabId", "workDir")),
+    ApiCommand("pickWorkDir", required=("tabId", "workDir"), guest=True, store=True),
     ApiCommand("setMachine", required=("machine",)),
     ApiCommand(
         "getMachineWorkDirs", required=("machine",), handler="get_machine_work_dirs"
     ),
-    ApiCommand("getFiles", required=("prefix",)),
-    ApiCommand("recordFileUsage", required=("path",)),
-    ApiCommand("openFile", required=("path",), handler="open_file"),
+    ApiCommand("getFiles", required=("prefix",), guest=True, store=True),
+    ApiCommand("recordFileUsage", required=("path",), guest=True, store=True),
+    ApiCommand("openFile", required=("path",), handler="open_file", guest=True, store=True),
     ApiCommand(
-        "saveFile", required=("path", "content"), handler="save_file"
+        "saveFile", required=("path", "content"), handler="save_file", guest=True, store=True,
     ),
     ApiCommand("openInBrowser", required=("path",), handler="open_in_browser"),
     ApiCommand(
         "openWithDefaultApp", required=("path",), handler="open_with_default_app"
     ),
     ApiCommand(
-        "stageHtmlView", required=("token", "html"), handler="stage_html_view"
+        "stageHtmlView", required=("token", "html"), handler="stage_html_view", guest=True,
     ),
-    ApiCommand("checkPaths", required=("paths",), handler="check_paths"),
     ApiCommand(
-        "getReplayImage", required=("taskId", "index"), handler="get_replay_image"
+        "checkPaths", required=("paths",), handler="check_paths", guest=True, store=True,
     ),
-    ApiCommand("getTaskEvents", required=("taskId",), handler="get_task_events"),
-    ApiCommand("getTaskUpdate", handler="get_task_update"),
+    ApiCommand(
+        "getReplayImage", required=("taskId", "index"), handler="get_replay_image",
+        guest=True, needs=(_TASK_READ,),
+    ),
+    ApiCommand(
+        "getTaskEvents", required=("taskId",), handler="get_task_events", guest=True,
+        needs=(_TASK_READ,),
+    ),
+    # Its handler checks the chat its tab shows.
+    ApiCommand("getTaskUpdate", handler="get_task_update", guest=True),
     ApiCommand("getCronJobs", handler="get_cron_jobs"),
     ApiCommand("cronAction", required=("action",), handler="cron_action"),
     ApiCommand("getMachines", handler="get_machines"),
     ApiCommand("machineAction", required=("action", "name"), handler="machine_action"),
-    ApiCommand("getAppsStatus", handler="get_apps_status"),
-    ApiCommand("appAction", required=("action", "app"), handler="app_action"),
+    # A guest's own sign-ins, in the guest's store.
+    ApiCommand("getAppsStatus", handler="get_apps_status", guest=True, store=True),
+    ApiCommand(
+        "appAction", required=("action", "app"), handler="app_action", guest=True, store=True,
+    ),
     ApiCommand("getSkills", handler="get_skills"),
     ApiCommand("searchSkills", handler="search_skills"),
     ApiCommand("installSkill", required=("id",), handler="install_skill"),
@@ -363,35 +481,60 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
         handler="install_package",
     ),
     ApiCommand("deletePackage", required=("kind", "name"), handler="delete_package"),
-    ApiCommand("getSpendReport", handler="get_spend_report"),
+    ApiCommand("getSpendReport", handler="get_spend_report", guest=True),
     ApiCommand("getRecommendations", handler="get_recommendations"),
-    ApiCommand("listDir", handler="list_dir"),
-    ApiCommand("gitStatus", handler="git_status"),
-    ApiCommand("gitLog", handler="git_log"),
-    ApiCommand("gitShow", required=("sha",), handler="git_show"),
+    ApiCommand("listDir", handler="list_dir", guest=True, store=True),
+    ApiCommand("gitStatus", handler="git_status", guest=True, store=True),
+    ApiCommand("gitLog", handler="git_log", guest=True, store=True),
+    ApiCommand("gitShow", required=("sha",), handler="git_show", guest=True, store=True),
     ApiCommand(
-        "gitAction", required=("action", "sha"), handler="git_action"
+        "gitAction", required=("action", "sha"), handler="git_action", guest=True, store=True,
     ),
-    ApiCommand("fsAction", required=("action", "path"), handler="fs_action"),
-    ApiCommand("shareChat", required=("chatId", "html"), handler="share_chat"),
     ApiCommand(
-        "shareChatTasks", required=("chatId",), handler="share_chat_tasks"
+        "fsAction", required=("action", "path"), handler="fs_action", guest=True, store=True,
     ),
-    ApiCommand("complete", required=("query",)),
-    ApiCommand("worktreeAction", required=("action",), handler="worktree_action"),
-    ApiCommand("autocommitAction", handler="autocommit_action"),
-    ApiCommand("createPrAction", handler="create_pr_action"),
-    ApiCommand("auth", handler="auth"),
+    # The export of a chat as a page: for whoever may read the chat.
+    ApiCommand(
+        "shareChat", required=("chatId", "html"), handler="share_chat", guest=True,
+        needs=(_CHAT_READ,),
+    ),
+    # Its optional ``taskId`` narrows the export to one task, which the
+    # handler then loads by that id alone.
+    ApiCommand(
+        "shareChatTasks", required=("chatId",), handler="share_chat_tasks", guest=True,
+        needs=(_CHAT_READ, _TASK_READ),
+    ),
+    # Sharing with a user of this machine: ``access.set_share`` and
+    # ``access.shares`` let only the owner of the object.
+    ApiCommand(
+        "setShare", required=("kind", "id", "grantee", "mode"), handler="set_share",
+        guest=True,
+    ),
+    ApiCommand("getShares", required=("kind", "id"), handler="get_shares", guest=True),
+    ApiCommand("complete", required=("query",), guest=True, store=True),
+    # The git buttons of a tab: their handlers let only the owner of
+    # the chat the tab shows.
+    ApiCommand(
+        "worktreeAction", required=("action",), handler="worktree_action", guest=True,
+        store=True,
+    ),
+    ApiCommand("autocommitAction", handler="autocommit_action", guest=True, store=True),
+    ApiCommand("createPrAction", handler="create_pr_action", guest=True, store=True),
+    ApiCommand("auth", handler="auth", guest=True),
     ApiCommand("runUpdate", handler="run_update"),
     ApiCommand("updateModels", handler="update_models"),
     ApiCommand("snoozeUpdate", handler="snooze_update"),
     ApiCommand("updateWhenIdle", handler="update_when_idle"),
-    ApiCommand("ping", handler="ping"),
+    ApiCommand("ping", handler="ping", guest=True),
     ApiCommand("serverReset", handler="server_reset"),
     ApiCommand(
-        "voiceTranscribe", required=("audio",), handler="voice_transcribe"
+        "voiceTranscribe", required=("audio",), handler="voice_transcribe", guest=True,
+        store=True,
     ),
-    ApiCommand("voiceStream", required=("round", "audio"), handler="voice_stream"),
+    ApiCommand(
+        "voiceStream", required=("round", "audio"), handler="voice_stream", guest=True,
+        store=True,
+    ),
     ApiCommand("tipsOptOut", handler="tips_opt_out"),
     ApiCommand("dismissNotice", required=("id",), handler="dismiss_notice"),
     ApiCommand("signinLogin", required=("provider",), handler="signin_login"),
@@ -669,36 +812,64 @@ def _auth_locked(lock_remaining: float) -> dict[str, Any]:
     return {"type": "auth_locked", "retry_after": math.ceil(lock_remaining)}
 
 
-OWNER_ONLY_COMMANDS = frozenset({
-    "setAllowedUsers", "addAllowedUser", "setTunnelMode", "startTunnelLogin", "tunnelLogout",
-})
-"""The commands only the owner of this machine may send (:func:`_owner_only`).
-
-A guest, who signed in as an allowed user (:mod:`kiss.server.users`), is
-answered with the ``error`` event :data:`users.OWNER_ONLY
-<kiss.server.users.OWNER_ONLY>` instead.  A guest's ``addAllowedUser`` is
-answered as the command always is, with the ``users`` event, which then
-carries that text as its ``error``: the Users subpanel shows it where the
-address was typed.
-"""
-
-
 def _owner_only(cmd: dict[str, Any]) -> bool:
     """Whether *cmd* is one that only the owner of this machine may send.
 
-    The commands of :data:`OWNER_ONLY_COMMANDS`, and a ``saveConfig``
-    that sets who gets in or how the machine is reached: one whose
+    A command the catalog does not let a guest send
+    (:attr:`ApiCommand.guest`), one that names another machine (the
+    registered machines are the owner's; the ``getHistory`` of
+    :data:`~kiss.agents.sorcar.machines.LOCAL_MACHINE` names this one:
+    a daemon this machine is registered with asks so for the rows of
+    its user, who is a guest here), and a ``saveConfig`` that
+    sets who gets in or how the machine is reached: one whose
     ``config`` carries a key of :data:`users.OWNER_SETTINGS
     <kiss.server.users.OWNER_SETTINGS>`.  A page sends the settings its
     user edited and no others, so a guest's save carries none of them.
 
+    A guest, who signed in as an allowed user (:mod:`kiss.server.users`),
+    is answered with the ``error`` event :data:`users.OWNER_ONLY
+    <kiss.server.users.OWNER_ONLY>` instead.  A guest's
+    ``addAllowedUser`` is answered as the command always is, with the
+    ``users`` event, which then carries that text as its ``error``: the
+    Users subpanel shows it where the address was typed.
+
     Args:
         cmd: The validated command.
     """
-    if cmd["type"] != "saveConfig":
-        return cmd["type"] in OWNER_ONLY_COMMANDS
+    this_machine = cmd["type"] == "getHistory" and cmd.get("machine") == LOCAL_MACHINE
+    if not API[cmd["type"]].guest or (cmd.get("machine") and not this_machine):
+        return True
     config = cmd.get("config")
-    return isinstance(config, dict) and not users.OWNER_SETTINGS.isdisjoint(config)
+    return (
+        cmd["type"] == "saveConfig"
+        and isinstance(config, dict)
+        and not users.OWNER_SETTINGS.isdisjoint(config)
+    )
+
+
+def _held(stores: user_store.UserStores, user: str) -> str:
+    """Hold the store of the guest *user* for one command, or say why this machine cannot.
+
+    Blocking (a sealed store is opened first): runs on a worker thread.
+
+    Args:
+        stores: The stores of this machine.
+        user: The guest's address.
+
+    Returns:
+        ``""`` when the store is held (the caller releases it), else
+        the sentence the guest is refused with: this machine cannot
+        seal stores, or cannot confine a guest's programs, or the store
+        could not be opened.
+    """
+    unavailable = stores.available() or sandbox.available()
+    if unavailable:
+        return unavailable
+    try:
+        stores.acquire(user)
+    except (pqc.Unavailable, pqc.Tampered, TimeoutError, OSError) as error:
+        return str(error) or "Your files on this machine could not be opened."
+    return ""
 
 
 def _sent_by_nobody(cmd: dict[str, Any], ctx: ApiContext) -> bool:
@@ -799,6 +970,7 @@ class ServerBackend(Protocol):
 
     _printer: Any
     _agent_server: Any
+    _users: users.Users
     _shutdown_initiated: bool
     port: int
     user_browser: UserBrowser
@@ -921,12 +1093,12 @@ class ServerBackend(Protocol):
     def _user_session(self, credential: str) -> str: ...
 
     def _users_event(
-        self, digest: str, roster: list[dict[str, Any]] | None = None,
+        self, user: str, is_owner: bool, roster: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]: ...
 
     def _set_allowed_users(self, emails: object) -> dict[str, Any]: ...
 
-    def _add_allowed_user(self, email: object, digest: str) -> dict[str, Any]: ...
+    def _add_allowed_user(self, email: object, user: str, is_owner: bool) -> dict[str, Any]: ...
 
     async def _handle_server_reset(self, conn_id: str = "") -> None: ...
 
@@ -1070,13 +1242,42 @@ class ServerApi:
         2. Validates *cmd* against the catalog
            (:func:`validate_command`) and answers an invalid command
            with a direct ``error`` event to the sender only.
-        3. Records the command's ``tabId`` in the connection's
-           bookkeeping (:meth:`_record_tab`).
-        4. Stamps the connection's ``conn_id`` as ``connId`` —
+        3. Stamps the connection's ``conn_id`` as ``connId`` —
            overwriting any client-supplied value so it cannot be
            spoofed — which keys the backend's per-connection
-           autocomplete state.
-        5. Blanks a ``workDir`` naming a filesystem root (``/``,
+           autocomplete state, and drops a ``tabUser`` that no other
+           daemon's stream wrote (:meth:`_tab_user`).
+        4. Stamps whose command it is, ``user`` and ``isOwner``,
+           whatever the client wrote there (:meth:`_stamp_sender`):
+           every check below and every handler reads these two.
+        5. Refuses, to the sender alone (:meth:`_turn_down`) and
+           before a handler or another machine sees the command:
+           a guest's command that the catalog does not mark for
+           guests (:attr:`ApiCommand.guest`, deny by default:
+           :meth:`_guest_refusal`; a guest's ``addAllowedUser`` is
+           answered by its handler, with the event the Users subpanel
+           reads); a command that names the tab of another user
+           (:meth:`TabRegistry.claim
+           <kiss.server.tab_registry.TabRegistry.claim>`; a program on
+           this machine that acts for the owner is taken at its word,
+           save where it starts a sub-agent there); and a command whose
+           sender may not do it to the task, chat or project it names
+           (:attr:`ApiCommand.needs`, :meth:`_access_refusal`; the ids
+           of a command for a registered machine are that machine's to
+           check, :meth:`_names_history`).  What a need cannot say
+           (what a tab shows, a task that is running, a project named
+           inside ``project``) the command's handler checks
+           (:mod:`kiss.server.commands`).
+        6. Records the command's ``tabId`` in the connection's
+           bookkeeping (:meth:`_record_tab`).
+        7. Runs a guest's command as that guest
+           (:func:`kiss.core.user_context.use`): the files its handler
+           and the threads and tasks it starts keep under the KISS
+           home are the guest's own.  A command marked
+           :attr:`ApiCommand.store` holds the guest's store open
+           meanwhile (:func:`_held`) and is refused when the store
+           cannot be opened.
+        8. Blanks a ``workDir`` naming a filesystem root (``/``,
            ``C:\\`` — see :func:`kiss.core.utils.is_root_dir`) so it is
            treated exactly like an absent one: a client whose cwd
            degenerated to the root can never make the daemon's single
@@ -1088,7 +1289,7 @@ class ServerApi:
            the default the Settings sheet stores with ``saveConfig``;
            ``setWorkDir`` sets it for API clients and for the header of
            a chat of another daemon whose tasks run on this machine).
-        6. Sends a task command of a tab bound to a remote machine to
+        9. Sends a task command of a tab bound to a remote machine to
            that machine (:class:`~kiss.server.remote_tabs.RemoteTabs`),
            and a workspace command stamped ``machine`` (the Explorer,
            Source Control view, folder picker and file editor of such
@@ -1106,8 +1307,8 @@ class ServerApi:
            :func:`kiss.server.sidebar_panels.machine_task_update_reply`)
            to the machine's daemon, answering the sender with its
            reply.
-        7. Invokes the :class:`ServerApi` method named by the
-           command's catalog entry.
+        10. Invokes the :class:`ServerApi` method named by the
+            command's catalog entry.
 
         Args:
             cmd: The parsed JSON command dictionary (the transport
@@ -1142,29 +1343,280 @@ class ServerApi:
         # what this daemon forwards to a registered machine.
         if not ctx.conn_state.get("peer"):
             cmd.pop("tabUser", None)
-        if tab_id:
-            self._record_tab(tab_id, ctx, cmd)
         cmd["connId"] = ctx.conn_state["conn_id"]
-        # Whose command this is: the user of the connection, whatever
-        # the client wrote there; another daemon's link or stream
-        # (``peer``) forwards the commands of its own users, each
-        # stamped by that daemon.  Nobody's when the scheduler, not a
-        # person, started the task.
-        if not (ctx.conn_state.get("peer") and str_field(cmd, "user")):
-            cmd["user"] = "" if _sent_by_nobody(cmd, ctx) else ctx.conn_state.get("user", "")
-        if ctx.conn_state.get("token") and _owner_only(cmd):
-            # A guest: before the command is forwarded anywhere, the
-            # settings of a registered machine included.
-            if cmd["type"] == "addAllowedUser":
-                # Its handler refuses a guest, with the event that the
-                # Users subpanel reads.
-                await self.add_allowed_user(cmd, ctx)
-                return
-            refusal: dict[str, Any] = {"type": "error", "text": users.OWNER_ONLY}
-            if tab_id:
-                refusal["tabId"] = tab_id
-            await self._backend._reply_direct(ctx.endpoint, refusal, cmd["type"])
+        await self._stamp_sender(cmd, ctx)
+        if ctx.conn_state.get("token") and cmd["type"] == "addAllowedUser":
+            # A guest's: its handler refuses it, with the event that the
+            # Users subpanel reads.
+            await self.add_allowed_user(cmd, ctx)
             return
+        # Refused before the command is forwarded anywhere, the settings
+        # of a registered machine included.
+        refusal = self._guest_refusal(cmd)
+        # Nobody names, and so steers or closes, the tab of another
+        # user, and a tab that was nobody's is its sender's from then
+        # on: a guest's, whose events would go to the owner's pages
+        # otherwise (the tab of the sub-agent a guest's task starts),
+        # and the owner's, which the run of a guest's sub-agent that
+        # named it would take otherwise.  A program on this machine
+        # that acts for the owner (the daemon's own tools, the owner's
+        # command line) is taken at its word, save where it starts a
+        # sub-agent in the tab of another user: that run is its parent
+        # task's user's (:meth:`_stamp_sender`), and so is the tab it
+        # runs in.  Its tab takes none of the owner's room, and is the
+        # owner's whatever tabs the owner's pages show.  A command that
+        # is refused anyway makes no tab its sender's: it is answered
+        # in the tab it names only when that is its sender's already.
+        foreign_tab = False
+        if tab_id:
+            registry = self._backend._agent_server.tab_registry
+            tab_user = self._tab_user(cmd, ctx)
+            program = ctx.is_local and cmd["isOwner"]
+            if refusal:
+                foreign_tab = registry.user_of(tab_id) != tab_user
+            else:
+                # Another daemon's link shows no tab, and lasts.
+                foreign_tab = not registry.claim(
+                    tab_id, tab_user, ctx.conn_state["conn_id"],
+                    shows=not ctx.conn_state.get("link"), spare=program,
+                )
+            if program:
+                sub_agent = cmd["type"] == "run" and str_field(cmd, "parentTaskId").strip()
+                foreign_tab = bool(sub_agent) and registry.user_of(tab_id) != tab_user
+        if not refusal and foreign_tab:
+            refusal = access.NO_ACCESS
+        if not refusal and self._names_history(cmd):
+            refusal = await asyncio.to_thread(self._access_refusal, cmd)
+        if refusal:
+            await self._turn_down(cmd, ctx, refusal, own_tab=not foreign_tab)
+            return
+        if tab_id:
+            self._record_tab(tab_id, ctx)
+        if cmd["isOwner"]:
+            await self._route(cmd, tab_id, ctx)
+            return
+        # A guest's command runs for that guest: the files its handler
+        # and the threads and tasks it starts keep under the KISS home
+        # are the guest's own, never the owner's.
+        stores = user_store.default()
+        with user_context.use(stores.context(cmd["user"])):
+            if not API[cmd["type"]].store:
+                await self._route(cmd, tab_id, ctx)
+                return
+            # Opening a sealed store takes a while: on a worker thread.
+            loop = asyncio.get_running_loop()
+            unavailable = await loop.run_in_executor(None, _held, stores, cmd["user"])
+            if unavailable:
+                await self._turn_down(cmd, ctx, unavailable)
+                return
+            try:
+                await self._route(cmd, tab_id, ctx)
+            finally:
+                stores.release(cmd["user"])
+
+    async def _stamp_sender(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Stamp *cmd* with whose it is (``user``, ``isOwner``), whatever the client wrote there.
+
+        ``user`` is the user of the connection.  Another daemon's link
+        or stream (``peer``) forwards the commands of its own users,
+        each stamped by that daemon.  Nobody's (``""``) when the
+        scheduler, not a person, started the task.
+
+        ``isOwner`` says whether the command is the owner's of this
+        machine.  A guest's connection: never.  A peer's stamped
+        command: when it names this machine's owner; on a machine that
+        is signed in nowhere, which has no address to compare with,
+        when it names no guest of this machine and no tab of a guest of
+        that daemon (``tabUser``), so that a machine registered with a
+        daemon keeps serving that daemon's owner.  Every other
+        connection: always.
+
+        A program on this machine acts for a guest in two cases, and is
+        then stamped as that guest: the ``run`` of a sub-agent whose
+        parent task (``parentTaskId``) is a guest's, and any other
+        command that names a guest's tab (the ``stop`` or ``closeTab``
+        a guest's task sends for its sub-agent).  The parent alone
+        says whose a sub-agent's run is: were it the tab the run
+        names, a run under one user's task would be another user's,
+        in that user's tab (:meth:`dispatch` refuses it there).  Only
+        a program and another daemon, which dispatch sub-agents, are
+        believed about a parent.
+        A page never names one: a guest's that did would have its task
+        run as the user of that task, the owner's would have a task
+        that ran as the owner recorded for that user, so what a page
+        wrote there is dropped.
+
+        Args:
+            cmd: The validated command.
+            ctx: The transport context of the call.
+        """
+        state = ctx.conn_state
+        peer = bool(state.get("peer"))
+        stamped = str_field(cmd, "user").strip().lower() if peer else ""
+        if not stamped:
+            cmd["user"] = "" if _sent_by_nobody(cmd, ctx) else state.get("user", "")
+        if state.get("token"):
+            cmd["isOwner"] = False
+        elif stamped:
+            roster = self._backend._users
+            owner = roster.owner()
+            cmd["isOwner"] = stamped == owner or not (
+                owner or str_field(cmd, "tabUser") or stamped in roster.guests_ever()
+            )
+        else:
+            cmd["isOwner"] = True
+        if not (cmd["isOwner"] and (ctx.is_local or peer)):
+            cmd.pop("parentTaskId", None)
+            cmd.pop("parentTabId", None)
+        elif ctx.is_local:
+            tab_id = str_field(cmd, "tabId")
+            parent = str_field(cmd, "parentTaskId").strip() if cmd["type"] == "run" else ""
+            if parent:
+                sender = await asyncio.to_thread(_task_user, parent)
+            else:
+                sender = self._backend._agent_server.tab_registry.user_of(tab_id) if tab_id else ""
+            if sender and sender in self._backend._users.guests_ever():
+                cmd["user"], cmd["isOwner"] = sender, False
+
+    def _guest_refusal(self, cmd: dict[str, Any]) -> str:
+        """Return why a guest may not send *cmd*; ``""`` for the owner's and for one a guest may.
+
+        Deny by default: a guest sends only what the catalog marks
+        (:func:`_owner_only`).  A guest whose session ended meanwhile
+        has no address any more and may send nothing.
+
+        Args:
+            cmd: The validated, stamped command.
+        """
+        if cmd["isOwner"]:
+            return ""
+        if not cmd["user"]:
+            return users.NOT_ALLOWED
+        return users.OWNER_ONLY if _owner_only(cmd) else ""
+
+    @staticmethod
+    def _tab_user(cmd: dict[str, Any], ctx: ApiContext) -> str:
+        """Return the user whose chat tabs the connection of *cmd* makes and names.
+
+        A chat tab is the user's whose connection made it: a guest's
+        when a session token admitted the connection, else the owner's
+        (``""``).  Another daemon's stream (``peer``) forwards the
+        commands of that daemon's users, each of a guest's tab stamped
+        with the guest (``tabUser``, see
+        :class:`~kiss.server.remote_tabs.RemoteTab`): the tab is that
+        guest's of the other daemon
+        (:func:`~kiss.server.tab_registry.peer_user`), so that the
+        owner and every guest of that daemon have a tab each on one
+        chat of this machine.  Only such a connection is taken at its
+        word: a page's tab is its connection's user's, whatever the
+        page wrote.  A program on this machine that acts for a guest
+        (:meth:`_stamp_sender`) makes and names that guest's tabs.
+
+        Args:
+            cmd: The validated, stamped command.
+            ctx: The transport context of the call.
+        """
+        if ctx.conn_state.get("peer"):
+            address = users.normalized_email(cmd.get("tabUser"))
+            if not address and not cmd["isOwner"]:
+                address = users.normalized_email(cmd["user"])
+            return peer_user(address)
+        if ctx.is_local and not cmd["isOwner"]:
+            return str(cmd["user"])
+        return str(ctx.conn_state.get("tabUser", ""))
+
+    @staticmethod
+    def _names_history(cmd: dict[str, Any]) -> bool:
+        """Whether *cmd* names a task, a chat or a project of this machine that is to be checked.
+
+        The ids of a command that goes to a registered machine are that
+        machine's: its daemon checks them.
+
+        Args:
+            cmd: The validated, stamped command.
+        """
+        name = cmd["type"]
+        if cmd.get("machine") and (
+            name in sidebar_panels.MACHINE_FORWARDERS or name in ROUTED_COMMANDS
+        ):
+            return False
+        return any(cmd.get(need.field) not in (None, "") for need in API[name].needs)
+
+    @staticmethod
+    def _access_refusal(cmd: dict[str, Any]) -> str:
+        """Return why the sender of *cmd* may not do it to what it names; ``""`` when they may.
+
+        Checks the command's :attr:`ApiCommand.needs` with the rules of
+        :mod:`kiss.server.access`.  A field that lists ids keeps the
+        ones the sender may use and refuses nothing.  Blocking (reads
+        the history): runs on a worker thread.
+
+        Args:
+            cmd: The validated, stamped command; a list field is
+                replaced by the ids kept.
+
+        Returns:
+            ``""``, or the text of :func:`access.refusal
+            <kiss.server.access.refusal>` for the first need not met.
+        """
+        viewer = access.viewer_of(cmd)
+        for need in API[cmd["type"]].needs:
+            named = cmd.get(need.field)
+            if isinstance(named, list):
+                cmd[need.field] = [
+                    one for one in named
+                    if access.allows(mode_of(viewer, need.kind, one), need.mode)
+                ]
+            elif named not in (None, ""):
+                refusal = access.refusal(mode_of(viewer, need.kind, named), need.mode)
+                if refusal:
+                    return refusal
+        return ""
+
+    async def _turn_down(
+        self, cmd: dict[str, Any], ctx: ApiContext, text: str, own_tab: bool = True,
+    ) -> None:
+        """Tell the sender of *cmd*, and nobody else, that it is refused for the reason *text*.
+
+        A refused prompt goes back to its composer, and its tab's
+        running state, which the page raised when it sent the prompt,
+        is lowered (``_CommandsMixin._refuse_message``).  A sidebar
+        subpanel's command is answered with that panel's reply, empty
+        and carrying the reason (:func:`sidebar_panels.refused_panel_reply
+        <kiss.server.sidebar_panels.refused_panel_reply>`): a page asks
+        for every panel when it loads, and a guest's is not to open on
+        one error for each panel that is the owner's.
+
+        Args:
+            cmd: The validated, stamped command.
+            ctx: The transport context of the call.
+            text: The reason, as the sender reads it.
+            own_tab: Whether the tab the command names is its sender's.
+        """
+        if cmd["type"] in PROMPT_COMMANDS:
+            tab_id = str_field(cmd, "tabId")
+            if own_tab and tab_id:
+                # The refusal is sent to the tab: to this connection
+                # too, which may name the tab for the first time.
+                self._record_tab(tab_id, ctx)
+            await asyncio.to_thread(
+                self._backend._agent_server._refuse_message, cmd, text, own_tab,
+            )
+            return
+        if cmd["type"] in sidebar_panels.MACHINE_PANEL_REPLIES:
+            reply = sidebar_panels.refused_panel_reply(cmd, text)
+        else:
+            reply = refusal_event(cmd, text)
+        await self._backend._reply_direct(ctx.endpoint, reply, cmd["type"])
+
+    async def _route(self, cmd: dict[str, Any], tab_id: str, ctx: ApiContext) -> None:
+        """Have the admitted *cmd* done: here, in the background or on another machine.
+
+        Args:
+            cmd: The command, validated, stamped and let through by :meth:`dispatch`.
+            tab_id: The command's canonical tab id (``""`` for none).
+            ctx: The transport context of the current call.
+        """
         self._settle_lazy(cmd)
         raw_wd = cmd.get("workDir")
         if isinstance(raw_wd, str) and is_root_dir(raw_wd):
@@ -1230,7 +1682,9 @@ class ServerApi:
                 # (``_cmd_select_model``).  The machine's daemon, sent
                 # the command below, counts the pick.
                 await self._backend._run_cmd(cmd)
-            history_writes = (*sidebar_panels.MACHINE_HISTORY_WRITES, "setTaskTags")
+            history_writes = (
+                *sidebar_panels.MACHINE_HISTORY_WRITES, "setTaskTags", "setShare",
+            )
             forwarded = self._forwarded_reply(
                 ctx.endpoint, forwarder, machine, cmd,
                 refetch_history=name in history_writes,
@@ -1300,18 +1754,21 @@ class ServerApi:
                 # there (every machine's at once): a repeat
                 # while one is on its way is not asked again.
                 self._spawn_panel_reply((cmd["connId"], name, machine), forwarded)
-            elif name in ("gitAction", "fsAction") or name in history_writes:
+            elif name in ("gitAction", "fsAction", "getShares") or name in history_writes:
                 # A Source Control or Explorer action, waited for up to
                 # MACHINE_COMMIT_TIMEOUT (the machine may wait minutes
                 # for the repository's lock, or copy a whole folder),
-                # or a write of the CHATS panel or of the Task Info
-                # panel's Tags row to the machine's history.db
-                # (every page then refetches the merged history, see
-                # ``refetch_history``): in the background, so none of
-                # the sender's later commands (a stop, a submit, a tab
-                # switch) is held up behind it, and one after another
-                # per connection and machine in the order sent, as
-                # inline: a paste then a delete apply in that order.
+                # or a write of the CHATS panel, of the Task Info
+                # panel's Tags row or of the share dialog to the
+                # machine's history.db (every page then refetches the
+                # merged history, see ``refetch_history``), or the
+                # dialog's read of who a row is shared with, which is
+                # to see the share sent before it: in the background,
+                # so none of the sender's later commands (a stop, a
+                # submit, a tab switch) is held up behind it, and one
+                # after another per connection and machine in the order
+                # sent, as inline: a paste then a delete apply in that
+                # order.
                 self._spawn_after(self._pending_actions, (cmd["connId"], machine), forwarded)
             elif name in sidebar_panels.MACHINE_READ_QUEUES:
                 # A read of the machine's workspace or transcript, a
@@ -1601,7 +2058,7 @@ class ServerApi:
             cmd: The command.
             refetch_history: Whether *cmd* writes the machine's history
                 (a :data:`~kiss.server.sidebar_panels.MACHINE_HISTORY_WRITES`
-                command or a ``setTaskTags``): every page is then nudged
+                command, a ``setTaskTags`` or a ``setShare``): every page is then nudged
                 to refetch the merged history, as after a write here.
             guest: Whether the sender is a guest of this daemon (an
                 allowed user, not the owner): the machine answered
@@ -1651,8 +2108,8 @@ class ServerApi:
         ):
             del cmd["lazy"]
 
-    def _record_tab(self, tab_id: str, ctx: ApiContext, cmd: dict[str, Any]) -> None:
-        """Record *tab_id*, which the command *cmd* names, as touched by this connection.
+    def _record_tab(self, tab_id: str, ctx: ApiContext) -> None:
+        """Record *tab_id*, which an admitted command names, as touched by this connection.
 
         For local peers, records the connection's interest in the id
         with the printer's local-tab bookkeeping so task-event copies
@@ -1660,34 +2117,21 @@ class ServerApi:
         (``WebPrinter._local_clients_for_tab``).  The printer owns the
         per-connection set, under its own lock.
 
-        A chat tab is the user's whose connection made it, and a
-        command names a tab before the tab registry lists it: the
-        registry is told that a guest's connection named the tab
-        (:meth:`TabRegistry.note_user
-        <kiss.server.tab_registry.TabRegistry.note_user>`), so the tab
-        is that guest's when the command registers it.  Another daemon's
-        stream (``peer``) forwards the commands of that daemon's users,
-        each of a guest's tab stamped with the guest (``tabUser``, see
-        :class:`~kiss.server.remote_tabs.RemoteTab`): the tab is noted
-        for that guest of the other daemon
-        (:func:`~kiss.server.tab_registry.peer_user`), so that the
-        owner and every guest of that daemon have a tab each on one
-        chat of this machine.  Only such a connection is taken at its
-        word: a page's tab is its connection's user's, whatever the
-        page wrote.
+        Whose the tab is was settled before the command was admitted:
+        a command names a tab before the tab registry lists it, and the
+        registry noted then that a guest's connection named it
+        (:meth:`TabRegistry.claim
+        <kiss.server.tab_registry.TabRegistry.claim>` in
+        :meth:`dispatch`), so the tab is that guest's when the command
+        registers it.
 
         Args:
             tab_id: The non-empty frontend tab identifier.
             ctx: The transport context of the current call.
-            cmd: The validated command.
         """
         if ctx.is_local:
             self._backend._printer.register_local_tab(ctx.conn_state["conn_id"], tab_id)
         self._backend.user_browser.note_tab(ctx.conn_state["conn_id"], tab_id)
-        user = ctx.conn_state.get("tabUser", "")
-        if ctx.conn_state.get("peer"):
-            user = peer_user(users.normalized_email(cmd.get("tabUser")))
-        self._backend._agent_server.tab_registry.note_user(tab_id, user)
 
     async def _recv_auth_frame(self, websocket: Any, timeout: float) -> dict[str, Any] | None:
         """The peer's next frame as a JSON object, for the handshake.
@@ -3083,6 +3527,10 @@ class ServerApi:
         ``totalByModel`` and ``daysByModel`` fields of
         :func:`kiss.server.sidebar_panels.spend_report`.
 
+        The spend is the sender's own: that of the tasks they started,
+        in whoever's chat, and of nobody else's
+        (:func:`access.own_rows_sql <kiss.server.access.own_rows_sql>`).
+
         Args:
             cmd: The ``getSpendReport`` command (no fields).
             ctx: The transport context of the current call.
@@ -3090,10 +3538,17 @@ class ServerApi:
         from kiss.agents.sorcar.machines import load_machines
         from kiss.server.task_update import start_remote_usage_sync
 
-        # Charge the late spend of sub-agents run on other machines in the
-        # background, as a CHATS refresh does: the panel's next poll shows it.
-        start_remote_usage_sync(self._backend._printer, await asyncio.to_thread(load_machines))
-        report = await asyncio.to_thread(sidebar_panels.spend_report)
+        viewer = access.viewer_of(cmd)
+        if viewer.owner:
+            # Charge the late spend of sub-agents run on other machines in the
+            # background, as a CHATS refresh does: the panel's next poll shows
+            # it.  The registered machines are the owner's, so is that spend.
+            start_remote_usage_sync(
+                self._backend._printer, await asyncio.to_thread(load_machines),
+            )
+        report = await asyncio.to_thread(
+            sidebar_panels.spend_report, access.own_rows_sql(viewer),
+        )
         await self._backend._reply_direct(
             ctx.endpoint, {"type": "spendReport", **report}, "getSpendReport"
         )
@@ -3320,6 +3775,92 @@ class ServerApi:
         """
         await self._backend._handle_share_chat_tasks(cmd, ctx.endpoint)
 
+    async def set_share(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Share a task, a chat or a project with a user of this machine, change how, or stop.
+
+        Only the owner of what is shared may
+        (:func:`access.set_share <kiss.server.access.set_share>`).  The
+        direct reply is the ``shares`` event of :meth:`_shares_reply`,
+        with an ``error`` when the change was refused.  After a change
+        every page lists its history again, a project's change sends
+        each connected user their projects, and the tabs of the user it
+        was shared with show what that user may see now
+        (:meth:`_CommandsMixin._set_share
+        <kiss.server.commands._CommandsMixin._set_share>`).
+
+        Args:
+            cmd: The ``setShare`` command (``kind``: ``"task"``,
+                ``"chat"`` or ``"project"``; ``id``; ``grantee``: the
+                address of the user; ``mode``: ``"read"``, ``"full"``
+                or ``""`` to stop sharing; optional ``tabId`` and
+                ``token``, echoed in the reply).
+            ctx: The transport context of the current call.
+        """
+        reply = await asyncio.to_thread(self._shares_reply, cmd)
+        await self._backend._reply_direct(ctx.endpoint, reply, "setShare")
+
+    async def get_shares(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Tell the sender who a task, a chat or a project is shared with: the share dialog's data.
+
+        The direct reply is the ``shares`` event of
+        :meth:`_shares_reply`; anybody but the owner of what is named
+        gets an empty list and the ``error`` that says why.
+
+        Args:
+            cmd: The ``getShares`` command (``kind``, ``id``; optional
+                ``tabId`` and ``token``, echoed in the reply).
+            ctx: The transport context of the current call.
+        """
+        reply = await asyncio.to_thread(self._shares_reply, cmd)
+        await self._backend._reply_direct(ctx.endpoint, reply, "getShares")
+
+    def _shares_reply(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        """Do what a ``setShare`` asks and build the ``shares`` reply of it or of a ``getShares``.
+
+        Blocking (reads and writes the history).
+
+        Args:
+            cmd: The stamped ``setShare`` or ``getShares`` command.
+
+        Returns:
+            ``{"type": "shares", "kind", "id", "shares", "users"}``:
+            ``shares`` lists ``{"grantee", "mode"}`` by address, for
+            the owner of what is named alone; ``users`` is every
+            address the sender may share with (the owner of this
+            machine and the users the owner allows, the sender left
+            out), sorted.  With ``error`` when the sender may not do
+            what was asked, and the command's ``tabId`` and ``token``.
+            The ``generation`` of a machine link's command is echoed
+            (:func:`~kiss.server.commands.request_generation`): the
+            link then takes no answer to an earlier request for it.
+        """
+        viewer = sender_of(cmd)
+        kind, object_id = str_field(cmd, "kind"), str_field(cmd, "id")
+        roster = self._backend._users
+        people = {roster.owner(), *roster.allowed()} - {""}
+        if cmd["type"] == "setShare":
+            error = self._backend._agent_server._set_share(
+                viewer, kind, object_id, str_field(cmd, "grantee"), str_field(cmd, "mode"),
+                people,
+            )
+        elif kind not in access.KINDS:
+            error = access.NOT_SHAREABLE
+        else:
+            error = access.refusal(mode_of(viewer, kind, object_id), access.OWNER)
+        reply: dict[str, Any] = {
+            "type": "shares", "kind": kind, "id": object_id,
+            "shares": access.shares(viewer, kind, object_id),
+            "users": sorted(people - {viewer.user}),
+        }
+        if error:
+            reply["error"] = error
+        for field in ("tabId", "token"):
+            if field in cmd:
+                reply[field] = cmd[field]
+        if generation := request_generation(cmd):
+            reply["generation"] = generation
+        return reply
+
     async def get_history(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Answer a CHATS panel page in the background, in the connection's order.
 
@@ -3456,26 +3997,34 @@ class ServerApi:
         ))
 
     async def get_users(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Tell the sender who uses this machine: the ``users`` event of its connection.
+        """Tell the sender who uses this machine and who the sender is here: its ``users`` event.
 
         The event of :meth:`RemoteAccessServer._users_event
         <kiss.server.web_server.RemoteAccessServer._users_event>`: the
-        sender's own user (``me``), whether it is the owner's
-        connection (``isOwner``), whether it can chat with other users
-        (``chat``) and the ``users`` of the machine with who is online.
-        Every page is also sent it unasked when that list changes.
+        sender's own user (``me``), whether that is the owner
+        (``isOwner``), whether it can chat with other users (``chat``)
+        and the ``users`` of the machine with who is online.  Every
+        page is also sent it unasked when that list changes.
+
+        The sender is whom :meth:`_stamp_sender` stamped the command
+        for, not the connection it came over: another daemon's link is
+        admitted as the owner, and forwards the commands of that
+        daemon's users, each of whom is the owner here or a guest.
+        Told that they are the link's, a guest would be offered the
+        answer box of the owner's question, whose answer is refused.
+
         A command that names a registered ``machine`` never gets here:
         that machine's daemon answers it with its own users
         (:func:`~kiss.server.sidebar_panels.machine_panel_reply`).
 
         Args:
-            cmd: The ``getUsers`` command (no fields are used).
+            cmd: The ``getUsers`` command, stamped (``user``, ``isOwner``).
             ctx: The transport context of the current call; the reply
                 goes to this sender only.
         """
         self._spawn_reply(self._reply_from_thread(
             ctx.endpoint, "getUsers", {},
-            self._backend._users_event, ctx.conn_state.get("token", ""),
+            self._backend._users_event, cmd["user"], cmd["isOwner"],
         ))
 
     async def set_allowed_users(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
@@ -3512,18 +4061,21 @@ class ServerApi:
         refusal is that event with an ``error``: the address is not
         one, nobody is signed in to the tunnel server, or the sender is
         a guest, whose command :meth:`dispatch` hands over here instead
-        of forwarding it anywhere.  The owner's command that names a
-        registered ``machine`` never gets here: that machine's daemon
-        adds the user to its own
+        of forwarding it anywhere.  The sender is whom
+        :meth:`_stamp_sender` stamped the command for, as for
+        :meth:`get_users`: the event says who they are here.  The
+        owner's command that names a registered ``machine`` never gets
+        here: that machine's daemon adds the user to its own
         (:func:`~kiss.server.sidebar_panels.machine_panel_reply`).
 
         Args:
-            cmd: The ``addAllowedUser`` command (``email``: the address).
+            cmd: The ``addAllowedUser`` command (``email``: the
+                address), stamped (``user``, ``isOwner``).
             ctx: The transport context of the current call.
         """
         self._spawn_reply(self._reply_from_thread(
             ctx.endpoint, "addAllowedUser", {},
-            self._backend._add_allowed_user, cmd["email"], ctx.conn_state.get("token", ""),
+            self._backend._add_allowed_user, cmd["email"], cmd["user"], cmd["isOwner"],
         ))
 
     async def user_chat(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
@@ -3674,10 +4226,12 @@ class ServerApi:
     async def dismiss_notice(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Service a toast's "Do not show this again" checkbox.
 
-        Only the "VS Code extension removed" notice offers the box
-        today; its dismissal is a marker file under ``$KISS_HOME``, so
-        the choice holds in every browser of this daemon.  Every window
-        then gets a ``close`` for the toast.  An unknown id is ignored.
+        Two notices offer the box: "VS Code extension removed" and the
+        owner's notice of what the sandbox of the guests' programs
+        cannot promise.  The dismissal of each is a marker file under
+        ``$KISS_HOME``, so the choice holds in every browser of this
+        daemon.  Every window then gets a ``close`` for the toast.  An
+        unknown id is ignored.
 
         The id joins :attr:`dismissed_notices` before the marker is
         written.  A ``ready`` reads the marker on a worker thread and
@@ -3691,13 +4245,16 @@ class ServerApi:
             ctx: The transport context of the current call (unused —
                 the close must reach every window).
         """
-        if cmd.get("id") != VSCODE_RETIRED_NOTICE_ID:
+        notice_id = cmd.get("id")
+        if notice_id == VSCODE_RETIRED_NOTICE_ID:
+            dismiss = dismiss_vscode_retired_notice
+        elif notice_id == SANDBOX_LIMITS_NOTICE_ID:
+            dismiss = dismiss_sandbox_limits_notice
+        else:
             return
-        self.dismissed_notices.add(VSCODE_RETIRED_NOTICE_ID)
-        await asyncio.to_thread(dismiss_vscode_retired_notice)
-        self._backend._printer.broadcast(
-            {"type": "notification", "id": VSCODE_RETIRED_NOTICE_ID, "close": True},
-        )
+        self.dismissed_notices.add(notice_id)
+        await asyncio.to_thread(dismiss)
+        self._backend._printer.broadcast({"type": "notification", "id": notice_id, "close": True})
 
     def _signin_reply(
         self, conn_id: str, attempt: str = ""

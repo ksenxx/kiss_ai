@@ -33,6 +33,7 @@ from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar import cron_agent
+from kiss.agents.sorcar.history_columns import OWNER_DDL
 from kiss.tests.conftest import posix_only
 from kiss.tests.persistence_helpers import close_db
 
@@ -151,6 +152,35 @@ def _projects(path: Path) -> tuple[list[str], list[str]]:
             [str(row[0]) for row in con.execute(
                 "SELECT chat_id FROM chat_summaries WHERE project_id != ''")],
         )
+    finally:
+        con.close()
+
+
+_GUEST = "guest-who-stays-at-home@example.org"
+
+
+def _add_share(path: Path, chat_id: str) -> None:
+    """Make *chat_id* a guest's chat in a database, shared by the guest with the owner."""
+    con = sqlite3.connect(path)
+    con.execute(OWNER_DDL)
+    con.execute("INSERT INTO chat_owners(chat_id, user) VALUES (?, ?)", (chat_id, _GUEST))
+    con.execute(
+        "INSERT INTO shares(kind, object_id, grantee, mode, granted_by, created_at)"
+        " VALUES ('chat', ?, 'owner@example.org', 'full', ?, 1.0)",
+        (chat_id, _GUEST),
+    )
+    con.commit()
+    con.close()
+
+
+def _shares(path: Path) -> tuple[list[str], list[str]]:
+    """Return the chats a database's shares name and the chats it says the owner of."""
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        owned: list[str] = []
+        if con.execute("PRAGMA table_info(chat_owners)").fetchall():
+            owned = [str(row[0]) for row in con.execute("SELECT chat_id FROM chat_owners")]
+        return [str(row[0]) for row in con.execute("SELECT object_id FROM shares")], owned
     finally:
         con.close()
 
@@ -644,26 +674,39 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         The copy that leaves has no project in it, no chat marked as in
         one, and the key nowhere in its bytes; the machine it left keeps
         all three.
+
+        So are what its guests share and whose each chat is: the copy
+        that leaves holds no share, no word on the owner of a chat (the
+        other machine works that out from the chat's tasks) and the
+        guest's address nowhere in its bytes.
         """
         _make_db(self.local_db, ["L1"], work_dir=_LAPTOP, chat_id="C")
         _add_project(self.local_db, "C")
+        _add_share(self.local_db, "C")
         result = self._sync(_LAPTOP, _SERVER)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(_tasks(self.remote_db), {"L1": _SERVER})
         self.assertEqual(_projects(self.remote_db), ([], []))
         self.assertEqual(_files_holding(self.remote_kiss, _PROJECT_KEY), [])
         self.assertEqual(_projects(self.local_db), (["P1"], ["C"]))
+        self.assertEqual(_shares(self.remote_db), ([], []))
+        self.assertEqual(_files_holding(self.remote_kiss, _GUEST), [])
+        self.assertEqual(_shares(self.local_db), (["C"], ["C"]))
 
         # The other way: the server has the project, this machine no database.
         shutil.rmtree(self.local_kiss)
         self.local_kiss.mkdir()
         _add_project(self.remote_db, "D")
+        _add_share(self.remote_db, "D")
         result = self._sync(_LAPTOP, _SERVER)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(_tasks(self.local_db), {"L1": _LAPTOP})
         self.assertEqual(_projects(self.local_db), ([], []))
         self.assertEqual(_files_holding(self.local_kiss, _PROJECT_KEY), [])
         self.assertEqual(_projects(self.remote_db), (["P1"], ["D"]))
+        self.assertEqual(_shares(self.local_db), ([], []))
+        self.assertEqual(_files_holding(self.local_kiss, _GUEST), [])
+        self.assertEqual(_shares(self.remote_db), (["D"], ["D"]))
 
     def test_a_database_whose_projects_cannot_be_taken_out_does_not_travel(self) -> None:
         """A copy that may still hold a project's API keys is not sent, either way."""

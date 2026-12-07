@@ -728,7 +728,11 @@ class RemoteTabs:
                 return False
         if name in TYPED_COMMANDS:
             try:
-                _record_steer_input(str(cmd.get("prompt", "") or ""))
+                # For whoever typed it (the stamp of ``ServerApi.dispatch``):
+                # the text is offered again to them alone.
+                _record_steer_input(
+                    str(cmd.get("prompt", "") or ""), str(cmd.get("user", "") or ""),
+                )
             except Exception:
                 logger.warning("typed text not recorded", exc_info=True)
         if name not in BINDING_COMMANDS:

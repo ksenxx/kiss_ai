@@ -4,7 +4,7 @@ The README and MODELS.md are user-facing integration surfaces: the README
 documents which API keys users should configure and the catalog totals, and
 MODELS.md the provider categories and models the bundled catalog contains.
 These tests ensure that both stay aligned with ``MODEL_INFO.json`` now that
-MiniMax and Together AI are gone and Z.AI's and Moonshot AI's models are
+Together AI is gone and MiniMax's, Z.AI's and Moonshot AI's models are
 reachable through OpenRouter only.
 """
 
@@ -69,10 +69,11 @@ def _provider_counts() -> dict[str, int]:
     return counts
 
 
-def test_readme_has_no_minimax_references() -> None:
-    """The user-facing README and MODELS.md should not advertise removed MiniMax support."""
+def test_readme_names_minimax_only_as_an_openrouter_route() -> None:
+    """README.md and MODELS.md advertise no MiniMax provider, only ``openrouter/minimax/...``."""
     for text in (_readme_text(), _models_text()):
-        assert re.search(r"minimax", text, flags=re.IGNORECASE) is None
+        rest = re.sub(r"openrouter/minimax/[\w.:-]+", "", text)
+        assert re.search(r"minimax", rest, flags=re.IGNORECASE) is None
         assert "| MiniMax |" not in text
         assert "<strong>MiniMax" not in text
 

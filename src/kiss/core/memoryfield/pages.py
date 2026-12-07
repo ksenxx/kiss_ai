@@ -33,6 +33,7 @@ from typing import Any
 
 import yaml
 
+from kiss.core import user_context
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.utils import (
     atomic_write_text,
@@ -259,10 +260,22 @@ class MemoryDir:
 
     Args:
         root: Directory that holds the pages. Created on first write.
+
+    Raises:
+        ValueError: In a guest context (:mod:`kiss.core.user_context`),
+            when *root*, with every symbolic link in it followed, is not
+            a directory inside the guest's own store: a guest's memory
+            is never the owner's or another guest's.
     """
 
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).expanduser().resolve()
+        ctx = user_context.current()
+        if ctx is not None and ctx.store.resolve() not in self.root.parents:
+            raise ValueError(
+                f"Memory directory {self.root} is not inside the store of {ctx.user}: "
+                "a guest's memory is kept in their own store."
+            )
 
     def page_path(self, name: str) -> Path:
         """Return the on-disk path of page *name*, validating the name.

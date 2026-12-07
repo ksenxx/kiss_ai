@@ -240,12 +240,18 @@ runs the task text as its prompt.
    and the channel preamble) and its return value is the run's system
    prompt, after which the executor appends its own notes, including
    the list of tools of a profile other than `full`, a note when the
-   browser tools are off, the memory protocol of a run with memory
-   and the path of the file open in the editor when the surface sent
-   one (`SorcarAgent.run`); the generic executor then adds its
-   mandatory operational instructions and the `# Task Settings`
-   section, plus the user's `AGENTS.md` when it exists
-   (`RelentlessAgent.perform_task`).  A run whose `model_config` sets
+   browser tools are off, and the memory protocol of a run with memory
+   (`SorcarAgent.run`, plus guest tool filtering and the guest sandbox
+   note when running for an allowed guest); the generic executor then
+   appends its framework instructions (`RelentlessAgent.perform_task`,
+   `_framework_instructions()`): with the `order` prompt-cache lever on
+   (the default), a `SYSTEM_CACHE_BREAK` separator followed by the
+   user's `AGENTS.md` when it exists as a second cached shared block,
+   the continuation contract, another cache break, and then the work
+   dir, PID, and `# Task Settings` section ending with `- File open in
+   the editor: <path>` when the surface sent an active file (with
+   `order` off, the editor-file note stays in the shared prefix and
+   `AGENTS.md` is appended after Task Settings).  A run whose `model_config` sets
    `plain_io: true` gets none of these trailers except the memory
    protocol: the hook's return is the system prompt on the wire, plus
    only what the adapter needs to offer the run's tools (see "Model
@@ -539,7 +545,11 @@ lets every call but `summary` and `finish` run with
 `base_sea.SUMMARY_DUE_NOTE` appended to its result ("A summary is due (one
 is owed at every step that is a multiple of 10): make your next tool call
 summary(description=...), ...") until `summary` runs (an allowing
-verdict with a note: `allow_with_note`).  A SEA whose own `tools()` drops `summary` should set
+verdict with a note: `allow_with_note`).  When the `summary` prompt-cache
+lever is enabled and `step_summaries.small_model_for` selects a fast model,
+`SorcarAgent` drops the `summary` tool and generates those 10-step summaries
+via `StepSummaries` instead, so `self.has_summary_tool` is `False` and this
+hook stays inactive.  A SEA whose own `tools()` drops `summary` should set
 `self.has_summary_tool = False` there (every bundled SEA only appends
 tools).  `system_prompt` is folded exactly
 like `prompt`: each class receives the text so far and what it returns
@@ -662,12 +672,23 @@ the two subscription switches are
 not carried on the command: the run reads them through a `Config`
 overlay (`kiss.core.config.run_overlay`, filled from
 `projects.overlay_fields`; a context variable, so two tasks of
-different projects use different keys at the same time).  A project's
+different projects use different keys at the same time).  Only the
+project's creator receives a project's API keys in that overlay
+(`projects.run_settings` compares the current user with the project
+owner and strips `api_keys` and owner-only subscription switches for
+other users): another user running a task in a shared project gets no
+project keys and instead gets their own saved keys via
+`task_runner._own_api_keys` (when a guest has not saved a key for a
+provider, the daemon may still make model calls with the machine's
+configured key, while owner-only subscription switches remain the
+machine's).  A project's
 Compaction switch therefore stands in for the daemon's global one for
 that run, which compacts only while that switch is on and its own
 `compaction` is not `false`; a project's `summaries` decides the same
-way whether its runs are offered the `summary` tool and told its
-10-step rule (off: neither, so no token is spent on a summary;
+way whether its runs emit 10-step summaries — either via the `summary`
+tool and its 10-step rule, or via the small-model `StepSummaries`
+writer when the `summary` prompt-cache lever is enabled (off: neither,
+so no token is spent on a summary;
 `SorcarAgent.run` reads `summaries` once, under the overlay, builds
 no `summary` tool, takes the name out of a tool profile's offer and
 strips the rule from the run's system prompt with
@@ -683,9 +704,12 @@ is seeded from `KISS_SUMMARIES`, so `=0` in the environment opts out
 until the switch is saved from the panel); the
 run's model is built anew when the
 overlay differs from the one the agent's model was built under; and
-its shell commands and CLI children (`cc/`, `codex/`) find the
-project's keys in their environment in place of the daemon's
-(`run_overlay_env`).  A `run_agent` / `run_parallel` sub-task that
+for the machine owner, shell commands and CLI children (`cc/`,
+`codex/`) find the project's keys in their environment in place of the
+daemon's (`run_overlay_env`; sandboxed guest `Bash` commands receive
+only the guest's own stored keys from `guest.py` / `useful_tools.py`,
+not the project/run overlay, and never inherit the owner's or another
+creator's keys).  A `run_agent` / `run_parallel` sub-task that
 inherits the caller's chat id runs under the same project.  `run()`
 has no project argument: a run is in the project its `chat_id` is in,
 and a new chat is in none.  The web page names a project for a new
@@ -736,21 +760,34 @@ and broadcasts `recentWorkDirs` without changing the global `work_dir`
 on a registered remote machine sends with `machine`).
 
 The Projects page speaks five commands.  `getProjects` is answered to
-the asking page with `projects` (every project, oldest first, as
-`{id, name, description, settings, isPinned, createdAt, updatedAt}`,
-plus `chatProjects`, chat id to project id).  `saveProject`
-(`project`: `id` for an update, `name`, `description`, `isPinned`,
+the asking page with `projects` containing only the projects visible
+to that caller (owned by the caller or shared with them), oldest
+first, as `{id, name, description, settings, isPinned, createdAt,
+updatedAt, owner, access, sharedBy, sharedWith}` (where `access` is
+`"owner"`, `"full"`, or `"read"`, `sharedBy` names who shared it or
+`""` for the viewer's own, `sharedWith` is the count of recipients
+for the owner and `0` otherwise,
+and API keys inside `settings` are stripped for anyone other than the
+project's creator; the Projects page shows a shared project's settings
+read-only even under a Full share), plus `chatProjects` (chat id to
+project id, filtered to projects visible to the caller via
+`visible_projects_sql`).  `saveProject` (`project`:
+`id` for an update — owner only — `name`, `description`, `isPinned`,
 the whole `settings` form, which an update may leave out to keep the
 stored settings; `requestId`) is answered to its sender with
-`projectSaved` or, for a request without a name or for a project that
-is gone, `projectError` (`A project needs a name.`, `This project no
-longer exists.`), the name cut to 200 and the description to 2,000
-characters; `deleteProject` and `setProjectPinned` (`pinned`) name a
-`projectId`; each change is followed by a `projects` broadcast
-without `chatProjects`.  `setChatProject` (`chatId`, `projectId`,
-`""` for none) is broadcast as `chatProject`, and one that names a
-project that is gone is an `error` to its sender.  `projects` carries
-API keys, so it goes to this daemon's pages only and never to a
+`projectSaved` or, for a request without a name, without permission,
+or for a project that is gone, `projectError` (`A project needs a
+name.`, `This project no longer exists.`), the name cut to 200 and the
+description to 2,000 characters; `deleteProject` and
+`setProjectPinned` (`pinned`) name a `projectId` and require ownership;
+each change pushes a freshly filtered `projects` event (without
+`chatProjects`) to every connected viewer rather than broadcasting one
+shared payload.  `setChatProject`
+(`chatId`, `projectId`, `""` for none) requires ownership of the chat
+and at least Full access on any target project, sends `chatProject` to
+the viewers who may see the chat, and answers an `error` to its sender
+if the project is gone or forbidden.  `projects` carries API keys for
+the creator, so it goes to this daemon's pages only and never to a
 daemon-link peer, which gets the list only as the reply to its own
 `getProjects` (`web_server.OWN_PAGES_EVENT_TYPES`).  `getHistory`
 with `project` (and `limit`, default `HISTORY_PROJECT_PAGE`, 200)
@@ -1115,11 +1152,18 @@ the calling task's directory; a leading `~` or `~user` is expanded,
 and on Windows, which has no user database, a `~name` is kept as
 written unless `name` equals, case-insensitively, the last component
 of the current user's home directory, when it is expanded as
-`os.path.expanduser` expands it), `chat_id`, `workspace` (the account of
+`os.path.expanduser` expands it; for an allowed guest, `work_dir` must
+stay within the guest's allowed folders), `chat_id` (for a guest, any `chat_id` differing from the calling
+agent's own chat id is refused — even another chat owned by the same
+guest — `agent_dispatch.py`), `workspace` (the account of
 a multi-account channel; refused for any SEA that is not a channel),
+and — for the machine owner only — `machine` (routing to a registered
+remote machine; guest sub-agents inherit the guest's user context and
+sandboxed execution),
 `model_config`, `inherit`, `auto_classify`, `use_web_tools`,
 `use_memory`, `compaction` (`false`: the sub-task never compacts its
-context; unset, it takes the caller's), `docker_image`,
+context; unset, it takes the caller's), `docker_image` (owner only;
+Docker container runs are refused for allowed guests),
 `add_to_prompt` and `add_to_system_prompt`, e.g. `'{"use_web_tools":
 false}'`.  `wait="false"`
 returns with a job id as soon as the sub-task's tab exists (its
@@ -1269,17 +1313,21 @@ the machine's daemon over the registered link and whose frames it
 relays back, as it does for a chat tab bound to a machine (a `submit`
 or `appendUserMessage` typed into a bound tab, `remote_tabs.TYPED_COMMANDS`,
 is also written to this daemon's `steer_inputs` table,
-`persistence._record_steer_input`, before it is handed to the machine:
+`persistence._record_steer_input`, tagged with the sender's user —
+repeating an earlier text moves its `user` column to the latest typer —
+before it is handed to the machine:
 the task row and the steer echo are the machine's, and the composer
 history that `inputHistory` builds (ArrowUp/ArrowDown, ghost
 completions, the `/` popup's order) reads only this daemon's database
+filtered to the asking user's own tasks and `steer_inputs`, never
+other users' or shared histories
 (leaving out texts longer than `persistence.INPUT_HISTORY_TEXT_CHARS`,
 4,000 characters, which stay persisted, a task prompt in its Chats
 row, a steering message in `steer_inputs` alone: a pasted document
 is not something the arrow keys recall, and a hundred of them made the
 list a fresh page downloads two megabytes),
-and `server/prompt_vocabulary.py` likewise reads this daemon's
-top-level `task_history` prompts and `steer_inputs`
+and `server/prompt_vocabulary.py` likewise builds a per-user index from
+that sender's own top-level `task_history` prompts and `steer_inputs`
 (`autocomplete._complete_many` emits `word` suggestions, shown under
 "From your tasks", from an in-memory sorted index of their words and
 symbols; a background thread brings the index up to date, and a
@@ -1401,12 +1449,14 @@ window, or the page an iframe there embeds, cross-origin included;
 since nothing can look into it — so that the webapp's phone layout
 turns such a drag into its swipe back to the chat only when the
 page had nothing to scroll that way, within 600 ms of the swipe;
-`BrowserTabService._answer_touch`, `_scrolls_left`, every viewer
+`BrowserTabService._answer_touch`, `_scrolls_left`, every owner viewer
 told and the `id` naming whose finger it was), and
-its `openBrowserTab` goes to every client (the focused reply to a
+its `openBrowserTab` goes to the machine owner's clients only —
+registered-machine browser views belong to the owner and are never
+relayed or replayed to allowed guests (the focused reply to a
 `browserOpen` to its requester alone; a focused one nobody asked for
 is the machine's agent calling for the user, `show_browser`, and
-every surface here switches to it as the machine's own would).  A
+every owner surface here switches to it as the machine's own would).  A
 stream that opens sends `browserList`, answered with the machine's
 `browserTabs` snapshot (or an `error` by an older daemon): the pages
 open there before the stream are shown here unfocused.  `replay_to`
@@ -1531,7 +1581,7 @@ becomes a run of the SEA on the model its
 commands and runs that already carry an `seaPath` keep their agent,
 with the picker's methods folded in first (see
 [Extending a SEA](#extending-a-sea-python-inheritance)).  The bundled
-`autorouter`, `bestrouter`, its OpenRouter-only twin
+`autorouter`, its Amazon Bedrock copy `brautorouter`, `bestrouter`, its OpenRouter-only twin
 `orbestrouter` and its sibling `ksrouter`, `ccxbestrouter` (the bestrouter on `cc/` and `codex/`
 models) and `brbestrouter` (the bestrouter on Amazon Bedrock models) are
 such SEAs; `bestrouter` is three methods besides `description()`:
@@ -1839,8 +1889,13 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   follow-up of the subtask loop or as a re-dispatched run
   (`IdentifiedPrompt.continued_task_id`, `continued_task_of`,
   `task_runner._retagged`).  A plain steering message names no task:
-  it is for the running task, and the page keeps the click for the
-  next `<task>` message or run.  It waits in the task's queue until
+  it is for the running task when sent by the user that task runs for,
+  and the page keeps the click for the next `<task>` message or run.
+  If another user sends a message into a shared chat while a task runs
+  (Full share), it does not steer the running agent: it waits until
+  the current run ends and then starts a new task under the sender's
+  own user context (read-only viewers cannot send messages).  For the
+  task's own user, a steering message waits in the task's queue until
   the agent's next step reads it (the pre-step hook's
   `JsonPrinter.drain_pending_user_messages`, whose `steer_settled`
   event names the messages read); until then its echo carries
@@ -1897,7 +1952,9 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   a settings key).  Without it the prompt is the daemon's: a run
   whose built-in tool profile lacks the `edit` group —
   `tool_profile: "none"` (no built-in toolset), `review`, `shell`,
-  `bash`, ... (not a sandbox: `review`'s `Bash` is unrestricted) —
+  `bash`, ... (not a sandbox of its own: for the owner, `review`'s
+  `Bash` is unrestricted; allowed guests are always confined by the
+  independent guest OS sandbox regardless of tool profile) —
   runs on the reduced `SYSTEM_LITE.md` whatever the classifier's
   verdict; otherwise, with task classification enabled (the default), a
   task classified as simple runs on `SYSTEM_LITE.md` and everything
@@ -1908,9 +1965,11 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   for the stock brand also names the repo and website, the brand's state
   directory, and the package version from `_version.py`); the
   string `system_prompt()` returns is used verbatim, with no
-  placeholder rendering.  Either way the agent still appends its
+  placeholder rendering, except that for an allowed guest `SorcarAgent`
+  still strips owner-only tool sections and appends the guest sandbox
+  note after `systemPromptHook` returns.  Either way the agent still appends its
   per-run operational instructions after the prompt
-  (`RelentlessAgent.perform_task`): the work directory (the
+  (`RelentlessAgent.perform_task`, `_framework_instructions()`): the work directory (the
   container's own working directory when the tools run in an attached
   container that does not mount the host's), then, when the tools run
   in a container that has a CPU or a memory limit, a `Container
@@ -1933,7 +1992,8 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   container; every pytest run prints the same line first, from the
   root `conftest.py`, so a fixer, a reviewer and the full run can be
   seen to share one Python), the `Scratch dir` the prompt sends temporary
-  files to — inside the agents' temp directory `<OS temp dir>/kiss-tmp/`
+  files to — for the machine owner, inside the agents' temp directory
+  `<OS temp dir>/kiss-tmp/`
   (`kiss_tmp.kiss_tmp_dir`, `0700`, private to the user, `kiss-tmp-<uid>`
   when `kiss-tmp` is taken in a shared `/tmp`, emptied on the first
   use after a reboot (on Windows after a shutdown or restart, not after
@@ -1941,7 +2001,11 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   temp directory is a private folder in it):
   `<kiss-tmp>/<task-id>/` under a chat, `<kiss-tmp>/`
   with no task id (`/tmp/kiss-tmp/<task-id>/` and `/tmp/kiss-tmp/` when
-  the tools run in a container),
+  the tools run in a container); for an allowed guest, `kiss_tmp_dir`
+  instead resolves inside the guest's own home directory
+  (`$KISS_HOME/users/<slug>/home/tmp/kiss-tmp/`) rather than the shared OS temp
+  root, keeping guest scratch files inside the sandbox and outside
+  host-reboot cleanup —
   and for a sub-agent a private folder `<kiss-tmp>/kiss-sub-…`
   (`SorcarAgent._private_dir`; when its commands run in a container,
   the container's `/tmp/kiss-tmp/kiss-sub-<8 hex>/`, `DockerManager.make_private_dir`)
@@ -1970,10 +2034,13 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   sub-agent whose container cannot create the folder (a read-only `/tmp`)
   has none of this and gets `/tmp/kiss-tmp/<task-id>/` (`/tmp/kiss-tmp/`
   with no task id) instead —
-  chat and task ids, ...), and the user's standing instructions
-  from `$KISS_HOME/AGENTS.md` (the file the
-  bundled `/remember` and `/forget` SEAs maintain) when that file
-  exists.  A `model_config["system_instruction"]` value, if present,
+  chat and task ids, and `- File open in the editor: <path>` when the
+  `order` prompt-cache lever is on, ...), and the user's standing
+  instructions from `$KISS_HOME/AGENTS.md` (the file the bundled
+  `/remember` and `/forget` SEAs maintain; placed ahead of the
+  continuation contract as a second cached shared block when the
+  `order` lever is on, or appended after Task Settings when `order` is
+  off) when that file exists.  A `model_config["system_instruction"]` value, if present,
   takes precedence over the composed prompt (`KISSAgent.run` only
   `setdefault`s it).
 - **`prompt(task)`** — the method that turns the task text into the
@@ -2008,16 +2075,29 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   falls back to the "Use web tools" setting of the project the run's
   chat is in, when that project sets one (`projects.config_with`),
   else to the daemon's configured default (the settings panel's
-  "Use web tools" checkbox, persisted as `use_web_browser`).  Under
-  the daemon the browser tools include `show_browser()`, which moves
-  the page the agent is browsing into the Browser tab on every surface
-  (the daemon's `BrowserTabService`, passed to the run as
-  `live_browser` and forwarded to its sub-agents) so the user can
-  watch and act on it; there is no setting for it.  A connector's
-  sign-in page (a channel's `authenticate_*` tool,
+  "Use web tools" checkbox, persisted as `use_web_browser`).  For the
+  machine owner under the daemon, the browser tools include
+  `show_browser()`, which moves the page the agent is browsing into
+  the Browser tab on the owner's surfaces (the daemon's
+  `BrowserTabService`, passed to the run as `live_browser` and
+  forwarded to its sub-agents) so the user can watch and act on it,
+  plus `attach_to_chrome` and `use_my_chrome` to drive the owner's
+  own Chrome.  For an allowed guest, `live_browser` is not wired:
+  guests receive neither `show_browser` Browser-tab promotion nor
+  `attach_to_chrome` / `use_my_chrome`, their Chromium instance uses
+  an isolated profile inside the guest's sealed store (temporary
+  profiles and downloads live under `browser_profile_tmp` in that
+  store, and an explicit persistent profile outside the store is
+  refused), blocks local
+  and non-public URLs (routing through the guest guard proxy), and
+  cannot trigger host browser installation.  For the owner, a
+  connector's sign-in page (a channel's `authenticate_*` tool,
   `connect_mcp_server`) is put in front of the user on the first
   surface that takes it (`kiss.core.browser_handoff.open_for_user`,
-  for an `http(s)` or `file` URL): the user's own Chrome through the
+  for an `http(s)` or `file` URL — for an allowed guest,
+  `open_for_user` never opens the owner's Chrome, default browser, or
+  the streamed Browser tab, and instead returns `NOT_OPENED` (the
+  empty string) so the caller hands the URL to the guest in chat): the user's own Chrome through the
   bridge extension, where they are signed in already — the Chrome of
   the machine they sit at when the task's chat tab is shown through
   that machine's daemon (`user_browser.UserBrowser.open`, a
@@ -2376,7 +2456,8 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   system-prompt addendum and forces `use_web_tools` on; it replaced
   the former `browser-devtools` skill.  A browser the
   agent runs without a window is a headed Chromium on a private Xvfb
-  display when one can be started (headless mode is the first thing
+  display (isolated per user, so a guest never shares the owner's or
+  another guest's virtual display) when one can be started (headless mode is the first thing
   bot-protection scripts detect); real headless mode is the fallback
   (macOS, Windows, Linux without Xvfb), and there the browser is
   given its own headed user agent through Chrome's `--user-agent`
@@ -2555,7 +2636,10 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   run, or a caller-supplied
   `model_config["system_instruction"]` stays memory-free even with
   `True` (`sorcar_agent._memory_root_for_run`).  Pages live in the directory named by the `memory_dir`
-  setting, or `$KISS_HOME/memories` when unset;
+  setting, or `$KISS_HOME/memories` when unset — except for an allowed
+  guest, who ignores the machine's `memory_dir` setting and keeps
+  memory exclusively under `<guest store>/memories` (sealed with the
+  rest of the guest store when idle);
   a run whose work directory is inside a git repository also attaches
   that repository's domain memory, a sub-directory named after the
   repository's main checkout directory (linked worktrees resolve to it
@@ -2834,7 +2918,9 @@ Per `KISSAgent.run()`'s contract:
   `kiss.core.llm_reply.LLMReply` (re-exported by `base_sea`): the
   reply's `text`, its `tool_calls` (`{"name", "arguments"}` each),
   its `usage` (`input_tokens`, `output_tokens`, `cache_read`,
-  `cache_write`, `cost`, `stop_reason`), the `step`, and the run's
+  `cache_write`, plus `cache_write_long` when above zero for
+  long-lived cache writes — 1-hour on Claude and 12-hour on direct
+  OpenAI GPT-5.6+, `cost`, `stop_reason`), the `step`, and the run's
   `budget_used` / `total_tokens_used` so far.  Returns `ALLOW` to act
   on the reply or `end_run(result)` to end the run (none of the
   reply's tool calls run); a `refuse(...)` here is a broken SEA.  The
@@ -3248,8 +3334,10 @@ SEA's own `tool_call_hook` need not restate:
   missing, does not uncover what a running command still prints.
   The API keys of the Projects page are covered the same way, under
   the same two exceptions: they are stored in `history.db` (table
-  `projects`), which a task can query, and are in the environment of
-  the commands of a project's tasks, so every `SorcarAgent` run
+  `projects`), which an owner task can query, and are in the environment
+  of the machine owner's commands for a project's tasks (sandboxed guest
+  commands never receive the project overlay and receive only the
+  guest's own stored keys), so every `SorcarAgent` run
   registers the keys of every stored project when it starts
   (`projects.register_secrets`) and `saveProject` registers a
   project's keys before it writes the row
@@ -4054,7 +4142,17 @@ SEA's own `tool_call_hook` need not restate:
   (`useful_tools._BASH`, `_popen_kwargs`: `shell=True` would run
   `/bin/sh`, dash on Debian, which expands no braces and has no
   arrays); a host without bash gets the platform shell, Windows
-  without Git Bash PowerShell.
+  without Git Bash PowerShell.  For an allowed guest, every host `Bash`
+  and `run_commands_parallel` call executes inside the guest OS sandbox
+  (`sandbox_exec`), `Bash(..., machine=)` is refused, and the sandbox
+  policy sets `HOME`, `KISS_HOME`, and (when applicable) `KISS_WORKDIR`
+  with writable access limited to the guest's home, scratch directory,
+  the selected work directory (which may be under an owner-granted
+  `guest_dirs` folder or an eligible full-share root), and any
+  worktree Git common directory; `Write` and `Edit` enforce those same
+  writable roots while `Read` may also read the policy's system and
+  runtime trees (by contrast, `KISS_GUEST_HOME` and `KISS_GUEST_USER`
+  identify the connector `auth_status` probe subprocess).
 - **Polling in one call.**  `Bash(command, until="<regex>",
   poll_seconds=5, timeout_seconds=N)` re-runs a cheap read-only
   command (`grep DONE build.log; tail -3 build.log`) every
@@ -4855,9 +4953,12 @@ SEA's hooks, so a hook author knows what the model reads:
   turns of this session were removed from the context to keep it
   small. ...]`, an earlier removal's note absorbed so one note counts
   them all), the same payback test deciding whether the removal is
-  worth its cache miss.  A Claude model on the Anthropic API (not
-  Bedrock, and only while `context_edit_trigger_tokens` is positive,
-  `AnthropicModel.clears_tool_uses_in_bulk`) is compacted
+  worth its cache miss.  A Claude model on the Anthropic API (and, when the `stub` prompt-cache
+  lever is enabled, Claude on Bedrock and through OpenRouter as well as
+  GPT-5.6+ on OpenAI, OpenRouter, and Bedrock where the catalog prices a
+  cache write above input; always requiring `context_edit_trigger_tokens`
+  to be positive, `AnthropicModel.clears_tool_uses_in_bulk` /
+  `OpenAICompatibleModel.clears_tool_uses_in_bulk`) is compacted
   by a rule of its own instead of these thresholds
   (`KISSAgent._maybe_clear_tool_uses`): nothing is edited until the
   context passes `context_edit_trigger_tokens` (250k); then the
@@ -4941,6 +5042,40 @@ SEA's hooks, so a hook author knows what the model reads:
   keyword, the SEA setting — a headless `run_sea()` and the in-process
   Task Progress update read it from the SEA's settings the same way — and the
   `run_agent` option), which a run turns off for itself alone.
+- **Prompt-cache levers (`KISS_CACHE_LEVERS`).**  Six boolean levers in
+  `kiss.core.config` (`_cache_lever`) control prompt-cache placement and
+  lifetime across providers; set `KISS_CACHE_LEVERS` to a comma-separated
+  allowlist of enabled lever names (e.g. `order,prefix` to turn off
+  `pings`), `all` (`1`/`on`/`true`/`yes`) to enable all six, or `none`
+  (or any word naming no lever) to turn all six off (there is no
+  `-name` negation syntax).  Three are on
+  by default: `order` (`cache_prompt_order`: places `AGENTS.md` ahead of
+  the continuation contract as a second cached shared system block and
+  moves the editor-file path into `# Task Settings`), `prefix`
+  (`cache_prefix_breakpoint`: adds cache-control breakpoints and
+  `prompt_cache_key` routing across the `CacheRoute` table in
+  `openai_compatible_model` covering OpenRouter Claude/GPT/keyed
+  families, OpenAI GPT-5.6+, and Bedrock GPT), and `pings`
+  (`cache_gateway_pings`: extends `prompt_cache_keepalive` 240 s warm-up
+  pings to Claude served via OpenRouter as well as direct Anthropic,
+  capped by `keep_alive_max_pings` and a 4-hour wall clock).  Three are
+  off by default: `ttl` (`cache_long_prefix`: long-lived shared-prefix
+  caching — 1-hour on direct Anthropic Claude, Bedrock Claude 4.5+
+  except Sonnet 4.5, and API-billed `cc/*` CLI runs via
+  `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` /
+  `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m`, plus 12-hour on direct
+  OpenAI GPT-5.6+ when `prefix` is also enabled, billed as
+  `cache_write_long` in reply usage and `llm_call` events), `stub`
+  (`cache_bulk_stubbing`: extends bulk tool-use clearing to Bedrock
+  Claude, OpenRouter Claude, and GPT-5.6+ where cache writes cost more
+  than input), and `summary` (`cache_small_model_summaries`: delegates
+  10-step progress summaries to a cheaper same-family small model via
+  `StepSummaries` with a 20 s `stream_stall_timeout` and
+  `max_tokens=1500` — removing the `summary` tool from the main agent
+  only when `small_model_for` finds such a usable small model; Gemini
+  models and runs without a cheaper same-family small model keep the
+  task model's `summary` tool, and Gemini never receives appended
+  summary notes because they invalidate Gemini's prompt cache).
 - **Routine turns.**  The turn after a refused call, a `summary`,
   `memory_search`, `memory_pull`, `memory_read`, `memory_list`,
   `memory_write` or `memory_refresh` call (`kiss_agent.ROUTINE_TOOLS`;
@@ -4971,8 +5106,8 @@ SEA's hooks, so a hook author knows what the model reads:
   usage readers see its spend, which is banked once on every exit,
   a Stop landing inside the bank included) from a scripted digest of
   the trajectory, `kiss.agents.sorcar.handoff_digest.handoff_digest`:
-  the task text (3,000 characters), the last three `summary` texts
-  the model wrote, the files written with
+  the task text (3,000 characters), the last three progress summaries
+  (from the model's `summary` tool calls or `StepSummaries` notes), the files written with
   their top-level symbols (up to 40), the last five failing tool
   results and the last 40 tool calls with the first 300 characters of
   each result (a tool call is read off the one-line `name(k=v, ...)`
@@ -5038,8 +5173,9 @@ itself, with the remote password, or by a program (`sorcar.run()`,
 the CLI, a channel, a scheduled job).  A page is sent the tabs of its
 user (`tabs_state`) and the events of those tabs, nothing of another
 user's.  The rule of one tab per chat and the limit of 512 tabs hold
-per user, so two users can have the same chat open, each in a tab of
-their own: a task either of them starts there runs live in both.  A
+per user, so two users can have a chat that one shares with the
+other open, each in a tab of their own: a task started there runs
+live in both.  A
 chat of a registered machine can be open in a tab of each user too:
 the stream of a guest's tab names the guest in what it forwards
 (`tabUser`), and the machine's daemon keeps that tab under a user of
@@ -5441,14 +5577,15 @@ billed the CLI's own `total_cost_usd` when the result carries one.
 
 A `cc/*` turn is laid out so that the prompt cache is read across
 tasks and turns (`claude_code_model`).  The system instruction is
-split at `SYSTEM_CACHE_BREAK` (`_shared_and_task_instruction`): the
-part every task shares, the `## Available Tools` catalog included
-(`_system_with_tools`), is the CLI's system prompt, which the CLI
-caches as one block, and the per-task part (in Sorcar's prompt the
-work dir, PID, Task Settings and `AGENTS.md`) opens the user message
-as a `<system-reminder>` block (`_cli_input`); an instruction
-without the marker, or with nothing in front of it, is all system
-prompt.  The transcript follows as one text block per turn of the
+split at the last `SYSTEM_CACHE_BREAK` (`_shared_and_task_instruction`):
+the parts every task shares (the base prompt, the `## Available Tools`
+catalog `_system_with_tools`, and `AGENTS.md` plus the continuation
+contract when the `order` lever is on) become the CLI's system prompt,
+which the CLI caches as one block, and the per-task part (work dir,
+PID, and `# Task Settings` — plus `AGENTS.md` when `order` is off)
+opens the user message as a `<system-reminder>` block (`_cli_input`); an
+instruction without the marker, or with nothing in front of it, is all
+system prompt.  The transcript follows as one text block per turn of the
 agent loop (`model._dialogue_blocks`: a block starts at each
 assistant message and takes the tool results after it), the task of
 a tool loop sent as its first block, `[User]: ...`, from the first
@@ -6132,8 +6269,8 @@ event of which carries a cost.
   (`_publish`; an unchanged list is not re-broadcast to the clients,
   except after a Stop interrupted a broadcast before every subscriber
   had it, when the next rescan broadcasts whatever it finds,
-  `_forget_broadcast`).  Of the 37 bundled SEA folders (the
-  `base/` folder of the base classes is never a command), 35 register
+  `_forget_broadcast`).  Of the 38 bundled SEA folders (the
+  `base/` folder of the base classes is never a command), 36 register
   a command and two (`coding`, `sorcar`) are hidden: `/ask` (answers a question about the current task
   in two or three sentences from one `task_context` call over its
   status, spend, progress log and digested persisted events — the log
@@ -6207,8 +6344,9 @@ event of which carries a cost.
   than `UPDATE_INTERVAL_S` (10 min) ago or, when that run estimated
   the time left, more than half of that time ago (no sooner than
   `FIRST_UPDATE_DELAY_S`, no later than `UPDATE_INTERVAL_S`; a failed
-  run waits the whole interval), or at once on the panel's refresh
-  button — and never twice at once; the child runs under a stop event
+  run waits the whole interval), or at once on the refresh button in
+  the Task Info section's header (shown only while there is progress
+  to show) — and never twice at once; the child runs under a stop event
   of its own that observes the task's (`task_update._ChildStopEvent`,
   re-checking the parent's every 0.1 s while blocked), so Stop on the
   task's tab ends the update together with the task, the panel
@@ -6225,7 +6363,11 @@ event of which carries a cost.
   predecessor still waits on the machine is dropped, one sent by the
   refresh button never), and answers for a machine that cannot be
   asked with an `exists: false` `taskUpdate` carrying the `error`, on
-  which the subpanel hides),
+  which the progress block hides; since 2026-12-05 the progress is
+  the top of the Task Info section's one scrolling body, above the
+  task's properties, rather than a Task Progress section of its own,
+  and a task that starts expands Task Info alone,
+  `showMetaSectionsForRun`),
   `/autorouter` (runs a task on the cheapest model tier
   that will finish it; its `settings()` fixes the routing session's model to
   `autorouter_sea.ROUTER_MODEL`, `openrouter/anthropic/claude-opus-5.5-medium`, with
@@ -6243,8 +6385,27 @@ event of which carries a cost.
   the installation-wide ledger `$KISS_HOME/MODEL_DECISIONS.md`, created
   whole once and appended under an exclusive file lock held for that
   one line, so the sub-agents of one run cannot overwrite each other's
-  rows, Windows's seek-then-write emulation of `O_APPEND` included), `/bestrouter` (its
-  `settings()` starts every task of the tab on `claude-opus-5-5-high`
+  rows, Windows's seek-then-write emulation of `O_APPEND` included),
+  `/brautorouter` (a copy of `/autorouter` on Amazon Bedrock's global
+  cross-region inference profiles, so one set of AWS credentials runs
+  every tier: `brautorouter_sea.ROUTER_MODEL` is
+  `bedrock/global.anthropic.claude-opus-5-5-medium` and its `MODELS`
+  fall into the same cost bands as small
+  `bedrock/global.openai.gpt-6-luna-xhigh` and
+  `bedrock/global.anthropic.claude-haiku-5-5-max`, medium
+  `bedrock/global.openai.gpt-6.1-sol-xhigh` and
+  `bedrock/global.anthropic.claude-sonnet-5-5-max`, and frontier
+  `bedrock/global.openai.gpt-6.2-astra`,
+  `bedrock/global.anthropic.claude-fable-5-1-max` and
+  `bedrock/global.anthropic.claude-opus-5-5-max`; it shares the
+  ledger `MODEL_DECISIONS.md`, the evidence file `AUTOROUTER.md` and
+  the weekly `/rsi7d autorouter` job, whose name its
+  `schedule_weekly_rsi7d` recognises, with `/autorouter`; a job it
+  creates runs on its own `RSI7D_JOB_MODEL`,
+  `bedrock/global.anthropic.claude-fable-5-1-max`, when that model is
+  runnable, else on the first runnable frontier candidate),
+  `/bestrouter` (its
+  `settings()` starts every task of the tab on `claude-opus-5-5-medium`
   (`bestrouter_sea.SIMPLE_MODEL`), which answers simple questions and
   queries itself; its routing protocol (`SYSTEM_PROMPT`, shared with
   `/orbestrouter`, `/ccxbestrouter` and `/brbestrouter` below through
@@ -6261,8 +6422,8 @@ event of which carries a cost.
   it starts on
   `openrouter/anthropic/claude-opus-5.5-medium`, works on
   `openrouter/anthropic/claude-fable-5.2-max`, writes on
-  `openrouter/google/gemini-4-neon` and is reviewed by
-  `openrouter/openai/gpt-6-astra-xhigh`) and its sibling `/ksrouter`
+  `openrouter/google/gemini-4-neon-xhigh` and is reviewed by
+  `openrouter/openai/gpt-6.2-astra-xhigh`) and its sibling `/ksrouter`
   (an OpenRouter router that keeps its own copy of the protocol in
   `ksrouter_sea.SYSTEM_PROMPT`, so its models and rules change without
   touching the others: it starts on
@@ -6720,8 +6881,9 @@ event of which carries a cost.
   last one for the point it reports.  `/discover_viz <task id>` takes a task id
   or its first six or more characters, the bare command the newest
   `/discover` run (`trajectory.find_task`, over
-  `persistence.tasks_matching`, which lists the newest history rows by
-  id prefix and by the `sea` column, `discover_sea` here; a reference
+  `persistence.tasks_matching`, which restricts matches to tasks the
+  asking user started and lists the newest rows by id prefix and by the
+  `sea` column, `discover_sea` here; a reference
   that matches no task or more than one is answered with the newest 20
   runs to choose from; a task whose `sea` is not `discover_sea` but
   that dispatched `/discover` sub-tasks, found by `child_tasks`, stands
@@ -6935,11 +7097,16 @@ event of which carries a cost.
   sync's own ssh probe of each peer's host name, so a machine whose
   daemon never answered maps too — else the machine's name or a host
   of its address; a row of an unregistered host stays this daemon's);
-  the local page of the Local filter or of a `workDir`-scoped query
-  holds this machine's own rows only (`_load_history(own_only=True)`:
-  unstamped rows), so two synced daemons never echo each other's
-  copies through the fan-out, and once per database a background
-  thread started at daemon start (`persistence._backfill_task_machines`,
+  the local page of the Local filter, a `workDir`-scoped query, a
+  `project` query, or any query sent by an allowed guest holds this
+  machine's own rows only (`_load_history(own_only=True)`: unstamped
+  rows, filtered by `access.py` visibility and the caller's `scope` —
+  `""` (All), `"mine"` (Owner), or `"shared"` (Shared by others) — with
+  guest queries skipping remote-machine fan-out), so two synced daemons
+  never echo each other's copies through the fan-out and guests see
+  only their own or explicitly shared rows on this machine; once per
+  database a background thread started at daemon start
+  (`persistence._backfill_task_machines`,
   marker file `task-machines-backfilled` next to `history.db`) stamps
   the rows a sync copied in before the column existed from their
   first events, the `task_settings` event's `host` or the system
@@ -7172,13 +7339,21 @@ event of which carries a cost.
   `ServerApi._spawn_panel_reply`, so the executor threads a slow
   machine holds stay bounded, the `getSkills` and `getPackages` lists
   excepted, which queue as described below); the Explorer and Source Control views
-  show the machine's working directory and repository, and a file
+  show the machine's working directory and repository (for an allowed
+  guest, local workspace commands — `listDir`, `gitStatus`, `gitLog`,
+  `gitShow`, `gitAction`, `fsAction`, `openFile`, `saveFile`,
+  `checkPaths` — are confined to the guest's allowed directories,
+  refuse symlinks escaping those roots, run git subprocesses inside
+  the guest OS sandbox, and never forward to registered machines;
+  `openInBrowser` and `openWithDefaultApp` are owner-only), and a file
   opened from them is read and saved there: every workspace command
   (`listDir`, `gitStatus`, `gitLog`, `gitShow`, `gitAction`,
   `fsAction`, `openFile`, `saveFile`, `checkPaths`; `listDir` carries the
   `sort` the folder's Explorer "Sort" submenu picked, one of
   `explorer.DIR_SORT_ORDERS` — `name`, `created` (birth time,
-  `explorer.birth_time`: `st_birthtime`, or libc `statx` on Linux) or
+  `explorer.birth_time`: `st_birthtime`, or libc `statx` on Linux,
+  with symlink-safe `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW` checks for
+  regular opens and writes) or
   `modified`, each `-asc` or `-desc`, folders still listed first and any
   other value read as `name-asc`) stamped `machine` is forwarded to
   the machine's daemon over the link and its reply, stamped `machine`,
@@ -7239,14 +7414,17 @@ event of which carries a cost.
   `logoDark` as `data:` URLs, `machine_brand.brand_logos`) or with an
   `error` and no picture, when the page keeps the pictures hidden;
   the share export of a bound tab asks that machine's history the
-  same way (`shareChatTasks` stamped `machine`,
+  same way (`shareChatTasks` stamped `machine`, owner only;
   `sidebar_panels.machine_share_tasks_reply` on the `panels` lane,
   answered in the background like a user's own action since the
   `share_tasks` reply may be megabytes of transcripts; a machine that
   is unknown or unreachable answers an empty reply carrying the
   `error`, and the page reports the share failed instead of exporting
   this daemon's history of the chat — it also refuses a reply whose
-  `machine` stamp is not the tab's binding; the page itself is
+  `machine` stamp is not the tab's binding; for an allowed guest,
+  `shareChatTasks` checks `access.py` read visibility before returning
+  transcripts, and `shareChat` checks that its output path stays inside
+  the guest's allowed folders; the page itself is
   written by this daemon, `shareChat` is not forwarded, into
   `<workDir>/reports/chat-<title-slug>-<chatId>.html`
   (`chat-<chatId>.html` for a chat without a usable title;
@@ -7352,14 +7530,24 @@ event of which carries a cost.
   refused), and `startTunnelLogin` (`provider`, `google` or `okta`,
   with an optional `server` and `name`), answered with `tunnelLogin`
   (the approval page's `url`, its one-time `code` and `completeUrl`,
-  or an `error`); guest sessions are refused on the
-  `sorcar.OWNER_ONLY_COMMANDS` (`setAllowedUsers`, `addAllowedUser`,
-  `setTunnelMode`, `startTunnelLogin`, `tunnelLogout`) and any
+  or an `error`); guest sessions are refused on every command the
+  catalog does not open to guests (`ApiCommand.guest`; among them
+  `setAllowedUsers`, `addAllowedUser`, `setTunnelMode`,
+  `startTunnelLogin`, `tunnelLogout`; plus `getMyModels`, `saveMyModel`,
+  `deleteMyModel`, `getClaudeCodeStatus`, `getClaudeCodeUsage`,
+  `getCodexStatus`, `startCodexLogin`) and any
   `saveConfig` touching `users.OWNER_SETTINGS` before local handling
-  or forwarding (a guest's `addAllowedUser` is answered, as the
-  command always is, with a `users` event, whose `error` then carries
-  the refusal, so the Users subpanel shows it where the address was
-  typed; the others get an `error` event), and `_for_guest` clears `remote_password` in
+  or forwarding (for an allowed guest, `saveConfig` saves only
+  per-user API keys into the guest's private store and ignores ordinary
+  machine keys, while a payload naming any key in `users.OWNER_SETTINGS`
+  is rejected outright; `getConfig` returns the guest's saved keys and
+  default work directory with machine API keys, custom headers, and
+  `remote_password` stripped; `getModels` is guest-enabled while
+  `getMyModels` is owner-only; a guest's `addAllowedUser` is answered,
+  as the command always is, with a `users` event, whose `error` then
+  carries the refusal, so the Users subpanel shows it where the
+  address was typed; the others get an `error` event), and
+  `_for_guest` clears `remote_password` in
   `configData` and sets `isOwner: false` in `tunnelStatus` --
   and `getClaudeCodeUsage`, which the model picker's tooltip sends for
   a `cc/` model and `claude_code_usage.claude_usage` answers as
@@ -8065,7 +8253,8 @@ event of which carries a cost.
   `remote_password` to the owner and a fresh **user session token**
   (32-byte url-safe base64) to an allowed guest (both in the
   `password` field alongside `user`), storing only the token's
-  SHA-256 hash and when each user last signed in (`lastLogin`) in
+  SHA-384 digest (an older session's SHA-256 still signs in) and when
+  each user last signed in (`lastLogin`) in
   `$KISS_HOME/users.json` (mode
   `0600`), up to `users.MAX_SESSIONS` (20) tokens per user (evicting
   the oldest on further sign-in) so daemon restarts keep sessions
@@ -8082,8 +8271,10 @@ event of which carries a cost.
   with `error` (`"Only the owner of this machine can change this."`) on
   `setAllowedUsers`, `setTunnelMode`, `startTunnelLogin`,
   `tunnelLogout` (and on `addAllowedUser`, with that text as the
-  `error` of the `users` event that answers it) and any `saveConfig`
-  containing a key of
+  `error` of the `users` event that answers it), on every other
+  command the catalog does not open to guests (`ApiCommand.guest`; a
+  sidebar subpanel's with that text in the panel's own reply) and any
+  `saveConfig` containing a key of
   `users.OWNER_SETTINGS` (`remote_password`, `allowed_users`,
   `tunnel_provider`, `tunnel_token`, `tunnel_url`, `kiss_relay_url`,
   `kiss_relay_name`, `kiss_relay_mode`, `kiss_relay_login_provider`),
@@ -8101,11 +8292,69 @@ event of which carries a cost.
   Removing an address via `setAllowedUsers`
   revokes its tokens, closes its open WebSocket connections, closes
   its chat tabs (tasks already running continue), drops it from the
-  roster and broadcasts updated `users` events.  Every signed-in user
-  can still run tasks with the owner's full machine access, including
-  reading its password and keys: attribution is an audit record, not
-  a security boundary, and Settings advises changing the password too
-  if a removed user should not come back.  On every command,
+  roster and broadcasts updated `users` events.  Each signed-in user
+  has their own chats, settings, keys, promptlets, memory, and connected
+  apps and sees nothing of another's unless it is shared (`access.py`,
+  `shares` table in `history.db`: `setShare` from a row's "…" menu
+  grants `"read"` — view, follow, export — or `"full"` — also send
+  tasks/follow-ups, stop tasks, start chats in a shared project, and
+  use eligible shared work folders; only the item's owner can
+  re-share, rename, tag, pin, star, delete, or move it; a chat share
+  covers its tasks and a project share covers its chats; the history's
+  **Sharing** filter is the `scope` of `getHistory`: `""` (All),
+  `"mine"` (Owner), or `"shared"` (Shared by others), and
+  `/sync_history_and_memory` never copies `shares` grants between
+  machines).
+  Machine-wide state (`config.json`, `history.db`, `users.json`,
+  `machines.json`, `tls/`, `relay/`, `cron/`, `MY_MODELS.json`,
+  `SEAS.md`) always lives under `kiss.core.config.machine_home()`
+  (`$KISS_HOME`), whereas `kiss_home()` resolves inside the current
+  context's active guest store while running for an allowed guest.
+  A guest's private store (settings, keys, promptlets, memory, MCP
+  OAuth tokens, and connector sign-ins) lives under
+  `$KISS_HOME/users/<slug>/store/` while in use and is sealed roughly a
+  minute after every page, task, and command holding it ends
+  (`user_store.py`, `pqc.py`: `store.kpq` using ML-KEM-1024,
+  AES-256-GCM, and ML-DSA-87, with the plain directory removed;
+  sealing failure keeps the store open and notifies the owner).  A
+  guest's program home and default work directory
+  (`$KISS_HOME/users/<slug>/home/work/`) and scratch directory
+  (`$KISS_HOME/users/<slug>/home/tmp/kiss-tmp/`) are separate and unsealed.
+  Guest programs and shell commands run in an OS sandbox
+  (`kiss.core.sandbox`, `kiss.core.sandbox_exec` — Linux Landlock ABI
+  4+ on kernel 6.7+ with seccomp notification on x86_64/aarch64 using
+  a Python sandbox helper located via `importlib.util.find_spec`, or
+  macOS `/usr/bin/sandbox-exec -p ...`, verified by a self-test;
+  Windows has no guest sandbox), whose writable policy covers the
+  guest's home, scratch directory, the selected working directory
+  (which may be under an owner-granted `guest_dirs` folder or an
+  eligible full-share root), and any worktree Git common directory,
+  while installed system and runtime trees remain readable.  Outbound HTTP/HTTPS traffic from sandboxed programs goes through
+  `kiss.core.guard_proxy` via forward-proxy environment variables
+  (public addresses only), while guest connector tools enforce the same
+  public-address rule via an in-process socket guard;
+  `guest_tcp_ports` grants direct sandbox TCP access to extra ports
+  (excluding blocked daemon ports; on Linux an allowed port is
+  reachable on any address).  If either the sandbox self-test
+  or PQC (`cryptography` ML-KEM-1024/ML-DSA-87) is unavailable,
+  store-backed or program-running guest actions are refused with the
+  reason while viewing shared items still works; while other users are
+  allowed, the daemon shows the owner a sticky notice summarizing
+  these non-VM platform limits (no CPU/memory/disk quotas,
+  platform-specific metadata/process/signal limits).  This protects
+  users from each other, not from the administrator of the machine:
+  the owner's OS account can read the machine's key files.
+  First-party HTTPS/WSS links enforce TLS 1.3 (`tls_certs.apply_tls_policy`,
+  and `src/kiss/relay/tlspolicy.go` on the tunnel server, where
+  `KISS_RELAY_TLS_STRICT` / `-tls-strict` narrows the relay's allowed
+  key exchanges to CNSA 2.0 `ML-KEM-1024` and `SecP384r1MLKEM1024`):
+  hybrid X25519MLKEM768 negotiation on Python 3.14 depends on OpenSSL
+  (OpenSSL 3.5 offers and prefers it) and the peer, since KISS sets
+  the TLS 1.3 floor and leaves group selection to OpenSSL when the
+  Python group-selection API is absent; where Python exposes group and
+  suite selection (Python 3.15), KISS prefers ML-KEM-1024 groups, then
+  X25519MLKEM768, then P-384 with `TLS_AES_256_GCM_SHA384`.  On
+  every command,
   `ServerApi.dispatch` stamps `cmd["user"]` from the connection's
   authenticated user (daemon links keep a peer-stamped `user` when
   present; unattended cron and `noUser` runs stamp `""`).  `history.db`
@@ -8113,7 +8362,9 @@ event of which carries a cost.
   their parent task's `user`) and in the `user` field of the stored
   `prompt` events (the task's prompt and, with `steer`, every message
   typed into the running task) and of the `tool_result` event of an
-  answered question.  `getUsers`, `addAllowedUser` and
+  answered question (only the user the task runs for can answer a
+  pending `ask_user_question` prompt via `userAnswer`; other viewers
+  of a shared task cannot answer it).  `getUsers`, `addAllowedUser` and
   `setAllowedUsers` emit `users` (`me`, `isOwner`, `chat`, and
   `users: [{email, owner, online, lastLogin}]`, where
   `online` means at least one browser page connected: a local Python

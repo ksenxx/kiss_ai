@@ -20,12 +20,20 @@ from typing import Any
 
 import ui_theme_screenshots as shots
 from playwright.sync_api import Browser, BrowserContext, Frame, Route
-from showcase import data_composer, data_content, data_history, data_panels, data_run, world
+from showcase import (
+    data_composer,
+    data_content,
+    data_history,
+    data_panels,
+    data_run,
+    data_users,
+    world,
+)
 
 HERE = Path(__file__).resolve().parent
 
 # The areas of the page, each with a data module and a handler script.
-AREAS = ("history", "composer", "panels", "content", "run")
+AREAS = ("history", "composer", "panels", "content", "run", "users")
 
 
 def showcase_data() -> dict[str, Any]:
@@ -39,6 +47,7 @@ def showcase_data() -> dict[str, Any]:
         "panels": data_panels.build(),
         "content": data_content.build(),
         "run": data_run.build(),
+        "users": data_users.build(),
     }
 
 

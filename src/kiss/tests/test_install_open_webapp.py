@@ -165,19 +165,27 @@ class _Sandbox:
     def browser_calls(self, timeout: float = 5.0) -> list[str]:
         """Return the URLs the browser stub was asked to open.
 
-        Waits up to *timeout* seconds for the stub's log to appear:
+        Waits up to *timeout* seconds for a line of the stub's log:
         xdg-open is launched detached (a desktop may keep it running for
         a while), so its log line can land just after bash has exited,
         and seconds later on a loaded test host.  Callers that expect a
         call pass a long *timeout*; the default bounds the wait for the
         "nothing opened" checks.
+
+        The log existing is not the line being there: the stub's ``>>``
+        creates the file before its ``printf`` writes into it, and a
+        reader that read the log as soon as it existed found it empty
+        every time (300 of 300 on an idle machine).  So the wait is for
+        a whole line.
         """
         deadline = time.monotonic() + timeout
-        while not self.browser_log.exists() and time.monotonic() < deadline:
+        while True:
+            text = ""
+            if self.browser_log.exists():
+                text = self.browser_log.read_text(encoding="utf-8")
+            if text.endswith("\n") or time.monotonic() >= deadline:
+                return text.splitlines()
             time.sleep(0.1)
-        if not self.browser_log.exists():
-            return []
-        return self.browser_log.read_text(encoding="utf-8").splitlines()
 
     def run(
         self,

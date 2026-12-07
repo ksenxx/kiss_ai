@@ -12,10 +12,10 @@ import sys
 import threading
 import time
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -927,6 +927,76 @@ def _accumulate_tool_call_deltas(
                 slot["arguments"] += tc_delta.function.arguments
 
 
+class CacheRoute(NamedTuple):
+    """One row of the route table of the prompt-cache levers.
+
+    A row is a destination host and a catalog model for which a measurement
+    or the vendor's documentation says how the cache is asked for
+    (:meth:`OpenAICompatibleBase._cache_route` finds the row).  Each lever
+    reads its own column, so no two levers can disagree about the route.
+    The ``evidence/`` files this module and ``openai_compatible_model2``
+    name are in ``reports/2026-12-06-prompt-cache-levers/evidence.tar.gz``.
+    """
+
+    leading_role: str | None = None
+    """Lever ``prefix``: the role of a leading message that carries the
+    system prompt with explicit cache breakpoints; ``None`` keeps ``instructions``."""
+    conversation_breakpoint: bool = False
+    """Lever ``prefix``: the conversation's last user text gets a breakpoint too."""
+    cache_key: bool = False
+    """Lever ``prefix``: the request names its shared prompt in ``prompt_cache_key``."""
+    pings: bool = False
+    """Lever ``pings``: the last request is re-sent while a tool call runs."""
+    ttl: bool = False
+    """Lever ``ttl``: the leading message may ask for a twelve-hour lifetime."""
+    stub: bool = False
+    """Lever ``stub``: old tool calls are cleared rarely and in bulk, where
+    the catalog prices a cache write above the input price."""
+
+
+# Claude through OpenRouter: ``evidence/B/prefix_pair_openrouter_claude_haiku55.out``
+# (leading message), ``claude_providers_summary.txt`` (conversation breakpoint),
+# ``ping_240_330_arm_*.out`` (pings), ``edit_rewrite_openrouter_claude_haiku55.out`` (stub).
+_OPENROUTER_CLAUDE = CacheRoute(
+    leading_role="system", conversation_breakpoint=True, pings=True, stub=True
+)
+# GPT-5.6 and later through OpenRouter: ``prefix_pair_openrouter_gpt6luna.out``; a
+# lifetime is answered with HTTP 400 (``route_matrix_gpt6luna_ttl_amazon-bedrock.out``).
+_OPENROUTER_GPT = CacheRoute(leading_role="developer", stub=True)
+# DeepSeek, xAI, Moonshot and Z-AI through OpenRouter, which spreads their requests
+# over upstream providers that each keep a prompt cache of their own (xAI: over
+# servers); the key holds the tasks that share a system prompt on one of them.
+# Tokens of a 5,000-token prompt read by the first request of the next three tasks
+# on 2026-12-06, without the key and with it: DeepSeek 0, 0, 5,184 and 5,440 each;
+# Grok 128 each and 5,376 each; Kimi 64, 4,096, 4,992 and 5,120 each; GLM 5,632, 0,
+# 0 and 5,568 each (``families_summary.txt``, ``cache_key_adapter_*.out``).  Inside
+# a task the key costs no read (``within_task_summary.txt``).  Qwen and GPT before
+# 5.6 read the prompt without a key and Gemini no more often with one: no row.
+_OPENROUTER_KEYED = CacheRoute(cache_key=True)
+_CACHE_KEY_FAMILIES = frozenset({"deepseek", "xai", "moonshot", "z-ai"})
+# GPT-5.6 and later on OpenAI's endpoint: ``prefix_pair_openai_gpt6luna.out``,
+# ``ttl_wait_2400_gpt6luna_*.out`` (ttl), ``edit_rewrite_openai_gpt6luna.out`` (stub).
+_OPENAI_GPT = CacheRoute(leading_role="developer", ttl=True, stub=True)
+# GPT-5.6 and later on Amazon Bedrock's runtime endpoint, by AWS's documentation:
+# "GPT-5.6 and later models also support Explicit Prompt Caching", thirty minutes only
+# (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html).
+_BEDROCK_GPT = CacheRoute(leading_role="developer", stub=True)
+# A GPT row for a caller who turned the model's cache off (``enable_cache``): a GPT
+# request asks for no cache either way, and the provider caches it and bills the
+# write all the same (a first request without a breakpoint wrote 4,195 tokens,
+# ``agent_shape_openai_gpt6luna_off_stream.out``), so bulk stubbing is left.
+_GPT_CACHE_OFF = CacheRoute(stub=True)
+
+# The hosts of Bedrock's runtime endpoint: ``bedrock-runtime.<region>.amazonaws.com``
+# and its FIPS twin (https://docs.aws.amazon.com/general/latest/gr/bedrock.html), and
+# an interface VPC endpoint, ``vpce-<id>.bedrock-runtime.<region>.vpce.amazonaws.com``
+# (https://docs.aws.amazon.com/bedrock/latest/userguide/vpc-interface-endpoints.html).
+_BEDROCK_RUNTIME_HOST = re.compile(
+    r"(?:bedrock-runtime(?:-fips)?\.[a-z0-9-]+"
+    r"|vpce-[a-z0-9-]+\.bedrock-runtime\.[a-z0-9-]+\.vpce)\.amazonaws\.com"
+)
+
+
 class OpenAICompatibleBase(Model):
     """Shared vendor-detection helpers for the OpenAI-compatible transports.
 
@@ -1549,6 +1619,123 @@ class OpenAICompatibleBase(Model):
         """Whether this adapter's endpoint host is OpenRouter (any ``openrouter.ai`` host)."""
         host = urlparse(self.base_url or "").hostname or ""
         return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+    def _extra_body(self) -> dict[str, Any]:
+        """Return the caller's ``extra_body`` as the dict the SDK merges into a request last."""
+        extra_body = self.model_config.get("extra_body")
+        # Unpacked as the SDK unpacks it: any mapping, whatever its ``keys()`` returns.
+        return {**extra_body} if isinstance(extra_body, Mapping) else {}
+
+    def _cache_route(self) -> CacheRoute | None:
+        """Return the row of the route table this adapter's requests are on, or ``None``.
+
+        The one answer to "which route is this request on" for every
+        prompt-cache lever.  A row needs all of:
+
+        * the host the requests go to: OpenRouter's, ``api.openai.com``, or
+          Amazon Bedrock's runtime endpoint (:data:`_BEDROCK_RUNTIME_HOST`).
+          The host name is compared, never the URL: a gateway whose URL
+          only mentions one of them is a gateway of the user's own;
+        * the catalog's name for a model of that host (``openrouter/…``,
+          ``gpt-…``, ``bedrock/…``): it is the name that says whether the
+          request asks for a cache at all (the top-level ``cache_control``
+          of a Claude model) and what a cache write costs, so an adapter
+          built under another name for the same model keeps the request
+          of before on every lever;
+        * that model, this adapter's prompt and its conversation on the
+          wire: the generic adapter sends a ``bedrock/`` name as it is,
+          which is not Bedrock's id, and a ``model``, ``instructions`` or
+          ``input`` in the caller's extra body replaces the adapter's.
+          ``instructions`` of his own in the model config are a prompt
+          beside the system prompt, which the request of before carries
+          in its own way (alone where the conversation holds the system
+          prompt, replaced by it elsewhere).
+
+        With the model's cache switched off (``enable_cache``) a Claude
+        request asks for none and a cache key has nothing to name: no row.
+        A GPT request is cached all the same: :data:`_GPT_CACHE_OFF`.
+
+        Returns:
+            The row; ``None`` for every other host, model and spelling,
+            whose requests and thresholds stay as they were before the levers.
+        """
+        from kiss.core.models.model_families import family_of
+        from kiss.core.models.model_info import bedrock_model_id
+        from kiss.core.models.openai_compatible_model2 import supports_reasoning_context
+
+        if "instructions" in self.model_config or not self._extra_body().keys().isdisjoint(
+            ("model", "instructions", "input")
+        ):
+            return None
+        name = self.model_name
+        host = urlparse(self.base_url or "").hostname or ""
+        gpt = supports_reasoning_context(name)  # GPT-5.6 and later
+        route: CacheRoute | None = None
+        if self._base_url_is_openrouter() and name.startswith("openrouter/"):
+            if self._is_openrouter_anthropic():
+                route = _OPENROUTER_CLAUDE
+            elif gpt:
+                route = _OPENROUTER_GPT
+            elif family_of(name) in _CACHE_KEY_FAMILIES:
+                route = _OPENROUTER_KEYED
+        elif host == "api.openai.com" and name.startswith("gpt-") and gpt:
+            route = _OPENAI_GPT
+        elif (
+            _BEDROCK_RUNTIME_HOST.fullmatch(host)
+            and name.startswith("bedrock/")
+            and gpt
+            and self._api_model_name == bedrock_model_id(name)
+        ):
+            route = _BEDROCK_GPT
+        if route is None or self.model_config.get("enable_cache", True):
+            return route
+        return _GPT_CACHE_OFF if gpt else None
+
+    def clears_tool_uses_in_bulk(self) -> bool:
+        """Return whether the agent clears this model's old tool calls rarely and in bulk.
+
+        True with lever ``stub`` (``Config.cache_bulk_stubbing``), while
+        ``Config.context_edit_trigger_tokens`` is positive, on the rows of
+        the route table whose requests pay for cache writes
+        (:attr:`CacheRoute.stub`: a Claude model through OpenRouter, GPT-5.6
+        and later on OpenRouter, OpenAI's endpoint and Amazon Bedrock), for
+        a model the catalog prices with a cache write above the input price.
+        An edit of an earlier message makes the provider write the rest of
+        the conversation again at that price.  Measured on 2026-12-06:
+        once the first message of a conversation was replaced,
+        ``gpt-6-luna`` read 6,780 tokens and wrote 6,067 where the request
+        before had read 10,809 and written 2,019, and ``claude-haiku-5.5``
+        through OpenRouter read 8,268 and wrote 7,408 after 13,252 and
+        2,460 (``evidence/B/edit_rewrite_openai_gpt6luna.out`` and
+        ``evidence/B/edit_rewrite_openrouter_claude_haiku55.out``).  With
+        the lever the agent edits the stored conversation only once the
+        context passes the trigger, and then all at once
+        (:meth:`KISSAgent._maybe_clear_tool_uses`); what that rule costs
+        and saves against the thresholds is in the description of
+        ``Config.cache_bulk_stubbing``.
+
+        Every other model keeps the thresholds of the Compaction settings:
+        Qwen through OpenRouter, whose catalog entry has such a price too,
+        is billed no write for the requests this adapter sends
+        (``evidence/B/families_summary.txt``), and what a gateway of the
+        user's own bills for a write is not known.
+        """
+        from kiss.core.config import DEFAULT_CONFIG
+        from kiss.core.models.model_info import _name_and_info
+
+        # The lever first: with it off, nothing of the request is looked at.
+        if (
+            not DEFAULT_CONFIG.cache_bulk_stubbing
+            or DEFAULT_CONFIG.context_edit_trigger_tokens <= 0
+            or (route := self._cache_route()) is None
+            or not route.stub
+        ):
+            return False
+        info = _name_and_info(self)[1]
+        if info is None:
+            return False
+        write_price = info.cache_write_price_per_1M
+        return write_price is not None and write_price > info.input_price_per_1M
 
     def cost_multiplier_for_response(self, response: Any) -> float:
         """Return OpenAI's price factor for the tier and endpoint that served *response*.

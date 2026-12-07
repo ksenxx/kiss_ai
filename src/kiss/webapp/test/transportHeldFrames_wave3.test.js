@@ -194,6 +194,8 @@ const REPLAYABLE = [
   'deleteProject',
   'setProjectPinned',
   'setChatProject',
+  'getShares',
+  'setShare',
   'getInputHistory',
   'getSeaCommands',
   'getWelcomeInfo',

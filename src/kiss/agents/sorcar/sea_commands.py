@@ -114,7 +114,8 @@ from kiss.agents.sorcar.sea_settings import (
     safe_message,
     script_name,
 )
-from kiss.core.config import kiss_home
+from kiss.core import guard_proxy, guest
+from kiss.core.config import machine_home
 from kiss.core.llm_reply import LLMReply
 from kiss.core.locked import locked, locked_call
 from kiss.core.tool_interrupt import call_without_injection
@@ -302,7 +303,7 @@ def seas_md_path() -> Path:
     Resolved on every call so tests that redirect ``$KISS_HOME`` see
     their own file.
     """
-    return kiss_home() / "SEAS.md"
+    return machine_home() / "SEAS.md"
 
 
 def _package_dir(package: str) -> Path | None:
@@ -406,6 +407,102 @@ BUILTIN_COMMANDS: dict[str, str] = {"cron": "kiss.agents.sorcar.cron_agent"}
 ``run_agent(agent="cron")`` dispatches, registered so one lookup —
 :func:`list_commands` — knows every name a task may run.
 """
+
+
+_PROMPT_ONLY = "a system prompt and settings; the work is done by the guarded tools"
+_ROUTER = "a system prompt and a choice of models, which the daemon calls itself"
+_OWN_INSTRUCTIONS = "edits AGENTS.md of the caller's own store"
+
+GUEST_SEAS: dict[str, str] = {
+    "sorcar": "the plain session: settings only",
+    "write": _PROMPT_ONLY,
+    "devtools": _PROMPT_ONLY,
+    "discover": _PROMPT_ONLY,
+    "bestrouter": _ROUTER,
+    "brbestrouter": _ROUTER,
+    "orbestrouter": _ROUTER,
+    "ksrouter": _ROUTER,
+    "sh": "its command runs through the Bash tool, in the guest's sandbox",
+    "merge": "git through kiss.core.processes, in the guest's sandbox",
+    "remember": _OWN_INSTRUCTIONS,
+    "forget": _OWN_INSTRUCTIONS,
+}
+"""The bundled SEAs of ``kiss.agents.seas`` a guest of the machine may run, each with the reason.
+
+A SEA is code that runs inside the daemon, under the owner's account:
+a guest runs one only when it reads no file, starts no program and
+opens no connection of its own, or does so through the tools and
+wrappers that check a guest (:mod:`kiss.core.guest`).  Every other
+bundled SEA does file, process or database work of its own (the paper
+and patent agents, ``coding``, ``rsi7d``, the memory jobs), reads a
+task by its id without asking whose it is (``ask``, ``task_update``),
+or works on the machine itself (``cron``, ``machine``, ``install``,
+the sync agents, ``ccxbestrouter``'s command-line models).
+"""
+
+GUEST_CONNECTORS = frozenset({
+    "bluebubbles", "brave", "discord", "feishu", "firecrawl", "gcal", "gdocs", "gdrive",
+    "github", "gmail", "googlechat", "gsheets", "homeassistant", "matrix", "mattermost",
+    "msteams", "nextcloud", "nostr", "notion", "ntfy", "phone", "simplex", "slack", "sms",
+    "telegram", "tlon", "twitch", "wecom",
+})
+"""The bundled connectors of ``kiss.agents.third_party_agents`` a guest's task may run.
+
+Each talks to its service from Python's sockets with the sign-in of
+the caller's own store, and the connectors' shared code keeps a guest's
+connections to public addresses.  Not listed: a connector that reads a
+store of the OS account (``imessage``, ``whatsapp``, ``overleaf``),
+runs a program of its own (``signal``, ``muse_auth``), listens on a
+port or speaks from a C library or a protocol the guard does not see
+(``postgres``, ``email``, ``irc``, ``webhook``, ``a2a``, ``oai``,
+``synology``, ``dingtalk``, ``line``, ``qq``, ``weixin``, ``zalo``).
+"""
+
+
+def _guest_script(sea_path: Path) -> Path | None:
+    """Return the script the package ships that *sea_path* leads to, if a guest may run it.
+
+    By its real path, in the package: what the name *sea_path* leads to
+    a moment later is a guest's to choose (a link in a folder of
+    theirs), this path is not.
+    """
+    script = sea_path.resolve()
+    name = script.parent.name
+    for folder, names in ((_seas_dir(), GUEST_SEAS), (_third_party_dir(), GUEST_CONNECTORS)):
+        if folder is None or name not in names:
+            continue
+        if script == sea_script_in(folder.resolve() / name):
+            return script
+    return None
+
+
+def _not_for_guests(sea_path: Path) -> str:
+    """Return the refusal of the SEA script *sea_path* for a guest of the machine."""
+    return (
+        f"{sea_path.name} is not an agent a guest of this machine may run; "
+        f"a guest runs: {', '.join(sorted({*GUEST_SEAS, *GUEST_CONNECTORS}))}"
+    )
+
+
+def guest_sea_refusal(sea_path: Path) -> str:
+    """Return ``''`` when whoever is current may run the SEA script *sea_path*, else why not.
+
+    Always ``''`` for the owner.  A guest of the machine
+    (:mod:`kiss.core.guest`) runs the bundled SEAs of
+    :data:`GUEST_SEAS` and the bundled connectors of
+    :data:`GUEST_CONNECTORS`, by the script the package ships: never a
+    script given by its path, found in a work folder or listed in the
+    owner's ``SEAS.md``, which would be code a guest can write, or code
+    nobody checked, loaded into the daemon.  The answer is about what
+    *sea_path* leads to now; :func:`load_sea` executes the script it
+    checked itself, not that name once more.
+
+    Args:
+        sea_path: The script about to be executed.
+    """
+    if not guest.active() or _guest_script(sea_path) is not None:
+        return ""
+    return _not_for_guests(sea_path)
 
 
 def _builtin_commands() -> dict[str, Path]:
@@ -729,7 +826,12 @@ def load_sea(sea_path: Path) -> BaseSea:
     every call observes its current contents); the SEA class is the
     one subclass of :class:`BaseSea` the file itself defines (an
     imported base class does not count).  The instance's ``path`` is
-    *sea_path*.  The script that ran, the file and the revision of its
+    *sea_path*; for a guest of the machine it is the script of the
+    package that *sea_path* led to when it was checked
+    (:func:`guest_sea_refusal`), and that script is what runs: the name
+    is not looked up a second time, when a link in a folder of the
+    guest's could lead to a script of the guest's own.  The script that
+    ran, the file and the revision of its
     text, is kept with the
     instance (``_LOADED_STAMP``): the loader reads the file once, when
     its turn to run it has come, and names the bytes it ran and the
@@ -745,12 +847,26 @@ def load_sea(sea_path: Path) -> BaseSea:
     Raises:
         SeaError: When the file cannot be read, compiled or
             executed (whatever it raises), defines no or several
-            subclasses of :class:`BaseSea`, or its class cannot be
-            instantiated without arguments.  A Stop landing in the
+            subclasses of :class:`BaseSea`, its class cannot be
+            instantiated without arguments, or the caller is a guest
+            of the machine and the script is not one a guest may run
+            (:func:`guest_sea_refusal`: nothing is executed).  A Stop landing in the
             import or the instantiation
             (:func:`~kiss.agents.sorcar.sea_settings.is_stop`) is
             re-raised unchanged instead.
     """
+    if guest.active():
+        script = _guest_script(sea_path)
+        if script is None:
+            raise SeaError(_not_for_guests(sea_path))
+        sea_path = script
+    # What a guest's SEA connects to while it is loaded is a public address.
+    with guard_proxy.guarded_for_guest():
+        return _loaded(sea_path)
+
+
+def _loaded(sea_path: Path) -> BaseSea:
+    """Execute the SEA script *sea_path* and return its instance (:func:`load_sea`)."""
     namespace = execute_python_file(str(sea_path))
     # Keyed by identity: a second name for the class (``Main = Sea``) is not a second class.
     classes = list({

@@ -20,6 +20,11 @@ a ``model`` message records each tool call as a ```` ```python name(k=v) ``` ```
 block and the following ``user`` message carries the results as
 ``[name]: text`` paragraphs, with the length of each result in its
 ``result_lengths`` key (a record written before the key existed has none).
+A progress summary is the model's ``summary(description=...)`` call or,
+where the provider's small model writes the summaries
+(:mod:`kiss.agents.sorcar.step_summaries`), a ``user`` message that
+opens with :data:`SUMMARY_NOTE_HEAD`; :func:`steps_digest` is the record
+of the steps that model writes one from.
 """
 
 from __future__ import annotations
@@ -42,6 +47,13 @@ ERROR_CHARS = 600
 """Characters of a failing tool result kept in the open-errors list."""
 SUMMARY_CHARS = 1500
 """Characters of each ``summary`` text kept."""
+STEP_WORDS_CHARS = 400
+"""Characters of the model's own words kept per step of a :func:`steps_digest`."""
+SUMMARY_NOTE_HEAD = (
+    "[Harness: summary of your steps since the previous summary, shown to the user. It stays "
+    "in your context when older tool outputs are compacted. Continue the task.]\n"
+)
+"""Opens the ``user`` message that carries a progress summary the harness wrote."""
 LAST_CALLS = 40
 LAST_SUMMARIES = 3
 LAST_ERRORS = 5
@@ -209,6 +221,56 @@ def parse_tool_calls(messages: list[dict[str, Any]]) -> list[ToolCall]:
     return calls + pending
 
 
+def summary_notes(messages: list[dict[str, Any]]) -> list[tuple[int, str]]:
+    """Return ``(index, text)`` of every harness-written progress summary of a trajectory.
+
+    Args:
+        messages: The executor's ``messages`` list.
+    """
+    notes = []
+    for index, message in enumerate(messages):
+        content = message.get("content")
+        if (
+            message.get("role") == "user"
+            and isinstance(content, str)
+            and content.startswith(SUMMARY_NOTE_HEAD)
+        ):
+            notes.append((index, content[len(SUMMARY_NOTE_HEAD) :]))
+    return notes
+
+
+def steps_digest(messages: list[dict[str, Any]], first_step: int = 1) -> str:
+    """Return one block per model reply of *messages*: its words, its calls, each result's start.
+
+    What a progress summary of those steps is written from: the
+    model's own words (the text before its first tool call, without
+    the usage footer), then one line per tool call with its clipped
+    arguments and the first :data:`RESULT_CHARS` characters of its result.
+
+    Args:
+        messages: A slice of the executor's ``messages`` list.
+        first_step: The step of the session the first reply of the slice was.
+
+    Returns:
+        The blocks, numbered from *first_step* and separated by blank
+        lines; ``""`` when *messages* holds no model reply.
+    """
+    blocks: list[str] = []
+    for index, message in enumerate(messages):
+        content = message.get("content")
+        if message.get("role") != "model" or not isinstance(content, str):
+            continue
+        words = content.partition("```python\n")[0].partition("\n```text\n")[0]
+        step = first_step + len(blocks)
+        lines = [f"Step {step}: {clip(' '.join(words.split()), STEP_WORDS_CHARS)}".rstrip()]
+        # The results are in the message that follows, when it is the user's.
+        answer = [m for m in messages[index + 1 : index + 2] if m.get("role") == "user"]
+        for call in parse_tool_calls([message, *answer]):
+            lines.append(f"- {_call_title(call)} -> {clip(call.result.strip(), RESULT_CHARS)}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def _python_symbols(path: Path) -> list[str]:
     """Return the top-level function and class names of a Python file (``[]`` if unparsable)."""
     try:
@@ -280,7 +342,8 @@ def handoff_digest(messages: list[dict[str, Any]], written_files: Collection[Pat
         str(c.args["description"])
         for c in calls
         if c.name == "summary" and c.args.get("description")
-    ][-LAST_SUMMARIES:]
+    ]
+    summaries = (summaries + [text for _, text in summary_notes(messages)])[-LAST_SUMMARIES:]
     if summaries:
         texts = [clip(text.strip(), SUMMARY_CHARS) for text in summaries]
         sections.append("## Last progress summaries the session wrote\n" + "\n\n".join(texts))

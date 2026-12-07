@@ -126,6 +126,10 @@
       <button id="input-drawer-btn" type="button" aria-expanded="true" aria-controls="input-container" aria-label="Collapse input panel"><svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
       <div id="autocomplete"></div>
       <div id="input-container">
+        <!-- Who shared the chat on screen with the user, and whether
+             read-only (main.js syncTabAccess); hidden in a chat of the
+             user's own. -->
+        <div id="share-notice" role="status" hidden></div>
         <div id="file-chips"></div>
         <div id="input-wrap">
           <div id="input-text-wrap">
@@ -349,6 +353,19 @@
           <div id="fg-workdir" class="fg-menu fg-submenu" data-fg="workdir" popover="auto" role="menu" aria-label="Work dir">
             <select id="hf-workdir" aria-label="Work dir" hidden>
               <option value="">All</option>
+            </select>
+          </div>
+          <!-- Sharing filter: everything the user may see, only what
+               the user owns, or only what other users shared with the
+               user.  The daemon applies it (the `scope` of
+               getHistory), so it holds on every page and in a
+               search. -->
+          <button type="button" class="fg-row" data-fg="sharing" role="menuitem" aria-haspopup="menu" aria-expanded="false" popovertarget="fg-sharing" popovertargetaction="show"><span class="fg-row-name">Sharing</span><span class="fg-row-value"></span></button>
+          <div id="fg-sharing" class="fg-menu fg-submenu" data-fg="sharing" popover="auto" role="menu" aria-label="Sharing">
+            <select id="hf-sharing" aria-label="Sharing" hidden>
+              <option value="" selected>All</option>
+              <option value="mine">Owner</option>
+              <option value="shared">Shared by others</option>
             </select>
           </div>
           <div class="fg-sep" role="separator"></div>
@@ -1010,7 +1027,7 @@
               <button type="button" id="allowed-users-add" class="config-update-btn">Add</button>
             </div>
             <div id="allowed-users-error" class="config-field-note config-field-note-error" aria-live="polite" hidden></div>
-            <div id="allowed-users-note" class="config-field-note">They sign in with their own Google or Okta account and can do everything on this machine that you can, including reading its password and keys. Removing someone ends their sessions; change the password too if they should not come back.</div>
+            <div id="allowed-users-note" class="config-field-note">They sign in with their own Google or Okta account. Each of them gets their own chats, settings, keys and connected apps and sees nothing of yours unless you share it. The programs they start run confined to their own folders. Removing someone ends their sessions.</div>
           </div>
             </div>
           </div>

@@ -26,6 +26,7 @@ import json
 import logging
 import mimetypes
 import uuid
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -46,11 +47,16 @@ from kiss.agents.third_party_agents._google_workspace_utils import (
     google_auth_prompt,
     make_google_auth_tools,
 )
+from kiss.core import guest
 
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 60
 _SERVICE = "google_drive"
+# The ``opener`` of a local file the agent names (the source of an upload, the
+# target of a download): ``os.open`` for the owner; a guest's file
+# (:mod:`kiss.core.guest`) is one the guest may read, or write.
+_open_for_user = partial(guest.open_file, work_dir="")
 
 
 def connection_status() -> str:
@@ -363,12 +369,17 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             err = _bad_segment(file_id, "file_id")
             if err:
                 return err
+            target = Path(save_path)
+            # Asked before the fetch: nothing is downloaded for a file a guest may not write.
+            refusal = guest.writable(str(target), "")
+            if refusal:
+                return json.dumps({"ok": False, "error": refusal})
             data, _, fetch_err = self._fetch_file_bytes(file_id, export_mime_type)
             if fetch_err:
                 return fetch_err
-            target = Path(save_path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            guest.make_dirs(target.parent, "")
+            with open(target, "wb", opener=_open_for_user) as saved:
+                saved.write(data)
             return json.dumps({"ok": True, "path": str(target), "size": len(data)})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -399,6 +410,9 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
                 if err:
                     return err
             source = Path(local_path)
+            refusal = guest.readable(str(source), "")
+            if refusal:
+                return json.dumps({"ok": False, "error": refusal})
             if not source.is_file():
                 return json.dumps({"ok": False, "error": f"local file not found: {local_path}"})
             if source.stat().st_size > _MULTIPART_UPLOAD_LIMIT:
@@ -412,6 +426,8 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
             metadata: dict[str, Any] = {"name": file_name}
             if folder_id:
                 metadata["parents"] = [folder_id]
+            with open(source, "rb", opener=_open_for_user) as media:
+                content = media.read()
             # Drive requires an RFC 2387 multipart/related body (JSON
             # metadata part first, then the media part).
             boundary = uuid.uuid4().hex
@@ -423,7 +439,7 @@ class GoogleDriveChannelBackend(ToolMethodBackend):
                     f"--{boundary}\r\n"
                     f"Content-Type: {media_type}\r\n\r\n"
                 ).encode()
-                + source.read_bytes()
+                + content
                 + f"\r\n--{boundary}--\r\n".encode()
             )
             resp = self._http.post(

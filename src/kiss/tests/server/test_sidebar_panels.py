@@ -266,10 +266,10 @@ def _noon(days_ago: int) -> tuple[str, float]:
 
 
 def _spent(
-    model: str, cost: float, tokens: int, ts: float, parent: str = ""
+    model: str, cost: float, tokens: int, ts: float, parent: str = "", user: str = ""
 ) -> str:
-    """Add a finished task row with *model*, *cost* and *tokens* at *ts*."""
-    extra: dict[str, object] = {"model": model, "cost": cost, "tokens": tokens}
+    """Add a finished task row with *model*, *cost* and *tokens* at *ts*, started by *user*."""
+    extra: dict[str, object] = {"model": model, "cost": cost, "tokens": tokens, "user": user}
     if parent:
         extra["parent_task_id"] = parent
     task_id, _ = th._add_task(f"task {model} {cost}", "", extra)
@@ -368,6 +368,25 @@ class TestSpendReport(_SpendDbTestCase):
             sidebar_panels.spend_report()["total"],
             {"cost": 11.0, "tokens": 1100, "tasks": 2},
         )
+
+    def test_the_spend_of_one_user_leaves_the_others_out(self) -> None:
+        """``own`` (``access.own_rows_sql``) keeps the asker's tasks, each with its sub-agents."""
+        key, noon = _noon(1)
+        anns = _spent("claude-fable-5-1", 2.0, 200, noon, user="ann@example.org")
+        _spent("gpt-6-astra", 0.5, 50, noon + 1, parent=anns)
+        _spent("claude-fable-5-1", 1.0, 100, noon + 2)
+        ann = ("AND user = ? ", ["ann@example.org"])
+        self.assertEqual(th._spend_by_day_and_model(ann), [
+            {"date": key, "model": "claude-fable-5-1", "cost": 1.5, "tokens": 150, "tasks": 1},
+            {"date": key, "model": "gpt-6-astra", "cost": 0.5, "tokens": 50, "tasks": 0},
+        ])
+        # A task that is no guest's is the machine owner's.
+        owner = ("AND COALESCE(user, '') NOT IN (?) ", ["ann@example.org"])
+        self.assertEqual(th._spend_by_day_and_model(owner), [
+            {"date": key, "model": "claude-fable-5-1", "cost": 1.0, "tokens": 100, "tasks": 1},
+        ])
+        self.assertEqual(th._spend_by_day_and_model(("AND 0 ", ())), [])
+        self.assertEqual(sidebar_panels.spend_report()["total"]["cost"], 3.0)
 
     def test_a_day_boundary_is_the_local_one(self) -> None:
         """A task at 23:30 and one at 00:30 the next day are two days."""

@@ -669,17 +669,24 @@ def test_copy_paste_cut_and_conflict_prompt(browser, harness, worktree):
         _explorer_row(page, "dir").click(button="right")
         _menu_item(page, "Paste").click()
         _answer_confirm(page, overwrite_id, accept=True)
-        # The server renames the old file aside and copies the new one in;
-        # a read landing inside that window finds no file or, on Windows,
-        # a copy still holding the target exclusively.  Neither is torn.
-        for _ in range(50):
+        # The server renames the old file aside and copies the new one in
+        # (``fs_actions._replace``): a read landing inside that window
+        # finds no file, on every system (it is no ``os.replace``, whose
+        # readers never see the name free on POSIX), or, on Windows, a
+        # copy still holding the target exclusively.  Neither is torn.
+        in_the_window: tuple[type[OSError], ...] = (
+            FileNotFoundError, *TRANSIENT_REPLACE_READ_ERRORS,
+        )
+        text = ""
+        deadline = time.monotonic() + 30
+        while text != "m\n" and time.monotonic() < deadline:
             try:
-                if (harness.work_dir / "dir" / "main-only.txt").read_text() == "m\n":
-                    break
-            except TRANSIENT_REPLACE_READ_ERRORS:
-                pass
-            page.wait_for_timeout(100)
-        assert (harness.work_dir / "dir" / "main-only.txt").read_text() == "m\n"
+                text = (harness.work_dir / "dir" / "main-only.txt").read_text()
+            except in_the_window:
+                text = ""
+            if text != "m\n":
+                page.wait_for_timeout(100)
+        assert text == "m\n"
         # Cut + Paste moves.
         page.locator(_explorer_row_sel("/main-only copy.txt")).click(
             button="right",

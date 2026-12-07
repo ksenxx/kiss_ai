@@ -9,7 +9,10 @@ next scripted message as server-sent events; non-streaming requests (the
 prompt-cache keep-alive pings) get a fixed one-word JSON reply, or an error
 status when the script asks for one.  Every request body is recorded so a
 test can check what the client sent.  Point the SDK at it with the
-``ANTHROPIC_BASE_URL`` environment variable.
+``ANTHROPIC_BASE_URL`` environment variable, or the SDK's Bedrock client
+with ``ANTHROPIC_BEDROCK_BASE_URL``: a request on Bedrock's InvokeModel
+paths is answered in Bedrock's framing and recorded with the Claude model
+of its path as ``model``.
 
 A scripted turn may carry ``thinking``, the text of its thinking block, and
 ``output_tokens``, what the reply is billed for (30 by default).  A turn that
@@ -21,8 +24,10 @@ calls in the same reply, after its own.  A turn that carries ``hold`` (a
 
 Served ``as_provider``, the stand-in also does what the provider does where
 the cost of a session depends on it (:mod:`kiss.tests.core.local_anthropic_provider`):
-the usage of a reply comes from a prompt cache of the requests, a reply to
-a thinking request starts with a thinking block signed over the
+the usage of a reply (a ping's too) comes from a prompt cache of the
+requests and is recorded with the request as ``_usage``, a request whose
+cache breakpoints the provider does not take gets its 400, a reply to a
+thinking request starts with a thinking block signed over the
 conversation before it, a request that sends such a block back after that
 conversation changed gets the provider's 400, and a ``clear_tool_uses``
 edit is applied.
@@ -36,7 +41,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import unquote
 
+from kiss.core.models.model_info import bedrock_claude_name
 from kiss.tests.core import local_anthropic_provider as provider
 
 MODEL = "claude-fable-5-1"
@@ -79,6 +86,13 @@ def _sse(event: str, data: dict[str, Any]) -> bytes:
 def _error_body(message: str) -> bytes:
     error = {"type": "invalid_request_error", "message": message}
     return json.dumps({"type": "error", "error": error}).encode()
+
+
+def _bedrock_stream(body: bytes) -> bytes:
+    """Return the server-sent events of *body* as Bedrock's binary event stream."""
+    from kiss.tests.core.models.test_bedrock_claude import bedrock_stream
+
+    return b"".join(bedrock_stream([body]))
 
 
 def _thinking_events(signature: str, text: str) -> list[bytes]:
@@ -163,7 +177,7 @@ def _stream_body(turn: dict[str, Any]) -> bytes:
     )
 
 
-def _ping_body() -> bytes:
+def _ping_body(usage: dict[str, Any]) -> bytes:
     return json.dumps(
         {
             "id": "msg_ping",
@@ -173,7 +187,7 @@ def _ping_body() -> bytes:
             "content": [{"type": "text", "text": PING_TEXT}],
             "stop_reason": "end_turn",
             "stop_sequence": None,
-            "usage": PING_USAGE,
+            "usage": usage,
         }
     ).encode()
 
@@ -190,18 +204,35 @@ class ScriptedHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
-        # The beta header of the request, recorded next to its body.
-        body["_beta"] = self.headers.get("anthropic-beta", "")
+        bedrock = self.path.startswith("/model/")
+        if bedrock:
+            # InvokeModel names the model and the transport in the path and
+            # the betas in the body.
+            model_id, _, action = unquote(self.path[len("/model/"):]).rpartition("/")
+            body["model"] = bedrock_claude_name(f"bedrock/{model_id}") or model_id
+            body["stream"] = action == "invoke-with-response-stream"
+            body["_beta"] = ",".join(body.get("anthropic_beta") or [])
+        else:
+            # The beta header of the request, recorded next to its body.
+            body["_beta"] = self.headers.get("anthropic-beta", "")
         with self.lock:
             self.requests.append(body)
             streaming = bool(body.get("stream"))
             n_streamed = sum(1 for r in self.requests if r.get("stream"))
+        error = provider.cache_control_error(body) if self.cache is not None else None
+        if error is not None:
+            self._reply(400, "application/json", _error_body(error))
+            return
         if not streaming:
             if self.ping_status != 200:
                 payload = _error_body("scripted ping failure")
                 self._reply(self.ping_status, "application/json", payload)
                 return
-            self._reply(200, "application/json", _ping_body())
+            usage = PING_USAGE
+            if self.cache is not None:
+                with self.lock:
+                    usage = body["_usage"] = self.cache.usage(body)
+            self._reply(200, "application/json", _ping_body(usage))
             return
         turn = self.script[min(n_streamed, len(self.script)) - 1]
         if "error" in turn:
@@ -215,11 +246,16 @@ class ScriptedHandler(BaseHTTPRequestHandler):
                 return
             read, applied = provider.clear_tool_uses(body, n_streamed)
             with self.lock:
-                turn = {**turn, "usage": self.cache.usage(read), "applied_edits": applied}
+                body["_usage"] = self.cache.usage(read)
+            turn = {**turn, "usage": body["_usage"], "applied_edits": applied}
             if (body.get("thinking") or {}).get("type") in ("enabled", "adaptive"):
                 turn["signature"] = provider.signatures(body)[-1]
         if "hold" in turn:
             self._reply_held(turn)
+            return
+        if bedrock:
+            payload = _bedrock_stream(_stream_body(turn))
+            self._reply(200, "application/vnd.amazon.eventstream", payload)
             return
         self._reply(200, "text/event-stream", _stream_body(turn))
 
@@ -254,15 +290,20 @@ class ScriptedHandler(BaseHTTPRequestHandler):
 
 @contextmanager
 def serve(
-    script: list[dict[str, Any]], ping_status: int = 200, as_provider: bool = False
+    script: list[dict[str, Any]],
+    ping_status: int = 200,
+    as_provider: bool = False,
+    cache: provider.PromptCache | None = None,
 ) -> Iterator[tuple[str, list[dict[str, Any]]]]:
     """Serve *script* on a free localhost port; yield ``(base_url, recorded_requests)``.
 
     Args:
         script: Scripted assistant turns from :func:`tool_use_message`.
         ping_status: HTTP status returned to non-streaming (keep-alive) requests.
-        as_provider: Answer the streaming requests as the provider would (see the
-            module docstring); the ``prompt_tokens`` of the script are then unused.
+        as_provider: Answer the requests as the provider would (see the module
+            docstring); the ``prompt_tokens`` of the script are then unused.
+        cache: The provider's prompt cache to bill from, for a test that moves
+            its clock or serves several sessions from one; implies *as_provider*.
     """
     recorded: list[dict[str, Any]] = []
 
@@ -272,7 +313,7 @@ def serve(
     Handler.script = script
     Handler.requests = recorded
     Handler.ping_status = ping_status
-    Handler.cache = provider.PromptCache() if as_provider else None
+    Handler.cache = cache or (provider.PromptCache() if as_provider else None)
     Handler.lock = threading.Lock()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

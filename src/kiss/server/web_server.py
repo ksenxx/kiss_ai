@@ -111,7 +111,7 @@ from kiss.agents.sorcar.persistence import (
 )
 from kiss.agents.sorcar.sea_settings import file_stamp
 from kiss.agents.sorcar.useful_tools import _worktree_index, remap_vanished_worktree
-from kiss.core import tls_certs, user_config
+from kiss.core import guest, tls_certs, user_config, user_context
 from kiss.core.brand import BRAND, HOME_DIR, PRODUCT_NAME, chrome_extension_dir_name
 from kiss.core.browser_handoff import (
     in_docker,
@@ -120,7 +120,7 @@ from kiss.core.browser_handoff import (
     set_browser_tab_opener,
 )
 from kiss.core.config import get_jobs_root as get_jobs_root
-from kiss.core.config import kiss_home, read_remote_urls, remote_url_file
+from kiss.core.config import machine_home, read_remote_urls, remote_url_file
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
 from kiss.core.processes import find_bash, pin_process, suppress_error_dialogs, unpin_process
@@ -141,12 +141,14 @@ from kiss.core.utils import (
     read_bytes_waiting_for_writer,
 )
 from kiss.server import (
+    access,
     agent_state,
     deferred_restart,
     html_views,
     machine_brand,
     standalone_app,
     tunnel_backends,
+    user_store,
     users,
     visitor_login,
 )
@@ -169,6 +171,7 @@ from kiss.server.json_printer import (
     task_metrics_from_session,
     with_synthesized_events,
 )
+from kiss.server.sandbox_limits import sandbox_limits_notice
 from kiss.server.server import AgentServer
 from kiss.server.services import Services
 from kiss.server.signin import send_signin
@@ -270,7 +273,7 @@ housekeeping.  (Sibling daemons are not covered — see
 """
 
 
-def _open_regular_file(path: Path) -> BinaryIO:
+def _open_regular_file(path: Path, work_dir: str = "") -> BinaryIO:
     """Open the regular file *path* for reading; never wait on the open.
 
     ``openFile`` and ``saveFile`` resolve the path first
@@ -283,15 +286,27 @@ def _open_regular_file(path: Path) -> BinaryIO:
     changes nothing.  ``O_NOCTTY``: a terminal the name was given to
     must not become the daemon's own.
 
+    For a guest of the machine the file is opened the way
+    :func:`kiss.core.guest.open_file` opens one: a symbolic link that a
+    program of the guest puts in its place once the path was resolved
+    opens nothing of anybody else's.
+
+    Args:
+        path: The resolved file.
+        work_dir: The work folder of a guest's command, as for
+            :func:`kiss.core.guest.policy`; the owner needs none.
+
     Raises:
         OSError: *path* cannot be opened or is not a regular file.
+        kiss.core.guest.Refused: A guest may not read it.
     """
-    fd = os.open(
+    fd = guest.open_file(
         path,
         os.O_RDONLY
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_NOCTTY", 0)
         | getattr(os, "O_BINARY", 0),
+        work_dir,
     )
     try:
         regular = stat_module.S_ISREG(os.fstat(fd).st_mode)
@@ -302,6 +317,49 @@ def _open_regular_file(path: Path) -> BinaryIO:
         os.close(fd)
         raise OSError(errno.EINVAL, "Not a regular file", str(path))
     return open(fd, "rb")
+
+
+def _write_guest_file(path: Path, data: bytes, work_dir: str) -> None:
+    """Replace the content of the existing regular file *path* for a guest of the machine.
+
+    Written in place, through a descriptor of the file itself
+    (:func:`kiss.core.guest.open_file`): the owner's atomic replace
+    stages a sibling file by its path, and a program of the guest could
+    turn the folder into a symbolic link to a folder of the owner
+    between the check and the write.  The file keeps its permission
+    bits; a reader may see it half written.
+
+    Args:
+        path: The resolved file.
+        data: The bytes it is to hold.
+        work_dir: The work folder of the guest's command.
+
+    Raises:
+        OSError: *path* cannot be opened for writing or is not a regular file.
+        kiss.core.guest.Refused: The guest may not write it.
+    """
+    fd = guest.open_file(
+        path,
+        os.O_WRONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0),
+        work_dir,
+    )
+    with open(fd, "wb") as f:
+        if not stat_module.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "Not a regular file", str(path))
+        f.truncate(0)
+        f.write(data)
+
+
+def _expand_user(raw_path: str) -> str:
+    """``os.path.expanduser`` for whoever is current.
+
+    A guest's ``~`` is the guest's own home, the ``HOME`` of the
+    programs run for them, never the home of the owner's account.
+    """
+    ctx = user_context.current()
+    if ctx is not None and (raw_path == "~" or raw_path.startswith("~/")):
+        return str(ctx.home) + raw_path[1:]
+    return os.path.expanduser(raw_path)
 
 
 def _file_version(data: bytes) -> str:
@@ -837,7 +895,7 @@ _TLS_DIR: Path | None = None
 
 def _tls_dir() -> Path:
     """Return the directory holding the self-signed TLS cert/key pair."""
-    return _TLS_DIR if _TLS_DIR is not None else kiss_home() / "tls"
+    return _TLS_DIR if _TLS_DIR is not None else machine_home() / "tls"
 
 
 def _tunnel_backoff_delay(failure_count: int) -> int:
@@ -1555,7 +1613,7 @@ _DIR_LISTING_MAX_ENTRIES = 2_000
 _DIR_LISTING_MAX_CHARS = 512_000
 
 
-def _directory_listing_text(directory: Path) -> str:
+def _directory_listing_text(directory: Path, work_dir: str = "") -> str:
     """Render *directory* as the plain-text listing served for a dir click.
 
     The remote-web client shows ``openFile`` replies in a text content
@@ -1570,21 +1628,26 @@ def _directory_listing_text(directory: Path) -> str:
 
     Args:
         directory: The resolved, existing directory to list.
+        work_dir: The work folder of a guest's command
+            (:func:`kiss.server.explorer.folder_entries`); the owner
+            needs none.
 
     Returns:
         The listing text, starting with a ``<path>:`` header line.
+
+    Raises:
+        OSError: The directory cannot be read.
+        kiss.core.guest.Refused: A guest may not read it.
     """
+    from kiss.server.explorer import folder_entries
+
     dirs: list[str] = []
     files: list[str] = []
-    for entry in sorted(directory.iterdir(), key=lambda p: p.name):
-        try:
-            is_dir = entry.is_dir()
-        except OSError:
-            is_dir = False
+    for name, is_dir, _ in sorted(folder_entries(directory, work_dir)):
         if is_dir:
-            dirs.append(f"{entry}/")
+            dirs.append(f"{directory / name}/")
         else:
-            files.append(str(entry))
+            files.append(str(directory / name))
     entries = dirs + files
     lines = [f"{directory}:", ""]
     shown = 0
@@ -1721,7 +1784,7 @@ def _cloudflared_pidfile() -> Path:
     """Return the path of the persisted cloudflared PID file."""
     if _CLOUDFLARED_PIDFILE is not None:
         return _CLOUDFLARED_PIDFILE
-    return kiss_home() / "cloudflared.pid"
+    return machine_home() / "cloudflared.pid"
 
 
 _CLOUDFLARED_PIDFILE_LOCK_TIMEOUT_S = 5.0
@@ -2778,7 +2841,7 @@ def _get_machine_topic() -> str:
     Returns:
         A hex string suitable for use as an ntfy.sh topic name.
     """
-    kiss_home_path = kiss_home()
+    kiss_home_path = machine_home()
     topic_file = kiss_home_path / "ntfy_topic"
     try:
         stored = topic_file.read_text(encoding="utf-8").strip()
@@ -3061,7 +3124,9 @@ class _HostnameLookup:
                 lookup = self._thread = threading.Thread(
                     target=self._resolve, name="hostname-lookup", daemon=True,
                 )
-                lookup.start()
+                # Its answer is everybody's: started for nobody, whoever asks.
+                with user_context.use(None):
+                    lookup.start()
         lookup.join(_HOSTNAME_LOOKUP_SECONDS)
         return self._ips
 
@@ -3430,6 +3495,9 @@ def _create_ssl_context(
     server certificate covering ``localhost``, the hostname, the
     loopback addresses and *lan_ips*, re-issuing it when it is missing,
     expiring, signed by a different CA or lacking one of the IPs.
+    The context speaks TLS 1.3 only and prefers the post-quantum
+    key-exchange groups (:func:`tls_certs.apply_tls_policy
+    <kiss.core.tls_certs.apply_tls_policy>`).
 
     Args:
         certfile: Path to PEM certificate file, or None for auto-gen.
@@ -3440,8 +3508,7 @@ def _create_ssl_context(
     Returns:
         A configured ``ssl.SSLContext`` ready for ``websockets.serve()``.
     """
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx = tls_certs.apply_tls_policy(ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER))
     # No TLS 1.3 session tickets: the synchronous ``websockets`` client
     # (daemon_client, cron, run_agent dispatch) reads post-handshake
     # NewSessionTicket records on its receive thread while its main thread
@@ -3554,6 +3621,30 @@ OWN_PAGES_EVENT_TYPES = frozenset({"projects"})
 Projects are this daemon's own, so like ``configData``, the other event
 that carries keys, the list reaches another daemon only as the reply to
 its own request (``getProjects``), never as a broadcast.
+"""
+
+OWNER_EVENT_TYPES = frozenset({"remotePasswordChanged", "recentWorkDirs"})
+"""Events that say what is the owner's and are sent to no guest, whatever emits them.
+
+``remotePasswordChanged`` is the remote password a save found changed.
+``recentWorkDirs`` is the list of the folders used on this machine, kept
+in the machine's settings, which a guest's ``pickWorkDir`` broadcasts as
+the owner's does (the settings a guest is sent, ``configData``, hold an
+empty list).
+"""
+
+EVERYBODY_EVENT_TYPES = frozenset({"tasks_updated"})
+"""Events that name no tab and still reach every peer of every user.
+
+An event addressed to no tab and no connection is its sender's: it goes
+to the peers of the user the calling code runs for, a guest's when a
+guest's command or task emits it and the owner's otherwise
+(:meth:`WebPrinter._send_global`).  What the owner's settings, folders,
+machines, Browser tab or updates say therefore never reaches a guest,
+and a guest's never the owner.  The types listed here carry nothing of
+anybody (``tasks_updated`` makes each page ask for its own list again),
+so they keep going to everybody.  Anything else that several users must
+hear is sent to each of them (:meth:`WebPrinter.broadcast_to_user`).
 """
 
 
@@ -4120,17 +4211,27 @@ class WebPrinter(JsonPrinter):
             event: The event dictionary to emit.
         """
         stamp_event_ts(event)
+        self._mark_status(event)
         conn_id = event.pop("connId", "")
         record_only = bool(event.pop("recordOnly", False))
         # The remote password is the owner's.  What a guest gets (its
-        # own reply, or an event addressed to nobody while a guest is
-        # connected) never holds it: a ``configData`` goes out without
-        # it, and the announcement of a new one, which a save that
-        # found another password stored than before sends its page
-        # (``remotePasswordChanged``), not at all.
-        for_guest = bool(self.guest_conns) and (not conn_id or conn_id in self.guest_conns)
-        if for_guest and event.get("type") == "remotePasswordChanged":
+        # own reply, or an event addressed to nobody that a guest's
+        # command emits, which goes to that guest's pages) never holds
+        # it: a ``configData`` goes out without it, and the
+        # announcement of a new one, which a save that found another
+        # password stored than before sends its page
+        # (``remotePasswordChanged``), not at all, like the other
+        # events that say what is the owner's.  Nor does a guest
+        # get the machine's ntfy topic, which anybody who knows it can
+        # post to in the machine's name.
+        if conn_id:
+            for_guest = conn_id in self.guest_conns
+        else:
+            for_guest = user_context.current() is not None
+        if for_guest and event.get("type") in OWNER_EVENT_TYPES:
             return
+        if for_guest and event.get("type") == "remote_url":
+            event.pop("ntfyUrl", None)
         if event.get("type") == "configData":
             cfg = event.get("config")
             if isinstance(cfg, dict) and not cfg.get("work_dir"):
@@ -4173,10 +4274,7 @@ class WebPrinter(JsonPrinter):
         if not event.get("taskId"):
             if record_only:
                 return
-            data = json.dumps(event)
-            self._send_to_ws_clients(data, about=named_tab(event))
-            if event.get("type") not in OWN_PAGES_EVENT_TYPES:
-                self._send_to_link_clients(data)
+            self._send_global(event, json.dumps(event))
             return
 
         # A ``talk`` event is never replayed (not a display event), and
@@ -4279,17 +4377,14 @@ class WebPrinter(JsonPrinter):
             self._keep_tab_stamped_task_event(*kept)
         if data:
             # The stamp narrows local delivery to the peers that can
-            # show the tab, as for fan-out copies; an empty stamp is
-            # a global event that reaches every peer (conc1018 I1-F1),
-            # except the browsers of the users whose tab it does not
-            # name (a ``subagentDone``).
-            self._send_to_ws_clients(data, event["tabId"], named_tab(event))
-            # An explicit empty stamp is a global event sent
-            # verbatim (``tabs_state``, ``tasks_updated``), so
-            # daemon-link peers get it; a tab's event is a
-            # task copy they never want.
-            if not event["tabId"]:
-                self._send_to_link_clients(data)
+            # show the tab, as for fan-out copies.  An explicit empty
+            # stamp is a global event sent verbatim (``tasks_updated``,
+            # a ``subagentDone``), so daemon-link peers get it too; a
+            # tab's event is a task copy they never want.
+            if event["tabId"]:
+                self._send_to_ws_clients(data, event["tabId"])
+            else:
+                self._send_global(event, data)
 
     def _deliver_task_event(
         self, event: dict[str, Any], data: str, persist_id: str, record_only: bool,
@@ -4435,8 +4530,10 @@ class WebPrinter(JsonPrinter):
         token), and the streams of the daemons that have this machine
         registered.  A browser mirrors the chat tabs of its user: what
         is sent for a tab reaches the browsers of the tab's user and
-        every stream (its daemon relays the frames of its own tab),
-        any other payload every remote peer.
+        every stream (its daemon relays the frames of its own tab).
+        Any other payload reaches the owner's browsers and every
+        stream, and no guest: what a guest is sent that names no tab
+        is sent to that guest (:meth:`_send_to_user`).
 
         Args:
             data: The JSON payload (already encoded with ``json.dumps``)
@@ -4447,7 +4544,7 @@ class WebPrinter(JsonPrinter):
         # Whose tab is asked before ``_ws_lock`` is taken, never under
         # it: the tab registry's lock is held around a send by
         # ``RemoteTabs._end_stream``.
-        user = self.tab_user(tab_id) if tab_id else None
+        user = self.tab_user(tab_id) if tab_id else ""
         for endpoint in locked_call(
             self._ws_lock, self._clients_of_locked, user, self._remote_clients, True,
         ):
@@ -4490,15 +4587,65 @@ class WebPrinter(JsonPrinter):
             event: The event dictionary (a ``tabs_state``).
         """
         stamp_event_ts(event)
-        locked_call(self.delivery_lock, self._send_to_user, user, json.dumps(event))
+        locked_call(
+            self.delivery_lock, self._send_to_user, user, json.dumps(event),
+            event.get("type") not in OWN_PAGES_EVENT_TYPES,
+        )
 
-    def _send_to_user(self, user: str, data: str) -> None:
-        """Under ``delivery_lock``: the sends of :meth:`broadcast_to_user`."""
-        for clients in (self._remote_clients, self._link_clients):
-            for endpoint in locked_call(self._ws_lock, self._clients_of_locked, user, clients):
-                self._schedule_send(endpoint, data)
+    def _send_to_user(self, user: str, data: str, links: bool = True) -> None:
+        """Send a payload that names no tab to the peers of *user* only.
+
+        Args:
+            user: A guest's address, or ``""`` for the owner.
+            data: The JSON payload (already encoded with ``json.dumps``).
+            links: Whether the daemon-link peers of *user* get it too
+                (not one of :data:`OWN_PAGES_EVENT_TYPES`).
+        """
+        for endpoint in locked_call(
+            self._ws_lock, self._clients_of_locked, user, self._remote_clients,
+        ):
+            self._schedule_send(endpoint, data)
+        if links:
+            self._send_to_link_clients(data, user)
         if not user:
             self._send_to_local_clients(data)
+
+    def _send_global(self, event: dict[str, Any], data: str) -> None:
+        """Send an event that is stamped with no tab to those it is for.
+
+        An event that names a chat tab (a ``subagentDone``, see
+        :func:`~kiss.server.json_printer.named_tab`) goes to the
+        browsers and the daemon-link peers of that tab's user, to every
+        stream and to every local peer: it tells of the tab and of the
+        task of a sub-agent of it (``openSubagentTab``), which no other
+        user's link is to learn.  One of :data:`EVERYBODY_EVENT_TYPES`
+        goes to every peer.  Any other is its sender's: it goes to the
+        peers of the guest whose
+        command or task the calling code runs, and to the owner's (the
+        browsers no guest's token admitted, the local and the
+        daemon-link peers) when it runs for no guest.  Whatever is not
+        a guest's own leaves through :meth:`_send_to_ws_clients`.
+
+        Args:
+            event: The event, for its type and the tab it names.
+            data: The event encoded with ``json.dumps``.
+        """
+        kind = event.get("type")
+        links = kind not in OWN_PAGES_EVENT_TYPES
+        about = named_tab(event)
+        everybody = kind in EVERYBODY_EVENT_TYPES
+        ctx = user_context.current()
+        if ctx is not None and not about and not everybody:
+            self._send_to_user(ctx.user, data, links)
+            return
+        self._send_to_ws_clients(data, about=about)
+        if everybody and not about:
+            for guest in self.connected_users()[1:]:
+                self._send_to_user(guest, data, links=False)
+        if links:
+            # Whose tab is asked outside ``_ws_lock``, as in ``_send_to_remote_clients``.
+            whose = self.tab_user(about) if about else None if everybody else ""
+            self._send_to_link_clients(data, whose)
 
     def _send_to_local_clients(self, data: Payload, tab_id: str = "") -> None:
         """Send a pre-serialised JSON payload to local peers only.
@@ -4523,7 +4670,7 @@ class WebPrinter(JsonPrinter):
             self._schedule_send(endpoint, data)
 
     def _send_to_ws_clients(self, data: Payload, tab_id: str = "", about: str = "") -> None:
-        """Send a pre-serialised JSON payload to every connected client.
+        """Send a pre-serialised JSON payload to the connected clients it is for.
 
         Factored out of :meth:`broadcast` so fan-out copies for
         subscribed viewer tab ids reuse the same dispatch and pending-
@@ -4534,7 +4681,9 @@ class WebPrinter(JsonPrinter):
         preserved by each endpoint's ``send_lock``).  Daemon-link peers
         are not clients in this sense: :meth:`broadcast` sends them
         global events through :meth:`_send_to_link_clients` and
-        nothing else.
+        nothing else.  A payload that names no tab reaches no guest's
+        browser from here: :meth:`_send_global` sends the guests their
+        share of it.
 
         Args:
             data: The JSON payload (already encoded with ``json.dumps``)
@@ -4552,8 +4701,8 @@ class WebPrinter(JsonPrinter):
         self._send_to_remote_clients(data, tab_id or about)
         self._send_to_local_clients(data, tab_id)
 
-    def _send_to_link_clients(self, data: str) -> None:
-        """Send a global event to every daemon-link peer.
+    def _send_to_link_clients(self, data: str, user: str | None = None) -> None:
+        """Send a global event to the daemon-link peers of *user*.
 
         Called by :meth:`broadcast` for an event with no task id or
         with an explicit empty ``tabId`` stamp only; a task-event copy
@@ -4563,8 +4712,12 @@ class WebPrinter(JsonPrinter):
 
         Args:
             data: The JSON payload (already encoded with ``json.dumps``).
+            user: A guest's address, ``""`` for the owner, ``None`` for
+                everybody.
         """
-        for endpoint in locked_call(self._ws_lock, self._link_clients.copy):
+        for endpoint in locked_call(
+            self._ws_lock, self._clients_of_locked, user, self._link_clients,
+        ):
             self._schedule_send(endpoint, data)
 
     def _reserve_replay_send(
@@ -6026,7 +6179,7 @@ _UPDATE_SNOOZE_MS = 24 * 60 * 60 * 1000
 
 def _update_check_cache_path() -> Path:
     """Return the path of the "Remind me later" update-snooze cache."""
-    return kiss_home() / ".update-check.json"
+    return machine_home() / ".update-check.json"
 
 
 def _read_update_check_cache() -> dict[str, Any]:
@@ -6253,6 +6406,128 @@ def _close_orphaned_listener(bind: asyncio.Future[WebSocketServer]) -> None:
     """
     if not bind.cancelled() and bind.exception() is None:
         bind.result().close()
+
+
+def _sender_stamps(cmd: dict[str, Any]) -> dict[str, Any]:
+    """Return the stamps that say whose command *cmd* is, for a command built on its behalf.
+
+    ``ServerApi.dispatch`` stamps every command of a connection with
+    its sender (``user``, ``isOwner``).  A handler that builds further
+    commands for that connection and hands them straight to the
+    backend copies the stamps, so that each is answered as its
+    sender's: a command without them is the owner's.
+
+    Args:
+        cmd: The stamped command that caused the new ones.
+    """
+    return {"user": cmd.get("user", ""), "isOwner": cmd.get("isOwner", True)}
+
+
+def _shared_work_folders(user: str) -> list[str]:
+    """Return the work folders of what is shared with the guest *user* in full mode.
+
+    What :func:`kiss.core.guest.install` is given: where, besides their
+    own folders, a guest's programs may work.
+
+    Args:
+        user: The guest's e-mail address.
+    """
+    return access.shared_folders(access.viewer_of({"user": user, "isOwner": False}))
+
+
+class _GuestStoreHold:
+    """The hold a connection of a guest has on that guest's store, from admission to close.
+
+    A store stays open while somebody holds it
+    (:meth:`UserStores.acquire <kiss.server.user_store.UserStores.acquire>`).
+    Opening takes seconds for a large one, and without this hold a
+    guest's page would find the store sealed again after every minute
+    of quiet.  Both methods block, so they run on worker threads, and
+    in either order: a connection that closes while its store is still
+    being opened gives it back as soon as it is open.  No hold outlives
+    its connection.
+    """
+
+    def __init__(self, user: str) -> None:
+        """Prepare the hold of one connection; :meth:`take` takes it.
+
+        Args:
+            user: The guest's e-mail address.
+        """
+        self._user = user
+        self._lock = threading.Lock()
+        # Where the store is held, while it is; and whether the
+        # connection closed.  Both under the lock.
+        self._stores: user_store.UserStores | None = None
+        self._closed = False
+
+    def take(self) -> None:
+        """Hold the store, opening it first when it is sealed.
+
+        Nothing is held on a machine that cannot seal stores
+        (:meth:`UserStores.available
+        <kiss.server.user_store.UserStores.available>`): its guests have
+        none, and are admitted all the same, to see what is shared with
+        them.  Nor is a store that cannot be opened: the guest's next
+        command is refused with the reason (``ServerApi.dispatch``).
+        """
+        stores = user_store.default()
+        if stores.available():
+            return
+        try:
+            stores.acquire(self._user)
+        except Exception:
+            logger.warning(
+                "The store of %s could not be opened for their connection",
+                self._user, exc_info=True,
+            )
+            return
+        with self._lock:
+            if not self._closed:
+                self._stores = stores
+                return
+        stores.release(self._user)
+
+    def give_back(self) -> None:
+        """End the hold: now, or as soon as :meth:`take` has the store."""
+        with self._lock:
+            self._closed = True
+            stores, self._stores = self._stores, None
+        if stores is not None:
+            stores.release(self._user)
+
+
+UNSEALED_STORES_NOTICE_ID = "guest-stores-unsealed"
+"""The id of the owner's notification of the stores that could not be sealed."""
+
+
+def _unsealed_stores_notice(unsealed: dict[str, str]) -> dict[str, Any]:
+    """Return the owner's ``notification`` of the guests' stores that could not be sealed.
+
+    Such a store lies on disk as plain files though nobody uses it
+    (:meth:`UserStores.unsealed <kiss.server.user_store.UserStores.unsealed>`).
+    The notice is sticky; the one for no store at all closes it.
+
+    Args:
+        unsealed: Why the last try to seal failed, by user (by the name
+            of its folder for a store whose user is not known).
+    """
+    if not unsealed:
+        return {"type": "notification", "id": UNSEALED_STORES_NOTICE_ID, "close": True}
+    count = f"{len(unsealed)} guest store" + ("s" if len(unsealed) > 1 else "")
+    return {
+        "type": "notification",
+        "id": UNSEALED_STORES_NOTICE_ID,
+        "severity": "error",
+        "sticky": True,
+        "title": f"{PRODUCT_NAME}: {count} could not be encrypted",
+        "message": (
+            "The private files of these users could not be encrypted:\n"
+            + "\n".join(f"\u2022 {user}: {why}" for user, why in sorted(unsealed.items()))
+            + f"\nThey stay unencrypted under {machine_home() / 'users'} until it works; "
+            f"it is tried again every {user_store.IDLE_SECONDS:.0f} seconds."
+        ),
+    }
 
 
 class RemoteAccessServer:
@@ -6504,10 +6779,18 @@ class RemoteAccessServer:
         self._users = users.Users()
         self._users_sent: list[dict[str, Any]] = []
         self._users_sent_lock = threading.Lock()
+        # What this daemon runs for those users (:meth:`_start_guest_services`):
+        # whether it is running, under the lock that makes a stop wait
+        # for a start still under way; and the stores that could not be
+        # sealed, as the owner's pages were told last
+        # (:meth:`_watchdog_unsealed_stores`).
+        self._serves_guests = False
+        self._guest_services_lock = threading.Lock()
+        self._unsealed_told: dict[str, str] = {}
         # The chats between those users, kept on the tunnel server.
         self.user_chat = UserChat(self._printer, self._users)
         self._install_root: Path = _KISS_AI_ROOT
-        self._update_log_path: Path = kiss_home() / "update.log"
+        self._update_log_path: Path = machine_home() / "update.log"
         self._update_proc: subprocess.Popen[bytes] | None = None
         self._update_starting = False
         self._update_watch_task: asyncio.Task[None] | None = None
@@ -6526,14 +6809,14 @@ class RemoteAccessServer:
         self._update_when_idle_armed = 0
         self._update_when_idle_gen = 0
         self._update_models_log_path: Path = (
-            kiss_home() / "update_models.log"
+            machine_home() / "update_models.log"
         )
         self._update_models_argv: list[str] = [
             sys.executable,
             "-m",
             "kiss.scripts.update_models",
             "--model-info",
-            str(kiss_home() / "MODEL_INFO.json"),
+            str(machine_home() / "MODEL_INFO.json"),
         ]
         self._update_models_proc: subprocess.Popen[bytes] | None = None
         self._update_models_starting = False
@@ -6858,10 +7141,15 @@ class RemoteAccessServer:
         ``Authorization: Basic`` credential (401 with a
         ``WWW-Authenticate`` challenge otherwise, which a browser on
         the trajectory page answers with its password prompt), and
-        nobody is served while no password is set (403).  A wrong
+        nobody is served while no password is set (403).  A guest is
+        not served either: the session token of an allowed user, sent
+        where the password goes, is answered 403 with
+        :data:`kiss.server.users.OWNER_ONLY`, for the trajectories are
+        those of every job on the machine, whoever ran it.  A wrong
         non-empty password counts toward the per-IP lockout shared
         with the handshake (429 while it holds); a credential-less
-        request, every page's first fetch, does not.  The private
+        request, every page's first fetch, does not, nor does a
+        guest's token.  The private
         daemon (:attr:`local_only`) serves nobody: it admits only
         token-authenticated local clients, and an HTTP request carries
         no token, so the loopback admission would hand the owner's
@@ -6902,8 +7190,13 @@ class RemoteAccessServer:
             )
             return _no_password_refusal()
         client_pw = _basic_auth_password(request)
-        if password_accepted(client_pw, stored_password) or self._user_session(client_pw):
+        if password_accepted(client_pw, stored_password):
             return None
+        if self._user_session(client_pw):
+            return _http_response(
+                403, "application/json; charset=utf-8",
+                json.dumps({"error": users.OWNER_ONLY}).encode(),
+            )
         if client_pw:
             self._record_auth_failure(ip)
         return _http_response(
@@ -7012,38 +7305,45 @@ class RemoteAccessServer:
         """Return the digest of the session token *credential* while it gets a client in.
 
         It does while its user is an allowed user
-        (:meth:`Users.session_user <kiss.server.users.Users.session_user>`)
+        (:meth:`Users.session_digest <kiss.server.users.Users.session_digest>`)
         and remote access is on (a remote password is stored).  Empty
         otherwise, and for an empty *credential*.  Costs three ``stat``.
+        A session started before the digest became SHA-384 is found
+        under its old digest and kept under the new one from then on,
+        so its user stays signed in.
         """
         if not (credential and self._stored_remote_password()):
             return ""
-        digest = users.token_digest(credential)
-        return digest if self._users.session_user(digest) else ""
+        return self._users.session_digest(credential)
 
     def _users_event(
-        self, digest: str, roster: list[dict[str, Any]] | None = None,
+        self, user: str, is_owner: bool, roster: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Return the ``users`` event for one connection.
+        """Return the ``users`` event for one sender: who uses this machine, and who they are.
+
+        The sender is the one ``ServerApi.dispatch`` stamps the commands
+        of the event's receiver with (``user``, ``isOwner``).  The page
+        judges by it whether a question of a task is its user's to
+        answer, and the daemon by the stamps whether to take the
+        answer: the event must say what the stamps say.
 
         Args:
-            digest: The digest of the session token that admitted the
-                connection; empty for a connection of the owner.
+            user: The sender's address; empty for the owner of a machine
+                that is signed in nowhere.
+            is_owner: Whether the sender is the owner of this machine.
             roster: The users to list; the ones of now
                 (:meth:`Users.roster <kiss.server.users.Users.roster>`)
                 when not given.
 
         Returns:
-            The event: ``me`` is the connection's user (empty while
-            nobody is signed in to the tunnel server), ``isOwner``
-            whether it may change the owner's settings, and ``chat``
-            whether it can chat with other users, which takes a user
-            and the tunnel server.
+            The event: ``me`` is *user*, ``isOwner`` whether they may
+            change the owner's settings, and ``chat`` whether they can
+            chat with other users, which takes a user and the tunnel
+            server.
         """
-        me = self._users.user_of(digest)
         return {
-            "type": "users", "me": me, "isOwner": not digest,
-            "chat": bool(me and self._users.owner()),
+            "type": "users", "me": user, "isOwner": is_owner,
+            "chat": bool(user and self._users.owner()),
             "users": self._users.roster() if roster is None else roster,
         }
 
@@ -7055,22 +7355,33 @@ class RemoteAccessServer:
         was added, the machine signed in to the tunnel server or out of
         it.  A change made outside the daemon (the settings edited by
         hand) is told by :meth:`_user_settings_watch`.  Thread-safe; the
-        events of two changes go out in the order of the changes.  The
+        events of two changes go out in the order of the changes: the
+        roster is read where it is sent, under one lock, so no caller
+        sends a roster older than one that went out already.  The
         chat's event stream, which is read only while users are here
         to see it, is told as well (:meth:`UserChat.wake
         <kiss.server.user_chat.UserChat.wake>`).
+
+        A page is a browser's own connection, whose commands are
+        stamped with the user of its session token, the owner without
+        one.  Another daemon's link or stream is no page
+        (:meth:`Users.opened <kiss.server.users.Users.opened>`) and is
+        sent no event here: its commands are those of that daemon's
+        users, each of whom asks who they are on this machine
+        (``getUsers``).
 
         Args:
             always: Send the events whether or not anything changed.
         """
         self.user_chat.wake()
-        roster = self._users.roster()
         with self._users_sent_lock:
+            roster = self._users.roster()
             if roster == self._users_sent and not always:
                 return
             self._users_sent = roster
             for conn_id, digest in self._users.pages().items():
-                self._printer.broadcast({**self._users_event(digest, roster), "connId": conn_id})
+                event = self._users_event(self._users.user_of(digest), not digest, roster)
+                self._printer.broadcast({**event, "connId": conn_id})
 
     def send_to_user(self, user: str, event: dict[str, Any]) -> None:
         """Send *event* to every open page of *user*.
@@ -7191,8 +7502,56 @@ class RemoteAccessServer:
         return self._local_only
 
     async def _run_cmd(self, cmd: dict[str, Any]) -> None:
-        """Run a backend command in the thread-pool executor."""
-        await asyncio.to_thread(self._agent_server._handle_command, cmd)
+        """Run a backend command in the thread-pool executor.
+
+        The owner's command runs as it is.  A guest's runs only when the
+        catalog opens it to guests (``ApiCommand.guest``), for that
+        guest, and while the guest's store is held when it works on the
+        guest's own files (``ApiCommand.store``).  ``ServerApi.dispatch``
+        has seen to all three for a command a connection sent; one that
+        a handler builds and hands over here (the fan-out of ``ready``)
+        passed no gate, and the backend has none: ``getMyModels`` would
+        send a guest the owner's custom models with their API keys, and
+        ``getModels`` would read a store that is still being opened.
+
+        Args:
+            cmd: The command; a guest's when it is stamped so
+                (``isOwner``) or built while a guest's command is
+                handled.
+        """
+        ctx = user_context.current()
+        if ctx is None and cmd.get("isOwner") is not False:
+            await asyncio.to_thread(self._agent_server._handle_command, cmd)
+            return
+        user = ctx.user if ctx is not None else str(cmd.get("user") or "")
+        entry = sorcar_api.API.get(str(cmd.get("type")))
+        if not user or entry is None or not entry.guest:
+            logger.debug("Not run for a guest: %r", cmd.get("type"))
+            return
+        await asyncio.to_thread(self._run_for_guest, cmd, user, entry.store)
+
+    def _run_for_guest(self, cmd: dict[str, Any], user: str, store: bool) -> None:
+        """Run the command *cmd* of the guest *user*; blocking, on a worker thread.
+
+        Args:
+            cmd: A command the catalog opens to guests.
+            user: The guest's address.
+            store: Whether the command works on the guest's own files:
+                the store is then held while it runs.  Where it cannot
+                be held (a machine that cannot seal one, a store that
+                does not open) the command is not run and nothing is
+                said: the guest still sees what is shared with them,
+                and is told why when a command of their own needs the
+                store (``ServerApi.dispatch``).
+        """
+        stores = user_store.default()
+        if store and sorcar_api._held(stores, user):
+            return
+        try:
+            user_context.run_in(stores.context(user), self._agent_server._handle_command, cmd)
+        finally:
+            if store:
+                stores.release(user)
 
     async def _ws_handler(self, websocket: ServerConnection) -> None:
         """Handle a WebSocket client connection.
@@ -7220,7 +7579,10 @@ class RemoteAccessServer:
         ws_path = websocket.request.path if websocket.request is not None else ""
         # The standalone app's popup window (kiss-app on macOS) marks
         # its connection; the daemon quits a browser whose popup closed.
-        app_window = urlsplit(ws_path).query == standalone_app.APP_WINDOW_WS_QUERY
+        # The app is the owner's: no guest's connection is its window.
+        app_window = (
+            not auth.token and urlsplit(ws_path).query == standalone_app.APP_WINDOW_WS_QUERY
+        )
         if simpleapp is not None and urlsplit(ws_path).path == simpleapp.WS_PATH:
             if app_window:
                 await self._hold_app_window(websocket)
@@ -7233,7 +7595,8 @@ class RemoteAccessServer:
         # here for as long as the connection lives.  A session that ended
         # since the handshake names no user any more: its connection, shut
         # out at its first frame, is nobody's rather than the owner's.
-        tab_user = (self._users.session_user(auth.token) or auth.token) if auth.token else ""
+        guest_user = self._users.session_user(auth.token) if auth.token else ""
+        tab_user = guest_user or auth.token
 
         self._printer.add_client(
             websocket, local=is_local, link=auth.link, parts=auth.parts, user=tab_user,
@@ -7259,7 +7622,10 @@ class RemoteAccessServer:
             endpoint=websocket, conn_state=conn_state, is_local=is_local,
         )
         self._printer.bind_conn(conn_id, websocket)
-        if not auth.link:
+        # Whoever watches the daemon through the connection may be asked
+        # to open the owner's sign-in pages: never a guest's connection,
+        # whatever its ``auth`` frame announced.
+        if not auth.link and not auth.token:
             self.user_browser.connected(conn_id, auth.kind, auth.user_browser)
         if auth.token:
             self._printer.guest_conns.add(conn_id)
@@ -7278,6 +7644,13 @@ class RemoteAccessServer:
             conn_state["password"] = auth.password
             self._password_sessions[websocket] = conn_state
             password_watch = asyncio.create_task(self._watch_password_session(websocket))
+        # A guest's store stays open while a connection of theirs lives.
+        # It is opened and given back on worker threads, which this
+        # handler does not wait for: what is shared with the guest
+        # needs no store, and a command that does holds it itself.
+        store_hold = _GuestStoreHold(guest_user) if guest_user else None
+        if store_hold is not None:
+            asyncio.get_running_loop().run_in_executor(None, store_hold.take)
         try:
             async for message in websocket:
                 try:
@@ -7342,6 +7715,11 @@ class RemoteAccessServer:
                             "Connection teardown step %s failed",
                             gone_for.__qualname__, exc_info=True,
                         )
+                # After them: a worker that cannot start for the store
+                # raises here, and the services were told all the same
+                # (the tabs the connection named are closed).
+                if store_hold is not None:
+                    asyncio.get_running_loop().run_in_executor(None, store_hold.give_back)
             finally:
                 self._printer.unbind_conn(conn_id)
                 self._printer.remove_client(websocket)
@@ -7434,6 +7812,11 @@ class RemoteAccessServer:
         answer is no longer that page's to read, as on ``/ws``
         (:meth:`_password_session_stale`).
 
+        The app makes its calls to the daemon with the local token, as
+        the owner of the machine: it lists, starts and stops the owner's
+        tasks.  A guest (admitted by a session token) is therefore
+        answered ``{"error": users.OWNER_ONLY}`` and no call is made.
+
         Args:
             websocket: The page's connection.
             auth: What its handshake admitted it as.
@@ -7448,9 +7831,12 @@ class RemoteAccessServer:
         if not self._frame_password_accepted(frame, auth.kind, conn_state):
             await self._shut_out(websocket)
             return
-        reply = await asyncio.get_running_loop().run_in_executor(
-            _SIMPLEAPP_EXECUTOR, simpleapp.answer, self._local_endpoint_file, frame,
-        )
+        if auth.token:
+            reply = {"error": users.OWNER_ONLY}
+        else:
+            reply = await asyncio.get_running_loop().run_in_executor(
+                _SIMPLEAPP_EXECUTOR, simpleapp.answer, self._local_endpoint_file, frame,
+            )
         if auth.kind == "remote" and self._session_ended(conn_state):
             await self._shut_out(websocket)
             return
@@ -7617,20 +8003,47 @@ class RemoteAccessServer:
         ))
         await websocket.close()
 
-    def _bootstrap_events(self) -> list[dict[str, Any]]:
+    def _bootstrap_events(self, owner: bool) -> list[dict[str, Any]]:
         """The events a ``ready`` answers with after its ``tricksData``:
-        ``tipsData``, and after an install that retired the VS Code
-        extension or that ran into problems its ``notification``.
+        ``tipsData`` and, for the owner of the machine, the
+        ``notification`` of each thing about it the owner must know
+        (:meth:`_owner_notices`).
 
-        Reads the bundled tips, the opt-out marker, the
-        ``.vscode-retired`` flag and the ``.install-problems`` file, so
-        callers run it off the event loop.
+        Reads the bundled tips, the opt-out marker and the files behind
+        the notices, so callers run it off the event loop.
+
+        Args:
+            owner: Whether the ``ready`` is the owner's, not a guest's.
         """
         events: list[dict[str, Any]] = [{"type": "tipsData", **tips_data(_read_version())}]
-        for event in (vscode_retired_notice(self._loopback_url), install_problems_notice()):
-            if event is not None:
-                events.append(event)
+        if owner:
+            events.extend(self._owner_notices())
         return events
+
+    def _owner_notices(self) -> list[dict[str, Any]]:
+        """Return the ``notification`` events of what the owner must know about the machine.
+
+        After an install that retired the VS Code extension or that ran
+        into problems, its notice.  While a guest's store could not be
+        sealed, the notice of the stores that lie open
+        (:func:`_unsealed_stores_notice`).  And, while the owner lets
+        somebody else sign in and until the owner dismisses it, what
+        the sandbox of their programs cannot promise on this machine
+        (:func:`~kiss.server.sandbox_limits.sandbox_limits_notice`).
+
+        None of them goes to a guest: they tell of the machine and of
+        the other users, and only the owner can act on them.  Reads the
+        ``.vscode-retired`` flag, the ``.install-problems`` file, the
+        settings, the stores' folders and the dismissal of the sandbox
+        notice.
+        """
+        notices = [vscode_retired_notice(self._loopback_url), install_problems_notice()]
+        unsealed = user_store.default().unsealed()
+        if unsealed:
+            notices.append(_unsealed_stores_notice(unsealed))
+        if self._users.allowed():
+            notices.append(sandbox_limits_notice())
+        return [notice for notice in notices if notice is not None]
 
     async def _send_signin(self, conn_id: str) -> None:
         """Send *conn_id* the ``signin`` event when the brand's hook says the user must sign in.
@@ -8082,7 +8495,7 @@ class RemoteAccessServer:
         # $KISS_HOME, and defaults to the stock ``~/.kiss`` otherwise —
         # which a white-label brand's daemon never reads.
         env = dict(os.environ)
-        env["KISS_HOME"] = str(kiss_home())
+        env["KISS_HOME"] = str(machine_home())
         # The installer serves its cwd from the restarted daemon: keep
         # this daemon's work dir (never the clone's directory, which an
         # update would otherwise turn into the user's work dir).
@@ -8229,14 +8642,13 @@ class RemoteAccessServer:
         newest = self._update_proc is proc
         if notice is not None:
             if newest:
-                broadcast_to_conn(self._printer, notice, "")
+                self._printer.broadcast_to_user("", notice)
             return
         if proc.returncode == 0:
             if newest:
-                broadcast_to_conn(
-                    self._printer,
-                    {"type": "notification", "id": INSTALL_PROBLEMS_NOTICE_ID, "close": True},
+                self._printer.broadcast_to_user(
                     "",
+                    {"type": "notification", "id": INSTALL_PROBLEMS_NOTICE_ID, "close": True},
                 )
             return
         output = await asyncio.to_thread(
@@ -8464,7 +8876,9 @@ class RemoteAccessServer:
         instead of being taken for the next one's.  An
         empty/undecodable audio
         payload or a failed translation replies with an empty ``text``
-        so the page can clear its transcribing indicator.
+        so the page can clear its transcribing indicator.  The audio of
+        the owner's utterance is kept for debugging
+        (:func:`save_voice_recording`); a guest's is not.
 
         A client that prepended the wake word's own audio to the
         capture marks the message ``wakePrefixed: true``; the
@@ -8520,15 +8934,19 @@ class RemoteAccessServer:
             ):
                 wake_samples = None
             # Keep the audio as received (wake word + speech) so a
-            # false trigger can be replayed later.
+            # false trigger can be replayed later.  Never a guest's:
+            # the recordings are kept in the machine's home, where the
+            # owner and nobody else is to find what was said.
             info: dict[str, Any] = {
                 "wakePrefixed": expect_wake_prefix,
                 "wakeSamples": wake_samples,
                 "wakeAgreed": wake_agreed,
             }
-            recording = await self._loop.run_in_executor(
-                None, save_voice_recording, pcm, info,
-            )
+            recording = None
+            if not guest.active():
+                recording = await self._loop.run_in_executor(
+                    None, save_voice_recording, pcm, info,
+                )
             try:
                 if dictation:
                     result = await self._dictation.transcript(endpoint, round_tag, pcm)
@@ -8643,8 +9061,23 @@ class RemoteAccessServer:
         (never empty: ``AgentServer`` seeds it with the process cwd or
         the home directory).  Shared by the file handlers so relative
         paths resolve identically everywhere.
+
+        A guest's command works in a folder of the guest's
+        (:func:`kiss.core.guest.work_dir`): the ``workDir`` it names
+        when that is in the guest's home, in a folder of the owner
+        setting ``guest_dirs`` or in one shared with the guest in full
+        mode, else ``work`` of the guest's home.  Never the daemon's
+        work dir, which is the owner's.  The command's handler runs in
+        the guest's context (``ServerApi.dispatch``); one that reached
+        this outside it is refused, not served as the owner.
+
+        Raises:
+            kiss.core.guest.Refused: A guest's command, handled outside
+                the guest's context.
         """
-        return self._cmd_str(cmd, "workDir") or self._agent_server.work_dir
+        if cmd.get("isOwner") is False and not guest.active():
+            raise guest.Refused(users.OWNER_ONLY)
+        return guest.work_dir(self._cmd_str(cmd, "workDir")) or self._agent_server.work_dir
 
     def _resolve_tab_file(
         self,
@@ -8683,9 +9116,23 @@ class RemoteAccessServer:
         Returns:
             The resolved path when it names an existing regular file
             (or, unless *file_only*, a directory), otherwise ``None``.
+
+        Raises:
+            kiss.core.guest.Refused: For a guest, when *raw_path* is
+                outside what the guest may read
+                (:func:`kiss.core.guest.readable`).  It is refused by
+                the path as asked, before anything is looked at there,
+                so the answer tells neither whether the path exists
+                nor where a link in it leads.  A candidate the guest
+                may not read (a pending worktree, the repository of a
+                removed one) is passed over instead: it is not what
+                was asked for.
         """
         try:
-            path = Path(os.path.expanduser(raw_path))
+            path = Path(_expand_user(raw_path))
+            refusal = guest.readable(str(Path(work_dir, path)), work_dir)
+            if refusal:
+                raise guest.Refused(refusal)
             if path.is_absolute() or not work_dir:
                 # Resolved first: ``..`` must leave the worktree as written.
                 candidates = [remap_vanished_worktree(path.resolve())]
@@ -8702,8 +9149,8 @@ class RemoteAccessServer:
                     candidates.append(Path(wt_dir) / path)
             for candidate in candidates:
                 resolved = candidate.resolve()
-                if resolved.is_file() or (
-                    not file_only and resolved.is_dir()
+                if not guest.readable(str(resolved), work_dir) and (
+                    resolved.is_file() or (not file_only and resolved.is_dir())
                 ):
                     return resolved
         except (OSError, ValueError) as exc:
@@ -8749,11 +9196,20 @@ class RemoteAccessServer:
 
         Returns:
             The report's file, or ``None`` when there is none to show.
+
+        Raises:
+            kiss.core.guest.Refused: For a guest, when the path is
+                outside what the guest may read (refused by the path
+                as asked, as in :meth:`_resolve_tab_file`).
         """
         if isinstance(since, bool) or not isinstance(since, (int, float)):
             return None
         try:
-            path = (Path(work_dir) / os.path.expanduser(raw_path)).resolve()
+            asked = Path(work_dir) / _expand_user(raw_path)
+            refusal = guest.readable(str(asked), work_dir)
+            if refusal:
+                raise guest.Refused(refusal)
+            path = asked.resolve()
             merged = self._printer.worktree_merged(tab_id, path, since)
             if merged is False:
                 return None
@@ -8893,7 +9349,7 @@ class RemoteAccessServer:
                     reply["path"] = str(path)
                     reply["name"] = path.name or str(path)
                     reply["isDirectory"] = True
-                    reply["content"] = _directory_listing_text(path)
+                    reply["content"] = _directory_listing_text(path, work_dir)
                     return reply
                 # The type the file's bytes are served as: a download's,
                 # a PDF's or an image's for the viewer tab; text has none.
@@ -8904,7 +9360,7 @@ class RemoteAccessServer:
                 # the read, and the whole of it would land in one frame.
                 preview = not download and path.suffix.lower() in _PREVIEW_SUFFIXES
                 cap = _OPEN_BINARY_MAX_BYTES if mime else _OPEN_FILE_MAX_BYTES
-                with _open_regular_file(path) as f:
+                with _open_regular_file(path, work_dir) as f:
                     data = f.read() if preview else f.read(cap + 1)
                 binary = not mime and b"\0" in data[:8192]
                 if binary:
@@ -8956,6 +9412,11 @@ class RemoteAccessServer:
                 # disk while it was open in the editor.  Its presence is
                 # also what makes the client's editor editable.
                 reply["version"] = _file_version(data)
+            except guest.Refused as exc:
+                # A guest of the machine, outside the folders they may
+                # read: the page shows the sentence in the tab it asked
+                # the file for.
+                reply["error"] = str(exc)
             except OSError as exc:
                 reply["error"] = f"Failed to read {raw_path}: {exc}"
             return reply
@@ -9055,6 +9516,10 @@ class RemoteAccessServer:
                 if path.is_dir():
                     reply["error"] = f"Cannot save a directory: {raw_path}"
                     return reply
+                refusal = guest.writable(str(path), work_dir)
+                if refusal:
+                    reply["error"] = refusal
+                    return reply
                 # The version check and the publish must be one step:
                 # two clients saving the same file with the same stale
                 # stamp would otherwise both pass the check and the
@@ -9065,7 +9530,7 @@ class RemoteAccessServer:
                         # Bounded like _handle_open_file's read: a file
                         # that outgrew the display cap since it was
                         # opened cannot match its stamp anyway.
-                        with _open_regular_file(path) as f:
+                        with _open_regular_file(path, work_dir) as f:
                             current = f.read(_OPEN_FILE_MAX_BYTES + 1)
                         # A file that already holds the text being saved
                         # is no conflict, whatever its stamp: it is this
@@ -9078,14 +9543,19 @@ class RemoteAccessServer:
                             )
                             reply["conflict"] = True
                             return reply
-                    # *path* is resolved inside the tab's folder: a link
-                    # put there since then is replaced, not written through.
-                    atomic_write_text(
-                        path, content, mode=stat_module.S_IMODE(st.st_mode),
-                        follow_symlink=False,
-                    )
+                    if guest.active():
+                        _write_guest_file(path, data, work_dir)
+                    else:
+                        # *path* is resolved inside the tab's folder: a link
+                        # put there since then is replaced, not written through.
+                        atomic_write_text(
+                            path, content, mode=stat_module.S_IMODE(st.st_mode),
+                            follow_symlink=False,
+                        )
                     reply["ok"] = True
                     reply["version"] = _file_version(data)
+            except guest.Refused as exc:
+                reply["error"] = str(exc)
             except OSError as exc:
                 reply["error"] = f"Failed to save {raw_path}: {exc}"
             return reply
@@ -9306,10 +9776,23 @@ class RemoteAccessServer:
                     / "reports"
                     / _share_page_filename(title, chat_id)
                 )
-                # Atomic: a reader with the previous share of this chat
-                # open, or a concurrent share of the same chat from
-                # another client, must never observe a torn page.
-                atomic_write_text(out_path, page, create_mode=0o666, follow_symlink=False)
+                if not guest.active():
+                    # Atomic: a reader with the previous share of this chat
+                    # open, or a concurrent share of the same chat from
+                    # another client, must never observe a torn page.
+                    atomic_write_text(out_path, page, create_mode=0o666, follow_symlink=False)
+                else:
+                    # A guest's page goes into a folder the guest may
+                    # write, through descriptors of the folder and of
+                    # the file themselves: a program of the guest could
+                    # turn ``reports`` into a link to a folder of the
+                    # owner between a check and a write by path.
+                    guest.make_dirs(out_path.parent, work_dir)
+                    fd = guest.open_file(
+                        out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, work_dir,
+                    )
+                    with open(fd, "w", encoding="utf-8") as f:
+                        f.write(page)
                 reply["ok"] = True
                 reply["path"] = str(out_path)
             except Exception as exc:
@@ -9377,6 +9860,12 @@ class RemoteAccessServer:
         database failure yields an ``error`` string in the reply, so
         the share click never silently stalls.
 
+        The sender gets the tasks they may read: all of a chat that is
+        theirs or shared with them, else the tasks of it that were
+        shared with them one by one (``ServerApi.dispatch`` refused a
+        chat, or a ``taskId``, they may read nothing of).  The byte
+        budget is spent on those tasks alone.
+
         Args:
             cmd: The parsed ``shareChatTasks`` command (``chatId``,
                 optional ``tabId``, optional ``taskId``, optional
@@ -9397,6 +9886,7 @@ class RemoteAccessServer:
             "tasks": [],
             "truncated": False,
         }
+        viewer = self._agent_server._sender(cmd).viewer
 
         def _load_tasks() -> tuple[list[dict[str, Any]], bool]:
             if task_id_filter.strip():
@@ -9404,8 +9894,12 @@ class RemoteAccessServer:
                 rows = [row] if row else []
                 truncated = False
             else:
+                # The rows are asked for the tasks the sender may read
+                # (of a chat of which single tasks were shared with
+                # them, those alone): a task that is not theirs takes
+                # nothing of the reply's bytes.
                 rows, truncated = _load_all_chat_events_by_chat_id(
-                    chat_id, _SHARE_TASKS_MAX_REPLY_BYTES,
+                    chat_id, _SHARE_TASKS_MAX_REPLY_BYTES, access.visible_tasks_sql(viewer),
                 )
             # The sub-agent transcripts ride along inside their task's
             # entry, so they share the task's byte budget: the walk
@@ -9483,6 +9977,11 @@ class RemoteAccessServer:
              "workDir": <echo of cmd workDir>,
              "tabId": <echo of cmd tabId>}
 
+        For a guest of the machine a path outside the folders they may
+        read is answered ``false`` like one that names nothing: it
+        becomes no link, and the answer does not tell whether anything
+        is there.
+
         Args:
             cmd: The parsed ``checkPaths`` command (``paths``, optional
                 ``workDir``, ``tabId``).
@@ -9504,10 +10003,11 @@ class RemoteAccessServer:
             for raw_path in raw_paths:
                 if not isinstance(raw_path, str) or not raw_path:
                     continue
-                results[raw_path] = (
-                    self._resolve_tab_file(raw_path, work_dir, tab_id)
-                    is not None
-                )
+                try:
+                    found = self._resolve_tab_file(raw_path, work_dir, tab_id)
+                except guest.Refused:
+                    found = None
+                results[raw_path] = found is not None
             return results
 
         results = await asyncio.to_thread(_check_paths)
@@ -9687,7 +10187,9 @@ class RemoteAccessServer:
                     )
                     return reply
                 reply["path"] = str(path)
-                reply.update(list_directory(path, sort))
+                reply.update(list_directory(path, sort, work_dir))
+            except guest.Refused as exc:
+                reply["error"] = str(exc)
             except Exception as exc:
                 # OSError (unreadable), ValueError (NUL in a name), or
                 # anything else: the view must get a reply either way.
@@ -9737,6 +10239,8 @@ class RemoteAccessServer:
         }
         try:
             reply.update(await asyncio.to_thread(_git_provider_result, provider, work_dir, *args))
+        except guest.Refused as exc:
+            reply["error"] = str(exc)
         except Exception as exc:
             reply["error"] = f"{type(exc).__name__}: {exc}"
         await self._reply_direct(endpoint, reply, reply_type)
@@ -9773,13 +10277,13 @@ class RemoteAccessServer:
         """
         from kiss.server.explorer import git_status
 
-        tab_id = self._cmd_str(cmd, "tabId")
+        task_worktree = self._printer.worktree_dir_for_tab(self._cmd_str(cmd, "tabId"))
+        # The tab id is the page's word: a guest is told of a worktree
+        # they may read, never of the one another user's tab works in.
+        if task_worktree and guest.readable(task_worktree, self._cmd_work_dir(cmd)):
+            task_worktree = ""
         await self._git_reply(
-            cmd,
-            endpoint,
-            "gitStatus",
-            git_status,
-            taskWorktree=self._printer.worktree_dir_for_tab(tab_id),
+            cmd, endpoint, "gitStatus", git_status, taskWorktree=task_worktree,
         )
 
     async def _handle_git_log(
@@ -9916,7 +10420,7 @@ class RemoteAccessServer:
         also serves an entry that does not exist yet (a rename target),
         which :meth:`_resolve_tab_file` -- existing paths only -- cannot.
         """
-        path = Path(os.path.expanduser(raw))
+        path = Path(_expand_user(raw))
         if not path.is_absolute() and work_dir:
             path = Path(work_dir) / path
         return os.path.normpath(str(path))
@@ -10007,7 +10511,11 @@ class RemoteAccessServer:
                 # as its target (see _abs_cmd_path).  Every path an
                 # action touches must lie under the Explorer's root:
                 # the menu edits the workspace on screen, not the host.
+                # By name first: nothing outside the root is looked at,
+                # so no answer tells what exists elsewhere on the machine.
                 path = self._abs_cmd_path(raw_path, work_dir)
+                if not self._inside(path, work_dir):
+                    return {"error": f"Not inside the workspace: {raw_path}"}
                 if not os.path.lexists(path):
                     return {"error": f"Not found: {raw_path}"}
                 # The entry is acted on as itself (delete / rename /
@@ -10021,6 +10529,8 @@ class RemoteAccessServer:
                     if not raw_dest:
                         return {"error": "No destination given"}
                     dest = self._abs_cmd_path(raw_dest, work_dir)
+                    if not self._inside(dest, work_dir):
+                        return {"error": f"Not inside the workspace: {raw_dest}"}
                     if action != "rename" and not os.path.lexists(dest):
                         return {"error": f"Not found: {raw_dest}"}
                     # A paste destination folder is entered, a compared
@@ -10044,6 +10554,8 @@ class RemoteAccessServer:
                 )
                 result.setdefault("path", path)
                 return result
+            except guest.Refused as exc:
+                return {"error": str(exc)}
             except Exception as exc:
                 return {"error": f"{action} failed: {exc}"}
 
@@ -10125,7 +10637,9 @@ class RemoteAccessServer:
         attached to no running task, or to a task whose history row is
         not allocated yet, replies ``exists: false`` with empty content
         and no estimate — the client renders that as an empty subpanel
-        rather than an error.
+        rather than an error.  So does the tab of somebody who may not
+        read the task; ``refresh`` counts for those who may send the
+        task a message (its own user, or ``full`` on it).
 
         Args:
             cmd: The parsed ``getTaskUpdate`` command (``tabId``,
@@ -10157,14 +10671,26 @@ class RemoteAccessServer:
         # has allocated its history row (``agent_task_allocated`` re-keys
         # it); until then a reused tab's agent still reports the PREVIOUS
         # task's id, which must not be shown or re-run as this task's.
+        agent_server = self._agent_server
         if (
             state is not None
             and state.is_task_active
             and task_id
             and state.task_id == task_id
+            # Somebody who may not read the task learns nothing of it.
+            and await asyncio.to_thread(agent_server._may_follow, tab_id, state)
         ):
+            # The update is part of the task: its agent runs for the user
+            # the task runs for (a guest's in that guest's context,
+            # whoever asks), and only who may send the task a message has
+            # it run ahead of its time.
+            runner = agent_server._tab_viewer(state.tab_id)
+            ctx = None if runner.owner else user_store.default().context(runner.user)
+            force = force and not await asyncio.to_thread(
+                agent_server._drive_refusal, agent_server._sender(cmd), tab_id, state,
+            )
             update = await asyncio.to_thread(
-                self._task_updates.poll, task_id, agent, force,
+                user_context.run_in, ctx, self._task_updates.poll, task_id, agent, force,
             )
             reply["taskId"] = task_id
             reply.update(update.payload())
@@ -10198,13 +10724,23 @@ class RemoteAccessServer:
         :meth:`_deferred_restart_loop` to finish once the tasks are
         done; an installer that gets none from an older daemon tells
         the user to re-run it instead.
+
+        The owner and the programs of this machine are told every task
+        that runs here, whoever it runs for: a restart ends them all.  A
+        guest is told the tasks that guest may follow, and nothing
+        about the machine's restart.
         """
-        active_tabs = _snapshot_active_tabs()
+        if user_context.current() is None:
+            active_tabs = _snapshot_active_tabs()
+            pending = str(self._restart_pending_path())
+        else:
+            active_tabs = await asyncio.to_thread(self._agent_server._active_tabs)
+            pending = ""
         await self._reply_direct(endpoint, {
             "type": "activeTasksResponse",
             "count": len(active_tabs),
             "tabs": active_tabs,
-            "restartPendingFile": str(self._restart_pending_path()),
+            "restartPendingFile": pending,
         }, "activeTasksQuery")
 
 
@@ -10862,23 +11398,31 @@ class RemoteAccessServer:
         # what was typed since, not the whole list again.  The model
         # list echoes the ``generation`` the page stamped its ``ready``
         # with, as a ``getModels`` reply does: the page tells by it an
-        # answer asked before the user's latest pick.
+        # answer asked before the user's latest pick.  Every command
+        # built here is its ``ready``'s sender's (``_sender_stamps``):
+        # a guest is told their own models, history and settings.
+        stamps = _sender_stamps(cmd)
+        owner = stamps["isOwner"] is True
         await self._run_cmd({
             "type": "getModels", "connId": conn_id,
-            "generation": request_generation(cmd),
+            "generation": request_generation(cmd), **stamps,
         })
         await self._run_cmd({
             "type": "getInputHistory", "connId": conn_id,
-            "since": cmd.get("inputHistorySince"),
+            "since": cmd.get("inputHistorySince"), **stamps,
         })
+        # ``getMyModels`` is the owner's alone (the custom models, with
+        # their API keys): :meth:`_run_cmd` does not run it for a guest.
         for init_cmd in ("getConfig", "getMyModels", "getSeaCommands"):
-            await self._run_cmd({"type": init_cmd, "connId": conn_id})
+            await self._run_cmd({"type": init_cmd, "connId": conn_id, **stamps})
         await self._reply_direct(websocket, {"type": "tasks_updated"}, "ready tasks_updated nudge")
         # A browser tab is open on every surface while its page lives
         # and on none once it closes: the snapshot lets this
         # (re)connecting client add the live ones and drop any it kept
-        # from before a disconnect or a daemon restart.
-        self._agent_server.browser_tabs.send_snapshot(conn_id)
+        # from before a disconnect or a daemon restart.  The browser is
+        # the machine's, and what it shows the owner's to see.
+        if owner:
+            self._agent_server.browser_tabs.send_snapshot(conn_id)
         await self._send_welcome_info(conn_id)
         # The Inject promptlets and the tips: the daemon owns both files
         # (and the opt-out marker), so every surface paints them from
@@ -10893,7 +11437,7 @@ class RemoteAccessServer:
         # dismissal's ``close`` and put the toast back
         # (``ServerApi.dismiss_notice``).
         await asyncio.to_thread(broadcast_tricks_data, self._printer, conn_id)
-        for bootstrap in await asyncio.to_thread(self._bootstrap_events):
+        for bootstrap in await asyncio.to_thread(self._bootstrap_events, owner):
             if bootstrap.get("id") not in self._server_api.dismissed_notices:
                 broadcast_to_conn(self._printer, bootstrap, conn_id)
         await self._reply_direct(
@@ -10951,7 +11495,7 @@ class RemoteAccessServer:
             for target in targets:
                 resume: dict[str, Any] = {
                     "type": "resumeSession", "chatId": rt_chat,
-                    "tabId": rt_id, "replayConnId": target,
+                    "tabId": rt_id, "replayConnId": target, **stamps,
                 }
                 if not adopted and rt_id != tab_id:
                     resume["deferred"] = True
@@ -10965,7 +11509,10 @@ class RemoteAccessServer:
                 if rt_task:
                     resume["taskId"] = rt_task
                 await self._run_cmd(resume)
-        self._server_api._spawn_reply(self._send_signin(conn_id))
+        # The brand's sign-in is the machine's: its window sends commands
+        # that are refused a guest, who is not shown it.
+        if owner:
+            self._server_api._spawn_reply(self._send_signin(conn_id))
 
     async def _open_path_only_prompt(
         self, cmd: dict[str, Any], endpoint: Any, tab_id: str, work_dir: str,
@@ -11003,9 +11550,14 @@ class RemoteAccessServer:
         if not trimmed or "\n" in trimmed:
             return False
         # Path stats (and possibly a slow filesystem) stay off the loop.
-        path = await asyncio.to_thread(
-            self._resolve_tab_file, trimmed, work_dir, tab_id, True,
-        )
+        try:
+            path = await asyncio.to_thread(
+                self._resolve_tab_file, trimmed, work_dir, tab_id, True,
+            )
+        except guest.Refused:
+            # Outside what a guest may read (``/help`` is such a path):
+            # no file to open, a prompt like any other.
+            return False
         if path is None:
             return False
         # Checked after the thread hop, right before the reply: a run
@@ -11025,7 +11577,7 @@ class RemoteAccessServer:
             opened["promptId"] = cmd["promptId"]
         await self._reply_direct(endpoint, opened, "submit")
         await self._handle_open_file(
-            {"path": str(path), "workDir": work_dir, "tabId": tab_id},
+            {**_sender_stamps(cmd), "path": str(path), "workDir": work_dir, "tabId": tab_id},
             endpoint,
         )
         return True
@@ -11115,7 +11667,6 @@ class RemoteAccessServer:
             attachments = attachments[:_MAX_ATTACHMENTS]
         # NOTE: no setTaskText here — the common run path (_cmd_run)
         # broadcasts it for every origin.
-        self._printer.broadcast({"type": "status", "running": True, "tabId": tab_id})
         run_cmd: dict[str, Any] = {
             "type": "run",
             "prompt": prompt,
@@ -11174,6 +11725,15 @@ class RemoteAccessServer:
             # whichever tab sends them (``_voice_chat_run_locked``).
             run_cmd["chatId"] = await asyncio.to_thread(voice_chat_id)
             run_cmd["voiceChat"] = True
+        if "isOwner" in cmd:
+            # The other stamp of ``ServerApi.dispatch``, next to ``user``:
+            # whether the sender owns this machine.
+            run_cmd["isOwner"] = cmd["isOwner"]
+        # The tab is shown running from here on, unless the prompt is not
+        # its sender's to send where it goes (a chat shared read-only):
+        # ``_cmd_run`` then gives it back, and nothing was announced.
+        if not await asyncio.to_thread(self._agent_server._prompt_refusal, run_cmd):
+            self._printer.broadcast({"type": "status", "running": True, "tabId": tab_id})
         await self._run_cmd(run_cmd)
 
     def _spawn_cloudflared(
@@ -11494,7 +12054,7 @@ class RemoteAccessServer:
         self._users_changed(always=True)
         return self._tunnel_status()
 
-    def _add_allowed_user(self, email: object, digest: str) -> dict[str, Any]:
+    def _add_allowed_user(self, email: object, user: str, is_owner: bool) -> dict[str, Any]:
         """Let the person with the address *email* sign in to this machine, as its owner asks.
 
         What the ``+`` of the Users subpanel sends.  The address joins
@@ -11506,21 +12066,24 @@ class RemoteAccessServer:
 
         Args:
             email: What the ``addAllowedUser`` command carries.
-            digest: The digest of the session token that admitted the
-                sender's connection; empty for a connection of the owner.
+            user: The sender's address, as ``ServerApi.dispatch``
+                stamped the command.
+            is_owner: Whether the sender is the owner of this machine,
+                by the same stamp.
 
         Returns:
-            The ``users`` event of the sender's connection after the
-            change, naming the command's ``email`` ("" for one that is
-            no string).  It carries an ``error``, and nothing changed,
-            when the sender is not the owner, nobody is signed in to
-            the tunnel server, *email* is no e-mail address,
+            The ``users`` event of the sender (:meth:`_users_event`)
+            after the change, naming the command's ``email`` ("" for
+            one that is no string).  It carries an ``error``, and
+            nothing changed, when the sender is not the owner, nobody
+            is signed in to the tunnel server, *email* is no e-mail
+            address,
             :data:`users.MAX_ALLOWED_USERS
             <kiss.server.users.MAX_ALLOWED_USERS>` users are allowed
             already or the settings could not be written.
         """
         error = ""
-        if digest:
+        if not is_owner:
             error = users.OWNER_ONLY
         elif not self._users.owner():
             error = users.NO_OWNER
@@ -11534,7 +12097,10 @@ class RemoteAccessServer:
                 error = f"Could not save the allowed users: {exc}"
             else:
                 self._users_changed()
-        event = {**self._users_event(digest), "email": email if isinstance(email, str) else ""}
+        event = {
+            **self._users_event(user, is_owner),
+            "email": email if isinstance(email, str) else "",
+        }
         if error:
             event["error"] = error
         return event
@@ -12340,7 +12906,7 @@ class RemoteAccessServer:
     async def _watchdog(self) -> None:
         """Unified periodic watchdog (runs every :data:`TUNNEL_CHECK_INTERVAL`).
 
-        Each tick performs eight checks:
+        Each tick performs nine checks:
 
         1. **Tunnel health** — if the ``cloudflared`` process died
            (e.g. macOS killed it during sleep), restart it.
@@ -12377,6 +12943,9 @@ class RemoteAccessServer:
         8. **TLS certificate** — re-issue and hot-load the
            auto-generated server certificate when the LAN IPs changed
            or it is expiring (:meth:`_refresh_tls_cert`).
+        9. **Guests' stores** — tell the owner's pages when a store
+           could not be sealed, and when it could at last
+           (:meth:`_watchdog_unsealed_stores`).
         """
         while True:
             await asyncio.sleep(TUNNEL_CHECK_INTERVAL)
@@ -12421,6 +12990,10 @@ class RemoteAccessServer:
                 await self._watchdog_ping_clients()
             except Exception:
                 logger.debug("Watchdog WS ping error", exc_info=True)
+            try:
+                await self._watchdog_unsealed_stores()
+            except Exception:
+                logger.debug("Watchdog guest-store check error", exc_info=True)
             if sys.platform != "darwin":
                 continue
             try:
@@ -12846,11 +13419,70 @@ class RemoteAccessServer:
             ThreadPoolExecutor(max_workers=_EXECUTOR_WORKERS, thread_name_prefix="kiss-web"),
         )
 
+    def _start_guest_services(self) -> None:
+        """Make this daemon ready for guests, before it serves a connection.
+
+        :mod:`kiss.server.access` learns who the owner and the guests
+        are.  The backstops of :func:`kiss.core.guest.install` go in: a
+        thread started for a guest stays in that guest's context, a
+        program started for a guest outside the sandbox is refused, and
+        the folders shared with a guest in full mode count as work
+        folders.  Every store a daemon before this one left open (a
+        crash, a kill) is sealed, and the thread that seals the stores
+        nobody uses starts.  Blocking, a large store takes seconds to
+        seal: callers run it off the event loop.
+        """
+        with self._guest_services_lock:
+            self._serves_guests = True
+            access.set_roster(self._users)
+            guest.install(shared_folders=_shared_work_folders)
+            stores = user_store.default()
+            stores.recover()
+            stores.start()
+
+    def _stop_guest_services(self) -> None:
+        """Seal every guest's store and end what :meth:`_start_guest_services` started.
+
+        Called once everything that works in a store has stopped (the
+        tasks, the shells, the browsers).  A store that cannot be sealed
+        stays open on disk: the next daemon tries again at its start and
+        tells the owner (:func:`_unsealed_stores_notice`).  Blocking.
+        Idempotent, and nothing for a server that started none of it:
+        the stores and the roster are the process's, and another server
+        of this process may be using them (an embedder's, a test's).
+        """
+        with self._guest_services_lock:
+            if not self._serves_guests:
+                return
+            self._serves_guests = False
+            stores = user_store.default()
+            stores.stop()
+            stores.seal_all()
+            if access._roster is self._users:
+                access.set_roster(None)
+
+    async def _watchdog_unsealed_stores(self) -> None:
+        """Tell the owner's pages when the stores that could not be sealed change.
+
+        The pages get the notice of the stores that lie open
+        (:func:`_unsealed_stores_notice`) when one joins or leaves
+        them, and its ``close`` once all are sealed.  A page that
+        connects later gets the notice with its ``ready``
+        (:meth:`_owner_notices`).
+        """
+        unsealed = await asyncio.to_thread(user_store.default().unsealed)
+        if unsealed != self._unsealed_told:
+            self._unsealed_told = unsealed
+            self._printer.broadcast_to_user("", _unsealed_stores_notice(unsealed))
+
     async def _setup_server(self) -> None:
         """Shared setup for both blocking and async server start.
 
         Binds the WebSocket server, starts the tunnel (if enabled),
-        saves the URL file, and starts watchdog tasks.
+        saves the URL file, and starts watchdog tasks.  Before the bind
+        it makes the daemon ready for guests
+        (:meth:`_start_guest_services`): a connection is served as soon
+        as a listener is bound.
         """
         self._attach_loop()
         # No database write may run here: the legacy side-channel stamp
@@ -12873,6 +13505,7 @@ class RemoteAccessServer:
             browser_tabs = self._agent_server.browser_tabs
             set_browser_tab_opener(browser_tabs.open_for_user, browser_tabs.waits_for_user)
             tab_mirror.set_mirrors(browser_tabs)
+            await asyncio.to_thread(self._start_guest_services)
             await self._bind_listeners()
         except BaseException:
             # Rollback (F4-04): a TLS/WSS/tunnel failure or a
@@ -12882,9 +13515,12 @@ class RemoteAccessServer:
             # Then the services.d helpers and the SEA-registry watcher
             # _bind_listeners started, off the loop: stopping a helper
             # that ignores SIGTERM waits STOP_GRACE_SECONDS before the
-            # SIGKILL, and the watcher stop joins its poller.
+            # SIGKILL, and the watcher stop joins its poller.  The
+            # guests' stores go last (a start cancelled while it sealed
+            # is waited for, then undone).
             await asyncio.to_thread(self._services.stop)
             await asyncio.to_thread(self._stop_sea_command_watcher)
+            await asyncio.to_thread(self._stop_guest_services)
             raise
 
     def _close_partial_setup(self) -> None:
@@ -13044,6 +13680,7 @@ class RemoteAccessServer:
             self._ws_server = await self._serve_wss(self.host)
             self.port = _bound_loopback(self._ws_server)[1]
             self._local_url = f"http://localhost:{self.port}"
+            guest.set_blocked_ports([self.port])
 
     async def _watchdog_reclaim_loopback(self) -> None:
         """Retry :meth:`_bind_loopback_alias` while another process holds ``127.0.0.1``.
@@ -13180,6 +13817,12 @@ class RemoteAccessServer:
             )
             raise SystemExit(2)
         self._listened = True
+        # Before the first connection is served (this task has not
+        # yielded since the bind): no guest's program may connect to
+        # the daemon's own port, whatever the owner setting
+        # ``guest_tcp_ports`` lets through.  Over loopback it would be
+        # taken for the owner.
+        guest.set_blocked_ports([self.port])
         await self._bind_loopback_alias_or_repick_port(ephemeral)
         # Local clients (``run_agent`` and other ``daemon_client``
         # runs) may connect from here on: the endpoint file is written before
@@ -13350,7 +13993,7 @@ class RemoteAccessServer:
         sea_commands.start_registry_watcher()
 
     def _on_sea_commands_changed(self, commands: list[str]) -> None:
-        """Broadcast the new SEA slash-command list to every client.
+        """Send the new SEA slash-command list to every connected user.
 
         Building the event reads the command usage from history.db,
         which a write-locked database stalls for its busy timeout.  A
@@ -13359,22 +14002,41 @@ class RemoteAccessServer:
         so that notification is built on a worker thread, from the
         registry as it is by then rather than an older snapshot.
 
+        The rescan may be a guest's (a task of theirs that names a
+        command the registry has not seen): what goes to every user
+        is built outside that guest's context, on a thread started
+        for nobody (:meth:`_send_sea_commands`).
+
         Args:
             commands: The sorted command names after a registry change.
         """
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            self._printer.broadcast(sea_commands_event(commands))
-            return
-        threading.Thread(
-            target=self._broadcast_current_sea_commands,
-            name="kiss-sea-commands-broadcast",
-            daemon=True,
-        ).start()
+        with user_context.use(None):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                self._send_sea_commands(commands)
+                return
+            threading.Thread(
+                target=self._broadcast_current_sea_commands,
+                name="kiss-sea-commands-broadcast",
+                daemon=True,
+            ).start()
+
+    def _send_sea_commands(self, names: list[str]) -> None:
+        """Send each connected user the SEA slash-command list *names*.
+
+        The commands a user ran lately and often come first in the
+        composer's ``/`` popup: each user's event ranks them by that
+        user's own runs, as the reply to their ``getSeaCommands`` does.
+
+        Args:
+            names: The registered command names.
+        """
+        for user, viewer in self._printer.connected_viewers().items():
+            self._printer.broadcast_to_user(user, sea_commands_event(names, viewer))
 
     def _broadcast_current_sea_commands(self) -> None:
-        """Broadcast the registry's current SEA slash-command list (worker thread).
+        """Send the registry's current SEA slash-command list to every user (worker thread).
 
         The registry is re-read after every send and the event rebuilt
         and re-sent while it changed: a rescan published during the slow
@@ -13387,7 +14049,7 @@ class RemoteAccessServer:
 
         names = sea_commands.list_commands()
         while True:
-            self._printer.broadcast(sea_commands_event(names))
+            self._send_sea_commands(names)
             current = sea_commands.list_commands()
             if current == names:
                 return
@@ -13541,11 +14203,15 @@ class RemoteAccessServer:
             loop = self._loop
             if loop is not None and loop.is_running():
                 try:
-                    threading.Thread(
-                        target=self._shutdown_on_sigterm,
-                        name="kiss-sigterm-shutdown",
-                        daemon=True,
-                    ).start()
+                    # The signal lands in whatever the main thread is
+                    # doing, a guest's command included: the shutdown
+                    # is the machine's, its thread started for nobody.
+                    with user_context.use(None):
+                        threading.Thread(
+                            target=self._shutdown_on_sigterm,
+                            name="kiss-sigterm-shutdown",
+                            daemon=True,
+                        ).start()
                     return
                 except Exception:
                     # Thread exhaustion is exactly when an operator
@@ -14053,8 +14719,10 @@ class RemoteAccessServer:
         that would end it), the
         SEA-registry watcher, the ``@``-picker's file-index worker
         (joined after its queue is closed: ``stop_async`` used to leave
-        it blocked on the queue, retaining the server, L2-2) and the
-        ghost-text autocomplete worker (the same, L2-1).  Every step is
+        it blocked on the queue, retaining the server, L2-2), the
+        ghost-text autocomplete worker (the same, L2-1) and, last, once
+        nothing works in a guest's store any more, the stores: each is
+        sealed (:meth:`_stop_guest_services`).  Every step is
         idempotent: the SIGTERM thread runs the first three early.
         """
         from kiss.server import talk_player
@@ -14077,6 +14745,7 @@ class RemoteAccessServer:
         self._stop_sea_command_watcher()
         self._agent_server._file_index.stop()
         self._agent_server._stop_complete_worker()
+        self._stop_guest_services()
 
     async def start_async(self) -> None:
         """Start the server asynchronously (for use in existing event loops).

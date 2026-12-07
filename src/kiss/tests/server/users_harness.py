@@ -30,6 +30,7 @@ import websockets
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.typing import Origin
 
+from kiss.core import sandbox
 from kiss.core.user_config import save_config
 from kiss.server import visitor_login, web_server
 from kiss.server.web_server import RemoteAccessServer
@@ -43,6 +44,18 @@ GUEST = "guest@example.org"
 """A user the owner lets sign in."""
 EVENT_SECONDS = 30.0
 """How long a page waits for an event it expects."""
+
+needs_sandbox = pytest.mark.skipif(
+    sandbox.available() != "", reason=f"no sandbox on this machine: {sandbox.available()}"
+)
+"""Mark of a test in which a guest's task runs or a guest's command opens the guest's store.
+
+A machine that cannot confine a guest's programs (Windows has no sandbox) turns both down
+with ``sandbox.available()`` as the reason, the task where it starts
+(``task_runner._sender_context``) and the command at the door (``sorcar._held``), before
+anything such a test is about.  The tests of what a guest is shown or refused without
+either run on every machine.
+"""
 
 
 class Page:
@@ -58,9 +71,14 @@ class Page:
         self.socket = socket
         self.credential = credential
 
-    async def send(self, kind: str, **fields: Any) -> None:
-        """Send the command *kind* with *fields* and the credential."""
-        await self.socket.send(json.dumps({"type": kind, **fields, "password": self.credential}))
+    async def send(self, kind: str = "", /, **fields: Any) -> None:
+        """Send the command *kind* with *fields* and the credential.
+
+        The command is named by position, so that one of its fields can be
+        called ``kind`` (a ``setShare``), or as ``kind=`` when none is.
+        """
+        name = kind or fields.pop("kind")
+        await self.socket.send(json.dumps({"type": name, **fields, "password": self.credential}))
 
     async def event(self, kind: str, /, **fields: Any) -> dict[str, Any]:
         """Return the next event of type *kind* whose *fields* are as given.

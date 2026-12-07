@@ -106,7 +106,7 @@ from kiss.agents.sorcar.web_stealth import (
     virtual_display,
 )
 from kiss.core.browser_handoff import is_headless_environment
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.core.default_browser import ResolvedBrowser, resolve_browser
 from kiss.core.locked import locked_call
 from kiss.core.tool_interrupt import call_without_injection
@@ -1302,7 +1302,7 @@ class BrowserTabService:
         # Nobody looks at its own window when it is headless or on Xvfb.
         self._unattended = headless or display is not None
         # Chrome's question before it opens a desktop application's link.
-        env = external_app_guard(True, kiss_home() / SHIM_DIR_NAME)
+        env = external_app_guard(True, machine_home() / SHIM_DIR_NAME)
         if display:
             env["DISPLAY"] = display
         return await playwright.chromium.launch_persistent_context(

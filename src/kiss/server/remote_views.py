@@ -790,8 +790,12 @@ class RemoteViews:
         One ``browserTabs`` flagged ``remote`` lists the pages of every
         machine; the surface drops every remote tab not in it.  Copied
         and delivered under every stream's lock, so no close or open
-        relayed meanwhile is told out of order.
+        relayed meanwhile is told out of order.  The machines are the
+        owner's, and so is what their pages show: a guest's connection
+        is told nothing.
         """
+        if conn_id in self._backend._printer.guest_conns:
+            return
         with self._lock, contextlib.ExitStack() as held:
             tabs: list[dict[str, Any]] = []
             for stream in self._streams.values():

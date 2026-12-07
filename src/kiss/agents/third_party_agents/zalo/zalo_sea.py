@@ -16,12 +16,15 @@ Usage::
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
 import queue
 import sys
 import threading
+from functools import partial
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
@@ -41,6 +44,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ToolMethodBackend,
     channel_main,
 )
+from kiss.core import guest
 from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
 
@@ -51,6 +55,9 @@ _DEFAULT_WEBHOOK_PORT = 18082
 _ZALO_DIR = kiss_home() / "third_party_agents" / "zalo"
 _API_BASE = "https://openapi.zalo.me/v2.0/oa"
 _config = ChannelConfig(_ZALO_DIR, ("access_token",))
+# The ``opener`` of a local file the agent names to upload: ``os.open`` for the
+# owner; a guest's file (:mod:`kiss.core.guest`) is one the guest may read.
+_open_for_user = partial(guest.open_file, work_dir="")
 
 
 class ZaloSea(ChannelSea):
@@ -76,12 +83,49 @@ class ZaloSea(ChannelSea):
         return tools + ZaloAgent()._get_tools()
 
 
+def _signed_by_zalo(oa_secret_key: str, body: bytes, signature: str) -> bool:
+    """Return whether *signature* is Zalo's ``X-ZEvent-Signature`` header of *body*.
+
+    Zalo signs every webhook event with the OA secret key: the header is
+    ``mac=`` followed by the hex SHA-256 of app id + request body +
+    timestamp + OA secret key, where the app id and the timestamp are the
+    event's own ``app_id`` and ``timestamp`` fields.  Without an OA
+    secret key nothing can be verified, so nothing is accepted; neither
+    is a body that is no JSON object or whose fields cannot be encoded.
+
+    Args:
+        oa_secret_key: The stored OA secret key ("" when none is stored).
+        body: The raw request body.
+        signature: The request's ``X-ZEvent-Signature`` header ("" when absent).
+    """
+    if not oa_secret_key:
+        return False
+    try:
+        event = json.loads(body)
+        if not isinstance(event, dict):
+            return False
+        signed = b"".join(
+            [
+                str(event.get("app_id", "")).encode(),
+                body,
+                str(event.get("timestamp", "")).encode(),
+                oa_secret_key.encode(),
+            ]
+        )
+    except (ValueError, RecursionError):
+        return False
+    expected = hashlib.sha256(signed).hexdigest()
+    return hmac.compare_digest(expected.encode(), signature.removeprefix("mac=").encode())
+
+
 def _scrub_config_token() -> None:
     """Remove a vault-migrated ``access_token`` from config.json.
 
-    Finishes the Muse migration automatically: the non-secret ``oa_id``
-    metadata is kept and the file is deleted when nothing but the token
-    was stored.
+    Finishes the Muse migration automatically: the ``oa_id`` metadata and
+    the ``oa_secret_key`` (the inbound webhook-verification key) are kept
+    and the file is deleted when nothing but the token was stored.  What
+    is kept is written back as stored: as text, a ``true`` or a number in
+    the key's place would become a string, and so a key anyone can guess.
     """
     try:
         cfg = json.loads(_config.path.read_text())
@@ -89,7 +133,7 @@ def _scrub_config_token() -> None:
         return
     if not isinstance(cfg, dict) or "access_token" not in cfg:
         return
-    kept = {k: str(v) for k, v in cfg.items() if k != "access_token" and v}
+    kept = {k: v for k, v in cfg.items() if k != "access_token" and v}
     if kept:
         from kiss.agents.third_party_agents._channel_agent_utils import save_json_config
 
@@ -220,19 +264,37 @@ class ZaloChannelBackend(ToolMethodBackend):
                 return False
             self._access_token = cfg["access_token"]
             self._oa_id = cfg.get("oa_id", "")
+        if not _config.load_secret("oa_secret_key"):
+            self._connection_info = (
+                "No Zalo OA secret key stored, so webhook events cannot be verified: "
+                "run authenticate_zalo(access_token=..., oa_secret_key=...)."
+            )
+            return False
         self._connection_info = "Zalo OA configured"
         if not self._start_webhook_server():  # pragma: no branch
             return False
         return True
 
     def _start_webhook_server(self, port: int = _DEFAULT_WEBHOOK_PORT) -> bool:
-        """Start the webhook HTTP server."""
+        """Start the webhook HTTP server; it queues only events signed with the OA secret key.
+
+        The key is read from the config for each event, so replacing or
+        removing it holds for a running listener.
+        """
         backend = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", 0))
                 body = self.rfile.read(length)
+                if not _signed_by_zalo(
+                    _config.load_secret("oa_secret_key"),
+                    body,
+                    self.headers.get("X-ZEvent-Signature", ""),
+                ):
+                    self.send_response(401)
+                    self.end_headers()
+                    return
                 try:
                     data = json.loads(body)
                     event_name = data.get("event_name", "")
@@ -478,13 +540,14 @@ class ZaloChannelBackend(ToolMethodBackend):
         """Upload an image file to Zalo.
 
         Args:
-            file_path: Local path to the image file.
+            file_path: Local path to the image file (for a guest of the
+                machine, the absolute path of a file the guest may read).
 
         Returns:
             JSON string with ok status and attachment_id.
         """
         try:
-            with open(file_path, "rb") as f:
+            with open(file_path, "rb", opener=_open_for_user) as f:
                 resp = self._http.post(
                     f"{self._api_base()}/upload/image",
                     headers=self._headers(),
@@ -500,7 +563,9 @@ class ZaloChannelBackend(ToolMethodBackend):
             return json.dumps({"ok": False, "error": str(e)})
 
 
-def _muse_authenticate(backend: ZaloChannelBackend, access_token: str, oa_id: str) -> str:
+def _muse_authenticate(
+    backend: ZaloChannelBackend, access_token: str, oa_id: str, oa_secret_key: str, app_id: str = ""
+) -> str:
     """Enroll a Zalo OA token into the Muse vault once Zalo accepts it.
 
     A direct ``GET /getoa`` (:func:`probe_credential`) checks the token
@@ -509,17 +574,20 @@ def _muse_authenticate(backend: ZaloChannelBackend, access_token: str, oa_id: st
     :func:`enroll_credential` store the token as a header-kind
     credential (Zalo's ``access_token`` request header; the store
     atomically replaces any previous vault entry and the token never
-    reaches ``config.json``) together with the non-secret ``oa_id``
-    metadata (or the file's removal), under the config lock: a failed
-    metadata write leaves the vault untouched, and a refused store puts
-    the old file back, so the old token stays paired with the old
-    ``oa_id``.  A daemon failure after the probe is reported without
-    clearing the vault: whichever credential it holds is worth keeping.
+    reaches ``config.json``) together with the ``oa_id`` and
+    ``oa_secret_key`` metadata (or the file's removal), under the config
+    lock: a failed metadata write leaves the vault untouched, and a
+    refused store puts the old file back, so the old token stays paired
+    with the old ``oa_id``.  A daemon failure after the probe is reported
+    without clearing the vault: whichever credential it holds is worth
+    keeping.
 
     Args:
         backend: The agent's Zalo backend to (re)wire.
         access_token: Zalo OA access token.
         oa_id: Optional Official Account ID metadata.
+        oa_secret_key: Optional OA secret key (inbound verification).
+        app_id: Optional application ID bound to the signing key.
 
     Returns:
         JSON string with the validation result.
@@ -532,10 +600,15 @@ def _muse_authenticate(backend: ZaloChannelBackend, access_token: str, oa_id: st
     oa, _ = probe_credential(f"{backend._api_base()}/getoa", {"access_token": access_token})
     if not (isinstance(oa, dict) and oa.get("error") == 0):
         return json.dumps({"ok": False, "error": "Could not verify credentials."})
+    metadata = {
+        k: v
+        for k, v in (("oa_id", oa_id), ("app_id", app_id), ("oa_secret_key", oa_secret_key))
+        if v
+    }
     try:
         enroll_credential(
             _config.path,
-            {"oa_id": oa_id} if oa_id else None,
+            metadata or None,
             "zalo",
             {"kind": "header", "header": "access_token", "token": access_token},
         )
@@ -593,7 +666,9 @@ class ZaloAgent(BaseChannelAgent):
                 return (
                     "Not authenticated with Zalo. Use authenticate_zalo(access_token=...) "
                     "to configure. Get a token from https://developers.zalo.me/ — "
-                    "create an Official Account app and find the access token in its settings."
+                    "create an Official Account app and find the access token in its settings. "
+                    "To receive messages, pass oa_secret_key=... (the OA secret key of the "
+                    "app's webhook settings) as well: webhook events are verified with it."
                     + "\n"
                     + portal_handoff("https://developers.zalo.me/")
                 )
@@ -608,28 +683,50 @@ class ZaloAgent(BaseChannelAgent):
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
 
-        def authenticate_zalo(access_token: str, oa_id: str = "") -> str:
+        def authenticate_zalo(
+            access_token: str, oa_id: str = "", oa_secret_key: str = "", app_id: str = ""
+        ) -> str:
             """Store and validate Zalo OA credentials.
 
             Args:
                 access_token: Zalo OA access token from developer portal.
-                oa_id: Official Account ID (optional).
+                oa_id: Official Account ID; empty keeps the stored ID.
+                oa_secret_key: OA secret key of the app's webhook settings; needed to
+                    receive messages (webhook events are verified with it), not to send
+                    them. Empty keeps the stored key only for the same OA and app.
+                app_id: Application ID; empty keeps the stored ID. Changing either ID
+                    without a new key blocks incoming webhooks until a key is given.
 
             Returns:
                 Validation result or error message.
             """
             if not access_token.strip():  # pragma: no branch
                 return "access_token cannot be empty."
+            stored = _config.load_metadata() or {}
+            oa_id = oa_id.strip() or stored.get("oa_id", "")
+            app_id = app_id.strip() or stored.get("app_id", "")
+            oa_secret_key = oa_secret_key.strip()
+            if not oa_secret_key and (oa_id, app_id) == (
+                stored.get("oa_id", ""), stored.get("app_id", "")
+            ):
+                oa_secret_key = _config.load_secret("oa_secret_key")
             from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
             if muse_auth_enabled():
-                return _muse_authenticate(agent._backend, access_token.strip(), oa_id.strip())
+                return _muse_authenticate(
+                    agent._backend, access_token.strip(), oa_id, oa_secret_key, app_id
+                )
             agent._backend._access_token = access_token.strip()
-            agent._backend._oa_id = oa_id.strip()
+            agent._backend._oa_id = oa_id
             try:
                 result = json.loads(agent._backend.get_oa_info())
                 if result.get("ok"):  # pragma: no branch
-                    _config.save({"access_token": access_token.strip(), "oa_id": oa_id.strip()})
+                    cfg = {"access_token": access_token.strip(), "oa_id": oa_id}
+                    if app_id:
+                        cfg["app_id"] = app_id
+                    if oa_secret_key:
+                        cfg["oa_secret_key"] = oa_secret_key
+                    _config.save(cfg)
                     return json.dumps({"ok": True, "message": "Zalo credentials saved."})
                 return json.dumps({"ok": False, "error": "Could not verify credentials."})
             except Exception as e:

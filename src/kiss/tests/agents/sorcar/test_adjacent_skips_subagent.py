@@ -12,6 +12,9 @@ context, but ``_get_adjacent_task_by_chat_id`` (used by the frontend's
 overscroll-driven ``getAdjacentTask`` message) did not, so scrolling
 between two parent tasks A → C would surface the sub-agent row B in
 between.
+
+The navigation also steps over the tasks its asker may not see: a chat
+of which single tasks are shared is walked task by task.
 """
 
 import json
@@ -20,6 +23,7 @@ import tempfile
 import time
 
 import kiss.agents.sorcar.persistence as th
+from kiss.server import access
 
 
 def _redirect(tmpdir: str):
@@ -115,6 +119,27 @@ class TestAdjacentSkipsSubagent:
         prev = th._get_adjacent_task_by_chat_id(chat_id, sub2_id, "prev")
         assert prev is not None
         assert prev["task_id"] == a_id
+
+    def test_prev_and_next_skip_the_tasks_the_asker_may_not_see(self):
+        """With ``visible`` the neighbour is the nearest task of the chat the filter keeps."""
+        owner = access.Viewer("owner@example.org", True)
+        ann = access.Viewer("ann@example.org", False)
+        first, chat_id = th._add_task("first", extra={"user": owner.user})
+        second, _ = th._add_task("second", chat_id=chat_id, extra={"user": owner.user})
+        third, _ = th._add_task("third", chat_id=chat_id, extra={"user": owner.user})
+        for task_id in (first, third):
+            assert access.set_share(owner, "task", task_id, ann.user, "read", [ann.user]) == ""
+        anns = access.visible_tasks_sql(ann)
+
+        nxt = th._get_adjacent_task_by_chat_id(chat_id, first, "next", visible=anns)
+        prev = th._get_adjacent_task_by_chat_id(chat_id, third, "prev", False, visible=anns)
+        assert nxt is not None and prev is not None
+        assert (nxt["task_id"], prev["task_id"]) == (third, first)
+        assert th._get_adjacent_task_by_chat_id(chat_id, third, "next", visible=anns) is None
+        # The chat's owner, like a caller that passes no filter, reaches the task in between.
+        for visible in (access.visible_tasks_sql(owner), th._EVERY_ROW):
+            between = th._get_adjacent_task_by_chat_id(chat_id, first, "next", visible=visible)
+            assert between is not None and between["task_id"] == second
 
     def test_extra_is_subagent_marker(self):
         """Sanity check: the marker we write matches the production

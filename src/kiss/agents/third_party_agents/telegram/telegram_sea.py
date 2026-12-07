@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -33,12 +34,16 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     config_file_lock,
     write_private_file,
 )
+from kiss.core import guest
 from kiss.core.brand import HOME_DIR
 from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
 
 _TELEGRAM_DIR = kiss_home() / "third_party_agents" / "telegram"
 _config = ChannelConfig(_TELEGRAM_DIR, ("bot_token",))
+# The ``opener`` of a local file the agent names to send: ``os.open`` for the
+# owner; a guest's file (:mod:`kiss.core.guest`) is one the guest may read.
+_open_for_user = partial(guest.open_file, work_dir="")
 
 _DEFAULT_API_BASE = "https://api.telegram.org"
 
@@ -692,7 +697,9 @@ class TelegramChannelBackend(ToolMethodBackend):
 
         Args:
             chat_id: Chat ID or @username.
-            photo_url_or_path: URL or local file path of the photo.
+            photo_url_or_path: URL or local file path of the photo (for
+                a guest of the machine, the absolute path of a file the
+                guest may read).
             caption: Optional caption text.
 
         Returns:
@@ -709,7 +716,7 @@ class TelegramChannelBackend(ToolMethodBackend):
                     kwargs["caption"] = caption
                 msg = self._bot.send_photo(**kwargs)
             else:
-                with open(photo_url_or_path, "rb") as f:
+                with open(photo_url_or_path, "rb", opener=_open_for_user) as f:
                     kwargs["photo"] = f
                     if caption:  # pragma: no branch
                         kwargs["caption"] = caption
@@ -723,7 +730,8 @@ class TelegramChannelBackend(ToolMethodBackend):
 
         Args:
             chat_id: Chat ID or @username.
-            document_path: Local file path to send.
+            document_path: Local file path to send (for a guest of the
+                machine, the absolute path of a file the guest may read).
             caption: Optional caption text.
 
         Returns:
@@ -732,7 +740,7 @@ class TelegramChannelBackend(ToolMethodBackend):
         assert self._bot is not None
         try:
             cid: Any = int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id
-            with open(document_path, "rb") as f:
+            with open(document_path, "rb", opener=_open_for_user) as f:
                 msg = self._bot.send_document(chat_id=cid, document=f, caption=caption)
             return json.dumps({"ok": True, "message_id": msg.message_id})
         except Exception as e:

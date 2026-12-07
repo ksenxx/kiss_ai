@@ -48,6 +48,10 @@ from kiss.tests.core.models.test_f1_blocking_request_stop import (
 _MODEL = "gpt-start-interrupt-under-test"
 # The C function ``Thread.start`` spawns the OS thread with (3.13+, 3.12).
 _SPAWN_FUNCTIONS = {"start_joinable_thread", "start_new_thread"}
+# The standard library's ``Thread.start``, named before any test runs: a daemon
+# started in this process leaves a stand-in on ``threading.Thread.start`` for
+# good (``kiss.core.user_context.inherit_in_threads``), which calls this one.
+_THREAD_START = threading.Thread.start.__code__
 
 
 class _InterruptAtWorkerSpawn:
@@ -60,7 +64,7 @@ class _InterruptAtWorkerSpawn:
         """Inject ``KeyboardInterrupt`` on the return of the request worker's spawn call."""
         if (
             event != "c_return"
-            or frame.f_code is not threading.Thread.start.__code__
+            or frame.f_code is not _THREAD_START
             or getattr(arg, "__name__", "") not in _SPAWN_FUNCTIONS
             or frame.f_locals["self"].name != _WORKER_THREAD
         ):

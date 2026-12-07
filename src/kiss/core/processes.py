@@ -10,6 +10,13 @@ delivers Ctrl+C to every process on the console (the caller included),
 and ``os.killpg`` / ``start_new_session`` do not exist.  Every liveness
 probe and every "stop this child and its descendants" call in the
 project goes through this module.
+
+A command started here by code that runs for a guest of the machine
+(:mod:`kiss.core.user_context`) starts in that guest's sandbox whether or
+not the caller thought of it (:func:`start_process_group`).  The probes
+of the machine this module runs itself (``ps``, ``taskkill``, Bash asked
+for its version) are helpers of the daemon and stay outside it
+(:func:`_run_helper`).
 """
 
 from __future__ import annotations
@@ -31,6 +38,7 @@ from functools import cache, partial
 from types import FrameType
 from typing import IO, Any
 
+from kiss.core import user_context
 from kiss.core.locked import locked_call
 from kiss.core.tool_interrupt import call_without_injection
 
@@ -107,6 +115,82 @@ def find_bash() -> str | None:
     return None  # pragma: no cover — Windows without Git bash
 
 
+def _run_helper(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+    """``subprocess.run`` of a probe of the machine, whoever the calling code runs for.
+
+    The probes of this module (``ps``, ``taskkill``, Bash asked for its
+    version) are programs and arguments the daemon chose, and what they
+    print stays with the daemon.  In a guest context they start as
+    helpers of the daemon (:func:`kiss.core.guest.helper`): the spawn
+    guard would refuse them, and in the guest's sandbox ``taskkill`` and
+    a signal to another sandbox's processes would not work.  A helper's
+    environment is :func:`kiss.core.guest.helper_env`, without the
+    machine's keys; no caller names one of its own.
+    """
+    if user_context.current() is None:
+        return subprocess.run(argv, **kwargs)
+    from kiss.core import guest
+
+    with guest.helper():
+        return subprocess.run(argv, env=guest.helper_env(), **kwargs)
+
+
+def _in_sandbox(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Return the ``Popen`` arguments that start a guest's command in the guest's sandbox.
+
+    Called in a guest context.  A command that is the sandbox
+    launcher's already (the caller made it with
+    :func:`kiss.core.guest.command`) and one started inside
+    :func:`kiss.core.guest.helper` are left as they are.  Any other is
+    wrapped here: the folder it starts in (``cwd``) is the work folder
+    of its policy, and its environment is the policy's.  The caller's
+    ``env`` is dropped: it is the daemon's environment, or made from it;
+    a caller with variables for a guest's program wraps the command
+    itself and names them (``extra_env``).  A ``shell=True`` command
+    becomes the argument vector the shell would have got.  A command
+    without a ``cwd`` starts in the guest's home: the folder the daemon
+    runs in is not the guest's to see.
+
+    Raises:
+        kiss.core.guest.SpawnRefused: The command cannot be put in the
+            sandbox (``executable=``, positional ``Popen`` arguments
+            after the command, a folder the guest may not work in, a
+            machine without a sandbox).  It is a ``PermissionError``:
+            to the callers of this module's wrappers, a command that
+            could not be started.
+    """
+    from kiss.core import guest
+
+    command = args[0] if args else kwargs.get("args")
+    ctx = user_context.current()
+    if ctx is None or not guest.confined():
+        return args, kwargs
+    cwd = kwargs.get("cwd")
+    start_in = cwd or os.path.realpath(ctx.home)
+    if guest.sandboxed(command):
+        return args, {**kwargs, "cwd": start_in}
+    shell = kwargs.get("shell")
+    if command is None or len(args) > 1 or (kwargs.get("executable") and not shell):
+        raise guest.SpawnRefused(
+            f"{command!r} was not started: this way of starting a program "
+            "cannot be put in a guest's sandbox"
+        )
+    single = isinstance(command, (str, bytes, os.PathLike))
+    words = [command] if single else list(command)
+    if shell:
+        words = [kwargs.get("executable") or "/bin/sh", "-c", *words]
+    try:
+        argv, env = guest.command(
+            [os.fsdecode(word) for word in words], os.fspath(cwd) if cwd else ""
+        )
+    except guest.Refused as e:
+        raise guest.SpawnRefused(str(e)) from e
+    rest = {k: v for k, v in kwargs.items() if k not in ("args", "shell", "executable")}
+    return (argv,), {**rest, "env": env, "cwd": start_in}
+
+
 @cache
 def bash_version(executable: str | None = None) -> tuple[int, int]:
     """Return the major and minor version of *executable*, or ``(0, 0)`` if unknown.
@@ -127,7 +211,7 @@ def bash_version(executable: str | None = None) -> tuple[int, int]:
     if path is None:
         return (0, 0)
     try:
-        result = subprocess.run(
+        result = _run_helper(
             [path, "--noprofile", "--norc", "-c",
              'printf "%s.%s" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"'],
             capture_output=True, text=True, timeout=5, check=False,
@@ -385,11 +469,21 @@ def start_process_group(proc: subprocess.Popen[Any], *args: Any, **kwargs: Any) 
     therefore kept from running for the length of the spawn and called
     once it has ended (:func:`_spawn_holding_sigint`).
 
+    In a guest context the command starts in the guest's sandbox
+    (:func:`_in_sandbox`).
+
     Args:
         proc: ``object.__new__(subprocess.Popen)``, not yet initialised.
         *args: Positional arguments for :class:`subprocess.Popen`.
         **kwargs: Keyword arguments for :class:`subprocess.Popen`.
+
+    Raises:
+        OSError: When the command could not be started; in a guest
+            context also when it cannot be put in the sandbox
+            (:class:`kiss.core.guest.SpawnRefused`, a ``PermissionError``).
     """
+    if user_context.current() is not None:
+        args, kwargs = _in_sandbox(args, kwargs)
     if IS_WINDOWS:  # pragma: no cover — Windows-only branch
         # Suspended until it is in its Job Object (see :func:`popen_process_group`).
         kwargs["creationflags"] = (
@@ -534,7 +628,7 @@ def kill_process_group(pid: int, sig: int = signal.SIGTERM) -> None:
         if not pid_alive(pid):
             raise ProcessLookupError(pid)
         try:
-            result = subprocess.run(
+            result = _run_helper(
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
                 capture_output=True,
                 check=False,
@@ -651,7 +745,7 @@ def _other_group_members(pid: int) -> bool:
     grace and kills the group it still owns, the harmless side.
     """
     try:
-        result = subprocess.run(
+        result = _run_helper(
             ["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):  # pragma: no cover — ps missing/unresponsive
@@ -831,7 +925,7 @@ def _without_command(line: str, command: str | None) -> str | None:
 def _ps_commands(options: list[str]) -> dict[int, str]:
     """The command column of ``ps`` run with *options*, by pid."""
     try:
-        listing = subprocess.run(
+        listing = _run_helper(
             ["ps", *options, "-o", "pid=,command="], capture_output=True, timeout=15,
         ).stdout.decode(errors="replace")
     except (OSError, subprocess.TimeoutExpired):  # pragma: no cover — ps missing/unresponsive
@@ -1527,7 +1621,7 @@ def process_identity(pid: int) -> str | None:
     if IS_WINDOWS:  # pragma: no cover — Windows-only branch
         return _windows_process_identity(pid) if pid <= _MAX_WINDOWS_PID else None
     try:
-        result = subprocess.run(
+        result = _run_helper(
             ["ps", "-ww", "-p", str(pid), "-o", "lstart=", "-o", "command="],
             capture_output=True,
             text=True,

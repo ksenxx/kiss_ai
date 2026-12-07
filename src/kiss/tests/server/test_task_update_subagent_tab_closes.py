@@ -14,10 +14,19 @@ periodic update.
 
 Real daemon on a loopback WSS endpoint (:class:`DaemonLocalHarness`); only the LLM
 boundary (``RelentlessAgent.run``) is stubbed.
+
+The child's own tab (``task-{task}__update-{ms}``) is an id the daemon
+made: no page made it, so it is nobody's in the tab registry, and what
+names a tab that is nobody's goes to the owner's pages.  The end of a
+guest's update child is told to that guest's pages alone
+(:class:`GuestUpdateChildTabTest`, on the daemon of ``users_harness``
+with an owner's and a guest's page, its tasks on the stand-in model).
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import threading
 import time
 from typing import Any
@@ -25,6 +34,10 @@ from typing import Any
 from kiss.agents.sorcar import persistence as _persistence
 from kiss.server import task_update
 from kiss.tests.server.test_run_agent_subagent_tab import DaemonLocalHarness
+from kiss.tests.server.test_task_user_attribution import TaskUsersCase
+from kiss.tests.server.test_user_tabs import heard_so_far
+from kiss.tests.server.test_visitor_login import PASSWORD
+from kiss.tests.server.users_harness import needs_sandbox
 
 PARENT_TAB_ID = "webtab-updated-1"
 PARENT_MARKER = "long running parent task tu7"
@@ -246,3 +259,32 @@ class TaskUpdateSubagentTabClosesTest(DaemonLocalHarness):
         self._assert_replay_closes_child(
             received, parent_task_id, child_task_id,
         )
+
+
+def _update_runs(task_id: str) -> bool:
+    """Whether the thread of an update of *task_id* runs: the child's end is told on it."""
+    return any(thread.name == f"task-update-{task_id[:8]}" for thread in threading.enumerate())
+
+
+@needs_sandbox
+class GuestUpdateChildTabTest(TaskUsersCase):
+    """The end of a guest's update child is told to that guest's pages alone."""
+
+    async def test_the_owner_is_not_told_of_a_guests_update_child(self) -> None:
+        """Nothing the owner's page is sent names the guest's task or its update child."""
+        owner = await self.open_page(PASSWORD)
+        guest = await self.guest_page(owner)
+        await self._run(guest, "tab-g", "Sweep the yard. HOLD")
+        parent = (await guest.event("prompt", tabId="tab-g", early=None))["taskId"]
+        await asyncio.to_thread(self.model.holding.wait, 60)
+        await guest.send("getTaskUpdate", tabId="tab-g", token="t1", refresh=True)
+        # The guest's page opens the child's tab under the task's, and closes it there.
+        child = (await guest.event("new_tab", parent_tab_id="tab-g"))["task_id"]
+        self.model.released.set()
+        await guest.event("subagentDone", tab_id=f"tab-g__sub_{child}", task_id=child)
+        async with asyncio.timeout(60):
+            while _update_runs(parent):
+                await asyncio.sleep(0.05)
+        told = json.dumps(await heard_so_far(owner))
+        self.assertNotIn(parent, told)
+        self.assertNotIn(child, told)

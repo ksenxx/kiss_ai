@@ -7,8 +7,9 @@
 Their API keys are not settings, a key left in the environment configures
 no provider, and the model names their own APIs and Together used
 (``glm-4.7``, ``kimi-k3``, ``zai-org/GLM-5.2``, ``Qwen/Qwen3.7-Max``) are
-unknown models.  Z.AI's and Moonshot's models stay reachable through
-OpenRouter (``openrouter/z-ai/...``, ``openrouter/moonshotai/...``).
+unknown models.  Z.AI's, Moonshot's and MiniMax's models stay reachable through
+OpenRouter (``openrouter/z-ai/...``, ``openrouter/moonshotai/...``,
+``openrouter/minimax/...``).
 
 That the bundled catalog holds no entry of an unrouted name is checked in
 ``test_provider_registry_single_source.py``.
@@ -75,10 +76,17 @@ def test_a_name_of_a_retired_route_is_an_unknown_model(name: str) -> None:
         model_info.model(name)
 
 
-def test_the_catalog_keeps_the_openrouter_routes_of_zai_and_moonshot_but_none_of_minimax() -> None:
+def test_the_catalog_keeps_only_the_openrouter_routes_of_zai_moonshot_and_minimax() -> None:
     catalog = json.loads(model_info.PACKAGE_MODEL_INFO_PATH.read_text(encoding="utf-8"))
-    for prefix in ("openrouter/z-ai/", "openrouter/moonshotai/"):
+    routes = ("openrouter/z-ai/", "openrouter/moonshotai/", "openrouter/minimax/")
+    for prefix in routes:
         names = [name for name in catalog if name.startswith(prefix)]
         assert names, prefix
         assert {model_info.get_model_provider(name) for name in names} == {"OpenRouter"}
-    assert not [name for name in catalog if "minimax" in name.lower()]
+    # The autorouter's first candidate is one of them; MiniMax's own names stay out.
+    assert "openrouter/minimax/minimax-m4" in catalog
+    assert not [
+        name
+        for name in catalog
+        if "minimax" in name.lower() and not name.startswith("openrouter/minimax/")
+    ]

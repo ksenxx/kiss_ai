@@ -897,8 +897,8 @@ class TestBashMonitor:
             token = new_tool_call("Bash")
             register_tool_call(token)
             try:
-                results["out"] = UsefulTools(stop_event=stop).Bash(
-                    "sleep 30; echo late", description="sleep",
+                results["out"] = UsefulTools(stop_event=stop).Bash(  # a word no temp path holds
+                    "sleep 30; echo woke-up-late", description="sleep",
                 )
             finally:
                 unregister_tool_call(token)
@@ -909,4 +909,4 @@ class TestBashMonitor:
         stop.set()
         thread.join(15)
         assert not thread.is_alive()
-        assert "late" not in str(results["out"])
+        assert "woke-up-late" not in str(results["out"])

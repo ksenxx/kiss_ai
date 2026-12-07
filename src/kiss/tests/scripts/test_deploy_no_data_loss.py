@@ -967,13 +967,17 @@ class CarryOverTablesTest(unittest.TestCase):
         self.assertEqual(self._models(self.new), {"claude-opus-5": 5})
 
     def test_steer_inputs_come_back_with_the_newer_timestamp(self) -> None:
-        """Messages typed into running tasks feed autocomplete; no sync moves them."""
+        """Messages typed into running tasks feed autocomplete; no sync moves them.
+
+        Who typed a message comes back with it: a guest's is not the
+        owner's in the replacement.
+        """
         self._make(self.old, {})
         self._make(self.new, {})
         con = sqlite3.connect(self.old)
         con.executemany(
-            "INSERT INTO steer_inputs(text, timestamp) VALUES (?, ?)",
-            [("focus on the tests", 10.0), ("skip the docs", 20.0)],
+            "INSERT INTO steer_inputs(text, timestamp, user) VALUES (?, ?, ?)",
+            [("focus on the tests", 10.0, "ann@example.org"), ("skip the docs", 20.0, "")],
         )
         con.commit()
         con.close()
@@ -990,12 +994,13 @@ class CarryOverTablesTest(unittest.TestCase):
         con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
         try:
             rows = con.execute(
-                "SELECT text, timestamp FROM steer_inputs ORDER BY text"
+                "SELECT text, timestamp, user FROM steer_inputs ORDER BY text"
             ).fetchall()
         finally:
             con.close()
-        self.assertEqual(
-            rows, [("focus on the tests", 10.0), ("skip the docs", 30.0)])
+        self.assertEqual(rows, [
+            ("focus on the tests", 10.0, "ann@example.org"), ("skip the docs", 30.0, ""),
+        ])
 
     def test_a_tally_of_nothing_is_left_where_it_is(self) -> None:
         """A NULL key matches nothing, so copying it would repeat for ever.
@@ -1035,6 +1040,10 @@ class CarryOverTablesTest(unittest.TestCase):
         deleted a millisecond after it began, whatever this machine's
         clock says (one began an hour from now).  What a chat's row said
         of a deleted task goes with it; the title the user typed stays.
+        What the replacement says is shared of a deleted task goes too,
+        and so do the shares and the owner of a deleted chat that has no
+        task left (S): a chat still in use (C) keeps both, as the
+        replacement has them, whatever the old database says of them.
         """
         self._make(self.old, {})
         self._make(self.new, {})
@@ -1043,6 +1052,9 @@ class CarryOverTablesTest(unittest.TestCase):
         con.execute("INSERT INTO deleted_tasks VALUES ('T', 2000.0)")
         con.execute("INSERT INTO deleted_tasks VALUES ('E1', 2000.0)")
         con.execute("INSERT INTO deleted_chats VALUES ('C', 2000.0)")
+        con.execute("INSERT INTO deleted_chats VALUES ('S', 2000.0)")
+        con.execute("INSERT INTO shares VALUES ('task', 'NEW', 'bob@example.org', 'full', '', 0.5)")
+        con.execute("INSERT INTO chat_owners VALUES ('C', 'ann@example.org')")
         con.commit()
         con.close()
         con = sqlite3.connect(self.new)
@@ -1062,6 +1074,11 @@ class CarryOverTablesTest(unittest.TestCase):
         con.executemany(
             "INSERT INTO chat_summaries(chat_id, summary, last_launched, last_finished,"
             " user_summary) VALUES (?, 's', 1000000, 1100000, ?)", [("C", ""), ("E", "Mine")])
+        con.executemany(
+            "INSERT INTO shares VALUES (?, ?, 'bob@example.org', 'read', '', 1.0)",
+            [("task", "T"), ("task", "SUB"), ("task", "NEW"), ("chat", "C"), ("chat", "S"),
+             ("project", "S")])
+        con.executemany("INSERT INTO chat_owners VALUES (?, '')", [("C",), ("S",), ("E",)])
         con.commit()
         con.close()
 
@@ -1087,6 +1104,13 @@ class CarryOverTablesTest(unittest.TestCase):
                     "SELECT chat_id, summary, last_launched, last_finished, user_summary"
                     " FROM chat_summaries ORDER BY chat_id").fetchall(),
                 [("C", "", 0, 0, ""), ("E", "", 0, 0, "Mine")])
+            self.assertEqual(
+                con.execute(
+                    "SELECT kind, object_id, mode FROM shares ORDER BY kind, object_id").fetchall(),
+                [("chat", "C", "read"), ("project", "S", "read"), ("task", "NEW", "read")])
+            self.assertEqual(
+                con.execute("SELECT chat_id, user FROM chat_owners ORDER BY chat_id").fetchall(),
+                [("C", ""), ("E", "")])
         finally:
             con.close()
         # A second run changes nothing.
@@ -1234,6 +1258,379 @@ class CarryOverTablesTest(unittest.TestCase):
         self.assertEqual(projects, [
             ("P1", "Paper", with_key, 1, 200.0), ("P2", "Renamed", "{}", 0, 300.0)])
         self.assertEqual(chats, [("IN", "P1")])
+
+    def _columns(self, path: Path, table: str) -> list[tuple[object, ...]]:
+        """Return the declaration of every column of a table (``PRAGMA table_info``)."""
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            return con.execute(f"PRAGMA table_info({table})").fetchall()
+        finally:
+            con.close()
+
+    def _shared(self, columns: str = "object_id, grantee") -> list[tuple[object, ...]]:
+        """Return what the new database shares with whom: ``(object_id, grantee)`` rows.
+
+        Args:
+            columns: The columns of ``shares`` to return instead.
+        """
+        con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
+        try:
+            return con.execute(
+                f"SELECT {columns} FROM shares ORDER BY object_id, grantee").fetchall()
+        finally:
+            con.close()
+
+    def test_what_is_shared_and_whose_each_chat_is_come_back(self) -> None:
+        """Shares and the owners of chats are the machine's own, as its projects are.
+
+        The replacement here is from before either existed: it gets both
+        tables as the daemon declares them, and the creator of each
+        project.  A share comes back when what it names is in the new
+        database -- the project, carried over just before; a task and a
+        chat that are there -- and not when a deletion took it or the
+        replacement never had it.  Every chat gets its owner: the old
+        database's word first, which remembers who began a chat whose
+        first task is gone, else the user of the chat's oldest task that
+        is no sub-agent's.
+        """
+        self._make(self.old, {})
+        self._make(self.new, {})
+        con = sqlite3.connect(self.old)
+        con.execute(
+            "INSERT INTO projects(id, name, user) VALUES ('P1', 'Paper', 'ann@example.org')")
+        con.executemany(
+            "INSERT INTO shares VALUES (?, ?, 'bob@example.org', 'read', 'ann@example.org', 9.0)",
+            [("chat", "KEPT"), ("task", "k1"), ("project", "P1"), ("chat", "GONE"),
+             ("task", "g1"), ("chat", "NEVER-HERE"), ("folder", "k1")])
+        con.executemany(
+            "INSERT INTO chat_owners VALUES (?, ?)",
+            [("KEPT", "ann@example.org"), ("GONE", "ann@example.org"),
+             ("FIRST-GONE", "bob@example.org"), ("NEVER-HERE", "bob@example.org")])
+        con.execute("INSERT INTO deleted_chats VALUES ('GONE', 5000.0)")
+        con.commit()
+        con.close()
+        con = sqlite3.connect(self.new)
+        con.execute("DROP TABLE shares")
+        con.execute("DROP TABLE chat_owners")
+        con.execute("ALTER TABLE projects DROP COLUMN user")
+        con.executemany(
+            "INSERT INTO task_history(id, timestamp, task, chat_id, parent_task_id, user)"
+            " VALUES (?, ?, 't', ?, ?, ?)",
+            [("k1", 1.0, "KEPT", "", "ann@example.org"),
+             ("g1", 1.0, "GONE", "", "ann@example.org"),
+             ("f2", 2.0, "FIRST-GONE", "", "ann@example.org"),
+             ("n2", 2.0, "NEW-ONLY", "", "ann@example.org"),
+             ("n1", 1.0, "NEW-ONLY", "", "cy@example.org"),
+             ("n0", 0.5, "NEW-ONLY", "n1", "bob@example.org"),
+             ("s1", 1.0, "SUB-ONLY", "elsewhere", "bob@example.org")])
+        con.commit()
+        con.close()
+
+        done = self._carry()
+
+        # The project, the deletion of a chat and three shares.
+        self.assertIn(
+            "5 row(s) restored, 0 counter(s) raised, 1 deleted task(s) removed", done.stdout)
+        con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
+        try:
+            self.assertEqual(
+                con.execute("SELECT * FROM shares ORDER BY kind, object_id").fetchall(),
+                [(kind, object_id, "bob@example.org", "read", "ann@example.org", 9.0)
+                 for kind, object_id in (("chat", "KEPT"), ("project", "P1"), ("task", "k1"))])
+            self.assertEqual(
+                con.execute("SELECT chat_id, user FROM chat_owners ORDER BY chat_id").fetchall(),
+                [("FIRST-GONE", "bob@example.org"), ("KEPT", "ann@example.org"),
+                 ("NEW-ONLY", "cy@example.org")])
+            self.assertEqual(
+                con.execute("SELECT id, user FROM projects").fetchall(),
+                [("P1", "ann@example.org")])
+            self.assertEqual(
+                con.execute(
+                    "SELECT tbl_name FROM sqlite_master WHERE name = 'idx_shares_grantee'"
+                ).fetchall(), [("shares",)])
+        finally:
+            con.close()
+        for table in ("shares", "chat_owners", "projects"):
+            self.assertEqual(self._columns(self.new, table), self._columns(self.old, table))
+        self.assertIn("0 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+
+    def test_a_share_that_does_not_come_back_ends_what_it_allowed(self) -> None:
+        """What was added after a task shared in full mode is not shared once that task is gone.
+
+        Whoever was shared a task in full mode got a share in full mode
+        of each task they added to its chat after it, and the daemon
+        ends those with the share (``persistence._end_follow_up_shares``).
+        The replacement shares T1 with Bob, which a deletion the old
+        database records takes; the old database shares T2 with him,
+        which the replacement does not hold.  Bob's shares of what he
+        added after either are gone: the replacement's own (F1, F2B) and
+        the old database's (F1, F1B, F2), which are not counted as
+        restored and do not come back on a second run either.  Ann's
+        share of F2 comes back, and Bob's of his task in a chat where
+        nothing of his ended.  Only that old database is kept from
+        giving what ended, and only that: another database that holds
+        the very share of F2 gives it back, and the first one gives its
+        share of F2 once it is one to read and its share of F1B once it
+        was made at another moment, while its share of F1 leaves the
+        one that came back since as it is.
+        """
+        self._make(self.old, {})
+        self._make(self.new, {})
+        tasks = (
+            "INSERT INTO task_history(id, timestamp, task, chat_id, user)"
+            " VALUES (?, 1.0, 't', ?, ?)")
+        shares = "INSERT INTO shares VALUES ('task', ?, ?, 'full', 'cy@example.org', 1.0)"
+        con = sqlite3.connect(self.old)
+        con.execute("INSERT INTO deleted_tasks VALUES ('T1', 2000.0)")
+        con.executemany(
+            tasks, [("T2", "C2", "cy@example.org"), ("F2", "C2", "bob@example.org"),
+                    ("F1", "C1", "bob@example.org")])
+        con.executemany(
+            shares, [("T2", "bob@example.org"), ("F2", "bob@example.org"),
+                     ("F2", "ann@example.org"), ("K", "bob@example.org"),
+                     ("F1", "bob@example.org"), ("F1B", "bob@example.org")])
+        con.commit()
+        con.close()
+        con = sqlite3.connect(self.new)
+        con.executemany(
+            tasks, [("T1", "C1", "cy@example.org"), ("F1", "C1", "bob@example.org"),
+                    ("F1B", "C1", "bob@example.org"), ("F2", "C2", "bob@example.org"),
+                    ("F2B", "C2", "bob@example.org"), ("K", "C3", "bob@example.org")])
+        con.executemany(
+            shares, [("T1", "bob@example.org"), ("F1", "bob@example.org"),
+                     ("F2B", "bob@example.org")])
+        con.commit()
+        con.close()
+
+        done = self._carry()
+
+        # The deletion of T1 and two shares.
+        self.assertIn(
+            "3 row(s) restored, 0 counter(s) raised, 1 deleted task(s) removed", done.stdout)
+        con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
+        try:
+            self.assertEqual(
+                [r[0] for r in con.execute("SELECT id FROM task_history ORDER BY id")],
+                ["F1", "F1B", "F2", "F2B", "K"])
+        finally:
+            con.close()
+        left = [("F2", "ann@example.org"), ("K", "bob@example.org")]
+        self.assertEqual(self._shared(), left)
+        self.assertIn("0 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+        self.assertEqual(self._shared(), left)
+        first, self.old = self.old, self.tmp / "later.db"
+        self._make(self.old, {})
+        con = sqlite3.connect(self.old)
+        con.execute(
+            "INSERT INTO shares VALUES"
+            " ('task', 'F1', 'bob@example.org', 'full', 'cy@example.org', 0.5),"
+            " ('task', 'F2', 'bob@example.org', 'full', 'cy@example.org', 1.0)")
+        con.commit()
+        con.close()
+        self.assertIn("2 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+        self.old = first
+        con = sqlite3.connect(self.old)
+        con.execute("UPDATE shares SET mode = 'read' WHERE object_id = 'F2' AND mode = 'full'"
+                    " AND grantee = 'bob@example.org'")
+        con.execute("UPDATE shares SET created_at = 3.0 WHERE object_id = 'F1B'")
+        con.commit()
+        con.close()
+        self.assertIn("2 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+        self.assertEqual(
+            self._shared("object_id, grantee, mode, created_at"),
+            [("F1", "bob@example.org", "full", 0.5), ("F1B", "bob@example.org", "full", 3.0),
+             ("F2", "ann@example.org", "full", 1.0), ("F2", "bob@example.org", "read", 1.0),
+             ("K", "bob@example.org", "full", 1.0)])
+
+    def test_either_database_may_be_from_before_tasks_recorded_their_user(self) -> None:
+        """Each database is asked only for what is read from it.
+
+        The old database shares T with Bob in full mode, and F, which he
+        added to its chat after it; the replacement holds F alone, so
+        the share of T stays behind and takes the one of F with it.
+        That takes the chat of T, which the old database's row says
+        whatever else it records, and whose F is: the replacement's
+        word, or the old database's when the replacement is from before
+        tasks recorded their user.  When neither records it, nobody can
+        say that F is Bob's, and his share of it comes back.  The chat
+        of F is the replacement's word in every case: in another chat
+        there, F was not added after T, and its share comes back.  And
+        the old database speaks for its own F only: what the
+        replacement began under that id after a deletion it records
+        took the old database's F -- with F itself, with its chat or
+        with the task it was a sub-task of -- is another task, and the
+        share of it stays.
+        """
+        legacy = (
+            "CREATE TABLE task_history (id TEXT PRIMARY KEY, timestamp REAL NOT NULL,"
+            " task TEXT NOT NULL, chat_id TEXT)")
+        back = [("F", "bob@example.org")]
+        moved = ["UPDATE task_history SET chat_id = 'D'"]
+        later = [
+            "UPDATE task_history SET timestamp = 200.0",
+            "INSERT INTO shares VALUES"
+            " ('task', 'F', 'bob@example.org', 'full', 'cy@example.org', 201.0)"]
+        deletions = (
+            ["INSERT INTO deleted_tasks VALUES ('F', 100.0)"],
+            ["INSERT INTO deleted_chats VALUES ('C', 100.0)"],
+            ["INSERT INTO deleted_tasks VALUES ('P', 100.0)",
+             "UPDATE old.task_history SET parent_task_id = 'P' WHERE id = 'F'"])
+        cases = (
+            (False, True, [], 0, []), (True, False, [], 0, []), (False, False, [], 1, back),
+            (True, False, moved, 1, back),
+            *((True, False, later + deletion, 0, back) for deletion in deletions))
+        for case, (old_says, new_says, changes, restored, shared) in enumerate(cases):
+            with self.subTest(old_says=old_says, new_says=new_says, changes=changes):
+                self.old, self.new = self.tmp / f"old{case}.db", self.tmp / f"new{case}.db"
+                for path, says, users in (
+                    (self.old, old_says, {"T": "cy@example.org", "F": "bob@example.org"}),
+                    (self.new, new_says, {"F": "bob@example.org"}),
+                ):
+                    self._make(path, {})
+                    con = sqlite3.connect(path)
+                    if not says:
+                        con.execute("DROP TABLE task_history")
+                        con.execute(legacy)
+                    con.executemany(
+                        "INSERT INTO task_history(id, timestamp, task, chat_id)"
+                        " VALUES (?, 1.0, 't', 'C')", [(task_id,) for task_id in users])
+                    if says:
+                        con.executemany(
+                            "UPDATE task_history SET user = ? WHERE id = ?",
+                            [(user, task_id) for task_id, user in users.items()])
+                    con.commit()
+                    con.close()
+                con = sqlite3.connect(self.new)
+                con.execute("ATTACH DATABASE ? AS old", (str(self.old),))
+                for change in changes:
+                    con.execute(change)
+                con.commit()
+                con.close()
+                con = sqlite3.connect(self.old)
+                con.executemany(
+                    "INSERT INTO shares VALUES"
+                    " ('task', ?, 'bob@example.org', 'full', 'cy@example.org', 1.0)",
+                    [("T",), ("F",)])
+                con.commit()
+                con.close()
+
+                done = self._carry()
+
+                self.assertIn(f"{restored} row(s) restored, 0 counter(s) raised", done.stdout)
+                self.assertEqual(self._shared(), shared)
+
+    def test_a_replaced_database_from_before_sharing_still_gives_its_projects(self) -> None:
+        """Its projects name no creator and come back as the machine owner's; it has no shares.
+
+        What the replacement itself says is shared stays; a chat it has
+        an owner row for keeps that row, and one it has none for gets
+        the user of its first task.
+        """
+        self._make(self.old, {})
+        self._make(self.new, {})
+        con = sqlite3.connect(self.old)
+        con.execute("DROP TABLE shares")
+        con.execute("DROP TABLE chat_owners")
+        con.execute("ALTER TABLE projects DROP COLUMN user")
+        con.execute("INSERT INTO projects(id, name) VALUES ('P1', 'Paper')")
+        con.commit()
+        con.close()
+        con = sqlite3.connect(self.new)
+        con.executemany(
+            "INSERT INTO task_history(id, timestamp, task, chat_id, user)"
+            " VALUES (?, 1.0, 't', ?, ?)",
+            [("c1", "C", "ann@example.org"), ("d1", "D", "bob@example.org")])
+        con.execute("INSERT INTO shares VALUES ('chat', 'C', 'bob@example.org', 'read', '', 5.0)")
+        con.execute("INSERT INTO chat_owners VALUES ('C', 'cy@example.org')")
+        con.commit()
+        con.close()
+
+        self.assertIn("1 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+
+        con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
+        try:
+            self.assertEqual(
+                con.execute("SELECT id, name, user FROM projects").fetchall(),
+                [("P1", "Paper", "")])
+            self.assertEqual(
+                con.execute("SELECT kind, object_id, mode FROM shares").fetchall(),
+                [("chat", "C", "read")])
+            self.assertEqual(
+                con.execute("SELECT * FROM chat_owners ORDER BY chat_id").fetchall(),
+                [("C", "cy@example.org"), ("D", "bob@example.org")])
+        finally:
+            con.close()
+
+    def test_a_replacement_from_before_chats_gets_no_shares_and_no_owners(self) -> None:
+        """A task table without chat ids cannot say what a share or an owner row is about.
+
+        The deletions are carried out all the same, and the share of a
+        deleted task goes with it.  The web app gives such a database
+        its columns, and the owners of its chats, when it opens it.
+        """
+        self._make(self.old, {})
+        self._make(self.new, {})
+        con = sqlite3.connect(self.old)
+        con.execute("INSERT INTO shares VALUES ('task', 'k1', 'bob@example.org', 'read', '', 1.0)")
+        con.execute("INSERT INTO chat_owners VALUES ('C', 'ann@example.org')")
+        con.execute("INSERT INTO deleted_tasks VALUES ('g1', 2000.0)")
+        con.commit()
+        con.close()
+        con = sqlite3.connect(self.new)
+        con.execute("DROP TABLE task_history")
+        con.execute("DROP TABLE chat_owners")
+        con.execute(
+            "CREATE TABLE task_history"
+            " (id TEXT PRIMARY KEY, timestamp REAL NOT NULL, task TEXT NOT NULL)")
+        con.executemany("INSERT INTO task_history VALUES (?, 1000.0, 't')", [("k1",), ("g1",)])
+        con.execute("INSERT INTO shares VALUES ('task', 'g1', 'bob@example.org', 'read', '', 1.0)")
+        con.commit()
+        con.close()
+
+        done = self._carry()
+
+        # The record of the deletion came over and was carried out.
+        self.assertIn(
+            "1 row(s) restored, 0 counter(s) raised, 1 deleted task(s) removed", done.stdout)
+        con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
+        try:
+            self.assertEqual(con.execute("SELECT id FROM task_history").fetchall(), [("k1",)])
+            self.assertEqual(con.execute("SELECT * FROM shares").fetchall(), [])
+            self.assertEqual(
+                con.execute("SELECT 1 FROM sqlite_master WHERE name = 'chat_owners'").fetchall(),
+                [])
+        finally:
+            con.close()
+
+    def test_a_table_that_does_not_fit_the_new_one_is_left_alone(self) -> None:
+        """A table is carried whole or not at all.
+
+        One the old database has a column of that the new one lacks
+        cannot be copied whole, and one keyed by its row number has no
+        key that names the same row in both files.
+        """
+        self._make(self.old, {"claude-opus-5": 3})
+        self._make(self.new, {})
+        for path in (self.old, self.new):
+            con = sqlite3.connect(path)
+            con.execute("DROP TABLE frequent_tasks")
+            con.execute("CREATE TABLE frequent_tasks (task INTEGER PRIMARY KEY, count INTEGER)")
+            con.commit()
+            con.close()
+        con = sqlite3.connect(self.old)
+        con.execute("ALTER TABLE model_usage ADD COLUMN mood TEXT")
+        con.execute("INSERT INTO frequent_tasks VALUES (7, 3)")
+        con.commit()
+        con.close()
+
+        self.assertIn("0 row(s) restored, 0 counter(s) raised", self._carry().stdout)
+
+        self.assertEqual(self._models(self.new), {})
+        con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
+        try:
+            self.assertEqual(con.execute("SELECT * FROM frequent_tasks").fetchall(), [])
+        finally:
+            con.close()
 
     def test_a_database_from_before_titles_has_none_to_give(self) -> None:
         """Its older schema is skipped, not tripped over: the tallies still come back."""

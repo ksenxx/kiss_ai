@@ -24,7 +24,6 @@ from __future__ import annotations
 import http.server
 import json
 import re
-import socket
 import subprocess
 import threading
 import time
@@ -103,14 +102,6 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def _free_port() -> int:
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port: int = sock.getsockname()[1]
-    sock.close()
-    return port
-
-
 def _poll(probe: Callable[[], Any], timeout: float = 20.0) -> Any:
     """Call *probe* until it returns a truthy value or *timeout* passes; return the last value."""
     deadline = time.monotonic() + timeout
@@ -135,22 +126,38 @@ class _UserChrome:
             executable = pool.submit(playwright_chromium).result(timeout=120)
         if executable is None:
             pytest.skip("Playwright's Chromium is not installed")
-        self.url = f"http://127.0.0.1:{_free_port()}"
-        self.proc = popen_process_group(
-            [
-                str(executable),
-                "--headless=new",
-                "--no-sandbox",
-                "--no-first-run",
-                "--no-default-browser-check",
-                f"--remote-debugging-port={self.url.rsplit(':', 1)[1]}",
-                f"--user-data-dir={profile}",
-                first_url,
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        assert _poll(self._answers), "the user's Chrome did not start"
+        self._profile = profile
+        self.url = ""  # set by _answers(), from the port the browser published
+        said = profile.with_name(profile.name + ".stderr")
+        with said.open("wb") as stderr:
+            self.proc = popen_process_group(
+                [
+                    str(executable),
+                    "--headless=new",
+                    "--no-sandbox",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    # Port 0: the browser binds a free port itself and publishes it in its
+                    # profile dir.  A port found free here first is free only until the
+                    # probe's socket closes: another test process can bind it before the
+                    # browser does, and the browser then runs without a DevTools server.
+                    "--remote-debugging-port=0",
+                    f"--user-data-dir={profile}",
+                    first_url,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+            )
+        if not _poll(self._answers, 60):
+            # Nobody has this Chrome to stop it yet: it is not left behind, and one that
+            # died is told from one that is slow.
+            status = self.proc.poll()
+            self.stop()
+            state = "still running" if status is None else f"exited with status {status}"
+            last = said.read_text(errors="replace")[-2000:]
+            raise AssertionError(
+                f"the user's Chrome did not start (its process was {state}); it said:\n{last}"
+            )
 
     def _get(self, path: str, method: str = "GET") -> str:
         request = urllib.request.Request(self.url + path, method=method)
@@ -158,9 +165,14 @@ class _UserChrome:
             return str(reply.read().decode())
 
     def _answers(self) -> bool:
+        """Whether the browser answers on the port it published; sets ``url`` to it."""
         try:
+            # Missing, empty or, on Windows, refused to a reader (PermissionError) until
+            # the browser has written it.
+            port = int((self._profile / "DevToolsActivePort").read_text().split("\n")[0])
+            self.url = f"http://127.0.0.1:{port}"
             return bool(self._get("/json/version"))
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     def tabs(self) -> list[dict[str, Any]]:

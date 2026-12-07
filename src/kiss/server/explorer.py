@@ -40,6 +40,7 @@ from kiss.agents.sorcar.git_worktree import (
     _reclaim_process_lock,
     repo_lock,
 )
+from kiss.core import guest
 from kiss.core.kiss_error import KISSError
 from kiss.core.processes import run_capped
 
@@ -70,6 +71,12 @@ modification time; ``name-asc`` is the order of a request naming none.
 _AT_FDCWD = -100
 """``statx``'s *dirfd* for "relative to the current directory" (an
 absolute path ignores it)."""
+
+_AT_SYMLINK_NOFOLLOW = 0x100
+"""``statx`` flag: look at a symbolic link itself, not at what it points to."""
+
+_FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+"""The ``os.open`` flags of a folder a guest's listing reads."""
 
 _STATX_BTIME = 0x800
 """``statx`` mask bit: the birth time is wanted / was filled in."""
@@ -102,7 +109,53 @@ _LOG_HEADER_FIELDS = 7
 subject, body (the ``%x00``-joined format string below)."""
 
 
-def list_directory(directory: Path, sort: str = "name-asc") -> dict[str, Any]:
+def folder_entries(directory: Path, work_dir: str = "") -> list[tuple[str, bool, bool]]:
+    """Return ``(name, is a folder, is a symbolic link)`` for every entry of *directory*.
+
+    A link to a folder is a folder; an entry that cannot be looked at
+    (a dangling link, a file deleted meanwhile) is a file.
+
+    For a guest of the machine the folder is opened the way
+    :func:`kiss.core.guest.open_file` opens one and read through that
+    descriptor: a symbolic link that a program of the guest puts in its
+    place once the path was checked lists nothing of anybody else's.
+    A guest's link is a file whatever it points to: following it would
+    tell whether a folder is there, anywhere on the machine.
+
+    Args:
+        directory: The resolved, existing directory to read.
+        work_dir: The work folder of a guest's command, as for
+            :func:`kiss.core.guest.policy`; the owner needs none.
+
+    Raises:
+        OSError: When the directory cannot be read.
+        kiss.core.guest.Refused: When a guest may not read it.
+    """
+    fd = guest.open_file(directory, _FOLDER_FLAGS, work_dir) if guest.active() else None
+    try:
+        entries: list[tuple[str, bool, bool]] = []
+        with os.scandir(directory if fd is None else fd) as scan:
+            for entry in scan:
+                try:
+                    if fd is None:
+                        # What the entry's path leads to, looked at: the type
+                        # the folder records would also make a folder of one
+                        # that cannot be (no search permission on *directory*).
+                        is_dir = stat.S_ISDIR(entry.stat().st_mode)
+                    else:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    entries.append((entry.name, is_dir, entry.is_symlink()))
+                except OSError:
+                    entries.append((entry.name, False, False))
+        return entries
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def list_directory(
+    directory: Path, sort: str = "name-asc", work_dir: str = "",
+) -> dict[str, Any]:
     """List *directory* for the Explorer view.
 
     Args:
@@ -114,6 +167,8 @@ def list_directory(directory: Path, sort: str = "name-asc") -> dict[str, Any]:
             entries with equal times by name; an entry that cannot be
             stat'ed has time 0.  ``-desc`` is the reverse of ``-asc``
             within the folders and within the files.
+        work_dir: The work folder of a guest's command
+            (:func:`folder_entries`); the owner needs none.
 
     Returns:
         ``{"entries": [...], "truncated": bool}`` where every entry is
@@ -126,18 +181,16 @@ def list_directory(directory: Path, sort: str = "name-asc") -> dict[str, Any]:
 
     Raises:
         OSError: When the directory cannot be read.
+        kiss.core.guest.Refused: When a guest may not read it.
     """
     dirs: list[dict[str, Any]] = []
     files: list[dict[str, Any]] = []
-    for entry in directory.iterdir():
-        if entry.name in EXPLORER_EXCLUDED_NAMES:
+    for name, is_dir, is_link in folder_entries(directory, work_dir):
+        if name in EXPLORER_EXCLUDED_NAMES:
             continue
-        try:
-            is_dir = entry.is_dir()
-        except OSError:
-            is_dir = False
-        item = {"name": entry.name, "path": str(entry), "isDir": is_dir}
-        if is_dir and entry.is_symlink():
+        entry = directory / name
+        item = {"name": name, "path": str(entry), "isDir": is_dir}
+        if is_dir and is_link:
             # The link's real target lets the Explorer recognise a
             # symlink cycle (a folder that is its own ancestor).
             try:
@@ -147,7 +200,18 @@ def list_directory(directory: Path, sort: str = "name-asc") -> dict[str, Any]:
         (dirs if is_dir else files).append(item)
     key, _, direction = (sort if sort in DIR_SORT_ORDERS else "name-asc").partition("-")
     descending = direction == "desc"
-    entries = _sort_entries(dirs, key, descending) + _sort_entries(files, key, descending)
+    # The times of a guest's entries are read through the folder itself.
+    dir_fd = None
+    if key != "name" and guest.active():
+        dir_fd = guest.open_file(directory, _FOLDER_FLAGS, work_dir)
+    try:
+        entries = (
+            _sort_entries(dirs, key, descending, dir_fd)
+            + _sort_entries(files, key, descending, dir_fd)
+        )
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
     truncated = len(entries) > DIR_LISTING_MAX_ENTRIES
     return {
         "entries": entries[:DIR_LISTING_MAX_ENTRIES],
@@ -162,42 +226,49 @@ def _entry_sort_key(item: dict[str, Any]) -> tuple[str, str]:
 
 
 def _sort_entries(
-    items: list[dict[str, Any]], key: str, descending: bool,
+    items: list[dict[str, Any]], key: str, descending: bool, dir_fd: int | None = None,
 ) -> list[dict[str, Any]]:
     """Order one group (the folders or the files) of a listing.
 
     *key* is ``"name"``, ``"created"`` or ``"modified"``.  A time order
     sorts the name-ordered group by time with a stable sort, so entries
     with equal times are in name order; *descending* reverses the group.
+    *dir_fd* is the open folder of a guest's listing (:func:`_entry_time`).
     """
     ordered = sorted(items, key=_entry_sort_key)
     if key != "name":
-        ordered.sort(key=functools.partial(_entry_time, created=key == "created"))
+        ordered.sort(
+            key=functools.partial(_entry_time, created=key == "created", dir_fd=dir_fd),
+        )
     if descending:
         ordered.reverse()
     return ordered
 
 
-def _entry_time(item: dict[str, Any], created: bool) -> float:
+def _entry_time(item: dict[str, Any], created: bool, dir_fd: int | None = None) -> float:
     """Return when the entry *item* was created (*created*) or last modified.
 
     Seconds since the epoch, read through a symlink (the listing shows
     a linked folder as a folder); 0 for an entry that cannot be stat'ed
     (a dangling link, a file deleted meanwhile).  Where no birth time
     is known the inode change time stands in for it.
+
+    *dir_fd* is the open folder of a guest's listing: the entry is
+    looked at by its name in that folder and a link is not followed, so
+    the order tells nothing of a file the guest may not read.
     """
-    path: str = item["path"]
+    path: str = item["path"] if dir_fd is None else item["name"]
     try:
-        st = os.stat(path)
+        st = os.stat(path, dir_fd=dir_fd, follow_symlinks=dir_fd is None)
     except OSError:
         return 0.0
     if not created:
         return st.st_mtime
-    born = birth_time(path, st)
+    born = birth_time(path, st, dir_fd)
     return st.st_ctime if born is None else born
 
 
-def birth_time(path: str, st: os.stat_result) -> float | None:
+def birth_time(path: str, st: os.stat_result, dir_fd: int | None = None) -> float | None:
     """Return when the file at *path* was created, or ``None`` when unknown.
 
     The stat result's ``st_birthtime`` where it has one (macOS,
@@ -208,6 +279,8 @@ def birth_time(path: str, st: os.stat_result) -> float | None:
     Args:
         path: The file's path.
         st: The file's ``os.stat`` result.
+        dir_fd: An open folder that *path* is a name in; the entry is
+            then looked at there, a symbolic link as itself.
 
     Returns:
         Seconds since the epoch; ``None`` when libc has no ``statx``,
@@ -220,7 +293,8 @@ def birth_time(path: str, st: os.stat_result) -> float | None:
     if statx is None:
         return None
     buf = ctypes.create_string_buffer(_STATX_SIZE)
-    if statx(_AT_FDCWD, os.fsencode(path), 0, _STATX_BTIME, buf) != 0:
+    where, flags = (_AT_FDCWD, 0) if dir_fd is None else (dir_fd, _AT_SYMLINK_NOFOLLOW)
+    if statx(where, os.fsencode(path), flags, _STATX_BTIME, buf) != 0:
         return None
     (mask,) = struct.unpack_from("=I", buf, 0)
     if not mask & _STATX_BTIME:
@@ -308,6 +382,10 @@ def git_worktrees(repo: str) -> list[dict[str, Any]]:
         for record in result.stdout.split("\0\0"):
             row = _parse_worktree_record(record)
             if row is None or row.pop("bare") or row.pop("prunable"):
+                continue
+            if guest.readable(row["path"], repo):
+                # A guest's repository names a folder the guest may not
+                # read: looking at it would tell whether it is there.
                 continue
             if not row.pop("locked") and not os.path.isdir(row["path"]):
                 continue
@@ -995,6 +1073,14 @@ def _worktree_file_text(repo: str, path: str) -> tuple[str | None, bool, str]:
     target text, which is what git stores for it (and what the other
     side of the diff holds); the link is never followed, so the read
     stays inside the repository.
+
+    *repo* is what git said the top level is, and in a guest's
+    repository that is the guest's to choose (``core.worktree``): it is
+    opened the way :func:`kiss.core.guest.open_file` opens a folder,
+    which refuses one the guest may not read.
+
+    Raises:
+        kiss.core.guest.Refused: When a guest may not read *repo*.
     """
     full = os.path.join(repo, path)
     parent_fd: int | None = None
@@ -1003,7 +1089,7 @@ def _worktree_file_text(repo: str, path: str) -> tuple[str | None, bool, str]:
             # Pin every directory, rejecting symlinked parents. A path
             # check followed by an absolute open can follow a directory
             # swapped out between the two operations.
-            parent_fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
+            parent_fd = guest.open_file(repo, os.O_RDONLY | os.O_DIRECTORY, repo)
             parts = path.split("/")
             for part in parts[:-1]:
                 next_fd = os.open(

@@ -45,7 +45,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.core.processes import pid_alive
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -119,7 +119,7 @@ def register(
             f"the logon command is {len(command)} characters, over the "
             f"{RUN_COMMAND_LIMIT} Windows runs: {command}"
         )
-    state = home or kiss_home()
+    state = home or machine_home()
     state.mkdir(parents=True, exist_ok=True)
     (state / SERVICE_FILE).write_text(json.dumps({"workdir": str(workdir)}), encoding="utf-8")
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, run_key) as key:
@@ -244,7 +244,7 @@ def start_daemon(home: Path | None) -> int:  # pragma: no cover — Windows only
         environment["KISS_HOME"] = str(home)
     else:
         environment.pop("KISS_HOME", None)
-    state = home or kiss_home()
+    state = home or machine_home()
     state.mkdir(parents=True, exist_ok=True)
     return start_detached(
         [str(venv_program("kiss-web.exe"))],

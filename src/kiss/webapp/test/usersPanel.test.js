@@ -559,8 +559,12 @@ function main() {
     assert.strictEqual(box().type, 'email');
     eq(addForm(win), {label: LABEL, value: '', waiting: false, error: null});
     assert.ok(
-      form.textContent.includes('can do everything on this machine that you can'),
-      'the form says what the new user may do',
+      form.textContent.includes(
+        'They sign in with their own Google or Okta account and get their own chats, ' +
+          'settings, keys and connected apps on this machine. They see nothing of yours ' +
+          'unless you share it, and the programs they start run confined to their own folders.',
+      ),
+      'the form says what the new user gets and what they do not see',
     );
     // What is no address stays in the box, with the reason under it.
     typeInto(win, box(), 'dan at example');

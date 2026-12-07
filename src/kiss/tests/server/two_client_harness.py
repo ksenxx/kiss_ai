@@ -17,6 +17,7 @@ place, which is what a page reload or a dropped WebSocket does.
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import shutil
 import subprocess
@@ -148,6 +149,32 @@ class Client:
             and all(e.get(k) == v for k, v in fields.items())
         ]
 
+    def received(self, event_type: str) -> str:
+        """What this connection got so far, for the message of a wait that timed out.
+
+        How many events of each type, then the last few of *event_type*
+        and the last few errors, with long values cut short (a browser
+        frame holds a picture).
+        """
+        events = list(self.events)
+        counts = collections.Counter(str(e.get("type")) for e in events)
+
+        def short(event: dict[str, Any]) -> dict[str, Any]:
+            return {
+                k: v if len(str(v)) <= 200 else str(v)[:200] + "..."
+                for k, v in event.items()
+            }
+
+        same = [short(e) for e in events if e.get("type") == event_type][-5:]
+        errors = [
+            short(e) for e in events
+            if str(e.get("type")).endswith("Error") and e.get("type") != event_type
+        ][-3:]
+        return (
+            f"{self.name} received {dict(counts)}; "
+            f"its last {event_type} events: {same}; its last errors: {errors}"
+        )
+
     def close(self) -> None:
         """Drop the connection (a closed page or a lost WebSocket)."""
         if self.closed:
@@ -213,10 +240,19 @@ class TwoClientHarness(DaemonLocalHarness):
     def wait_event(
         self, client: Client, event_type: str, timeout: float = 30.0, **fields: Any,
     ) -> dict[str, Any]:
-        """Wait until *client* has an *event_type* event matching *fields*."""
-        found: list[dict[str, Any]] = self.wait_for(
-            lambda: client.of_type(event_type, **fields),
-            timeout=timeout,
-            what=f"{client.name}: {event_type} {fields or ''}",
-        )
+        """Wait until *client* has an *event_type* event matching *fields*.
+
+        A wait that times out says what the client did get
+        (:meth:`Client.received`): the reason is more often an event
+        that says something else (a tab on another page, an error in
+        the tab's place) than no event at all.
+        """
+        try:
+            found: list[dict[str, Any]] = self.wait_for(
+                lambda: client.of_type(event_type, **fields),
+                timeout=timeout,
+                what=f"{client.name}: {event_type} {fields or ''}",
+            )
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; {client.received(event_type)}") from None
         return found[0]

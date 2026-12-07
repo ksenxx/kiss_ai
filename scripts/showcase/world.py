@@ -75,6 +75,9 @@ STAYS_URL = (
     "https://stays.example.com/lisbon/alfama"
     "?checkin=2027-03-09&checkout=2027-03-13&rooms=12&max=220"
 )
+# The card issuer's page that asks for a texted code before the docks are paid
+# for: the page an agent shows Maya, live, in the Browser tab.
+BANK_URL = "https://secure.examplebank.com/card-check?payment=4821-31998"
 
 # The developer task whose chat is opened from the sidebar.  The flaky
 # test: a coupon that expires "today" is compared with the wall clock,

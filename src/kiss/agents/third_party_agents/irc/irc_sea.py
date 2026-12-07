@@ -30,6 +30,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ToolMethodBackend,
     channel_main,
 )
+from kiss.core import guard_proxy
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home
 
@@ -95,7 +96,10 @@ class IRCChannelBackend(ToolMethodBackend):
         try:
             self._nick = cfg["nick"]
             port = int(cfg.get("port", "6667"))
-            sock = socket.create_connection((cfg["server"], port), timeout=30)
+            # The reader thread only reads this socket; the one connection is
+            # made here, and a guest's server is a public address.
+            with guard_proxy.guarded_for_guest():
+                sock = socket.create_connection((cfg["server"], port), timeout=30)
             if _use_tls_enabled(cfg):
                 import ssl
 

@@ -647,7 +647,14 @@ def test_zalo_muse_authenticate_rollback_and_clear(
     assert "invalid credential token value" in result["error"]
     assert json.loads(tools["check_zalo_auth"]())["ok"] is True
     assert api_server.header("access_token") == _REAL_ZALO_TOKEN
+    # The OA secret key (webhook verification) is stored beside the oa_id,
+    # and renewing the token without repeating the key keeps it.
+    renewed = tools["authenticate_zalo"](_REAL_ZALO_TOKEN, oa_id="OA1", oa_secret_key="oa-secret")
+    assert json.loads(renewed)["ok"] is True
+    stored = {"oa_id": "OA1", "oa_secret_key": "oa-secret"}
+    assert json.loads(zalo_config.path.read_text()) == stored
     assert json.loads(tools["authenticate_zalo"](_REAL_ZALO_TOKEN))["ok"] is True
+    assert json.loads(zalo_config.path.read_text()) == stored
     assert "cleared" in tools["clear_zalo_auth"]()
     assert not vault_has_credentials("zalo")
 
@@ -1306,6 +1313,32 @@ def test_connect_failure_paths_under_muse(muse_env: Path, api_server: _Messaging
     backend_line = LineChannelBackend()
     assert backend_line.connect() is False
     assert "No LINE credential" in backend_line._connection_info
+    # A LINE token without the channel secret: webhook events could not be
+    # verified, so no listener is started for them.
+    line_config.save({"channel_access_token": _REAL_LINE_TOKEN})
+    assert backend_line.connect() is False
+    assert "No LINE channel secret stored" in backend_line._connection_info
+    assert backend_line._webhook_server is None
+    # connect() itself must start the listener; a bind failure is not a successful connection.
+    line_config.save({"channel_access_token": _REAL_LINE_TOKEN, "channel_secret": "line-secret"})
+    try:
+        assert backend_line.connect() is True, backend_line.connection_info
+        assert backend_line.connection_info == "Connected to LINE"
+        server = backend_line._webhook_server
+        assert server is not None
+        assert backend_line._webhook_thread is not None and backend_line._webhook_thread.is_alive()
+        response = requests.post(
+            f"http://127.0.0.1:{server.server_address[1]}/", json={}, timeout=10
+        )
+        assert response.status_code == 401  # The live listener refuses an unsigned event.
+    finally:
+        backend_line.disconnect()
+    # A Zalo token without the OA secret key is refused the same way.
+    zalo_config.save({"access_token": _REAL_ZALO_TOKEN})
+    backend_zalo = ZaloChannelBackend(api_base=api_server.base_url + "/v2.0/oa")
+    assert backend_zalo.connect() is False
+    assert "No Zalo OA secret key stored" in backend_zalo._connection_info
+    assert backend_zalo._webhook_server is None
     # A bad enrolled Mattermost token makes the boundary /users/me 401.
     _mm_config(api_server, token="mm-token-invalid")
     backend = MattermostChannelBackend()

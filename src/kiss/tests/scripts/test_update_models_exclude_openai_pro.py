@@ -96,7 +96,9 @@ def test_openai_pro_predicate_matches_every_route() -> None:
     for name in _NON_PRO_NAMES:
         assert not _is_excluded_openai_pro(name), name
         assert not _is_excluded_model(name), name
-    assert _is_excluded_model("openrouter/minimax/minimax-m2")
+    # A retired provider's own names are excluded, its OpenRouter route is not.
+    assert _is_excluded_model("minimax-m2") and _is_excluded_model("MiniMaxAI/MiniMax-M2")
+    assert not _is_excluded_model("openrouter/minimax/minimax-m4")
 
 
 def test_gpt_codex_predicate_is_scoped_to_gpt_codex_slugs() -> None:

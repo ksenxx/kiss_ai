@@ -449,8 +449,11 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
         tabs = await self._ask({"type": "ready", "tabId": tab}, "tabs_state")
         self.assertEqual([t["tabId"] for t in tabs["tabs"]], [tab])
         box = next(m for m in mach.load_machines() if m.name == "box")
+        # A minute to answer, not a request's usual 8 s: a daemon's first
+        # ``ready`` loads the model backends and every SEA script before it
+        # sends ``tabs_state`` (10.3 s measured on a busy machine).
         remote_tabs = await asyncio.to_thread(
-            mach.link_for(box).request, {"type": "ready"}, "tabs_state",
+            mach.link_for(box).request, {"type": "ready"}, "tabs_state", 60,
         )
         self.assertEqual(remote_tabs["tabs"], [])
         # The task is the remote daemon's: its history has the row (nested

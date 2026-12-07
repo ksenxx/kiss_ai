@@ -14,6 +14,13 @@ from http.server import HTTPServer
 from socketserver import ThreadingMixIn
 from typing import Any
 
+from kiss.core import user_context
+
+_NO_GUEST_LISTENER = (
+    "a guest's connector does not listen for connections on this machine in this "
+    "version: the port would be the machine's own, open under the owner's account"
+)
+
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     """HTTP server with per-request threads and (POSIX) address reuse.
@@ -134,6 +141,10 @@ def start_http_server(
     fail like a bind error), starts ``serve_forever()`` on a daemon
     thread, and logs per the caller's labels.
 
+    Nothing is started for a guest (:mod:`kiss.core.user_context`): a
+    listener inside the daemon would take a port of the machine in the
+    owner's name, so the start fails with that reason.
+
     Args:
         address: ``(host, port)`` bind address; the port may be a
             string and is coerced with ``int()``.
@@ -152,8 +163,12 @@ def start_http_server(
 
     Returns:
         ``(server, thread, None)`` on success, or ``(None, None,
-        error_info)`` when construction raised one of *catch*.
+        error_info)`` when construction raised one of *catch* or the
+        caller runs for a guest.
     """
+    if user_context.current() is not None:
+        log.warning(error_log, _NO_GUEST_LISTENER)
+        return None, None, f"{error_prefix}: {_NO_GUEST_LISTENER}"
     try:
         server = ThreadedHTTPServer((address[0], int(address[1])), handler_class)
     except catch as e:

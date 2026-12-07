@@ -29,7 +29,6 @@ import json
 import logging
 import os
 import queue
-import secrets
 import socket
 import ssl
 import threading
@@ -43,7 +42,8 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
 from websockets.sync.client import ClientConnection
 from websockets.sync.client import connect as _ws_connect
 
-from kiss.core.config import kiss_home
+from kiss.core import pqc, tls_certs
+from kiss.core.config import machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.tool_interrupt import call_without_injection
 from kiss.core.utils import atomic_write_text
@@ -80,14 +80,14 @@ class LocalEndpoint:
 
 
 def new_token() -> str:
-    """Return a fresh 256-bit local token (hex)."""
-    return secrets.token_hex(32)
+    """Return a fresh 256-bit local token (:func:`pqc.new_token <kiss.core.pqc.new_token>`)."""
+    return pqc.new_token()
 
 
 def default_endpoint_path() -> Path:
     """Return the endpoint file path: ``$KISS_SORCAR_LOCAL`` or the default."""
     env = os.environ.get(LOCAL_ENDPOINT_ENV)
-    return Path(env) if env else kiss_home() / LOCAL_ENDPOINT_FILE
+    return Path(env) if env else machine_home() / LOCAL_ENDPOINT_FILE
 
 
 _LOCK_TIMEOUT = 5.0
@@ -179,7 +179,7 @@ def remove_endpoint_if_owned(path: Path, token: str) -> None:
     try:
         with _endpoint_lock(path):
             current = read_endpoint(path)
-            if current is None or current.token != token:
+            if current is None or not pqc.tokens_equal(current.token, token):
                 return
             path.unlink()
     except OSError:
@@ -197,7 +197,9 @@ def client_ssl_context(endpoint: LocalEndpoint) -> ssl.SSLContext | None:
     key is 0600 under ``$KISS_HOME``), falling back to the system
     trust store when no ``ca`` is recorded; hostname verification
     stays on (the daemon's certificate covers ``localhost``,
-    ``127.0.0.1`` and ``::1``).
+    ``127.0.0.1`` and ``::1``).  The context speaks TLS 1.3 only, under
+    the policy of every first-party connection
+    (:func:`tls_certs.apply_tls_policy <kiss.core.tls_certs.apply_tls_policy>`).
 
     Args:
         endpoint: The endpoint read from the endpoint file.
@@ -207,9 +209,7 @@ def client_ssl_context(endpoint: LocalEndpoint) -> ssl.SSLContext | None:
     """
     if endpoint.url.startswith("ws://"):
         return None
-    if endpoint.ca:
-        return ssl.create_default_context(cafile=endpoint.ca)
-    return ssl.create_default_context()
+    return tls_certs.apply_tls_policy(ssl.create_default_context(cafile=endpoint.ca or None))
 
 
 def connect(

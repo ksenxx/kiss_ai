@@ -170,8 +170,9 @@ function testChatLastLaunchedLine() {
   // The label follows the buttons of the header's action strip (the
   // chat's favourite star and its pin, the rename pencil and the
   // delete control: the trash button and its hidden Delete / Cancel
-  // strip), where a task panel shows its age label; the chat's
-  // machine ends the strip.
+  // strip), where a task panel shows its age label; then the chat's
+  // machine and, hidden while the chat is not shared, the line that
+  // says who it is shared with or by.
   const lineA = byChat['chat-a'].querySelector(
     ':scope > .history-chat-header > .history-chat-actions > .history-chat-launched',
   );
@@ -187,9 +188,11 @@ function testChatLastLaunchedLine() {
       'sidebar-item-confirm',
       'history-chat-launched',
       'sidebar-item-machine sidebar-item-machine-local history-chat-machine',
+      'sidebar-item-sharing history-chat-sharing',
     ],
-    'star, pin, rename pencil, delete control, the label, then the machine',
+    'star, pin, rename pencil, delete control, the label, the machine, then the sharing line',
   );
+  assert.strictEqual(lineA.parentNode.lastElementChild.hidden, true);
   assert.strictEqual(
     byChat['chat-a'].querySelector(':scope > .history-chat-header')
       .nextElementSibling,

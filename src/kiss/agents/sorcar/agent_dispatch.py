@@ -98,6 +98,7 @@ from kiss.agents.sorcar.useful_tools import (
     rewrite_parent_repo_paths,
     spill_report,
 )
+from kiss.core import guest
 from kiss.core.config import DEFAULT_CONFIG, kiss_home
 from kiss.core.kiss_error import BudgetExceededError
 from kiss.core.locked import locked, locked_call
@@ -1766,6 +1767,33 @@ def slash_task_conflict(parent_agent: Any, task: str) -> str:
     return ""
 
 
+def guest_conflict(parent_agent: Any, run_options: RunOptions, machine: str) -> str:
+    """Why a guest's sub-task call is refused; ``""`` for the owner and for a call a guest may make.
+
+    A guest of the machine (:mod:`kiss.core.guest`) works under the
+    owner's OS account, inside a sandbox.  A sub-task on another machine
+    would run over the owner's SSH keys and outside that sandbox, as
+    would one in a container or behind an exec bridge; and a sub-task in
+    a chat the call names would start with that chat's messages, whoever
+    they belong to.  So none of the three is the guest's to ask for.
+
+    Args:
+        parent_agent: The calling agent (its chat is the sub-task's).
+        run_options: The call's parsed options.
+        machine: The registered machine the call names, ``""`` for this one.
+    """
+    if not guest.active():
+        return ""
+    if machine:
+        return "a guest of this machine cannot run a sub-task on another machine"
+    if run_options.docker_image:
+        return "Docker mode and exec bridges are not available to a guest of this machine"
+    own_chat = str(getattr(parent_agent, "_chat_id", "") or "")
+    if run_options.chat_id and run_options.chat_id != own_chat:
+        return "a guest's sub-task runs in the calling task's own chat: drop options['chat_id']"
+    return ""
+
+
 def confinement_conflict(
     sandbox: str, run_options: RunOptions, machine: str, sea_path: str,
 ) -> str:
@@ -1999,8 +2027,13 @@ def plan_run_agent(
         run_options = parse_run_options(options, tool_profile, model, max_budget, timeout)
     except ValueError as e:
         return f"Error: {e}"
+    remote = bool(machine.strip()) and not is_local_machine(machine)
+    # Before the machine is looked up: a guest is not told the owner's machines.
+    conflict = guest_conflict(parent_agent, run_options, machine if remote else "")
+    if conflict:
+        return f"Error: {conflict}"
     machine_name = ""
-    if machine.strip() and not is_local_machine(machine):
+    if remote:
         found = find_machine(machine)
         if found is None:
             return _unknown_machine_error(machine)
@@ -2079,6 +2112,10 @@ def plan_run_agent(
     else:
         chosen = run_options.work_dir or str(settings.get("work_dir") or "")
         work_dir = anchored_work_dir(chosen, base_dir) if chosen else base_dir
+        # A guest's sub-task works where the guest may: nowhere else on the machine.
+        refusal = guest.writable(work_dir, work_dir)
+        if refusal:
+            return f"Error: {name}: {refusal}"
         alias = command_alias(sea_path) if show_alias else ""
     kwargs: dict[str, Any] = {
         "name": name, "prompt": sub_task_prompt(task, parent_work_dir, inherit, machine_name),

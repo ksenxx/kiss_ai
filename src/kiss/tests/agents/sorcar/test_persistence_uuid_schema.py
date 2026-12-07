@@ -307,6 +307,9 @@ def test_migration_from_old_schema(tmp_path, monkeypatch):
         assert len(ev) == 2
         assert ev[0]["task_id"] == parent_row["id"]
         assert ev[1]["task_id"] == child_row["id"]
+        # The ported chat has its owner on record: rows of nobody are the machine owner's.
+        owners = db.execute("SELECT chat_id, user FROM chat_owners").fetchall()
+        assert [tuple(r) for r in owners] == [("chat1", "")]
 
 
 def test_migration_idempotent_on_new_schema(fresh_kiss_db):

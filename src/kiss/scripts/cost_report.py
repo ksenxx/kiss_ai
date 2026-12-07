@@ -52,7 +52,7 @@ from typing import Any, TypeGuard
 
 from kiss.agents.sorcar.fanout_guard import is_review_task
 from kiss.core.brand import HOME_DIR
-from kiss.core.config import DEFAULT_CONFIG, kiss_home
+from kiss.core.config import DEFAULT_CONFIG, kiss_home, machine_home
 from kiss.core.printer import event_cost, parse_cost
 from kiss.core.tool_verdict import REFUSED_PREFIX
 
@@ -627,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
         Process exit code (0 on success).
     """
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--db", default=str(kiss_home() / "history.db"))
+    parser.add_argument("--db", default=str(machine_home() / "history.db"))
     parser.add_argument("--hours", type=float, default=24.0)
     parser.add_argument("--since", help="window start (ISO 8601 or epoch); overrides --hours")
     parser.add_argument("--until", help="window end (ISO 8601 or epoch); default: now")
