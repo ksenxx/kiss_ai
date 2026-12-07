@@ -74,7 +74,7 @@ from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.core.brand import HOME_DIR
-from kiss.core.config import kiss_home
+from kiss.core.config import kiss_home, machine_home
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.models.model_info import MODEL_INFO, get_available_models, get_default_model
 from kiss.core.utils import seed_file_atomically
@@ -174,7 +174,7 @@ MODELS: Candidates = (
         "Anthropic small; only when Anthropic is required",
     ),
     (
-        "bedrock/global.openai.gpt-6.2-sol-xhigh",
+        "bedrock/global.openai.gpt-6.1-sol-xhigh",
         "OpenAI mid model, 400k context;",
     ),
     (
@@ -249,7 +249,7 @@ def evidence_path() -> Path:
     measures from the task history lives next to that history and travels
     with it.
     """
-    return kiss_home() / EVIDENCE_NAME
+    return machine_home() / EVIDENCE_NAME
 
 
 def observed_evidence() -> str:
@@ -632,7 +632,7 @@ def observed_call_costs(days: int = 7, model: str = "") -> str:
         cache_read_share, mean_seconds}``; an empty list when no calls
         were recorded in the window.
     """
-    db_path = kiss_home() / "history.db"
+    db_path = machine_home() / "history.db"
     if not db_path.exists():
         return "[]"
     cutoff = time.time() - max(1, int(days)) * 86400

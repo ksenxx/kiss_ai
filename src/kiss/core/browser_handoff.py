@@ -64,6 +64,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from kiss.core import user_context
 from kiss.core.default_browser import browser_commands_from_env
 from kiss.core.locked import ACQUIRE_SLICE_SECONDS, locked, locked_call
 from kiss.core.tool_interrupt import call_without_injection
@@ -783,6 +784,11 @@ def open_for_user(url: str) -> str:
     user (:data:`HAND_OVER`) ends the search: nothing is opened.  Never
     raises.
 
+    A page of a guest (:mod:`kiss.core.user_context`) is opened nowhere:
+    the Chrome the extension reaches and this machine's default browser
+    are the owner's, and the Browser tab is streamed to every surface,
+    so the page is the guest's to open and the caller relays its URL.
+
     Args:
         url: An ``http(s)://`` sign-in page or a ``file://`` page this
             program wrote.  Any other scheme is refused.
@@ -799,7 +805,7 @@ def open_for_user(url: str) -> str:
         another caller is shared, and the surface reported is the one
         that launch used.
     """
-    if not _allowed(url):
+    if not _allowed(url) or user_context.current() is not None:
         return NOT_OPENED
     return _open_on(url, _launch_for_user)
 

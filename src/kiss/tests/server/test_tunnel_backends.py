@@ -784,7 +784,7 @@ class TestServerWithRelayTunnel(IsolatedAsyncioTestCase):
         self.client = _script(bin_dir, "kiss-relay", RELAY_CLIENT)
         self.url_file = tmp_path / "remote-url.json"
         save_config({"remote_password": PASSWORD})
-        sign_in(web_server.kiss_home())
+        sign_in(web_server.machine_home())
         self.server = self._server(unroutable_base_url())
 
     def _server(self, ntfy_base_url: str) -> RemoteAccessServer:
@@ -854,7 +854,7 @@ class TestServerWithRelayTunnel(IsolatedAsyncioTestCase):
         self.assertEqual(url, web_server._ntfy_message("https://jane.example.test"))
         # The log named is the one install.sh appends the daemon's stderr to, in this
         # test's own KISS_HOME; the user's home directory is written "~", not by its name.
-        log = web_server.kiss_home() / "kiss-web-stderr.log"
+        log = web_server.machine_home() / "kiss-web-stderr.log"
         with environ(HOME=str(self.tmp_path / "other")):  # the KISS home is not in it
             self.assertIn(f"kiss-web log ({log}, or the terminal", login_notice())
         with environ(HOME=str(self.tmp_path)):  # the KISS home is ~/.kiss
@@ -900,7 +900,7 @@ class TestServerWithRelayTunnel(IsolatedAsyncioTestCase):
         self.assertIn("Okta); stopping the kiss-relay tunnel", self.caplog.text)
         await self.server._check_and_restart_tunnel()  # nor does a later tick start one
         self.assertEqual(len(_pids(self.client)), 1)
-        sign_in(web_server.kiss_home())  # signed in again, the next tick starts the tunnel
+        sign_in(web_server.machine_home())  # signed in again, the next tick starts the tunnel
         await self._tick_until(lambda: self._advertised() == "https://t2.example.test")
 
     async def test_detach_stops_the_client_for_good(self) -> None:

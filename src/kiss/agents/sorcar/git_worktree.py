@@ -14,6 +14,7 @@ from __future__ import annotations
 import _thread
 import contextlib
 import enum
+import functools
 import hashlib
 import logging
 import os
@@ -33,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
+from kiss.core import guest
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.html_to_markdown import html_to_markdown
 from kiss.core.kiss_error import KISSError
@@ -195,7 +197,12 @@ def _reclaim_process_lock(repo: Path) -> Iterator[None]:
     helpers that take the flock internally.
 
     Degrades to the previous in-process-only behaviour when the common
-    dir cannot be resolved or the lock file cannot be opened.
+    dir cannot be resolved or the lock file cannot be opened.  For a
+    guest of the machine (:mod:`kiss.core.guest`) it cannot wherever the
+    guest may not write: a guest's repository says itself where its
+    common dir is, and the daemon makes no file, and takes no lock, in a
+    folder of somebody else, nor through a symbolic link put where the
+    lock file goes (:func:`kiss.core.guest.open_file`).
 
     Args:
         repo: Git repo root path.
@@ -226,8 +233,11 @@ def _reclaim_process_lock(repo: Path) -> Iterator[None]:
         yield
         return
     try:
-        handle = open(lock_path, "a+", encoding="utf-8")
-    except OSError:  # pragma: no cover — unwritable git dir
+        handle = open(
+            lock_path, "a+", encoding="utf-8",
+            opener=functools.partial(guest.open_file, work_dir=str(git_common)),
+        )
+    except (OSError, guest.Refused):  # an unwritable git dir, or one that is not the guest's
         yield
         return
     # Marker registration and flock lifetime are fused into ONE frame:
@@ -468,7 +478,10 @@ def _repo_lock_key(checkout: Path) -> str:
     ``commondir``, ``objects``), upwards from *checkout* as git looks,
     and not asked of git: the name must not change while a lock is
     held, and git's answer can (a config it cannot parse fails every
-    command).  A path in no repository names itself.
+    command).  A path in no repository names itself, and so does a
+    checkout of a guest of the machine (:mod:`kiss.core.guest`) whose
+    files name a git dir the guest may not write: it is the repository
+    of somebody else, whose lock a guest's git command does not hold.
     """
     path = checkout.resolve()
     for directory in (path, *path.parents):
@@ -479,7 +492,8 @@ def _repo_lock_key(checkout: Path) -> str:
             # A linked worktree's git dir names the one all checkouts share.
             shared = git_dir / (_path_in(git_dir / "commondir") or ".")
             if os.path.lexists(git_dir / "HEAD") and os.path.isdir(shared / "objects"):
-                return str(shared.resolve())
+                key = str(shared.resolve())
+                return str(path) if guest.writable(key, key) else key
     return str(path)
 
 
@@ -530,6 +544,39 @@ def _git_command(
     cmd = ["git", "-c", "core.quotepath=false", "-C", str(cwd), *args]
     env = {k: v for k, v in os.environ.items() if k not in _REPO_SCOPED_GIT_ENV}
     return cmd, env
+
+
+def _for_whoever(
+    cmd: list[str], cwd: str | Path, env: dict[str, str], extra: dict[str, str] | None,
+) -> tuple[list[str], dict[str, str]]:
+    """Return the argv and environment that start *cmd* for whoever the calling code runs for.
+
+    The owner's command starts as it is, with *env*.  A guest of the
+    machine (:mod:`kiss.core.guest`) gets the command of the sandbox
+    launcher: *cmd* runs in the guest's sandbox with *cwd*, by its real
+    path, as the work folder, and with *extra* as the only variables
+    besides the policy's (*env* is the daemon's environment).  The
+    result is good for one start.
+
+    Args:
+        cmd: The command (``git ...``, ``gh ...``).
+        cwd: The repository folder the command works in.
+        env: The environment of the owner's command.
+        extra: The variables of this one call (a scratch
+            ``GIT_INDEX_FILE``), which a guest's command gets too.
+
+    Raises:
+        PermissionError: A guest's command cannot be put in the sandbox
+            (:class:`kiss.core.guest.SpawnRefused`): *cwd* is not a
+            folder the guest may work in, or this machine cannot sandbox.
+    """
+    if not guest.active():
+        return cmd, env
+    try:
+        argv, launcher_env = guest.command(cmd, os.path.realpath(cwd), extra_env=extra)
+    except guest.Refused as e:
+        raise guest.SpawnRefused(str(e)) from e
+    return argv, launcher_env or {}
 
 
 def _git_common_dir(repo: Path) -> Path | None:
@@ -628,9 +675,10 @@ def _git(
                 source = tempfile.TemporaryFile()
                 source.write(given)
                 source.seek(0)
+            argv, start_env = _for_whoever(cmd, cwd, full_env, env)
             start_process_group(
-                proc, cmd, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=full_env,
+                proc, argv, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=start_env,
             )
         except (OSError, ValueError) as exc:
             logger.warning("git %s could not start: %s", args[:1], exc)
@@ -841,8 +889,9 @@ def _git_stdout_head(
     """
     cmd, env = _git_command(args, cwd)
     try:
+        argv, env = _for_whoever(cmd, cwd, env, None)
         out = run_capped(
-            cmd, limit=max_bytes, timeout=_GIT_TIMEOUT_SECONDS, env=env, last_full_line=True,
+            argv, limit=max_bytes, timeout=_GIT_TIMEOUT_SECONDS, env=env, last_full_line=True,
         )
     except (OSError, ValueError) as exc:
         logger.warning("git %s could not start: %s", args[:1], exc)
@@ -2409,7 +2458,9 @@ class GitWorktreeOps:
         return _git("check-ignore", "-q", "--", str(path), cwd=repo).returncode == 0
 
     @staticmethod
-    def _append_info_line(repo: Path, filename: str, entry: str) -> None:
+    def _append_info_line(
+        repo: Path, filename: str, entry: str, stale: str = "",
+    ) -> None:
         """Append *entry* to ``<git_common_dir>/info/<filename>`` once.
 
         The ``info/`` directory holds repo-local, untracked plumbing
@@ -2428,13 +2479,18 @@ class GitWorktreeOps:
             repo: Git repo root path.
             filename: File under ``info/`` (e.g. ``"exclude"``).
             entry: The exact line to ensure is present.
+            stale: An exact line an older release wrote in *entry*'s
+                place; it is removed in the same locked rewrite.
         """
         locked_call(
-            repo_lock(repo), GitWorktreeOps._append_info_line_locked, repo, filename, entry,
+            repo_lock(repo), GitWorktreeOps._append_info_line_locked,
+            repo, filename, entry, stale,
         )
 
     @staticmethod
-    def _append_info_line_locked(repo: Path, filename: str, entry: str) -> None:
+    def _append_info_line_locked(
+        repo: Path, filename: str, entry: str, stale: str,
+    ) -> None:
         """:meth:`_append_info_line`'s body, run under ``repo_lock``."""
         git_common = _git_common_dir(repo)
         if git_common is None:  # pragma: no cover — not a git repo
@@ -2446,7 +2502,20 @@ class GitWorktreeOps:
         ) as f, _file_lock(f):
             f.seek(0)
             content = f.read()
-            if entry in content.splitlines():
+            # Git splits these files on "\n" only; ``splitlines`` would
+            # also split a comment at U+2028 and turn its tail into a rule.
+            lines = content.split("\n")
+            if stale and stale in lines:
+                # Replace in place, so a later user override keeps its
+                # precedence, and in one write, so git never reads a file
+                # holding neither rule.
+                at = lines.index(stale)
+                lines[at : at + 1] = [] if entry in lines else [entry]
+                f.truncate(0)
+                f.write("\n".join(lines))
+                f.flush()
+                return
+            if entry in lines:
                 return
             _race_delay()
             prefix = "" if not content or content.endswith("\n") else "\n"
@@ -2675,10 +2744,17 @@ class GitWorktreeOps:
         Args:
             repo: Git repo root path.
         """
-        for scratch_path in ("PROGRESS.md", "src/kiss/INJECTIONS.md"):
-            GitWorktreeOps._append_info_line(
-                repo, "attributes", f"{scratch_path} merge=kiss-scratch"
-            )
+        # The leading ``/`` anchors the pattern to the repo root: a bare
+        # ``PROGRESS.md`` also matched user files such as
+        # ``docs/PROGRESS.md`` and silently resolved their real conflicts
+        # (GitHub issue #73), so older releases' bare line is replaced.
+        GitWorktreeOps._append_info_line(
+            repo, "attributes", "/PROGRESS.md merge=kiss-scratch",
+            stale="PROGRESS.md merge=kiss-scratch",
+        )
+        GitWorktreeOps._append_info_line(
+            repo, "attributes", "src/kiss/INJECTIONS.md merge=kiss-scratch",
+        )
         # Called on every worktree setup (just before the orphan reclaim
         # that may merge) and merge; the values never change, so read
         # before rewriting ``.git/config``.

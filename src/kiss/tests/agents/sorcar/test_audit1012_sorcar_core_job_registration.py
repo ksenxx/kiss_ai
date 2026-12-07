@@ -37,7 +37,11 @@ from kiss.agents.sorcar import agent_dispatch, cron_agent
 from kiss.agents.sorcar.agent_dispatch import DEFAULT_AGENT_PATH
 from kiss.tests.agents.sorcar.test_dispatch_timeout import _StopConfirmingDaemon
 
-_START_LINES, _START_FIRST_LINE = inspect.getsourcelines(threading.Thread.start)
+# The standard library's ``Thread.start``, named before any test runs: a daemon
+# started in this process leaves a stand-in on ``threading.Thread.start`` for
+# good (``kiss.core.user_context.inherit_in_threads``), which calls this one.
+_THREAD_START = threading.Thread.start.__code__
+_START_LINES, _START_FIRST_LINE = inspect.getsourcelines(_THREAD_START)
 _START_WAIT_LINE = _START_FIRST_LINE + next(
     offset for offset, line in enumerate(_START_LINES) if "self._started.wait()" in line
 )
@@ -75,7 +79,7 @@ def _stop_inside_thread_start(frame: FrameType, event: str, arg: Any) -> Any:
     been created but has not yet reported itself started, so the
     caller sees ``is_alive()`` false although the thread will run.
     """
-    if frame.f_code is not threading.Thread.start.__code__:
+    if frame.f_code is not _THREAD_START:
         return None
     if (
         event == "line"

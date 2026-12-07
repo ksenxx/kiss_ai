@@ -41,6 +41,11 @@ The shell starts with the start-up files of :mod:`kiss.server.terminal_rc`
 dotfiles and then write every command to the history file as it is
 entered, so Up/Down in a new tab recall the commands of every earlier
 one.
+
+A guest of the machine (:mod:`kiss.core.guest`) gets a shell in the
+guest's sandbox: the command of the sandbox launcher, in a folder the
+guest may work in, with the guest's own start-up and history files.  A
+tab belongs to the user who opened it: nobody else re-attaches to it.
 """
 
 from __future__ import annotations
@@ -64,6 +69,7 @@ if sys.platform != "win32":
     import pty
     import termios
 
+from kiss.core import guest, user_context
 from kiss.core.processes import find_bash
 from kiss.server.terminal_rc import with_persistent_history
 
@@ -114,6 +120,8 @@ class _Session:
     conn_id: str
     pid: int
     fd: int
+    # Who opened the tab: a guest's address, ``""`` for the owner.
+    user: str = ""
     decoder: codecs.IncrementalDecoder = field(
         default_factory=lambda: codecs.getincrementaldecoder("utf-8")(errors="replace")
     )
@@ -142,6 +150,8 @@ class _Opening:
 
     tab_id: str
     conn_id: str
+    # Who opens the tab: a guest's address, ``""`` for the owner.
+    user: str = ""
     # Set by ``close`` and ``shutdown``: no session is started (a shell
     # already forked is discarded).
     cancelled: bool = False
@@ -179,6 +189,11 @@ class TerminalService:
     ) -> None:
         """Start the shell of *tab_id* for *conn_id*, or re-attach a live one.
 
+        The shell is that of whoever the calling code runs for
+        (:mod:`kiss.core.user_context`): the owner's, or a guest's in the
+        guest's sandbox.  A live shell is re-attached only for the user
+        who opened it.
+
         Args:
             tab_id: The terminal tab's id (chosen by the client).
             conn_id: The WebSocket connection that owns the tab.
@@ -195,7 +210,8 @@ class TerminalService:
             return
         # Registered first, so ``close``/``viewer_gone``/``shutdown``
         # reach an open that is waiting its turn or forking.
-        opening = _Opening(tab_id, conn_id)
+        ctx = user_context.current()
+        opening = _Opening(tab_id, conn_id, ctx.user if ctx is not None else "")
         with self._lock:
             if self._closed:
                 return  # the daemon is stopping: nothing would hang the shell up
@@ -235,6 +251,9 @@ class TerminalService:
                     if session is None:
                         break
                     if not session.hung_up and not session.reaped:
+                        if session.user != opening.user:
+                            self._error(tab_id, conn_id, "This terminal is another user's.")
+                            return
                         # The shell is up (an earlier open of the tab): a
                         # live connection re-attaches; a dropped one has
                         # nothing to claim.
@@ -249,6 +268,7 @@ class TerminalService:
                 time.sleep(0.01)
             try:
                 session = self._spawn(tab_id, conn_id, work_dir, cols, rows)
+                session.user = opening.user
             except Exception as exc:  # noqa: BLE001 — reported to the tab
                 logger.warning("terminal spawn failed: %s", exc, exc_info=True)
                 self._error(tab_id, conn_id, f"The shell could not be started: {exc}")
@@ -426,25 +446,43 @@ class TerminalService:
     def _spawn(
         self, tab_id: str, conn_id: str, work_dir: str, cols: int, rows: int,
     ) -> _Session:
-        """Fork the shell on a new pty and return its session (not yet registered)."""
+        """Fork the shell on a new pty and return its session (not yet registered).
+
+        A guest's shell is the command of the sandbox launcher
+        (:func:`kiss.core.guest.command`): it starts in a folder the
+        guest may work in (:func:`kiss.core.guest.work_dir`; ``work`` of
+        the guest's home for any other *work_dir*) with the environment
+        of the guest's policy, nothing of the daemon's.
+
+        Raises:
+            kiss.core.guest.Refused: A guest's shell cannot be put in the sandbox.
+        """
         shell = default_shell()
         # The shell's command history outlives the tab (and reaches
         # the other tabs) through start-up files of our own.
         argv, extra_env = with_persistent_history(shell)
-        cwd = work_dir if work_dir and os.path.isdir(work_dir) else os.path.expanduser("~")
-        env = dict(os.environ)
-        env.update(extra_env)
-        env["TERM"] = "xterm-256color"
-        env["COLORTERM"] = "truecolor"
-        pid, fd = pty.fork()
-        if pid == 0:  # pragma: no cover — the child execs or dies
-            # Only exec-safe work here: the parent is multi-threaded.
-            try:
-                os.chdir(cwd)
-                os.execvpe(argv[0], argv, env)
-            except BaseException:  # noqa: BLE001
-                pass
-            os._exit(127)
+        extra_env |= {"TERM": "xterm-256color", "COLORTERM": "truecolor"}
+        if guest.active():
+            cwd = guest.work_dir(work_dir)
+            argv, launcher_env = guest.command(argv, cwd, extra_env=extra_env)
+            env = launcher_env or {}
+        else:
+            cwd = work_dir if work_dir and os.path.isdir(work_dir) else os.path.expanduser("~")
+            env = {**os.environ, **extra_env}
+        # The fork is the daemon's own, and so is what its child executes:
+        # for a guest the launcher's command made above.  The spawn guard
+        # is asked about neither: checking that command's seal is no work
+        # for a forked child.
+        with guest.helper():
+            pid, fd = pty.fork()
+            if pid == 0:  # pragma: no cover — the child execs or dies
+                # Only exec-safe work here: the parent is multi-threaded.
+                try:
+                    os.chdir(cwd)
+                    os.execvpe(argv[0], argv, env)
+                except BaseException:  # noqa: BLE001
+                    pass
+                os._exit(127)
         # ``forkpty`` hands back an inheritable master: without this a
         # later shell would hold every earlier terminal's master open.
         # No other terminal forks before this line runs (the spawn

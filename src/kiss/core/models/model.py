@@ -1465,33 +1465,69 @@ def merge_system_texts(configured: str | None, messages: list[dict[str, Any]]) -
     return "\n\n".join(system_texts) if system_texts else None
 
 
-# Boundary, inside a system instruction, between the prefix that is
+# Boundary, inside a system instruction, between a part that is
 # byte-identical across runs (framework prompt, tool guidance, repository
-# conventions) and a per-run tail (work directory, task settings,
-# deadlines).  The Anthropic adapter sends the two halves as separate
-# ``system`` blocks with an explicit prompt-cache breakpoint on the prefix,
-# so every task and sub-agent sharing that prefix reads it from the cache
-# instead of paying a full cache write on its first call; the Claude Code
-# adapter makes the prefix the CLI's system prompt, which the CLI caches,
-# and opens the conversation with the tail; every other adapter strips
-# the marker.  Callers put it on its own line:
+# conventions) and what follows it.  The text after the last marker is the
+# per-run tail (work directory, task settings, deadlines); a marker before
+# that one separates two shared parts that change at different rates (the
+# framework's prompt, the same for every user of an account, and the
+# user's standing instructions).  The Anthropic adapter sends the parts as
+# separate ``system`` blocks with an explicit prompt-cache breakpoint on
+# each shared one, so every task and sub-agent sharing a prefix reads it
+# from the cache instead of paying a full cache write on its first call,
+# and the Responses adapter does the same in a leading message; the Claude
+# Code adapter makes the shared parts the CLI's system prompt, which the
+# CLI caches, and opens the conversation with the tail; every other
+# adapter strips the markers.  Callers put a marker on its own line:
 # ``prefix + "\n" + SYSTEM_CACHE_BREAK + "\n" + tail``.
 SYSTEM_CACHE_BREAK = "<!-- kiss:system-cache-break -->"
 
 
-def split_system_cache_break(text: str) -> tuple[str, str]:
-    """Split a system instruction at its first :data:`SYSTEM_CACHE_BREAK`.
+def split_system_cache_break(text: str, max_shared: int = 2) -> tuple[list[str], str]:
+    """Split a system instruction into its cacheable shared parts and its per-run tail.
+
+    The text in front of each :data:`SYSTEM_CACHE_BREAK` is a part every
+    run with the same prefix shares, and the text after the last marker
+    is the run's own.  The parts and the tail, concatenated, are the
+    instruction without its markers, byte for byte:
+
+    * a blank part is joined to the text that follows it (white space
+      alone can carry no cache breakpoint, and dropping it would join
+      the words around it);
+    * of more than *max_shared* parts, those after the first
+      ``max_shared - 1`` are joined into the last one;
+    * with *max_shared* 1, or with the ``order`` cache lever off, only
+      the first marker separates, as it did before that lever put a
+      second one into the prompt: the one shared part is the text in
+      front of it, or none when that text is blank.
 
     Args:
         text: The system instruction, with or without markers.
+        max_shared: The most shared parts to return, at least 1.
 
     Returns:
-        ``(prefix, tail)``: the text before the first marker and the
-        text after it with any further markers removed; ``tail`` is
-        ``""`` when the text carries no marker.
+        ``(shared, tail)``: the non-blank shared parts in order and the
+        text after them.  An instruction without a marker is one shared
+        part with no tail; a blank one has no shared part.
     """
-    prefix, _sep, tail = text.partition(SYSTEM_CACHE_BREAK)
-    return prefix, tail.replace(SYSTEM_CACHE_BREAK, "")
+    from kiss.core.config import DEFAULT_CONFIG
+
+    if SYSTEM_CACHE_BREAK not in text:
+        return ([text], "") if text.strip() else ([], text)
+    *parts, tail = text.split(SYSTEM_CACHE_BREAK)
+    if max_shared == 1 or not DEFAULT_CONFIG.cache_prompt_order:
+        parts, tail = parts[:1], "".join(parts[1:]) + tail
+    shared: list[str] = []
+    blank = ""
+    for part in parts:
+        if (blank + part).strip():
+            shared.append(blank + part)
+            blank = ""
+        else:
+            blank += part
+    if len(shared) > max_shared:
+        shared = [*shared[: max_shared - 1], "".join(shared[max_shared - 1 :])]
+    return shared, blank + tail
 
 
 def strip_system_cache_break(text: str) -> str:
@@ -2134,7 +2170,9 @@ class Model(ABC):
 
         True for a model whose requests read the conversation from a prompt
         cache that an edit of an earlier message makes the provider write
-        again (a Claude model on the Anthropic API): the agent then leaves
+        again (a Claude model on the Anthropic API; with the ``stub`` cache
+        lever also one on Bedrock or through OpenRouter, and GPT-5.6 and
+        later): the agent then leaves
         the conversation alone until the context passes
         ``Config.context_edit_trigger_tokens`` and stubs every tool call but
         the last ``Config.context_edit_keep_tool_uses`` at once

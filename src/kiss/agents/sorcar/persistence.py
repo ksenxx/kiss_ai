@@ -20,8 +20,11 @@ Thread safety is achieved with:
   constraint of at most one writer at a time.
 - **Reads that take no lock**, for the rows another daemon's link
   waits a few seconds for: the CHATS page (``_load_history``,
-  ``_chat_first_tasks``, ``_chat_summaries``, ``_history_date_range``)
-  and the spend sync (``_task_usage``).  ``_rw_lock`` is
+  ``_chat_first_tasks``, ``_chat_summaries``, ``_history_date_range``),
+  whose its rows are and who they are shared with on a machine that
+  has guests (``_chat_owners``, ``_chat_projects``, ``_project_owners``,
+  ``_shares_of``, ``_shares_to``, ``_top_level_task``) and the spend
+  sync (``_task_usage``).  ``_rw_lock`` is
   writer-preferring, so a reader under it queues behind a writer that
   waits for the database (another process's write transaction, up to
   the 30 s of ``_BUSY_TIMEOUT_MS``) and behind one that waits for a slow
@@ -34,7 +37,8 @@ Thread safety is achieved with:
   the data is one transaction (:func:`_immediate_txn`), so a snapshot
   holds whole writes only.  The two statements of a spend read (the
   spend sync, and the Spend panel's ``_spend_by_day_and_model``) must
-  agree and share one deferred transaction (:func:`_spend_snapshot`).
+  agree and share one deferred transaction (:func:`_spend_snapshot`),
+  as do the statements of ``_chat_owners`` and of ``_top_level_task``.
 """
 
 from __future__ import annotations
@@ -54,7 +58,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from pathlib import Path
 from types import TracebackType
@@ -67,13 +71,19 @@ from kiss.agents.sorcar.chat_summary import (
     upsert_chat_summary,
 )
 from kiss.agents.sorcar.history_columns import (
+    ADDED_PROJECT_COLUMNS,
     ADDED_SUMMARY_COLUMNS,
     ADDED_TASK_COLUMNS,
     CHAT_TABLE,
+    OWNER_DDL,
+    OWNER_TABLE,
+    PROJECT_TABLE,
     TASK_TABLE,
     add_missing_columns,
     complete_rows,
+    has_table,
     missing_columns,
+    record_chat_owners,
     task_origins,
 )
 from kiss.agents.sorcar.task_metadata import (
@@ -81,7 +91,7 @@ from kiss.agents.sorcar.task_metadata import (
     trajectory_has_secret,
     write_task_tags,
 )
-from kiss.core.config import adopt_legacy_file, is_pre_2026_04_db, kiss_home
+from kiss.core.config import adopt_legacy_file, is_pre_2026_04_db, machine_home
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.locked import LockTimeoutError, _race_delay, locked, locked_call
 from kiss.core.memoryfield.evaluate import (
@@ -618,7 +628,7 @@ def _invalidate_chat_context_cache(chat_id: str = "") -> None:
     _chat_context_cache_gen += 1
 
 
-_KISS_DIR = kiss_home()
+_KISS_DIR = machine_home()
 _DB_PATH = _KISS_DIR / "history.db"
 
 
@@ -1779,6 +1789,8 @@ def _init_tables(conn: sqlite3.Connection) -> None:
         -- key that is absent follows config.json and the key store.
         -- is_pinned lists the project in the Pinned section of the
         -- CHATS panel; created_at and updated_at are epoch seconds.
+        -- user is who created the project, the one it belongs to
+        -- ('' = the owner of the machine).
         CREATE TABLE IF NOT EXISTS projects (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL DEFAULT '',
@@ -1786,8 +1798,27 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             settings TEXT NOT NULL DEFAULT '{}',
             is_pinned INTEGER NOT NULL DEFAULT 0,
             created_at REAL NOT NULL DEFAULT 0,
-            updated_at REAL NOT NULL DEFAULT 0
+            updated_at REAL NOT NULL DEFAULT 0,
+            user TEXT DEFAULT ''
         );
+        -- What its owner lets another user see or use: a task, a chat
+        -- or a project (kind, object_id) shared with grantee (a
+        -- lower-cased e-mail address) to read ('read') or to send
+        -- messages to as well ('full'); granted_by is the sharer (''
+        -- = the owner of a machine signed in nowhere).  The rules are
+        -- in kiss.server.access.  A row goes with the object it names.
+        -- (Whose a chat is, chat_owners, is created with its rows in
+        -- _add_missing_columns.)
+        CREATE TABLE IF NOT EXISTS shares (
+            kind TEXT NOT NULL,
+            object_id TEXT NOT NULL,
+            grantee TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            granted_by TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            PRIMARY KEY (kind, object_id, grantee)
+        );
+        CREATE INDEX IF NOT EXISTS idx_shares_grantee ON shares(grantee, kind);
         CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id TEXT NOT NULL REFERENCES task_history(id),
@@ -1829,9 +1860,12 @@ def _init_tables(conn: sqlite3.Connection) -> None:
         -- mode).  Such a message never gets a task_history row, so it
         -- is remembered here for the composer's autocomplete (prefix
         -- completions, ghost text, ArrowUp history).
+        -- user is who typed it last ('' for the owner of the machine):
+        -- the one whose composer offers it again.
         CREATE TABLE IF NOT EXISTS steer_inputs (
             text TEXT PRIMARY KEY,
-            timestamp REAL NOT NULL DEFAULT 0
+            timestamp REAL NOT NULL DEFAULT 0,
+            user TEXT NOT NULL DEFAULT ''
         );
         -- Claimed failed-event journal snapshots whose rows have been
         -- committed to ``events``.  The marker is inserted in the SAME
@@ -1947,6 +1981,11 @@ _ADDED_CHARGE_COLUMNS: tuple[tuple[str, str], ...] = (("settled", "INTEGER NOT N
 _ADDED_USAGE_COLUMNS: tuple[tuple[str, str], ...] = (("last_used", "REAL DEFAULT 0"),)
 """Columns of ``model_usage`` added after its first release (as ``ADDED_TASK_COLUMNS``)."""
 
+_ADDED_STEER_COLUMNS: tuple[tuple[str, str], ...] = (("user", "TEXT NOT NULL DEFAULT ''"),)
+"""Columns of ``steer_inputs`` added after its first release (as ``ADDED_TASK_COLUMNS``).
+
+A text from before ``user`` is the machine owner's: the default."""
+
 
 def _add_missing_columns(conn: sqlite3.Connection) -> None:
     """Add columns introduced after a database was first created.
@@ -1957,8 +1996,13 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
     backfills live in :mod:`kiss.agents.sorcar.history_columns`, shared
     with ``kiss.scripts.sync_db`` so that a database synced across two
     releases comes out the same as one migrated here; the columns of
-    ``remote_charges`` and ``model_usage``, which are not synced, are
-    :data:`_ADDED_CHARGE_COLUMNS` and :data:`_ADDED_USAGE_COLUMNS`.
+    ``remote_charges``, ``model_usage`` and ``steer_inputs``, which are
+    not synced, are :data:`_ADDED_CHARGE_COLUMNS`,
+    :data:`_ADDED_USAGE_COLUMNS` and :data:`_ADDED_STEER_COLUMNS`.
+    ``chat_owners`` (whose each chat is) is created here rather than in
+    :func:`_init_tables`, with a row for every chat the database
+    already holds (:func:`record_chat_owners`): like a column and its
+    backfill, the table and its rows land together or not at all.
 
     The columns and their backfill run as ONE transaction: the
     connection is autocommit, and a column that landed without its
@@ -1979,13 +2023,17 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
 
     Args:
         conn: Connection whose ``task_history``, ``chat_summaries``,
-            ``remote_charges`` and ``model_usage`` tables to extend.
+            ``projects``, ``remote_charges``, ``model_usage`` and
+            ``steer_inputs`` tables to extend, and to give ``chat_owners``.
     """
     if not (
         missing_columns(conn, TASK_TABLE, ADDED_TASK_COLUMNS)
         or missing_columns(conn, CHAT_TABLE, ADDED_SUMMARY_COLUMNS)
         or missing_columns(conn, "remote_charges", _ADDED_CHARGE_COLUMNS)
         or missing_columns(conn, "model_usage", _ADDED_USAGE_COLUMNS)
+        or missing_columns(conn, "steer_inputs", _ADDED_STEER_COLUMNS)
+        or missing_columns(conn, PROJECT_TABLE, ADDED_PROJECT_COLUMNS)
+        or not has_table(conn, OWNER_TABLE)
     ):
         return
     txn = nullcontext() if conn.in_transaction else _immediate_txn(conn)
@@ -2002,6 +2050,12 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
                 "UPDATE model_usage SET last_used = ? WHERE model = ?",
                 (time.time(), _load_last_model()),
             )
+        add_missing_columns(conn, "steer_inputs", _ADDED_STEER_COLUMNS)
+        # A project from before ``user`` is the machine owner's: the default.
+        add_missing_columns(conn, PROJECT_TABLE, ADDED_PROJECT_COLUMNS)
+        if not has_table(conn, OWNER_TABLE):
+            conn.execute(OWNER_DDL)
+            record_chat_owners(conn)
 
 
 _MACHINES_BACKFILLED = "task-machines-backfilled"
@@ -2675,37 +2729,69 @@ def _open_db_connection(current_path: str, gen_snapshot: int) -> _LockedConnecti
         raise
 
 
-def _chat_parent_locked(db: sqlite3.Connection, chat_id: str, loaded_task_id: object) -> str:
+def _chat_parent_locked(
+    db: sqlite3.Connection, chat_id: str, loaded_task_id: object,
+    visible: _RowFilter = ("", ()),
+) -> str:
     """Under ``_rw_lock``: the task the next task of chat *chat_id* continues.
 
     The tasks of a chat form a tree: a task run after the user loaded
     one continues that task, any other continues the chat's last task
-    (its most recent row that is no sub-agent's).
+    (its most recent row that is no sub-agent's).  A sender who may not
+    read every task of the chat continues the last one they may read.
 
     Args:
         db: The connection to read with.
         chat_id: The chat the next task runs in; ``""`` has no task yet.
         loaded_task_id: The ``task_history.id`` the user loaded, if any.
             One that names no row (a task deleted since) is ignored.
+        visible: The rows the next task's sender may read
+            (:data:`_RowFilter`, of ``access.visible_tasks_sql``); every
+            row by default.  A loaded task it drops is ignored too.
 
     Returns:
         The parent's row id, or ``""`` when the next task is the
-        chat's first.
+        chat's first: the first its sender may read.
     """
+    where, params = visible
     if (
         isinstance(loaded_task_id, str)
         and loaded_task_id
-        and db.execute("SELECT 1 FROM task_history WHERE id = ?", (loaded_task_id,)).fetchone()
+        and db.execute(
+            f"SELECT 1 FROM task_history WHERE id = ? {where}", (loaded_task_id, *params),
+        ).fetchone()
     ):
         return loaded_task_id
     if not chat_id:
         return ""
     row = db.execute(
-        f"SELECT id FROM task_history WHERE chat_id = ? AND {NOT_SUBAGENT} "
+        f"SELECT id FROM task_history WHERE chat_id = ? AND {NOT_SUBAGENT} {where}"
         "ORDER BY timestamp DESC, rowid DESC LIMIT 1",
-        (chat_id,),
+        (chat_id, *params),
     ).fetchone()
     return str(row[0]) if row else ""
+
+
+def _next_task_parent_among(chat_id: str, loaded_task_id: str, visible: _RowFilter) -> str:
+    """Return the task the next task of chat *chat_id* continues, among the rows *visible* keeps.
+
+    :func:`_next_task_parent` for a sender who may not read every task
+    of the chat (someone a single task of it was shared with): their
+    task continues the latest one they may read.  Thread-safe.
+
+    Args:
+        chat_id: The chat the next task runs in.
+        loaded_task_id: The task its sender loaded before running it,
+            if any; ignored when *visible* drops it.
+        visible: The rows the sender may read (:data:`_RowFilter`).
+
+    Returns:
+        The ``task_history.id`` of the next task's parent, or ``""``
+        when the sender may read no task of the chat.
+    """
+    db = _get_db()
+    with _rw_lock.read_lock():
+        return _chat_parent_locked(db, chat_id, loaded_task_id, visible)
 
 
 def _next_task_parent(chat_id: str, loaded_task_id: str = "") -> str:
@@ -2730,6 +2816,7 @@ def _add_task(
     chat_id: str = "",
     extra: dict[str, object] | None = None,
     task_id: str = "",
+    follows: tuple[str, _RowFilter] | None = None,
 ) -> tuple[str, str]:
     """Append a task to the history and return ``(task_id, chat_id)``.
 
@@ -2752,6 +2839,16 @@ def _add_task(
     chat's last task at the insert (:func:`_chat_parent_locked`).  A
     sub-agent's row records none: it continues its dispatching task.
 
+    The first task of a chat that is no sub-agent's makes the chat its
+    user's (``chat_owners``, :func:`record_chat_owners`); the later
+    ones, whoever sends them, leave that as it is.
+
+    A task that follows one shared with its sender in full mode is
+    shared with them too, in the transaction that writes its row
+    (:func:`_share_follow_up`): the row and its share are there
+    together, so whatever the chat's owner says about that share comes
+    after it.
+
     Thread-safe: all writes are protected by ``_rw_lock.write_lock()``.
     The row's ``timestamp`` is taken once ``BEGIN IMMEDIATE`` holds the
     database's write lock: a reader's ``newest`` watermark (the
@@ -2769,6 +2866,11 @@ def _add_task(
             one.  A caller that must finish the row
             even when interrupted as this call returns (a Stop is raised
             before the returned id is bound) chooses the id itself.
+        follows: Who sent the task and the rows they may read (a
+            lower-cased e-mail address and the :data:`_RowFilter` of
+            ``access.visible_tasks_sql``), for the share of a task that
+            follows one; ``None`` for a task that gets none (a
+            sub-agent's, the task of whoever owns every row).
 
     Returns:
         ``(task_id, chat_id)`` — the inserted row id and the
@@ -2830,6 +2932,10 @@ def _add_task(
                 user,
             ),
         )
+        if not parent_task_id:
+            record_chat_owners(db, [chat_id])
+            if follows is not None:
+                _share_follow_up(db, task_id, chat_id, *follows)
     _invalidate_chat_context_cache(chat_id)
     return task_id, chat_id
 
@@ -2949,10 +3055,23 @@ def _history_order_sql(running_task_ids: set[str] | None) -> tuple[str, tuple[st
     return section + f"{_HISTORY_DONE_SQL} DESC, rowid DESC", ids
 
 
+_RowFilter = tuple[str, Sequence[object]]
+"""A filter a reader applies to the rows it lists: an ``AND (...) `` SQL
+fragment and its parameters.  ``kiss.server.access`` builds them from who
+is asking (``visible_tasks_sql`` over the columns of ``task_history``,
+``visible_projects_sql`` over those of ``projects``, ``own_rows_sql``
+over a ``user`` column); this module only puts them into its queries,
+so that a page cut by ``LIMIT`` and ``OFFSET`` holds rows the asker may
+see and nothing else."""
+
+_EVERY_ROW: _RowFilter = ("", ())
+"""The :data:`_RowFilter` that keeps every row: what each reader did before it took one."""
+
+
 def _load_history(
     limit: int = 0, offset: int = 0, tag: str = "", *,
     query: str = "", work_dir: str = "", running_task_ids: set[str] | None = None,
-    own_only: bool = False, project_id: str = "",
+    own_only: bool = False, project_id: str = "", visible: _RowFilter = _EVERY_ROW,
 ) -> list[_HistoryEntry]:
     """Load task history entries (most-recent-first). Thread-safe.
 
@@ -2976,6 +3095,8 @@ def _load_history(
             non-empty ``machine``) are left out.
         project_id: When set, only the tasks of the chats that are in
             this project (``chat_summaries.project_id``).
+        visible: Only the rows this filter keeps: those the asker may
+            see (``access.visible_tasks_sql``).
 
     Returns:
         List of history entry dicts with ``id``, ``timestamp``,
@@ -2999,28 +3120,32 @@ def _load_history(
     effective_limit = limit if limit > 0 else -1
     tag_sql, tag_params = _tag_filter_sql(tag)
     order_sql, order_params = _history_order_sql(running_task_ids)
+    # The page's rows are picked first, by rowid, and read whole after:
+    # ordering every row of the table with its texts in tow took three
+    # times as long on a history of 100,000 tasks.
     sql = (
         _HISTORY_SELECT
-        + f"WHERE {NOT_SUBAGENT} "
+        + f"WHERE rowid IN (SELECT rowid FROM task_history WHERE {NOT_SUBAGENT} "
         + query_sql
         + tag_sql
         + work_dir_sql
         + own_sql
         + project_sql
-        + f"ORDER BY {order_sql} LIMIT ? OFFSET ?"
+        + visible[0]
+        + f"ORDER BY {order_sql} LIMIT ? OFFSET ?) ORDER BY {order_sql}"
     )
     # One SELECT, no ``_rw_lock``: see the module docstring.
     rows = db.execute(
         sql,
         (
-            *query_params, *tag_params, *work_dir_params, *project_params, *order_params,
-            effective_limit, offset,
+            *query_params, *tag_params, *work_dir_params, *project_params, *visible[1],
+            *order_params, effective_limit, offset, *order_params,
         ),
     ).fetchall()
     return [_history_row_to_dict(r) for r in rows]
 
 
-def _chat_first_tasks(chat_ids: list[str]) -> dict[str, str]:
+def _chat_first_tasks(chat_ids: list[str], visible: _RowFilter = _EVERY_ROW) -> dict[str, str]:
     """Return each chat's first (oldest) listable task text. Thread-safe.
 
     The History sidebar shows one collapsible panel per chat whose
@@ -3030,6 +3155,9 @@ def _chat_first_tasks(chat_ids: list[str]) -> dict[str, str]:
 
     Args:
         chat_ids: Chat session ids to look up; empty ids are skipped.
+        visible: Only the rows this filter keeps count: the chat's
+            first task among those the asker may see
+            (``access.visible_tasks_sql``).
 
     Returns:
         Mapping of chat id to the task text of its earliest listable
@@ -3048,22 +3176,22 @@ def _chat_first_tasks(chat_ids: list[str]) -> dict[str, str]:
     db = _get_db()
     placeholders = ",".join("?" * len(ids))
     # One SELECT, no ``_rw_lock``: see the module docstring.
-    # NOT_SUBAGENT is unqualified, so it binds to t2
-    # inside the subquery (innermost scope) and to t outside.
+    # NOT_SUBAGENT and the filter are unqualified, so they bind to t2
+    # inside the subquery (innermost scope); NOT_SUBAGENT to t outside.
     rows = db.execute(
         "SELECT chat_id, substr(task, 1, 1000) AS task "
         "FROM task_history t "
         f"WHERE chat_id IN ({placeholders}) AND {NOT_SUBAGENT} "
         "AND rowid = (SELECT t2.rowid FROM task_history t2 "
         "WHERE t2.chat_id = t.chat_id "
-        f"AND {NOT_SUBAGENT} "
+        f"AND {NOT_SUBAGENT} {visible[0]}"
         "ORDER BY t2.timestamp ASC, t2.rowid ASC LIMIT 1)",
-        ids,
+        (*ids, *visible[1]),
     ).fetchall()
     return {str(r["chat_id"]): _safe_str(r["task"]) for r in rows}
 
 
-def _history_date_range() -> tuple[float | None, float | None]:
+def _history_date_range(visible: _RowFilter = _EVERY_ROW) -> tuple[float | None, float | None]:
     """Return the first and last task completion times in the history.
 
     Computes the min and max of each task's completion time (launch
@@ -3074,6 +3202,10 @@ def _history_date_range() -> tuple[float | None, float | None]:
     time columns hold no valid instant is left out, so both values
     are finite numbers.  Thread-safe.
 
+    Args:
+        visible: Only the rows this filter keeps count: those the
+            asker may see (``access.visible_tasks_sql``).
+
     Returns:
         ``(min_ts, max_ts)`` in epoch seconds, or ``(None, None)``
         when no listable row has a valid time.
@@ -3082,11 +3214,39 @@ def _history_date_range() -> tuple[float | None, float | None]:
     # One SELECT, no ``_rw_lock``: see the module docstring.
     row = db.execute(
         f"SELECT MIN({_HISTORY_DONE_SQL}) AS mn, MAX({_HISTORY_DONE_SQL}) AS mx "
-        f"FROM task_history WHERE {NOT_SUBAGENT}"
+        f"FROM task_history WHERE {NOT_SUBAGENT} {visible[0]}",
+        tuple(visible[1]),
     ).fetchone()
     if row is None or row["mn"] is None or row["mx"] is None:
         return (None, None)
     return (float(row["mn"]), float(row["mx"]))
+
+
+def _history_work_dirs(visible: _RowFilter = _EVERY_ROW) -> list[str]:
+    """Return the folders the listed tasks ran in, the most recently used first.
+
+    Over the same row set the History sidebar lists (sub-agent rows
+    excluded), so the WORKDIR dropdown of someone who may see only
+    some of the rows offers the folders of those rows and no other.
+    Thread-safe.
+
+    Args:
+        visible: Only the rows this filter keeps count: those the
+            asker may see (``access.visible_tasks_sql``).
+
+    Returns:
+        The distinct non-empty ``work_dir`` values, ordered by the
+        launch time of the newest task that ran in each.
+    """
+    db = _get_db()
+    # One SELECT, no ``_rw_lock``: see the module docstring.
+    rows = db.execute(
+        f"SELECT work_dir FROM task_history WHERE {NOT_SUBAGENT} "
+        f"AND COALESCE(work_dir, '') != '' {visible[0]}"
+        "GROUP BY work_dir ORDER BY MAX(timestamp) DESC, work_dir ASC",
+        tuple(visible[1]),
+    ).fetchall()
+    return [_safe_str(row["work_dir"]) for row in rows]
 
 
 def _split_tree_spend(
@@ -3190,7 +3350,7 @@ def _round_shares(shares: dict[str, float], total: int) -> dict[str, int]:
     return rounded
 
 
-def _spend_by_day_and_model() -> list[dict[str, object]]:
+def _spend_by_day_and_model(own: _RowFilter = _EVERY_ROW) -> list[dict[str, object]]:
     """Aggregate cost, tokens and task count per local calendar day and model.
 
     Covers the same top-level tasks the History sidebar lists, on the
@@ -3207,12 +3367,20 @@ def _spend_by_day_and_model() -> list[dict[str, object]]:
     top-level tasks under the model they were started with.  An empty
     or NULL model is reported as ``"unknown"``.  Thread-safe.
 
+    Args:
+        own: Only the spend of the tasks this filter keeps: those the
+            asker started (``access.own_rows_sql``, over
+            ``task_history.user``).  A sub-agent runs for its task's
+            user, so a task's tree is counted whole or not at all.
+
     Returns:
         ``{"date": "YYYY-MM-DD", "model": str, "cost": float,
         "tokens": int, "tasks": int}`` dicts in ascending date order;
         a day's models in descending cost order.
     """
-    rows, children = _spend_snapshot(f"SELECT {_SPEND_COLUMNS} FROM task_history")
+    rows, children = _spend_snapshot(
+        f"SELECT {_SPEND_COLUMNS} FROM task_history WHERE 1 {own[0]}", tuple(own[1])
+    )
     sums: dict[tuple[str, str], list[float]] = {}  # [cost, tokens, tasks]
     for root in rows:
         if root["p"] or not root["d"]:
@@ -3328,7 +3496,7 @@ def _spend_children(
 
 
 def _spend_snapshot(
-    select: str, params: Sequence[str] = (),
+    select: str, params: Sequence[object] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """Return the rows of *select* and their sub-agents (:func:`_spend_children`), one snapshot.
 
@@ -3663,7 +3831,7 @@ def _settle_remote_charges(db: sqlite3.Connection, task_id: str) -> None:
         db.execute("UPDATE remote_charges SET settled = 1 WHERE id = ?", (charge["id"],))
 
 
-def user_tasks_since(since: float) -> list[dict[str, object]]:
+def user_tasks_since(since: float, own: _RowFilter = _EVERY_ROW) -> list[dict[str, object]]:
     """List the tasks the user started on or after *since* (epoch seconds).
 
     Only top-level tasks the user asked for: sub-agent rows
@@ -3675,6 +3843,8 @@ def user_tasks_since(since: float) -> list[dict[str, object]]:
 
     Args:
         since: Epoch seconds; rows with ``timestamp >= since`` qualify.
+        own: Only the tasks this filter keeps: those the asker started
+            (``access.own_rows_sql``, over ``task_history.user``).
 
     Returns:
         ``{"task", "workDir", "timestamp", "model", "sea", "success",
@@ -3686,8 +3856,8 @@ def user_tasks_since(since: float) -> list[dict[str, object]]:
         rows = db.execute(
             "SELECT task, work_dir, timestamp, model, sea, success, result "
             f"FROM task_history WHERE timestamp >= ? AND {NOT_SUBAGENT} "
-            "AND is_side_channel = 0 ORDER BY timestamp DESC",
-            (float(since),),
+            f"AND is_side_channel = 0 {own[0]}ORDER BY timestamp DESC",
+            (float(since), *own[1]),
         ).fetchall()
     return [
         {
@@ -3703,7 +3873,9 @@ def user_tasks_since(since: float) -> list[dict[str, object]]:
     ]
 
 
-def reported_user_tasks(since: float, min_result_chars: int) -> list[dict[str, object]]:
+def reported_user_tasks(
+    since: float, min_result_chars: int, own: _RowFilter = _EVERY_ROW,
+) -> list[dict[str, object]]:
     """List the tasks of the user's own that ended in a report, on or after *since*.
 
     What the memory self-quiz reads: top-level tasks (no sub-agent, no
@@ -3715,6 +3887,8 @@ def reported_user_tasks(since: float, min_result_chars: int) -> list[dict[str, o
     Args:
         since: Epoch seconds; rows with ``timestamp >= since`` qualify.
         min_result_chars: The shortest ``result`` that counts as a report.
+        own: Only the tasks this filter keeps: those the asker started
+            (``access.caller_rows_sql``).
 
     Returns:
         The rows with every typed column (``id``, ``task``, ``result``,
@@ -3727,13 +3901,13 @@ def reported_user_tasks(since: float, min_result_chars: int) -> list[dict[str, o
             + f"WHERE timestamp >= ? AND {NOT_SUBAGENT} AND is_side_channel = 0 "
             "AND is_cron = 0 AND (sea IS NULL OR sea = '') AND success = 1 "
             "AND COALESCE(machine, '') = '' "
-            "AND length(result) >= ? ORDER BY timestamp DESC, rowid DESC",
-            (float(since), int(min_result_chars)),
+            f"AND length(result) >= ? {own[0]}ORDER BY timestamp DESC, rowid DESC",
+            (float(since), int(min_result_chars), *own[1]),
         ).fetchall()
     return [_history_row_to_dict(row) for row in rows]
 
 
-def task_tree_ids(task_id: str) -> list[str]:
+def task_tree_ids(task_id: str, own: _RowFilter = _EVERY_ROW) -> list[str]:
     """Return the id of task *task_id* and of every sub-task below it.
 
     The ids a memory page's ``task`` frontmatter can hold when the task,
@@ -3741,19 +3915,29 @@ def task_tree_ids(task_id: str) -> list[str]:
 
     Args:
         task_id: The ``task_history`` id of the task at the top.
+        own: Only the tasks this filter keeps: those the asker started
+            (``access.caller_rows_sql``).  A task it leaves out is not
+            in the tree, nor is anything below it: the tree of a task
+            that is not the asker's is empty.
+
+    Returns:
+        The ids; none when *task_id* names no task *own* keeps.
     """
     db = _get_db()
     with _rw_lock.read_lock():
         rows = db.execute(
-            "WITH RECURSIVE tree(id) AS (SELECT ? UNION "
-            "SELECT t.id FROM task_history t JOIN tree ON t.parent_task_id = tree.id) "
-            "SELECT id FROM tree",
-            (task_id,),
+            "WITH RECURSIVE tree(id) AS ("
+            f"SELECT id FROM task_history WHERE id = ? {own[0]}UNION "
+            "SELECT t.id FROM task_history t JOIN tree ON t.parent_task_id = tree.id "
+            f"WHERE 1 {own[0]}) SELECT id FROM tree",
+            (task_id, *own[1], *own[1]),
         ).fetchall()
     return [_safe_str(row["id"]) for row in rows]
 
 
-def tasks_matching(id_prefix: str = "", sea: str = "", limit: int = 20) -> list[dict[str, object]]:
+def tasks_matching(
+    id_prefix: str = "", sea: str = "", limit: int = 20, own: _RowFilter = _EVERY_ROW,
+) -> list[dict[str, object]]:
     """List the newest tasks whose id starts with *id_prefix* and that ran the SEA *sea*.
 
     An empty filter matches every task, sub-agents included.  Thread-safe.
@@ -3762,6 +3946,8 @@ def tasks_matching(id_prefix: str = "", sea: str = "", limit: int = 20) -> list[
         id_prefix: The leading characters of the ``task_history`` id.
         sea: The row's ``sea`` column, the stem of the SEA file (``discover_sea``).
         limit: The most rows to return.
+        own: Only the tasks this filter keeps: those the asker started
+            (``access.caller_rows_sql``).
 
     Returns:
         The rows with every typed column (``id``, ``task``, ``result``,
@@ -3771,9 +3957,9 @@ def tasks_matching(id_prefix: str = "", sea: str = "", limit: int = 20) -> list[
     with _rw_lock.read_lock():
         rows = db.execute(
             _HISTORY_SELECT
-            + "WHERE substr(id, 1, ?) = ? AND (? = '' OR sea = ?) "
+            + f"WHERE substr(id, 1, ?) = ? AND (? = '' OR sea = ?) {own[0]}"
             "ORDER BY timestamp DESC, rowid DESC LIMIT ?",
-            (len(id_prefix), id_prefix, sea, sea, int(limit)),
+            (len(id_prefix), id_prefix, sea, sea, *own[1], int(limit)),
         ).fetchall()
     return [_history_row_to_dict(row) for row in rows]
 
@@ -3785,31 +3971,33 @@ _INPUT_TEXTS_RECENT_TAIL = (
 
 
 def _input_texts_sql(
-    columns: str, task_where: str, steer_where: str, tail: str,
+    columns: str, task_where: str, steer_where: str, tail: str, own: _RowFilter,
 ) -> str:
-    """Build the query over every text the user typed into the composer.
+    """Build the query over every text one user typed into the composer.
 
     Unions the listable ``task_history`` rows with the ``steer_inputs``
     table (both exposed as ``task, timestamp, rid``) so the callers
     only differ in their filters and in what they do with the rows.
+    Both tables record who typed a text in a ``user`` column, so one
+    filter keeps the asker's rows of each.
 
     Args:
         columns: Column list of the outer ``SELECT``.
         task_where: ``WHERE`` predicate on the ``task_history`` side.
-        steer_where: ``WHERE`` predicate on the ``steer_inputs`` side
-            (``""`` for none).
+        steer_where: ``WHERE`` predicate on the ``steer_inputs`` side.
         tail: Clauses appended after the union (``GROUP BY`` ...).
+        own: The filter that keeps the asker's rows, applied to both
+            sides: its parameters follow those of each side's predicate.
     """
-    steer = "SELECT text AS task, timestamp, 0 AS rid FROM steer_inputs"
-    if steer_where:
-        steer += f" WHERE {steer_where}"
-    return (
-        f"SELECT {columns} FROM ({_INPUT_TEXTS_SELECT}WHERE {task_where} "
-        f"UNION ALL {steer}) {tail}"
+    tasks = f"{_INPUT_TEXTS_SELECT}WHERE {task_where} {own[0]}"
+    steer = (
+        "SELECT text AS task, timestamp, 0 AS rid FROM steer_inputs "
+        f"WHERE {steer_where} {own[0]}"
     )
+    return f"SELECT {columns} FROM ({tasks} UNION ALL {steer}) {tail}"
 
 
-def _prefix_match_tasks(query: str, limit: int = 8) -> list[str]:
+def _prefix_match_tasks(query: str, limit: int = 8, own: _RowFilter = _EVERY_ROW) -> list[str]:
     """Find recent unique tasks starting with *query* (case-sensitive).
 
     The SQL ``GLOB`` filter does case-sensitive prefix matching, and the
@@ -3820,6 +4008,8 @@ def _prefix_match_tasks(query: str, limit: int = 8) -> list[str]:
     Args:
         query: The prefix string to match against task text.
         limit: Maximum number of distinct matches to return.
+        own: Only the texts this filter keeps: those the asker typed
+            (``access.own_rows_sql``).
 
     Returns:
         Up to *limit* full task strings, most recent first.  Empty when
@@ -3831,20 +4021,22 @@ def _prefix_match_tasks(query: str, limit: int = 8) -> list[str]:
     with _rw_lock.read_lock():
         escaped = query.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
         pattern = escaped + "*"
+        match = (pattern, len(query), *own[1])
         rows = db.execute(
             _input_texts_sql(
                 "task",
                 f"CAST(task AS TEXT) GLOB ? AND LENGTH(task) > ? AND {NOT_SUBAGENT}",
                 "text GLOB ? AND LENGTH(text) > ?",
                 _INPUT_TEXTS_RECENT_TAIL,
+                own,
             ),
-            (pattern, len(query), pattern, len(query), limit),
+            (*match, *match, limit),
         ).fetchall()
     return [_safe_str(row["task"]) for row in rows]
 
 
 def _load_input_texts(
-    limit: int = _MAX_INPUT_HISTORY, since: float = 0.0,
+    limit: int = _MAX_INPUT_HISTORY, since: float = 0.0, own: _RowFilter = _EVERY_ROW,
 ) -> list[tuple[str, float]]:
     """Return ``(text, time of its most recent use)`` pairs of the composer history.
 
@@ -3876,25 +4068,25 @@ def _load_input_texts(
             defaults to :data:`_MAX_INPUT_HISTORY`.
         since: A time (seconds, as the rows' ``timestamp``) a reply
             reported as its newest use; ``0`` for every text.
+        own: Only the texts this filter keeps: those the asker typed
+            (``access.own_rows_sql``).
     """
     task_where = f"{NOT_SUBAGENT} AND LENGTH(task) <= ?"
     steer_where = "LENGTH(text) <= ?"
-    params: list[float] = [INPUT_HISTORY_TEXT_CHARS, INPUT_HISTORY_TEXT_CHARS]
+    bounds: tuple[object, ...] = (INPUT_HISTORY_TEXT_CHARS,)
     if since > 0:
         task_where += " AND timestamp > ?"
         steer_where += " AND timestamp > ?"
-        params = [
-            INPUT_HISTORY_TEXT_CHARS, float(since),
-            INPUT_HISTORY_TEXT_CHARS, float(since),
-        ]
+        bounds = (INPUT_HISTORY_TEXT_CHARS, float(since))
+    bounds = (*bounds, *own[1])
     db = _get_db()
     with _rw_lock.read_lock():
         rows = db.execute(
             _input_texts_sql(
                 "task, MAX(timestamp) AS used", task_where, steer_where,
-                _INPUT_TEXTS_RECENT_TAIL,
+                _INPUT_TEXTS_RECENT_TAIL, own,
             ),
-            (*params, int(limit)),
+            (*bounds, *bounds, int(limit)),
         ).fetchall()
     return [(_safe_str(row["task"]), _safe_float(row["used"], 0.0)) for row in rows]
 
@@ -3905,7 +4097,7 @@ def _load_input_texts(
 _SLASH_COMMAND_HEAD_RE = re.compile(r"/([A-Za-z0-9_-]+)(?:\s|$)")
 
 
-def _load_slash_command_usage() -> dict[str, tuple[int, float]]:
+def _load_slash_command_usage(own: _RowFilter = _EVERY_ROW) -> dict[str, tuple[int, float]]:
     """Return how often and how recently each slash command was run.
 
     Reads the texts the user typed that are a ``/name ...`` slash
@@ -3916,6 +4108,10 @@ def _load_slash_command_usage() -> dict[str, tuple[int, float]]:
     table holds one row per distinct text, so repeating the very same
     message counts once).  Feeds the ordering of the composer's ``/``
     command popup.  Thread-safe.
+
+    Args:
+        own: Only the runs this filter keeps: those the asker typed
+            (``access.own_rows_sql``).
 
     Returns:
         ``{command_name: (run_count, last_run_timestamp)}``.  A run
@@ -3931,7 +4127,9 @@ def _load_slash_command_usage() -> dict[str, tuple[int, float]]:
                 f"CAST(task AS TEXT) GLOB '/*' AND {NOT_SUBAGENT}",
                 "text GLOB '/*'",
                 "",
+                own,
             ),
+            (*own[1], *own[1]),
         ).fetchall()
     usage: dict[str, tuple[int, float]] = {}
     for row in rows:
@@ -3943,7 +4141,7 @@ def _load_slash_command_usage() -> dict[str, tuple[int, float]]:
     return usage
 
 
-def _record_steer_input(text: str) -> None:
+def _record_steer_input(text: str, user: str = "") -> None:
     """Remember *text* typed into the composer where no local task row will hold it.
 
     That is a message typed into a running task (an ``appendUserMessage``,
@@ -3955,7 +4153,9 @@ def _record_steer_input(text: str) -> None:
     :func:`_load_input_texts` would never offer the text again.
 
     Upserts the ``steer_inputs`` row so a repeated message only
-    refreshes its ``timestamp``.  The table is capped at
+    refreshes its ``timestamp`` and whose it is: a text is offered
+    again to the one who typed it last, and to nobody else (the table
+    holds a text once).  The table is capped at
     :data:`_MAX_STEER_INPUTS` rows: inserting a new text beyond the cap
     first evicts the oldest row, inside the same ``BEGIN IMMEDIATE``
     transaction (two processes could otherwise both see "under the
@@ -3963,14 +4163,17 @@ def _record_steer_input(text: str) -> None:
 
     Args:
         text: The message as typed.  Blank strings are ignored.
+        user: Who typed it, as ``task_history.user`` records a task's
+            sender: a guest's address, ``""`` or the owner's address
+            for the owner of the machine.
     """
     if not text.strip():
         return
     _capped_upsert(
         "steer_inputs", "text", text, _MAX_STEER_INPUTS, "timestamp ASC",
-        "INSERT INTO steer_inputs (text, timestamp) VALUES (?, ?) "
-        "ON CONFLICT(text) DO UPDATE SET timestamp = ?",
-        (text,),
+        "INSERT INTO steer_inputs (text, user, timestamp) VALUES (?, ?, ?) "
+        "ON CONFLICT(text) DO UPDATE SET timestamp = ?, user = excluded.user",
+        (text, user),
     )
 
 
@@ -6253,8 +6456,12 @@ def _project_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _list_projects() -> list[dict[str, Any]]:
+def _list_projects(visible: _RowFilter = _EVERY_ROW) -> list[dict[str, Any]]:
     """Return every project, oldest first. Thread-safe.
+
+    Args:
+        visible: Only the projects this filter keeps: those the asker
+            may see (``access.visible_projects_sql``).
 
     Returns:
         The projects in the shape of :func:`_project_row_to_dict`,
@@ -6262,7 +6469,10 @@ def _list_projects() -> list[dict[str, Any]]:
     """
     db = _get_db()
     with _rw_lock.read_lock():
-        rows = db.execute("SELECT * FROM projects ORDER BY created_at ASC, id ASC").fetchall()
+        rows = db.execute(
+            f"SELECT * FROM projects WHERE 1 {visible[0]}ORDER BY created_at ASC, id ASC",
+            tuple(visible[1]),
+        ).fetchall()
     return [_project_row_to_dict(r) for r in rows]
 
 
@@ -6304,6 +6514,7 @@ def _save_project(
     description: str,
     settings: dict[str, Any] | None,
     is_pinned: bool | None = None,
+    user: str = "",
 ) -> str:
     """Create a project, or replace the name, description and settings of one.
 
@@ -6318,6 +6529,9 @@ def _save_project(
             creates a new one with none.
         is_pinned: The project's pin; ``None`` leaves the pin of an
             existing project alone and creates a new one unpinned.
+        user: Who creates the project (``""`` = the owner of the
+            machine): a new project is theirs.  An existing project
+            stays its creator's, whoever saves it.
 
     Returns:
         The id of the project written, or ``""`` when *project_id*
@@ -6333,8 +6547,11 @@ def _save_project(
             project_id = uuid.uuid4().hex
             db.execute(
                 "INSERT INTO projects (id, name, description, settings, is_pinned, "
-                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (project_id, name, description, blob or "{}", 1 if is_pinned else 0, now, now),
+                "created_at, updated_at, user) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    project_id, name, description, blob or "{}", 1 if is_pinned else 0,
+                    now, now, user,
+                ),
             )
             return project_id
         updated = db.execute(
@@ -6370,6 +6587,7 @@ def _delete_project(project_id: str) -> bool:
     """Delete project *project_id* and take its chats out of it.
 
     The chats and their tasks stay; they are in no project afterwards.
+    What the project was shared with whom (``shares``) goes with it.
 
     Args:
         project_id: The project's id.
@@ -6382,6 +6600,9 @@ def _delete_project(project_id: str) -> bool:
         removed = db.execute("DELETE FROM projects WHERE id = ?", (project_id,)).rowcount
         db.execute(
             "UPDATE chat_summaries SET project_id = '' WHERE project_id = ?", (project_id,),
+        )
+        db.execute(
+            "DELETE FROM shares WHERE kind = 'project' AND object_id = ?", (project_id,),
         )
     return bool(removed)
 
@@ -6405,18 +6626,311 @@ def _chat_project(chat_id: str) -> str:
     return "" if row is None else _safe_str(row["project_id"])
 
 
-def _chat_projects() -> dict[str, str]:
+def _chat_projects(
+    visible: _RowFilter = _EVERY_ROW, chat_ids: Collection[str] | None = None,
+) -> dict[str, str]:
     """Return the project of every chat that is in one. Thread-safe.
+
+    Args:
+        visible: Only the chats of the projects this filter keeps:
+            those the asker may see (``access.visible_projects_sql``).
+        chat_ids: When given, only these chats.
 
     Returns:
         Mapping of chat id to project id.
     """
-    db = _get_db()
-    with _rw_lock.read_lock():
-        rows = db.execute(
-            "SELECT chat_id, project_id FROM chat_summaries WHERE COALESCE(project_id, '') != ''"
-        ).fetchall()
+    sql = "SELECT chat_id, project_id FROM chat_summaries WHERE COALESCE(project_id, '') != '' "
+    params: list[object] = []
+    if chat_ids is not None:
+        sql += f"AND chat_id IN ({','.join('?' * len(chat_ids))}) "
+        params += chat_ids
+    if visible[0]:
+        sql += f"AND project_id IN (SELECT id FROM projects WHERE 1 {visible[0]})"
+        params += visible[1]
+    # One SELECT, no ``_rw_lock``: see the module docstring.
+    rows = _get_db().execute(sql, params).fetchall()
     return {_safe_str(r["chat_id"]): _safe_str(r["project_id"]) for r in rows}
+
+
+def _project_owners(project_ids: Collection[str]) -> dict[str, str]:
+    """Return who created each project of *project_ids*: whose it is. Thread-safe.
+
+    Args:
+        project_ids: The projects to look up.
+
+    Returns:
+        Mapping of project id to its ``user`` (``""`` = the owner of the
+        machine); an id that names no project is absent.
+    """
+    ids = sorted({project_id for project_id in project_ids if project_id})
+    if not ids:
+        return {}
+    # One SELECT, no ``_rw_lock``: see the module docstring.
+    rows = _get_db().execute(
+        f"SELECT id, user FROM projects WHERE id IN ({','.join('?' * len(ids))})", ids,
+    ).fetchall()
+    return {_safe_str(r["id"]): _safe_str(r["user"]) for r in rows}
+
+
+def _chat_owners(chat_ids: Collection[str]) -> dict[str, str]:
+    """Return whose each chat of *chat_ids* is. Thread-safe.
+
+    The chat's ``chat_owners`` row, written with its first task
+    (:func:`_add_task`).  A chat that has tasks and no row (a program
+    from before the table wrote them into this database) is the user's
+    of its oldest task, one that is no sub-agent's when it has such a
+    task: what the row would have said.
+
+    Takes no ``_rw_lock`` (see the module docstring).  The rows and the
+    tasks of the chats that have none are one snapshot: a deferred
+    transaction, begun and ended in this frame as in
+    :func:`_spend_snapshot`.  Not to be called inside a transaction:
+    SQLite refuses the ``BEGIN``.
+
+    Args:
+        chat_ids: The chats to look up.
+
+    Returns:
+        Mapping of chat id to the owner's ``user`` (``""`` = the owner
+        of the machine); a chat that has neither a row nor a task, which
+        is nobody's yet, is absent.
+    """
+    ids = sorted({chat_id for chat_id in chat_ids if chat_id})
+    if not ids:
+        return {}
+    db = _get_db()
+    try:
+        db.execute("BEGIN")
+        owners = {
+            _safe_str(r["chat_id"]): _safe_str(r["user"])
+            for r in db.execute(
+                f"SELECT chat_id, user FROM {OWNER_TABLE} "
+                f"WHERE chat_id IN ({','.join('?' * len(ids))})",
+                ids,
+            ).fetchall()
+        }
+        for chat_id in ids:
+            if chat_id in owners:
+                continue
+            row = db.execute(
+                "SELECT user FROM task_history WHERE chat_id = ? "
+                f"ORDER BY {NOT_SUBAGENT} DESC, timestamp ASC, rowid ASC LIMIT 1",
+                (chat_id,),
+            ).fetchone()
+            if row is not None:
+                owners[chat_id] = _safe_str(row["user"])
+        db.execute("COMMIT")
+    except BaseException:
+        _roll_back_through_stops(db)
+        raise
+    return owners
+
+
+def _top_level_task(task_id: str) -> dict[str, str] | None:
+    """Return the task at the top of the tree task *task_id* is in. Thread-safe.
+
+    The task itself unless it is a sub-agent's row; then the task that
+    dispatched it, or that one's dispatcher, up to the row that has no
+    ``parent_task_id``.  A row whose parent is not in this database (it
+    ran on another machine) is the top of what is here.
+
+    Takes no ``_rw_lock`` (see the module docstring).  The rows on the
+    way up are one snapshot: a deferred transaction, begun and ended
+    in this frame as in :func:`_spend_snapshot`.  Not to be called
+    inside a transaction: SQLite refuses the ``BEGIN``.
+
+    Args:
+        task_id: A ``task_history`` row id.
+
+    Returns:
+        ``{"id", "chat_id", "user"}`` of that row, or ``None`` when
+        *task_id* names no row.
+    """
+    top: sqlite3.Row | None = None
+    seen: set[str] = set()
+    db = _get_db()
+    try:
+        db.execute("BEGIN")
+        while task_id and task_id not in seen:
+            seen.add(task_id)
+            row = db.execute(
+                "SELECT id, chat_id, user, parent_task_id FROM task_history WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                break
+            top = row
+            task_id = _safe_str(row["parent_task_id"])
+        db.execute("COMMIT")
+    except BaseException:
+        _roll_back_through_stops(db)
+        raise
+    if top is None:
+        return None
+    return {key: _safe_str(top[key]) for key in ("id", "chat_id", "user")}
+
+
+def _share_follow_up(
+    db: sqlite3.Connection, task_id: str, chat_id: str, sender: str, readable: _RowFilter,
+) -> None:
+    """Share the task *sender* adds to chat *chat_id* with them in full mode, if it follows one.
+
+    Somebody who was shared one task of a chat, and not the chat,
+    continues that task there.  The task they add is the chat owner's
+    like every task of the chat, and is shared with its sender by the
+    chat's owner, so that the sender can keep the thread going and the
+    owner can end it.  Whoever has a mode on the chat needs no share:
+    that mode decides for every task of it.
+
+    Only while the task it follows is shared with them in full mode:
+    the latest task of the chat before it that they may read,
+    whichever task let them write there.  A share of any other task of
+    the chat gives it nothing.  The check and the share are in the
+    transaction of the task's row, so no share is written once that
+    share was lowered or ended, however long ago the task was
+    admitted, and none after the chat's owner spoke about it.
+
+    Only a task recorded for *sender* is shared: those are the shares
+    that end with a share of the chat that was in full mode
+    (:func:`_end_follow_up_shares`).  A task recorded for nobody (a
+    scheduler's, which acts for the machine's owner) is shared with
+    nobody.  A share of the task that is there already is left as it
+    is.
+
+    Args:
+        db: The calling thread's connection, in the write transaction
+            that inserted the task's row (:func:`_add_task`).
+        task_id: The task they sent: the id of its ``task_history`` row.
+        chat_id: The chat that row is in; its owner is on record.
+        sender: Who sent it: a lower-cased e-mail address.
+        readable: The rows *sender* may read (:data:`_RowFilter`, of
+            ``access.visible_tasks_sql``).
+    """
+    where, params = readable
+    owner = db.execute(
+        f"SELECT user FROM {OWNER_TABLE} WHERE chat_id = ?", (chat_id,),
+    ).fetchone()["user"]
+    # The filter is asked about a made-up task of the chat, its owner's
+    # and shared with nobody as a task: whoever may read that has a mode
+    # on the chat (owns it, or has a share of it or of its project).
+    if db.execute(
+        f"SELECT 1 FROM (SELECT '' AS id, ? AS chat_id, ? AS user) WHERE 1 {where}",
+        (chat_id, owner, *params),
+    ).fetchone() is not None:
+        return
+    db.execute(
+        "INSERT INTO shares (kind, object_id, grantee, mode, granted_by, created_at) "
+        "SELECT 'task', ?, ?, 'full', ?, ? WHERE 'full' = ("
+        "SELECT (SELECT mode FROM shares "
+        "WHERE kind = 'task' AND object_id = task_history.id AND grantee = ?) "
+        "FROM task_history WHERE chat_id = ? AND (timestamp, rowid) < "
+        "(SELECT timestamp, rowid FROM task_history WHERE id = ? AND user = ?) "
+        f"AND {NOT_SUBAGENT} {where}"
+        "ORDER BY timestamp DESC, rowid DESC LIMIT 1) "
+        "ON CONFLICT(kind, object_id, grantee) DO NOTHING",
+        (task_id, sender, owner, time.time(), sender, chat_id, task_id, sender, *params),
+    )
+
+
+_CHATS_OF = {
+    "task": "SELECT chat_id FROM task_history WHERE id = ?",
+    "chat": "SELECT ?",
+    "project": "SELECT chat_id FROM chat_summaries WHERE project_id = ?",
+}
+"""The chats a share of each kind covers, as SQL over the id of what is shared."""
+
+_END_FOLLOW_UP_SHARES = (
+    'DELETE FROM main."shares" WHERE "kind" = \'task\' AND "mode" = \'full\' AND "grantee" = ?'
+    ' AND "object_id" IN'
+    ' (SELECT "id" FROM main."task_history" WHERE "user" = ? AND "chat_id" = ?)'
+)
+"""What ends with a share in full mode: the shares in full mode that its grantee (the
+first two parameters) got on the tasks they added to a chat it covered (the third).
+
+The database sync and the deploy's carry-over run where this module is not (a script
+sent alone to another machine), so they state the same rule themselves:
+``carry_over_tables.END_FOLLOW_UP_SHARES``.
+"""
+
+
+def _end_follow_up_shares(db: sqlite3.Connection, kind: str, object_id: str, grantee: str) -> None:
+    """End what a share in full mode allowed, once that share is in full mode no longer.
+
+    Somebody who was shared a task in full mode, and not its chat, got
+    a share in full mode of every task they sent after it
+    (:func:`_share_follow_up`).  Those of the chats the share covered
+    end with it, so that they cannot write on; what they sent stays
+    theirs to read.
+
+    The one rule for a share that is lowered or removed
+    (``access.set_share``) and for one whose task is deleted
+    (:func:`_delete_task_rows`): :data:`_END_FOLLOW_UP_SHARES`, once
+    per chat the share covered.  The database sync and the deploy's
+    carry-over apply the same to a task another machine deleted.
+
+    Args:
+        db: The calling thread's connection, in the write transaction
+            that ends the share; what was shared still has its row.
+        kind: What was shared: ``"task"``, ``"chat"`` or ``"project"``.
+        object_id: The id of that task, chat or project.
+        grantee: Who it was shared with: a lower-cased e-mail address.
+    """
+    chats = db.execute(_CHATS_OF[kind], (object_id,)).fetchall()
+    db.executemany(_END_FOLLOW_UP_SHARES, [(grantee, grantee, chat[0]) for chat in chats])
+
+
+def _shares_of(kind: str, object_ids: Collection[str]) -> dict[str, dict[str, str]]:
+    """Return who each of *object_ids* is shared with, and how. Thread-safe.
+
+    Args:
+        kind: ``"task"``, ``"chat"`` or ``"project"``.
+        object_ids: The ids of the tasks, chats or projects.
+
+    Returns:
+        ``{object id: {grantee: mode}}``; an object shared with nobody
+        is absent.
+    """
+    ids = sorted({object_id for object_id in object_ids if object_id})
+    if not ids:
+        return {}
+    # One SELECT, no ``_rw_lock``: see the module docstring.
+    rows = _get_db().execute(
+        "SELECT object_id, grantee, mode FROM shares "
+        f"WHERE kind = ? AND object_id IN ({','.join('?' * len(ids))})",
+        (kind, *ids),
+    ).fetchall()
+    shared: dict[str, dict[str, str]] = {}
+    for row in rows:
+        grantees = shared.setdefault(_safe_str(row["object_id"]), {})
+        grantees[_safe_str(row["grantee"])] = _safe_str(row["mode"])
+    return shared
+
+
+def _shares_to(grantee: str, kind: str, object_ids: Collection[str]) -> dict[str, tuple[str, str]]:
+    """Return which of *object_ids* are shared with *grantee*, how and by whom. Thread-safe.
+
+    Args:
+        grantee: The user they may be shared with; ``""`` is nobody.
+        kind: ``"task"``, ``"chat"`` or ``"project"``.
+        object_ids: The ids of the tasks, chats or projects.
+
+    Returns:
+        ``{object id: (mode, granted_by)}``; an object not shared with
+        *grantee* is absent.
+    """
+    ids = sorted({object_id for object_id in object_ids if object_id})
+    if not ids or not grantee:
+        return {}
+    # One SELECT, no ``_rw_lock``: see the module docstring.
+    rows = _get_db().execute(
+        "SELECT object_id, mode, granted_by FROM shares "
+        f"WHERE grantee = ? AND kind = ? AND object_id IN ({','.join('?' * len(ids))})",
+        (grantee, kind, *ids),
+    ).fetchall()
+    return {
+        _safe_str(r["object_id"]): (_safe_str(r["mode"]), _safe_str(r["granted_by"]))
+        for r in rows
+    }
 
 
 def _set_chat_project(chat_id: str, project_id: str) -> bool:
@@ -6500,8 +7014,12 @@ def _delete_task_rows(db: sqlite3.Connection, task_ids: list[str], chat_id: str 
     under a parent that is gone.  The ``remote_subtasks`` records of the
     dropped tasks (their side of the account of sub-agents run on other
     machines) go with them, the ``remote_charges`` they owe, their
-    ``swept_tasks`` marks and the
-    ``first_pieces`` kept of their transcripts.  Each deleted id is recorded in
+    ``swept_tasks`` marks, the
+    ``first_pieces`` kept of their transcripts and what was shared of
+    them with whom (``shares``; a chat's ``chat_owners`` row too).  A
+    share in full mode that goes with its task ends what it allowed, as
+    one that is lowered does (:func:`_end_follow_up_shares`).  Each
+    deleted id is recorded in
     ``deleted_tasks`` in that transaction too (and the chat in
     ``deleted_chats``), so that the deletion travels to the other
     machines the database is synced with instead of the task coming
@@ -6529,6 +7047,12 @@ def _delete_task_rows(db: sqlite3.Connection, task_ids: list[str], chat_id: str 
                         task_ids,
                     ).fetchall()
                 ]
+            for shared in db.execute(
+                "SELECT object_id, grantee FROM shares "
+                f"WHERE kind = 'task' AND mode = 'full' AND object_id IN ({marks})",
+                task_ids,
+            ).fetchall():
+                _end_follow_up_shares(db, "task", shared["object_id"], shared["grantee"])
             db.execute(f"DELETE FROM events WHERE task_id IN ({marks})", task_ids)
             db.execute(f"DELETE FROM first_pieces WHERE task_id IN ({marks})", task_ids)
             cursor = db.execute(f"DELETE FROM task_history WHERE id IN ({marks})", task_ids)
@@ -6540,6 +7064,9 @@ def _delete_task_rows(db: sqlite3.Connection, task_ids: list[str], chat_id: str 
                 f"DELETE FROM remote_charges WHERE parent_task_id IN ({marks})", task_ids
             )
             db.execute(f"DELETE FROM swept_tasks WHERE task_id IN ({marks})", task_ids)
+            db.execute(
+                f"DELETE FROM shares WHERE kind = 'task' AND object_id IN ({marks})", task_ids
+            )
             now = time.time()
             db.executemany(
                 "INSERT OR REPLACE INTO deleted_tasks (id, deleted_ts) VALUES (?, ?)",
@@ -6547,6 +7074,8 @@ def _delete_task_rows(db: sqlite3.Connection, task_ids: list[str], chat_id: str 
             )
         if chat_id:
             db.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
+            db.execute(f"DELETE FROM {OWNER_TABLE} WHERE chat_id = ?", (chat_id,))
+            db.execute("DELETE FROM shares WHERE kind = 'chat' AND object_id = ?", (chat_id,))
             db.execute(
                 "INSERT OR REPLACE INTO deleted_chats (chat_id, deleted_ts) VALUES (?, ?)",
                 (chat_id, time.time()),
@@ -8458,11 +8987,13 @@ def _load_events_session_row(
 def _load_latest_chat_events_by_chat_id(
     chat_id: str,
     with_events: bool = True,
+    visible: _RowFilter = _EVERY_ROW,
 ) -> dict[str, object] | None:
     """Load the latest task and its events for a chat session.
 
     Finds the most recent NON-sub-agent task in the given chat session
-    and returns its task description string and recorded events.
+    that *visible* keeps and returns its task description string and
+    recorded events.
     Sub-agent rows (``extra.subagent`` present, identified by a
     non-NULL ``parent_task_id`` column) share the parent's ``chat_id``
     and are persisted AFTER the parent row, so a chat-id-only lookup
@@ -8476,19 +9007,24 @@ def _load_latest_chat_events_by_chat_id(
         chat_id: The string chat session identifier.
         with_events: ``False`` skips the events table (``events`` is
             then ``[]``).
+        visible: The rows the asker may see
+            (``kiss.server.access.visible_tasks_sql``): the chat is
+            shown task by task, so its latest task is the latest of
+            those.
 
     Returns:
         A dict with ``task`` (str), ``task_id`` (str), ``events``
         (list of event dicts), ``chat_id`` (str), and ``extra`` (str,
         JSON metadata), or ``None`` if chat_id is ``""`` or has no
-        non-sub-agent tasks.
+        non-sub-agent task among the visible ones.
     """
     if not chat_id:
         return None
+    visible_sql, visible_params = visible
     return _load_events_session_row(
-        f"WHERE chat_id = ? AND {NOT_SUBAGENT} "
+        f"WHERE chat_id = ? AND {NOT_SUBAGENT} {visible_sql}"
         "ORDER BY timestamp DESC, rowid DESC LIMIT 1",
-        (chat_id,),
+        (chat_id, *visible_params),
         with_events,
     )
 
@@ -8519,6 +9055,7 @@ def _load_chat_events_by_task_id(
 def _load_all_chat_events_by_chat_id(
     chat_id: str,
     max_json_bytes: int | None = None,
+    visible: _RowFilter = _EVERY_ROW,
 ) -> tuple[list[dict[str, object]], bool]:
     """Load every task of a chat session and its events, oldest first.
 
@@ -8544,6 +9081,10 @@ def _load_all_chat_events_by_chat_id(
         max_json_bytes: Optional byte budget; each task is charged the
             UTF-8 length of its JSON encoding, and loading stops at
             the first task that does not fit.  ``None`` loads all.
+        visible: Only the tasks this filter keeps: those the asker may
+            read (:data:`_RowFilter`).  A task it leaves out is not
+            fetched and costs nothing of the budget, so it cannot
+            crowd out an older one the asker may read.
 
     Returns:
         ``(tasks, truncated)``.  *tasks* is ordered by ``timestamp
@@ -8563,9 +9104,9 @@ def _load_all_chat_events_by_chat_id(
     with _rw_lock.read_lock():
         rows = db.execute(
             _HISTORY_SELECT
-            + f"WHERE chat_id = ? AND {NOT_SUBAGENT} "
+            + f"WHERE chat_id = ? AND {NOT_SUBAGENT} {visible[0]}"
             "ORDER BY timestamp DESC, rowid DESC",
-            (chat_id,),
+            (chat_id, *visible[1]),
         ).fetchall()
     for row in rows:
         with _rw_lock.read_lock():
@@ -8641,6 +9182,7 @@ def _load_subagent_rows_by_parent_task_id(
 
 def _get_adjacent_task_by_chat_id(
     chat_id: str, current_task_id: str | None, direction: str, with_events: bool = True,
+    visible: _RowFilter = _EVERY_ROW,
 ) -> dict[str, object] | None:
     """Return the adjacent task within a chat session, relative to *current_task_id*.
 
@@ -8655,6 +9197,9 @@ def _get_adjacent_task_by_chat_id(
             later task in the same chat session.
         with_events: ``False`` skips the events table (``events`` is
             then ``[]``).
+        visible: Only the rows this filter keeps count: the tasks the
+            asker may not see (``access.visible_tasks_sql``) are
+            stepped over.
 
     Returns:
         A dict with ``task`` (str), ``task_id`` (str) and ``events``
@@ -8678,9 +9223,9 @@ def _get_adjacent_task_by_chat_id(
             _HISTORY_SELECT
             + "WHERE chat_id = ? "
             f"AND (timestamp {cmp} ? OR (timestamp = ? AND rowid {cmp} ?)) "
-            f"AND {NOT_SUBAGENT} "
+            f"AND {NOT_SUBAGENT} {visible[0]}"
             f"ORDER BY timestamp {order}, rowid {order} LIMIT 1",
-            (chat_id, ts, ts, cur_rowid),
+            (chat_id, ts, ts, cur_rowid, *visible[1]),
         ).fetchone()
         if not adj:
             return None
@@ -8740,11 +9285,11 @@ _LINEAGE_STEP = (
     "AND (p.timestamp, p.rowid) < (t.timestamp, t.rowid) "
     "ORDER BY p.timestamp DESC, p.rowid DESC LIMIT 1), "
     "'') AS parent "
-    "FROM task_history t WHERE t.id = ?"
+    "FROM task_history t WHERE t.id = ? "
 )
 
 
-def _load_task_lineage(task_id: str) -> list[_HistoryEntry]:
+def _load_task_lineage(task_id: str, visible: _RowFilter = _EVERY_ROW) -> list[_HistoryEntry]:
     """Load the tasks and results on the path from a tree's root to a task.
 
     The tasks of a chat form a tree whose root is the chat's first
@@ -8758,24 +9303,32 @@ def _load_task_lineage(task_id: str) -> list[_HistoryEntry]:
     given as its previous tasks
     (:meth:`ChatSorcarAgent.build_chat_prompt`).
 
+    The path is cut at the first task *visible* drops: what a task
+    inherits from the tasks before it stops at what its sender may
+    read, so the tasks from there to the root are not loaded.
+
     Traversal is cycle-safe (each row id is visited at most once).
 
     Args:
         task_id: The ``task_history.id`` the path leads to.
+        visible: The rows the reader may read (:data:`_RowFilter`, of
+            ``access.visible_tasks_sql``); every row by default.
 
     Returns:
         List of dicts with ``task`` and ``result`` keys, the root
-        first and the *task_id* row last.  Empty when *task_id* is
-        empty or has no persisted row.
+        (or the oldest task below the cut) first and the *task_id*
+        row last.  Empty when *task_id* is empty, has no persisted
+        row or is dropped by *visible*.
     """
     db = _get_db()
     rows: list[sqlite3.Row] = []
     seen: set[str] = set()
     current = task_id
+    where, params = visible
     with _rw_lock.read_lock():
         while current and current not in seen:
             seen.add(current)
-            row = db.execute(_LINEAGE_STEP, (current,)).fetchone()
+            row = db.execute(_LINEAGE_STEP + where, (current, *params)).fetchone()
             if row is None:
                 break
             rows.append(row)

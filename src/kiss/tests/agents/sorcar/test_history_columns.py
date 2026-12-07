@@ -8,7 +8,8 @@ The module is the one piece of schema code two programs share: the
 daemon migrating a database it opens, and ``sync_db`` merging a database
 from another release.  These tests pin what both rely on: the column
 list matches the daemon's ``CREATE TABLE``, the cron marker is what the
-scheduler really writes, and the backfill is idempotent.
+scheduler really writes, the backfill is idempotent, and a chat is its
+first task's user.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ CREATE TABLE task_history (
     id TEXT PRIMARY KEY,
     timestamp REAL NOT NULL,
     task TEXT NOT NULL,
+    chat_id CHAR(32) DEFAULT '',
     work_dir TEXT DEFAULT '',
     parent_task_id TEXT DEFAULT ''
 );
@@ -64,6 +66,11 @@ def flags(conn: sqlite3.Connection) -> dict[str, int]:
     return dict(conn.execute("SELECT id, is_cron FROM task_history").fetchall())
 
 
+def owners(conn: sqlite3.Connection) -> dict[str, str]:
+    """Map chat id to the user ``chat_owners`` says the chat belongs to."""
+    return dict(conn.execute("SELECT chat_id, user FROM chat_owners").fetchall())
+
+
 def test_module_is_stdlib_only() -> None:
     """The file is shipped to remote hosts by sync_db and run with a bare python3."""
     tree = ast.parse(Path(history_columns.__file__).read_text(encoding="utf-8"))
@@ -81,6 +88,7 @@ def test_module_is_stdlib_only() -> None:
     [
         (TASK_TABLE, history_columns.ADDED_TASK_COLUMNS),
         (history_columns.CHAT_TABLE, history_columns.ADDED_SUMMARY_COLUMNS),
+        (history_columns.PROJECT_TABLE, history_columns.ADDED_PROJECT_COLUMNS),
     ],
 )
 def test_added_columns_are_the_daemons(table: str, columns: tuple[tuple[str, str], ...]) -> None:
@@ -164,6 +172,46 @@ def test_complete_rows_runs_the_backfills_it_is_asked_for(conn: sqlite3.Connecti
     assert flags(conn) == {"cron": 0}
     assert history_columns.complete_rows(conn, {"is_cron", "is_cron", "owner"}) == ["is_cron"]
     assert flags(conn) == {"cron": 1}
+
+
+def test_a_chat_belongs_to_the_user_of_its_oldest_task(conn: sqlite3.Connection) -> None:
+    """A sub-agent's row does not count, a tie goes to the row written first, a row stays."""
+    add_task_columns(conn)
+    assert not history_columns.has_table(conn, history_columns.OWNER_TABLE)
+    conn.execute(history_columns.OWNER_DDL)
+    assert history_columns.has_table(conn, history_columns.OWNER_TABLE)
+    conn.executemany(
+        "INSERT INTO task_history (id, timestamp, task, chat_id, user, parent_task_id)"
+        " VALUES (?, ?, 'task', ?, ?, ?)",
+        [
+            ("reply", 2.0, "anns", "bob@example.org", ""),
+            ("first", 1.0, "anns", "ann@example.org", ""),
+            ("helper", 0.5, "anns", "bob@example.org", "first"),
+            ("tie-1", 3.0, "tied", None, ""),
+            ("tie-2", 3.0, "tied", "bob@example.org", ""),
+            ("lone-helper", 4.0, "helpers", "ann@example.org", "elsewhere"),
+            ("chatless", 5.0, "", "ann@example.org", ""),
+            ("oldest", 6.0, None, "ann@example.org", ""),
+        ],
+    )
+
+    assert history_columns.record_chat_owners(conn) == 2
+    assert owners(conn) == {"anns": "ann@example.org", "tied": ""}
+
+    # The answer of a chat's first task stands when that task is deleted;
+    # only the chats that are named are looked at, and only those with a task.
+    conn.execute("DELETE FROM task_history WHERE id = 'first'")
+    conn.executemany(
+        "INSERT INTO task_history (id, timestamp, task, chat_id, user)"
+        " VALUES (?, 7.0, 'task', ?, ?)",
+        [("bobs-first", "bobs", "bob@example.org"), ("unnamed", "later", "bob@example.org")],
+    )
+    named = ["anns", "bobs", "helpers", "", "no-such-chat"]
+    assert history_columns.record_chat_owners(conn, named) == 1
+    assert owners(conn) == {"anns": "ann@example.org", "tied": "", "bobs": "bob@example.org"}
+    assert history_columns.record_chat_owners(conn) == 1
+    assert owners(conn)["later"] == "bob@example.org" and len(owners(conn)) == 4
+    assert history_columns.record_chat_owners(conn) == 0
 
 
 def test_synced_rows_learn_the_machine_they_ran_on_from_their_first_events(

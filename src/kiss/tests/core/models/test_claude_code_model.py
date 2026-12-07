@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.models.claude_code_model import ClaudeCodeModel, _system_prompt_file
 from kiss.core.models.model import (
     SYSTEM_CACHE_BREAK,
@@ -222,9 +223,14 @@ _CLAUDE_RECORDS_ITS_INPUT = """
         with open(argv[argv.index("--system-prompt-file") + 1], encoding="utf-8") as f:
             system = f.read()
     record = {"argv": argv, "stdin": sys.stdin.read(), "system": system,
-              "capabilities": os.environ.get("CLAUDE_CODE_MODEL_CAPABILITIES")}
+              "capabilities": os.environ.get("CLAUDE_CODE_MODEL_CAPABILITIES"),
+              "cache_ttl": [os.environ.get("CLAUDE_CODE_PROMPT_CACHE_TTL"),
+                            os.environ.get("CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL")]}
     with open(os.environ["KISS_TEST_INPUT_LOG"], "a", encoding="utf-8") as log:
         log.write(json.dumps(record) + "\\n")
+    if "KISS_TEST_KEY_SOURCE" in os.environ:
+        print(json.dumps({"type": "system", "subtype": "init",
+                          "apiKeySource": os.environ["KISS_TEST_KEY_SOURCE"]}), flush=True)
     print(json.dumps({"type": "assistant",
                       "message": {"id": "m1", "content": [{"type": "text", "text": "seen"}]}}),
           flush=True)
@@ -351,6 +357,12 @@ def test_the_per_task_instruction_opens_the_conversation(
     its later turns send (``[User]: ...``): as bare text, the second turn
     wrote the task to the cache again under its label.  A prompt outside a
     tool loop, or one that is not a user's message, stays bare.
+
+    With the ``order`` cache lever on the per-task part ends in the file
+    open in the user's editor, and a file name may end in spaces or a
+    line break: the model gets the name as it is, where it got one that
+    names no file.  With the lever off the part is stripped as before
+    the lever.
     """
     install_cli(tmp_path, monkeypatch, "claude", _CLAUDE_RECORDS_ITS_INPUT)
     log = tmp_path / "input.jsonl"
@@ -371,8 +383,18 @@ def test_the_per_task_instruction_opens_the_conversation(
     aside = ClaudeCodeModel("cc/opus")
     aside.conversation = [{"role": "developer", "content": "aside"}]
     aside.generate_and_process_with_tools(tools)
+    editor = "- File open in the editor: /w/a  b.py  \n"
+    named = ClaudeCodeModel(
+        "cc/opus", model_config={"system_instruction": f"rules{SYSTEM_CACHE_BREAK}\n{editor}\n"}
+    )
+    named.initialize("task")
+    for lever in (True, False):
+        monkeypatch.setattr(DEFAULT_CONFIG, "cache_prompt_order", lever)
+        named.generate()
 
-    first, second, third, fourth = (json.loads(line) for line in log.read_text().splitlines())
+    first, second, third, fourth, fifth, sixth = (
+        json.loads(line) for line in log.read_text().splitlines()
+    )
     tools_prompt = _build_text_based_tools_prompt(tools).strip()
     assert first["system"].startswith("shared rules\n")
     assert first["system"].rstrip().endswith(tools_prompt)
@@ -389,6 +411,9 @@ def test_the_per_task_instruction_opens_the_conversation(
     assert second["system"] == f"rules\n\n\n{tools_prompt}" and second["stdin"] == "[User]: task"
     assert third["system"] == "- Work dir: /w" and third["stdin"] == "task"
     assert fourth["stdin"] == "aside"
+    for turn, line in ((fifth, editor), (sixth, editor.rstrip())):
+        (block,) = json.loads(turn["stdin"])["message"]["content"][:1]
+        assert block["text"] == reminder.replace("- Work dir: /w", line)
 
 
 def test_a_turn_appends_one_block_to_the_transcript(
@@ -442,6 +467,71 @@ def test_a_turn_appends_one_block_to_the_transcript(
     assert blocks[1][2].startswith(" \n\n[Assistant]: seen\n\n[Tool Result]: result 1.0, ")
     assert first["capabilities"] == "-mid_conv_system"
     assert third["capabilities"] == "-mid_conv_system;claude-opus-5-5=mid_conv_system"
+
+
+def test_the_ttl_lever_keeps_the_system_prompt_an_hour_and_the_conversation_five_minutes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ``ttl`` cache lever reaches the CLI as its two lifetime variables.
+
+    ``CLAUDE_CODE_PROMPT_CACHE_TTL=1h`` alone makes the CLI keep the whole
+    conversation for an hour at twice the input price.  With
+    ``CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m`` beside it only the system
+    prompt, the part every task shares, is kept that long: on CLI 2.1.318
+    a task then wrote 8,124 tokens for an hour and 1,190 for five minutes,
+    and the next one, 330 s later, read the 8,124, where it read nothing
+    without the variables (``evidence/E/cc_prefix_ttl_*.json`` in
+    ``reports/2026-12-06-prompt-cache-levers/evidence.tar.gz``).  A
+    subscription turn is left to the CLI,
+    which keeps all of it an hour and bills no token, and so is a
+    lifetime the user's environment names for the CLI in one of its three
+    variables: ``ENABLE_PROMPT_CACHING_1H`` asks for the hour on the
+    conversation too, which the lever's second variable would cut to five
+    minutes.
+
+    Who pays is a prediction at a model's first launch: an API key in the
+    environment, which the CLI's settings can blank to fall back on the
+    login.  The CLI names the credential it used in its init record, and
+    the launch after one that the subscription paid for is left alone.
+    """
+    install_cli(tmp_path, monkeypatch, "claude", _CLAUDE_RECORDS_ITS_INPUT)
+    log = tmp_path / "input.jsonl"
+    monkeypatch.setenv("KISS_TEST_INPUT_LOG", str(log))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api-test")
+    names = (
+        "CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL",
+        "ENABLE_PROMPT_CACHING_1H",
+    )
+    launches = [  # the lever, the subscription switch, the user's own three variables
+        (False, False, (None, None, None)),
+        (True, True, (None, None, None)),
+        (True, False, ("5m", None, None)),
+        (True, False, (None, "1h", None)),
+        (True, False, (None, None, "1")),
+        (True, False, (None, None, None)),
+    ]
+    models = []
+    for lever, subscription, users_own in launches:
+        monkeypatch.setattr(DEFAULT_CONFIG, "cache_long_prefix", lever)
+        monkeypatch.setattr(DEFAULT_CONFIG, "claude_code_use_subscription", subscription)
+        for name, value in zip(names, users_own):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+        models.append(ClaudeCodeModel("cc/opus"))
+        models[-1].initialize("task")
+        models[-1].generate()
+    # The last of these models goes on, and the CLI now says who paid for each launch.
+    for source in ("none", "none", "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.setenv("KISS_TEST_KEY_SOURCE", source)
+        models[-1].generate()
+
+    sent = [json.loads(line)["cache_ttl"] for line in log.read_text().splitlines()]
+    assert sent == [
+        [None, None], [None, None], ["5m", None], [None, "1h"], [None, None], ["1h", "5m"],
+        ["1h", "5m"], [None, None], [None, None], ["1h", "5m"],
+    ]
 
 
 class TestModelInfoEntries:

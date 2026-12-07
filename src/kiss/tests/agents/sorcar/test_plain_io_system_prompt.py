@@ -12,7 +12,8 @@ byte for byte, with none of the trailers ``SorcarAgent.run`` and
 ``# Restricted tool profile`` note, the ``# Web tools are off`` note, the
 editor-file line, the ``# MOST IMPORTANT INSTRUCTIONS`` block (work dir,
 PID), the ``# Task Settings`` section and the user's ``AGENTS.md`` — and
-that the same run without ``plain_io`` reads every one of them.  Real
+that the same run without ``plain_io`` reads every one of them, in the
+order the ``order`` cache lever asks for.  Real
 ``ChatSorcarAgent`` runs against the scripted local model server, the SEA
 evaluated as the daemon evaluates a SEA run; no test doubles.
 """
@@ -116,23 +117,39 @@ def test_plain_io_sends_the_sea_prompt_as_it_is(
 
 
 @pytest.mark.parametrize("tool_profile", PROFILES)
+@pytest.mark.parametrize("order_lever", [True, False])
 def test_without_plain_io_the_same_run_reads_every_trailer(
-    tmp_path: Path, agents_md: Path, tool_profile: str
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    agents_md: Path,
+    tool_profile: str,
+    order_lever: bool,
 ) -> None:
-    """The twin run without ``plain_io``: the prompt, then each trailer in order."""
+    """The twin run without ``plain_io``: the prompt, then each trailer in order.
+
+    With the ``order`` cache lever what the tasks share comes first: the
+    user's ``AGENTS.md`` in front of the work dir, and the editor file as a
+    line of Task Settings.
+    """
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "cache_prompt_order", order_lever)
     first, _second = _run(tmp_path, plain_io=False, tool_profile=tool_profile)
     system = system_message(first)
     assert system.startswith(PROMPT)
     trailer = system[len(PROMPT):]
-    expected = [
-        WEB_TOOLS_OFF_NOTE.strip(),
-        f"- The path of the file open in the editor is {EDITOR_FILE}",
+    important = [
         "# MOST IMPORTANT INSTRUCTIONS",
         f"- Work dir: {tmp_path.resolve()}",
         f"- Current process PID: {os.getpid()}",
         "# Task Settings",
-        AGENTS_MD,
     ]
+    old_editor_line = f"- The path of the file open in the editor is {EDITOR_FILE}"
+    editor_setting = f"- File open in the editor: {EDITOR_FILE}"
+    if order_lever:
+        expected = [WEB_TOOLS_OFF_NOTE.strip(), AGENTS_MD, *important, editor_setting]
+        assert old_editor_line not in system
+    else:
+        expected = [WEB_TOOLS_OFF_NOTE.strip(), old_editor_line, *important, AGENTS_MD]
+        assert editor_setting not in system
     if tool_profile != "full":
         expected.insert(0, f"# Restricted tool profile: {tool_profile}")
     positions = [trailer.find(text) for text in expected]

@@ -174,15 +174,19 @@ class _UserChrome:
             executable = pool.submit(playwright_chromium).result(timeout=120)
         if executable is None:
             pytest.skip("Playwright's Chromium is not installed")
-        self._port = _free_port()
-        self.url = f"http://127.0.0.1:{self._port}"
+        self._profile = profile
+        self._port = 0  # set with url by _answers(), from the port the browser published
+        self.url = ""
         args = [
             str(executable),
             "--no-sandbox",
             "--no-first-run",
             "--no-default-browser-check",
             "--window-size=1000,700",
-            f"--remote-debugging-port={self._port}",
+            # Port 0: the browser binds a free port itself and publishes it in its profile
+            # dir.  A port found free here first is free only until the probe's socket
+            # closes: another test process can bind it before the browser does.
+            "--remote-debugging-port=0",
             f"--user-data-dir={profile}",
         ]
         env = dict(os.environ)
@@ -212,9 +216,14 @@ class _UserChrome:
             return str(reply.read().decode())
 
     def _answers(self) -> bool:
+        """Whether the browser answers on the port it published; sets ``url`` to it."""
         try:
+            # Missing, empty or, on Windows, refused to a reader (PermissionError) until
+            # the browser has written it.
+            self._port = int((self._profile / "DevToolsActivePort").read_text().split("\n")[0])
+            self.url = f"http://127.0.0.1:{self._port}"
             return bool(self._get("/json/version"))
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     def tabs(self) -> list[dict[str, Any]]:

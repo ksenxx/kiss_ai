@@ -198,8 +198,17 @@ class _ChatHandler(_Handler):
             super().do_POST()
 
     def do_GET(self) -> None:  # noqa: N802
-        """Answer a GET: the bytes of a file, or the event stream."""
-        self._chat()
+        """Answer a GET of the chat: the bytes of a file, or the event stream.
+
+        Any other path is no request of the chat: it gets what the tunnel
+        server answers for a route it does not have.  The daemon asks for
+        one, the tunnel server's signing key, which the tunnel server of
+        these tests does not have.
+        """
+        if self.path.startswith("/v1/chat/"):
+            self._chat()
+        else:
+            self._answer(404, b"404 page not found\n")
 
     def _chat(self) -> None:
         """Record the request, then give the scripted answer of its route, else the store's."""

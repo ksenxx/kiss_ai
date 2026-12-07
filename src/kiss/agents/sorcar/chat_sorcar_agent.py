@@ -34,7 +34,8 @@ from kiss.agents.sorcar.persistence import (
     _append_chat_event,
     _current_db_path,
     _load_task_lineage,
-    _next_task_parent,
+    _next_task_parent_among,
+    _RowFilter,
     _save_task_extra,
     _save_task_result,
     _task_has_transcript_events,
@@ -344,6 +345,16 @@ class ChatSorcarAgent(SorcarAgent):
         # ``task_history.user`` column.  A sub-agent's is its parent's,
         # adopted from its row (see :meth:`run`).
         self.user: str = ""
+        # The tasks that user may read, as a row filter of
+        # ``task_history`` (``access.visible_tasks_sql``); set by the
+        # task runner with ``user``.  The run continues the chat's
+        # latest task among them and inherits no task outside them
+        # (:meth:`build_chat_prompt`).  Every task for a library run.
+        self.readable_tasks: _RowFilter = ("", ())
+        # Who sends the tasks of the run and what they may read, for the
+        # share of a task that follows one (``persistence._add_task``);
+        # set by the task runner.  ``None``: no task of the run gets one.
+        self.follows: tuple[str, _RowFilter] | None = None
         # The task runner's verdict on whether the task runs unattended
         # (a cron prompt job or a sub-task of one, decided on the
         # submitted text): ``ask_user_question`` then refuses instead of
@@ -452,7 +463,9 @@ class ChatSorcarAgent(SorcarAgent):
         last task; the prompt carries the tasks on the path from the
         root to that parent (:func:`_load_task_lineage`), the first 2
         and the last ``MAX_TASKS - 2`` of them when there are more than
-        :data:`MAX_TASKS`.
+        :data:`MAX_TASKS`.  Only tasks the run's user may read count
+        (:attr:`readable_tasks`): the parent is the last of those, and
+        the path ends at the first task on it that is not one.
 
         Args:
             prompt: The original task prompt.
@@ -468,9 +481,11 @@ class ChatSorcarAgent(SorcarAgent):
             The augmented prompt with chat history prepended, or the
             original prompt if no prior context exists.
         """
-        self._chat_parent_id = _next_task_parent(self._chat_id, self._context_task_id)
+        self._chat_parent_id = _next_task_parent_among(
+            self._chat_id, self._context_task_id, self.readable_tasks,
+        )
         self._context_task_id = ""
-        chat_context = _load_task_lineage(self._chat_parent_id)
+        chat_context = _load_task_lineage(self._chat_parent_id, self.readable_tasks)
         if not chat_context:
             augmented = "# Task\n" + prompt
         else:
@@ -1150,6 +1165,7 @@ class ChatSorcarAgent(SorcarAgent):
         try:
             _add_task(
                 history_prompt, chat_id=self._chat_id, extra=early_extra, task_id=task_id,
+                follows=self.follows,
             )
             if self._subagent_info is not None:
                 # The row took its parent's user: so do this run's events.

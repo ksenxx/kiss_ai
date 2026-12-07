@@ -17,7 +17,6 @@ import mimetypes
 import os
 import re
 import shlex
-import subprocess
 import sys
 import tempfile
 import threading
@@ -78,6 +77,7 @@ from kiss.agents.sorcar.sea_settings import (
     alias_free_profile,
 )
 from kiss.agents.sorcar.skills import make_skill_tool
+from kiss.agents.sorcar.step_summaries import StepSummaries, small_model_for
 from kiss.agents.sorcar.task_classifier import (
     TaskClassification,
     classification_enabled,
@@ -91,7 +91,8 @@ from kiss.agents.sorcar.useful_tools import (
     _is_scratch_path,
     wait_instead_of_sleep,
 )
-from kiss.agents.sorcar.web_use_tool import WebUseTool
+from kiss.agents.sorcar.web_use_tool import _OWNERS_TOOLS, WebUseTool
+from kiss.core import guard_proxy, guest, user_context
 from kiss.core.base import SYSTEM_PROMPT, SYSTEM_PROMPT_LITE
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
@@ -112,7 +113,7 @@ from kiss.core.models.model_info import (
 )
 from kiss.core.models.model_info import model as _model_factory
 from kiss.core.printer import Printer
-from kiss.core.processes import kill_env_marked
+from kiss.core.processes import kill_env_marked, run_capped
 from kiss.core.tool_interrupt import call_without_injection
 from kiss.core.tool_verdict import Verdict
 from kiss.core.utils import finish, rmtree_force, substitute_prompt_args
@@ -393,6 +394,63 @@ through them or through curl/wget substitutes; answer from local files and
 your own knowledge, and say so when a fact could be outdated.
 """
 
+GUEST_NOTE = """
+
+# Guest of this machine
+You work for {user}, a guest of this machine, not its owner.
+- Your shell commands run in a sandbox. They can write the work dir, the
+  scratch dir and the guest's home folder {home} (it is `~` and `$HOME`),
+  read the installed programs, and reach the Internet only through an
+  HTTP(S) proxy. Read, Write and Edit take the same folders. Nothing else of
+  the machine can be read or written: a "Permission denied" or a refusal
+  there is final, do not look for a way around it.
+- Not available to a guest: Docker, runs on other machines (`machine=`),
+  scheduled jobs (cron), agents (SEAs) given as a file path or found in
+  the work folder, a browser the user can see (the browser tools drive a
+  headless browser of the guest's own), and the git worktree and
+  checkpoint tools (there is no `create_worktree`, `commit_and_merge`,
+  `checkpoint` or `rollback`: edit the files in place and use git
+  yourself).
+"""
+"""What the system prompt of a guest's agent adds (:func:`_guest_system_prompt`)."""
+
+_NOT_A_GUESTS = ("/MODEL_INFO.json", "/history.db", *_OWNERS_TOOLS)
+"""What a guest's system prompt does not name: the machine home's files, the owner's tools."""
+
+_REMARK = re.compile(r"\s?\((?:[^()]|\([^()]*\))*\)")
+"""A remark in parentheses, which may hold parentheses itself, with the white space before it."""
+
+
+def _remark_for_guest(remark: re.Match[str]) -> str:
+    """Return *remark* as written, ``''`` when it names what is not a guest's."""
+    return "" if any(name in remark.group() for name in _NOT_A_GUESTS) else remark.group()
+
+
+def _for_guest(text: str) -> str:
+    """Return *text* of a system prompt as a guest's agent may be told it.
+
+    Without what names a file of the machine's home (the model catalog,
+    the database of every user's tasks: a guest's tools open neither)
+    or a browser tool only the owner has (``attach_to_chrome``,
+    ``use_my_chrome``, ``show_browser``: a guest's tool list has none):
+    a remark in parentheses that names one is left out of its sentence,
+    every other line that names one is left out whole.
+    """
+    text = _REMARK.sub(_remark_for_guest, text)
+    return "".join(
+        line for line in text.splitlines(keepends=True)
+        if not any(name in line for name in _NOT_A_GUESTS)
+    )
+
+
+def _guest_system_prompt(system_prompt: str, ctx: user_context.UserContext) -> str:
+    """Return *system_prompt* as the agent of the guest of *ctx* gets it.
+
+    What a guest's agent may be told of it (:func:`_for_guest`), with
+    :data:`GUEST_NOTE`, which names the guest and the guest's home.
+    """
+    return _for_guest(system_prompt) + GUEST_NOTE.format(user=ctx.user, home=ctx.home)
+
 
 def summary(description: str) -> str:
     """Every 10 steps: summarize your steps since the last `summary` call.
@@ -445,6 +503,11 @@ def without_summary_rules(prompt: str) -> str:
         *prompt* without those rules; unchanged when it has none.
     """
     return _SUMMARY_REMINDER.sub("", prompt.replace(SUMMARY_RULES, ""))
+
+
+def _without_summary_tool(tools: list) -> list:
+    """Return *tools* without a tool named ``summary``, whoever put one there."""
+    return [tool for tool in tools if tool.__name__ != "summary"]
 
 
 def _memory_root_for_run(
@@ -518,7 +581,10 @@ def _memory_settings() -> tuple[bool, Path]:
     the stored value — ``0``/``false``/``no``/``off`` (any case) disable,
     anything else enables — so one process or test can flip memory
     without editing the config file.  Pages live in the config's
-    ``memory_dir`` when set, else ``$KISS_HOME/memories``.
+    ``memory_dir`` when set, else ``$KISS_HOME/memories``.  A guest of
+    the machine (:mod:`kiss.core.guest`) has the pages of their own
+    store only: ``memory_dir`` is the owner's setting and names the
+    owner's memory.
 
     Returns:
         ``(enabled, root)`` where *root* is the memory page directory
@@ -534,7 +600,7 @@ def _memory_settings() -> tuple[bool, Path]:
         enabled = env not in ("0", "false", "no", "off")
     else:
         enabled = bool(cfg.get("use_memory", True))
-    raw_dir = str(cfg.get("memory_dir", "")).strip()
+    raw_dir = "" if guest.active() else str(cfg.get("memory_dir", "")).strip()
     root = Path(raw_dir).expanduser() if raw_dir else kiss_home() / "memories"
     return enabled, root
 
@@ -607,11 +673,12 @@ def _repo_memory_domains(work_dir: str) -> dict[str, str]:
     if not cwd.is_dir():
         return {}
     try:
-        result = subprocess.run(
+        # In a guest's sandbox for a guest, who may not work in every folder.
+        result = run_capped(
             ["git", "rev-parse", "--git-common-dir", "--show-toplevel"],
-            cwd=cwd, capture_output=True, timeout=10, check=False,
+            limit=2 * 4096 + 2, timeout=10, cwd=cwd,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         return {}
     # Paths are bytes: decoded as Python decodes file names, so a checkout
     # whose name is not valid UTF-8 is named rather than aborting the run.
@@ -923,6 +990,18 @@ def _notify_subagent_done(
     the tabs sampled here can show something else by then.  A printer
     with no daemon behind it tells them all.
 
+    What names a tab goes to the pages of that tab's user, and a tab
+    that nobody made (the id of a side agent, ``task__sub_…`` until a
+    page opens it) is the owner's to a daemon's printer.  So the
+    sub-agent of a guest's task (the calling code runs for that
+    guest) and one under the tab of another user are told in the tabs
+    that watch them and in those that are somebody's, never in a
+    derived or a synthetic tab that is nobody's: the owner's pages do
+    not learn of that user's task.  That user's pages close the
+    sub-agent's tab by the derived id; where it hangs under no tab,
+    by the answer to the ``resumeSession`` they open it with, which
+    makes it theirs.
+
     An empty *sub_task_id* (no ``task_history`` row was allocated, so
     no ``new_tab`` was ever broadcast) fans out to the synthetic tab
     only.  Shared by ``run_parallel`` children, ``run_agent``
@@ -939,12 +1018,18 @@ def _notify_subagent_done(
             a parentless sub-agent, whose tab is ``task__sub_…``.
     """
     page_tabs = [tab for tab in _viewer_tab_ids(printer, sub_task_id) if tab != sub_tab_id]
+    end_view = getattr(printer, "end_subagent_view", None)
+    # Whether the sub-agent is another user's than the owner, to a daemon's printer.
+    theirs = end_view is not None and bool(
+        user_context.current() or printer.tab_user(parent_tab_id)
+    )
     if sub_task_id:
         derived = f"{parent_tab_id or 'task'}__sub_{sub_task_id}"
-        if derived not in page_tabs and derived != sub_tab_id:
+        if derived not in page_tabs and derived != sub_tab_id and (
+            not theirs or printer.tab_user(derived)
+        ):
             page_tabs.append(derived)
     own_tab = [sub_tab_id] if sub_tab_id else []
-    end_view = getattr(printer, "end_subagent_view", None)
     if end_view is None:
         _broadcast_subagent_done(printer, page_tabs + own_tab, sub_task_id or "", model)
         return
@@ -953,6 +1038,8 @@ def _notify_subagent_done(
             end_view(tab, sub_task_id, model)
         except Exception:
             pass
+    if theirs and not printer.tab_user(sub_tab_id):
+        return
     _broadcast_subagent_done(printer, own_tab, sub_task_id or "", model)
 
 
@@ -1429,22 +1516,61 @@ def save_attachments(attachments: list[Attachment], folder: Path) -> list[Path]:
     another task saving into the same folder can overwrite one whose
     path a prompt already names.
 
+    A guest's folder is in the guest's home, where the guest's programs
+    write: the folder is made and each file created so that a symbolic
+    link put in the path leads nowhere (:func:`_new_attachment`).
+
     Args:
         attachments: The files the user attached.
         folder: The directory to write them to (created if missing).
 
     Returns:
         The paths of the written files, in the order of *attachments*.
+
+    Raises:
+        kiss.core.guest.Refused: A guest's *folder* is not in the guest's home.
     """
-    folder.mkdir(parents=True, exist_ok=True)
+    guest.make_dirs(folder, "")
     paths: list[Path] = []
     for attachment in attachments:
         suffix = mimetypes.guess_extension(attachment.mime_type) or ".bin"
-        fd, name = tempfile.mkstemp(prefix="attachment-", suffix=suffix, dir=folder)
+        fd, name = _new_attachment(folder, suffix)
         with os.fdopen(fd, "wb") as file:
             file.write(attachment.data)
         paths.append(Path(name))
     return paths
+
+
+def _new_attachment(folder: Path, suffix: str) -> tuple[int, str]:
+    """Create a file of its own name for an attachment in *folder*: its descriptor and its path.
+
+    ``tempfile.mkstemp`` for the owner.  A guest's file is opened as
+    :func:`kiss.core.guest.open_file` opens one, exclusively, under a
+    name as hard to guess.
+    """
+    if not guest.active():
+        return tempfile.mkstemp(prefix="attachment-", suffix=suffix, dir=folder)
+    name = str(folder / f"attachment-{uuid.uuid4().hex[:8]}{suffix}")
+    return guest.open_file(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, "", 0o600), name
+
+
+def _guest_mkdir(path: str, mode: int) -> None:
+    """``os.mkdir(path, mode)`` in a guest's temp directory, for a sub-agent's private folder.
+
+    The directory is in the guest's home, where the guest's programs
+    write: the folder is made inside its parent, never through a
+    symbolic link (:func:`kiss.core.guest.make_dirs`).
+
+    Raises:
+        FileExistsError: The name is taken.
+        PermissionError: The folder is not in the guest's home.
+    """
+    if os.path.lexists(path):
+        raise FileExistsError(path)
+    try:
+        guest.make_dirs(path, "", mode)
+    except guest.Refused as e:
+        raise PermissionError(str(e)) from e
 
 
 class SorcarAgent(RelentlessAgent):
@@ -1553,6 +1679,12 @@ class SorcarAgent(RelentlessAgent):
         # daemon's setting, or the one of the run's project), so the
         # toolset and the prompt of one run agree.
         self._summaries: bool = True
+        # The small model the run's summaries were given to when it started
+        # (the ``summary`` cache lever, :func:`small_model_for`): the run
+        # then has no ``summary`` tool, no rule that asks for one, and a
+        # :class:`StepSummaries` as its ``llm_call_hook``.  "": the run's
+        # own model calls the ``summary`` tool.
+        self._summary_writer: str = ""
         # The daemon's BrowserTabService (kiss.server.browser_tab) when
         # running under kiss-web: show_browser() then puts the page in
         # the Browser tab on every surface instead of a local window.
@@ -1576,6 +1708,9 @@ class SorcarAgent(RelentlessAgent):
         # The ``appendToPrompt`` suffix of the current run (see
         # ``run(prompt_suffix=...)``), kept on self for the same reason.
         self._prompt_suffix: str = ""
+        # The file open in the user's editor when the current run started
+        # (``run(current_editor_file=...)``), named in Task Settings.
+        self._editor_file: str = ""
         # Background jobs started by ``Bash(background=True)``, kept on
         # the agent (not the per-run UsefulTools) so a follow-up prompt
         # in the same chat can still wait on, tail or kill them.
@@ -2049,11 +2184,16 @@ class SorcarAgent(RelentlessAgent):
                 useful_tools.run_commands_parallel,
                 useful_tools.Read, useful_tools.Edit, useful_tools.Write,
             ]
-            if self._subagent_info is None:
-                # A sub-agent edits its caller's tree in place: its rollback
-                # would also undo the caller's and its siblings' work.
-                tools.extend([useful_tools.checkpoint, useful_tools.rollback])
-            tools.extend([self.create_worktree, self.commit_and_merge])
+            # A guest's run edits the tree in place: the worktree and
+            # checkpoint tools copy, replace and delete files inside the
+            # daemon, in folders the guest's programs write, where a
+            # symbolic link put in their way leads to a file of the owner.
+            if not guest.active():
+                if self._subagent_info is None:
+                    # A sub-agent edits its caller's tree in place: its rollback
+                    # would also undo the caller's and its siblings' work.
+                    tools.extend([useful_tools.checkpoint, useful_tools.rollback])
+                tools.extend([self.create_worktree, self.commit_and_merge])
             # The Read dedupe assumes an earlier output is still in the
             # model's context; the executor calls this when it is not.
             self.context_reset_hook = useful_tools.forget_reads
@@ -2282,8 +2422,9 @@ class SorcarAgent(RelentlessAgent):
         # SYSTEM.md rule alone.  Not built with the settings panel's
         # "Show/hide summaries" off: the run's prompt then asks for no
         # summary either (``without_summary_rules``), and the root
-        # layer, which finds no tool, owes none.
-        if self._summaries:
+        # layer, which finds no tool, owes none.  The same holds for a
+        # run whose summaries the harness writes (``_summary_writer``).
+        if self._summaries and not self._summary_writer:
             tools.append(summary)
         if self._is_parallel and (allowed is None or "run_parallel" in allowed):
             tools.append(make_run_parallel_tool(self.work_dir or "", self))
@@ -2386,6 +2527,12 @@ class SorcarAgent(RelentlessAgent):
             if tool.__name__ not in names:
                 extra.append(tool)
                 names.add(tool.__name__)
+        if self._summary_writer:
+            # The harness writes the summaries (:class:`StepSummaries`):
+            # the run has no ``summary`` tool, a caller's or a parent's
+            # no more than a built-in one, so the SEA's ``tools()`` finds
+            # none to ask calls of.
+            extra = _without_summary_tool(extra)
         all_tools = built_in + extra
         if self._tools_hook is not None:
             # The SEA's ``tools()`` sees the whole toolset and returns
@@ -2394,8 +2541,14 @@ class SorcarAgent(RelentlessAgent):
             # later one, the SEA's own, stands.  Whatever it kept or
             # added beyond the built-ins is what this run's sub-tasks
             # inherit.
-            by_name = {tool.__name__: tool for tool in self._tools_hook(all_tools)}
+            # What a guest's SEA connects to while it builds its tools is a
+            # public address (a connector's agent is made here).
+            with guard_proxy.guarded_for_guest():
+                by_name = {tool.__name__: tool for tool in self._tools_hook(all_tools)}
             all_tools = list(by_name.values())
+            if self._summary_writer:
+                # Nor one the hook itself added.
+                all_tools = _without_summary_tool(all_tools)
             extra = [tool for tool in all_tools if tool not in built_in]
         self._extra_tools = extra
         self._run_tool_names = frozenset(tool.__name__ for tool in all_tools)
@@ -2492,6 +2645,20 @@ class SorcarAgent(RelentlessAgent):
         default = _load_default_model()
         return get_default_model() if model_sea(default) is not None else default
 
+    def _framework_instructions(self) -> str:
+        """The framework's additions, asking for no ``summary`` call the harness makes itself.
+
+        The user's ``AGENTS.md`` is among them and may restate the rule
+        of ``SYSTEM.md``: with a :class:`StepSummaries` writing the
+        summaries the run has no such tool, so the prompt as sent states
+        the rule nowhere (:func:`without_summary_rules`).
+
+        Returns:
+            The text to append after the caller's system prompt.
+        """
+        instructions = super()._framework_instructions()
+        return without_summary_rules(instructions) if self._summary_writer else instructions
+
     def _system_prompt_task_settings(self) -> dict[str, str]:
         """Extend the base settings with this agent's parallel mode, scratch dir and Python.
 
@@ -2511,6 +2678,23 @@ class SorcarAgent(RelentlessAgent):
         if interpreter:
             settings["Interpreter"] = interpreter
         return settings
+
+    def _task_settings_section(self) -> str:
+        """Extend the section with the file open in the user's editor.
+
+        With the ``order`` cache lever on (``Config.cache_prompt_order``)
+        the file is named here, behind everything tasks share, instead of
+        in the shared prefix.  Its path is written as it is, not collapsed
+        to single spaces like the settings: the model opens the file by
+        that name.
+
+        Returns:
+            The formatted section.
+        """
+        section = super()._task_settings_section()
+        if self._editor_file and DEFAULT_CONFIG.cache_prompt_order:
+            section += f"- File open in the editor: {self._editor_file}\n"
+        return section
 
     def _scratch_dir(self) -> str:
         """The task's scratch directory as the system prompt names it.
@@ -3058,6 +3242,7 @@ class SorcarAgent(RelentlessAgent):
         self._inherited_tools = list(inherited_tools or [])
         self._tools_hook = tools_hook
         self._prompt_suffix = prompt_suffix
+        self._editor_file = current_editor_file or ""
         # Stored on self (not just a local) so the ``run_parallel``
         # fan-out — which executes DURING ``super().run`` below — can
         # forward the same base system prompt to every sub-agent.
@@ -3105,6 +3290,17 @@ class SorcarAgent(RelentlessAgent):
                 # the toolset both follow this verdict.
                 profile = self._run_profile = self._tool_profile(task_text)
                 allowed = resolve_tool_profile(profile)
+                # With the ``summary`` cache lever the summaries of a run
+                # that would have the ``summary`` tool are written for it
+                # (:class:`StepSummaries`); decided once per run as well:
+                # the toolset, the prompt and the hook below follow it.
+                self._summary_writer = (
+                    small_model_for(model_name, model_config)
+                    if self._summaries
+                    and self._append_basic_tools
+                    and (allowed is None or "summary" in allowed)
+                    else ""
+                )
                 # A run that cannot edit files runs on SYSTEM_LITE.md
                 # without classifying the task (see
                 # :func:`classification_chooses_prompt`).  Otherwise the
@@ -3142,10 +3338,16 @@ class SorcarAgent(RelentlessAgent):
                     # them), so an appended rule is
                     # stated once per run without any deduplication.
                     system_instructions = system_prompt_hook(system_instructions)
-                if not self._summaries:
-                    # "Show/hide summaries" is off: :meth:`_get_tools`
-                    # builds no ``summary`` tool, so neither SYSTEM.md
-                    # nor the SEA's prompt may ask for one.
+                ctx = user_context.current()
+                web_tools_off_note = WEB_TOOLS_OFF_NOTE
+                if ctx is not None:
+                    system_instructions = _guest_system_prompt(system_instructions, ctx)
+                    web_tools_off_note = _for_guest(WEB_TOOLS_OFF_NOTE)
+                if not self._summaries or self._summary_writer:
+                    # "Show/hide summaries" is off, or the harness writes
+                    # them: :meth:`_get_tools` builds no ``summary`` tool,
+                    # so neither SYSTEM.md nor the SEA's prompt may ask
+                    # for one.
                     system_instructions = without_summary_rules(system_instructions)
                 memory_root = _memory_root_for_run(
                     self._append_basic_tools,
@@ -3185,16 +3387,19 @@ class SorcarAgent(RelentlessAgent):
                     # ``summary`` the settings panel's "Show/hide
                     # summaries", the worktree tools a host (not
                     # container) run and ``checkpoint`` / ``rollback`` a
-                    # top-level host run.
+                    # top-level host run, none of the four a guest's
+                    # run, which has no browser tool of the owner's either.
                     offered = set(allowed)
-                    if not self._summaries:
+                    if not self._summaries or self._summary_writer:
                         offered.discard("summary")
-                    if docker_image:
+                    if docker_image or ctx is not None:
                         offered -= {"create_worktree", "commit_and_merge", "checkpoint", "rollback"}
                     elif self._subagent_info is not None:
                         offered -= {"checkpoint", "rollback"}
                     if not web_tools:
                         offered -= BROWSER_TOOL_NAMES
+                    elif ctx is not None:
+                        offered -= _OWNERS_TOOLS.keys()
                     if not is_parallel:
                         offered -= {"run_parallel", "number_of_cores"}
                     if memory_root is None:
@@ -3212,13 +3417,13 @@ class SorcarAgent(RelentlessAgent):
                         profile=profile, tools=", ".join(listed),
                     )
                     if not web_tools and allowed & BROWSER_TOOL_NAMES:
-                        system_instructions += WEB_TOOLS_OFF_NOTE
+                        system_instructions += web_tools_off_note
                 elif notes and not web_tools:
                     # The settings panel's "Use web tools" is off: the
                     # browser tools are not built (:meth:`_get_tools`), so
                     # the static Web Research rules above must not send the
                     # model after go_to_url() or a curl substitute.
-                    system_instructions += WEB_TOOLS_OFF_NOTE
+                    system_instructions += web_tools_off_note
                 if self._memory_tools is not None:
                     system_instructions += "\n\n" + self._memory_tools.protocol()
                 # The arguments are filled in here, once: what is appended
@@ -3247,11 +3452,29 @@ class SorcarAgent(RelentlessAgent):
                             f"you already have them."
                         )
                     prompt += "\n - " + self._save_attachments_note(attachments)
-                if current_editor_file and not plain:
+                # With the ``order`` cache lever the file is a line of Task
+                # Settings (:meth:`_task_settings_section`), behind
+                # the cache break: here it made the prompt every task
+                # shares differ with the file the user happened to have open.
+                if current_editor_file and not plain and not DEFAULT_CONFIG.cache_prompt_order:
                     system_instructions += (
                         "\n\n- The path of the file open in the editor is "
                         f"{current_editor_file}"
                     )
+                if self._summary_writer:
+                    # The harness writes the summaries, around whatever
+                    # hooks the caller passed: before the call that follows
+                    # a tenth reply, or with a tenth reply that is the last.
+                    summaries = StepSummaries(self, llm_call_hook, llm_response_hook)
+                    llm_call_hook, llm_response_hook = summaries, summaries.after_reply
+                    own_prompt = (model_config or {}).get("system_instruction")
+                    if isinstance(own_prompt, str):
+                        # The caller's own system prompt is sent in place of
+                        # the one assembled above: it may not ask for the
+                        # tool either.
+                        model_config = (model_config or {}) | {
+                            "system_instruction": without_summary_rules(own_prompt),
+                        }
                 result = super().run(
                     model_name=model_name,
                     system_prompt=system_instructions,
@@ -5107,7 +5330,8 @@ class SorcarAgent(RelentlessAgent):
             try:
                 # One call makes the folder and records that it did: a Stop
                 # is raised before that call or after it, never in between.
-                self._private_dir_made.extend(map(os.mkdir, (path,), (0o700,)))
+                mkdir = _guest_mkdir if guest.active() else os.mkdir
+                self._private_dir_made.extend(map(mkdir, (path,), (0o700,)))
                 return
             except OSError as error:
                 self._private_dir = None

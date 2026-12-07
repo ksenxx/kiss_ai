@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -169,17 +170,38 @@ def open_stage(
         The stage page and the chat page's frame in it, loaded and ready.
     """
     app_page.prepare_context(context, base, theme, layout.sidebar_w, layout.meta_w)
+    page, app = open_window(context, base, layout, scenes, bare, app_page.app_url(base))
+    app_page.wait_until_ready(app)
+    return page, app
+
+
+def open_window(
+    context: BrowserContext, base: str, layout: Layout, scenes: int, bare: bool, url: str
+) -> tuple[Page, Frame]:
+    """Open the stage with the page at ``url`` in its window.
+
+    Args:
+        context: A context of ``app_page.new_context`` sized ``layout.width``
+            by ``layout.height``, which serves the page at ``url``.
+        base: The media server's base URL.
+        layout: The stage's layout.
+        scenes: Number of chapter dots in the caption band.
+        bare: True for a picture of the window alone, without caption band.
+        url: The address of the page the window shows.
+
+    Returns:
+        The stage page and the window's frame, its page loaded.
+    """
     app_page.route_html(context, stage_url(base), (HERE / "stage.html").read_text())
     page = context.new_page()
     page.goto(stage_url(base), wait_until="load")
     page.evaluate(
         "([layout, scenes, bare, url]) => window.stage.configure(layout, scenes, bare, url)",
-        [layout.css(), scenes, bare, app_page.app_url(base)],
+        [layout.css(), scenes, bare, url],
     )
     app = page.locator("#app").element_handle().content_frame()
     assert app is not None, "the stage has no window"
-    app.wait_for_url(app_page.app_url(base))
-    app_page.wait_until_ready(app)
+    app.wait_for_url(url)
     return page, app
 
 
@@ -189,7 +211,8 @@ class Film:
     Every method that takes film time photographs the frames it lasts
     into ``frames_dir`` as ``00000.png``, ``00001.png`` and so on.  A
     film without a ``frames_dir`` is a rehearsal: everything happens,
-    nothing is photographed.
+    but its frames are not photographed.  (A page that the Browser tab
+    shows live still is, for the tab: ``remote_browser.RemotePage``.)
     """
 
     def __init__(self, page: Page, app: Frame, layout: Layout, frames_dir: Path | None) -> None:
@@ -220,6 +243,13 @@ class Film:
         self.ripple_phase = 1.0
         # Where the browser's own pointer is: it follows the drawn one.
         self.mouse = (-1.0, -1.0)
+        # What else moves on with every frame, called once the page's clock has
+        # moved and before the picture is taken (``remote_browser.RemotePage``).
+        self.each_frame: Callable[[], None] | None = None
+        # What collects the errors of a browser context's pages, set by the script
+        # that collects those of the stage's context; called with every context the
+        # film opens besides (``remote_browser.RemotePage``).
+        self.watch: Callable[[BrowserContext], None] | None = None
         page.context.clock.pause_at(world.NOW + PREROLL)
 
     def draw(self) -> None:
@@ -246,6 +276,8 @@ class Film:
     def frame(self) -> None:
         """Move the film on by one frame and photograph it."""
         self.page.context.clock.run_for(FRAME_MS)
+        if self.each_frame is not None:
+            self.each_frame()
         self.draw()
         if self.frames_dir is not None:
             self.page.screenshot(path=str(self.frames_dir / f"{self.frames:05d}.png"))
@@ -354,6 +386,10 @@ class Film:
         """
         self.point(target)
         target.click(trial=True)
+        self.tap()
+
+    def tap(self) -> None:
+        """Click where the pointer is; the click's ring spreads from there."""
         self.ripple_x, self.ripple_y = self.cursor_x, self.cursor_y
         self.page.mouse.down()
         self.page.mouse.up()

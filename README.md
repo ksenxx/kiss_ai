@@ -32,7 +32,7 @@
   <sub>64-bit Linux &middot; x86-64 and ARM64 &middot; <a href="#linux-installer">how to install it</a></sub>
 </p>
 
-[![Version](https://img.shields.io/badge/version-2026.12.3-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
+[![Version](https://img.shields.io/badge/version-2026.12.4-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13-blue?style=flat-square)](https://www.python.org/)
 [![Website](https://img.shields.io/badge/website-kisssorcar.github.io-1976d2?style=flat-square)](https://kisssorcar.github.io/)
@@ -268,11 +268,11 @@ export AWS_REGION=us-east-1           # default when unset
 
 #### Settings: API keys
 
-You can configure API keys, a custom model endpoint, and custom HTTP headers in the Settings panel of the web app.
+The machine owner can configure API keys, a custom model endpoint, and custom HTTP headers in the Settings panel of the web app. An allowed guest can save their own API keys in Settings; those keys are kept in that guest's private store (and are not added to the daemon's environment), while ordinary machine settings are ignored and any save payload containing an owner-protected setting is rejected outright. Browser-local preferences remain per browser.
 
 #### Settings: Custom Models
 
-The Custom Models section of the Settings panel registers your own models (such as a local vLLM or Ollama endpoint, or a provider model absent from the bundled catalog).
+For the machine owner, the Custom Models section of the Settings panel registers custom models (such as a local vLLM or Ollama endpoint, or a provider model absent from the bundled catalog); allowed guests can use configured custom endpoints without receiving their machine API keys or custom HTTP headers, and cannot manage custom models or CLI sign-ins.
 
 #### Settings: Bedrock, Claude Code, and Codex
 
@@ -298,25 +298,31 @@ Both CLIs are driven as plain models with their built-in tools, MCP servers, hoo
 
 #### Router agents
 
-The model picker lists six bundled router agents under the `Router` group. These are Sorcar Extension Agents (see below), not standalone models:
+The model picker lists seven bundled router agents under the `Router` group. These are Sorcar Extension Agents (see below), not standalone models:
 
 - **`autorouter`**:
   - Runs its routing session on `openrouter/anthropic/claude-opus-5.5-medium` (with pre-run classification off, and web tools and memory on).
   - Splits a task into units with a mechanical acceptance check and dispatches them to the cheapest model tier that passes the check, escalating on failure.
   - Keeps all candidates in one ordered list (`MODELS`) of `openrouter/...` models, so a single OpenRouter key runs every tier, and derives a model's tier from its catalog cost for a 200k-input, 20k-output unit, selecting the first candidate of the tier the installation can run:
-    1. **Small tier** (up to $0.10): Opens with `openrouter/~z-ai/glm-latest`, `openrouter/~openai/gpt-luna-latest-xhigh`, `openrouter/~deepseek/deepseek-flash-latest`.
-    2. **Medium tier** (up to $1): Opens with `openrouter/google/gemini-4-neon`, `openrouter/~x-ai/grok-latest`, `openrouter/openai/gpt-6.2-sol-xhigh`.
+    1. **Small tier** (up to $0.10): Opens with `openrouter/~openai/gpt-luna-latest-xhigh`, `openrouter/~deepseek/deepseek-flash-latest`, `openrouter/xiaomi/mimo-v2.6-flash`.
+    2. **Medium tier** (up to $1): Opens with `openrouter/minimax/minimax-m4`, `openrouter/z-ai/glm-5.4`, `openrouter/google/gemini-4-neon-xhigh`.
     3. **Frontier tier** (above $1): Opens with `openrouter/qwen/qwen3.8-max-prime`, `openrouter/openai/gpt-6.2-astra-xhigh`, `openrouter/anthropic/claude-fable-5.2-max`.
   - Keeps work that has no mechanical check in its own loop (plan and final acceptance on the frontier model, execution on the medium pick), and never routes guarded work, final acceptance of the whole task, root-cause analysis after two failed fixes, or prose sent on the user's behalf to the small or medium tier.
   - Switches its own model only at phase boundaries.
+- **`brautorouter`**:
+  - A copy of `autorouter` on Amazon Bedrock's global cross-region inference profiles, so one set of AWS credentials runs every tier; its routing session runs on `bedrock/global.anthropic.claude-opus-5-5-medium`.
+  - **Small tier**: `bedrock/global.openai.gpt-6-luna-xhigh`, `bedrock/global.anthropic.claude-haiku-5-5-max`.
+  - **Medium tier**: `bedrock/global.openai.gpt-6.1-sol-xhigh`, `bedrock/global.anthropic.claude-sonnet-5-5-max`.
+  - **Frontier tier**: `bedrock/global.openai.gpt-6.2-astra`, `bedrock/global.anthropic.claude-fable-5-1-max`, `bedrock/global.anthropic.claude-opus-5-5-max`.
+  - Shares the decision ledger (`~/.kiss/MODEL_DECISIONS.md`), the observed evidence (`~/.kiss/AUTOROUTER.md`), and the weekly `/rsi7d autorouter` job with `autorouter`.
 - **`bestrouter`**:
-  - Starts every task on `claude-opus-5-5-high`, which answers simple questions and queries directly.
+  - Starts every task on `claude-opus-5-5-medium`, which answers simple questions and queries directly.
   - Switches to `gemini-4-neon-high` to write human-facing documents, papers, reports, and results (including the final summary).
-  - Switches to `claude-fable-5-2-xhigh` for all other work, including software development and analysis; a task that mainly dispatches sub-agents may dispatch, wait, and log on `claude-opus-5-5-high`, while judgment steps (such as triaging a failed test run or acting on a sub-agent's failure) run on `claude-fable-5-2-xhigh`.
+  - Switches to `claude-fable-5-2-xhigh` for all other work, including software development and analysis; a task that mainly dispatches sub-agents may dispatch, wait, and log on `claude-opus-5-5-medium`, while judgment steps (such as triaging a failed test run or acting on a sub-agent's failure) run on `claude-fable-5-2-xhigh`.
   - Runs `gpt-6-astra-high` to review the work of both models read-only through a non-blocking `run_agent` call on at most 75% of the budget.
 - **`orbestrouter`**:
   - Restricts `bestrouter` to the OpenRouter vendor so a single OpenRouter key runs it.
-  - Starts on `openrouter/anthropic/claude-opus-5.5-medium`, works on `openrouter/anthropic/claude-fable-5.2-max`, writes on `openrouter/google/gemini-4-neon`, and reviews with `openrouter/openai/gpt-6-astra-xhigh`.
+  - Starts on `openrouter/anthropic/claude-opus-5.5-medium`, works on `openrouter/anthropic/claude-fable-5.2-max`, writes on `openrouter/google/gemini-4-neon-xhigh`, and reviews with `openrouter/openai/gpt-6.2-astra-xhigh`.
 - **`ksrouter`**:
   - A separate OpenRouter router kept in its own SEA (`src/kiss/agents/seas/ksrouter/`), with its own copy of the routing protocol, so its models and rules can be changed without touching `orbestrouter`.
   - Starts on `openrouter/anthropic/claude-opus-5.5-high`, works on `openrouter/anthropic/claude-fable-5.2-max`, writes on `openrouter/google/gemini-4-neon-xhigh`, and reviews with `openrouter/openai/gpt-6.2-astra-xhigh`.
@@ -350,7 +356,7 @@ Open the web app in a browser and type or speak your task. The chat interface pr
 - **Git worktree isolation**: Managed automatically by the agent inside a git checkout, with no setting to toggle.
 - **Checkpoints and rollbacks**: Top-level tasks in a git checkout provide **`checkpoint(name)`** and **`rollback(name)`**.
 - **Model picker**: Lists the available models for the machine shown in the chat header's drop-down, headed by up to three **Recently Used** models and then **Frequently Used** models before the vendor groups. For `cc/*` and `codex/*` models, the row shows `$0.00 / $0.00` when the subscription pays (switch on, or switch off with no API key the launch would use); with the subscription switch off and an API key that the launch uses (one in the environment or, for `codex/*`, a login saved by `codex login --with-api-key` when no `CODEX_ACCESS_TOKEN` overrides it), it shows the per-1M prices of the API model the turn is billed under (for example `cc/claude-opus-5-5` $4.00 / $20.00, `codex/gpt-6-astra` $10.00 / $50.00), or `API price` when the API model is not known before the CLI runs (`cc/opus`, `cc/sonnet`, `cc/haiku`, `codex/default`, `codex/codex-auto-review`). The list is recomputed on every request for it and after a Settings save. Picking a model in a chat overrides the project and global defaults for that chat's tasks. When a `cc/` model is selected, hovering over or focusing the model pill shows the Claude plan's session, weekly, per-model, and usage-credit limits along with how long until each window resets.
-- **Working directory and model defaults**: Global **Default working directory** and **Default model** pickers live in **Settings** (a first install sets the default working directory to your home directory and shows it selected at the top of the chat). Both are buttons that open the same searchable list; the folder list holds the folders selected so far on this machine, then **Choose ...** and **New folder ...**, which open the folder picker (the latter with its New Folder row open). **Projects** can set their own overrides in the same way, and a project's panel writes out the model and folder in force, its own or the global ones. In a chat outside a project, the working directory picked in the chat header and the model picked in the composer override the global defaults for tasks run in that chat, and a task for a registered machine runs in the folder the header shows for that machine. A task in a project runs in the project's default working directory (its own, else the global one), whatever folder was picked at the top of the chat: for a project's chat on this machine the header's folder drop-down is locked on that folder, which is changed in the project's settings, and only the model picked in the chat still overrides the project's.
+- **Working directory and model defaults**: Global **Default working directory** and **Default model** pickers live in **Settings** (a first install sets the default working directory to your home directory and shows it selected at the top of the chat). Both are buttons that open the same searchable list; the folder list holds the folders selected so far on this machine, then **Choose ...** and **New folder ...**, which open the folder picker (the latter with its New Folder row open). **Projects** can set their own overrides in the same way, and a project's panel writes out the model and folder in force, its own or the global ones. In a chat outside a project, the working directory picked in the chat header and the model picked in the composer override the global defaults for tasks run in that chat, and a task for a registered machine runs in the folder the header shows for that machine. A task in a project runs in the project's default working directory (its own, else the global one), whatever folder was picked at the top of the chat: for a project's chat on this machine the header's folder drop-down is locked on that folder, which is changed in the project's settings, and only the model picked in the chat still overrides the project's. A shared project's settings can be viewed by recipients, but only its owner can change them (even with a full share); a project's API keys are shown to and used by its creator only, so another user's task uses their own saved keys (falling back to the machine's configured provider keys for daemon model calls when the guest has not saved a key for that provider, while never passing machine or creator keys into sandboxed shell commands), and sharing a project never shares its creator's connected apps or browser controls.
 - **Per-task budget caps**: Sets maximum spend limits for individual tasks.
 - **Chat history**: Organizes chats and tasks with tags, editable summaries, sorting, filtering, and live metrics.
 - **Wake-word voice chat**
@@ -360,22 +366,22 @@ Open the web app in a browser and type or speak your task. The chat interface pr
 - **Voice and Speech settings**: The **Voice and Speech** section of Settings holds **Auto submit spoken task**, the wake phrase's sensitivity, the **Microphone** that the voice trigger and dictation listen on, the **Speaker** that sounds and spoken replies play on, and a **Mute sounds and speech** button. All of them are kept per browser. A browser names its devices only once the page may use the microphone; **List devices** asks for it.
 - **Progress summaries**: Every agent sums up its work in the chat after every 10 steps. Untick **Show/hide summaries** in Settings (on by default; a project can set its own) to turn them off: tasks started from then on are offered no `summary` tool and spend no token on a summary.
 - **Live steering**
-  - Inject a message into a running agent or switch its model mid-run.
+  - Inject a message into your running agent or switch its model mid-run. If another user shared a running task with you in full mode, your message does not steer their agent: it waits until their run ends and then starts a task under your own user context (read-only shares do not permit messages).
   - Until the agent has read an injected message, its panel offers **Force**, which interrupts the tool call or model call in progress so the agent reads the message in its next step, and **Delete**, which takes the message out of the queue.
   - Wrap the message in `<task>…</task>` to queue it as the next task instead (after a click on an earlier task in the Chats panel, it continues that task).
   - A queued `<task>/command …</task>` runs as that slash command, through its SEA, in a run of its own once the current run has finished.
 - **Agent questions**
-  - When an agent asks a question, every connected surface brings its tab forward and turns the composer into the answer box.
+  - When an agent asks a question, the connected surfaces of the user the task runs for bring its tab forward and turn the composer into the answer box. Other users viewing a shared task see "Only … can answer this question" and keep an ordinary message composer (the same restriction applies to spoken answers).
 - **Chat sounds**
   - A short tone plays when you send a message, and another when a task finishes or the agent asks a question (sub-agents and scheduled runs finish silently).
   - Untick **Play chat send/receive sounds** in Settings (on by default, kept per browser) to mute both; a project's own setting of the same name overrides the browser's for that project's chats.
   - **Mute sounds and speech** (Settings, **Voice and Speech**) silences them together with the spoken replies, whatever the checkbox or a project says.
 - **Browser tab**
-  - Streams a real browser running alongside the daemon to every connected surface, selecting the browser executable in fallback order: `KISS_BROWSER` when set, the machine's default browser when it is Chromium-based, the first installed Chromium-family browser, then Playwright's bundled Chromium.
+  - Streams a real browser running alongside the daemon to the owner's connected surfaces, selecting the browser executable in fallback order: `KISS_BROWSER` when set, the machine's default browser when it is Chromium-based, the first installed Chromium-family browser, then Playwright's bundled Chromium. The shared Browser tab and **Drive my Chrome** belong to the machine owner and are not available to allowed guests.
   - Streams a tab the agent drives in your own Chrome (`attach_to_chrome`, `use_my_chrome`) as a Browser tab too. The tab stays yours: it is shown as it is, only what a viewer does in the Browser tab reaches it, and closing the Browser tab leaves the Chrome tab open.
   - **Drive my Chrome** in Settings (on by default) runs the bridge that `use_my_chrome` connects through from daemon start; cleared, an agent's first use of your Chrome starts it. Set it up once: in Chrome on the computer that runs KISS Sorcar, open `chrome://extensions`, turn on Developer mode and leave it on, click "Load unpacked", and select `~/kiss_chrome_extension`; Chrome then lists the extension as "KISS Sorcar Bridge".
 - **Scheduled automations**
-  - Ask in plain language ("every weekday at 9am, summarize my unread Slack messages") and the built-in cron agent creates, lists, pauses, resumes, or removes the schedule; the Schedule panel lists the jobs, each with buttons to edit it, run it now, disable or enable it, and delete it (a new job is created by asking in chat).
+  - For the machine owner, ask in plain language ("every weekday at 9am, summarize my unread Slack messages") and the built-in cron agent creates, lists, pauses, resumes, or removes the schedule; the Schedule panel lists the jobs, each with buttons to edit it, run it now, disable or enable it, and delete it (a new job is created by asking in chat). Jobs belong to the machine and run as its owner; allowed guests cannot create, list, or manage them.
 - **Users, Notes, and user chat**
   - The right sidebar always shows a **Users** subpanel (it replaced the former Machines subpanel; registered machines are picked in the chat header's machine drop-down). It lists the owner and every allowed user, including those who have never signed in, across this machine and every reachable registered machine, one row per e-mail address with an online dot, an `owner` badge, the machine names, and unread counts.
   - The owner of the machine shown in the chat header sees a `+` in the subpanel's header that adds a user by e-mail address in an inline form (see **People who can sign in** under [Remote access](#remote-access)).
@@ -392,7 +398,12 @@ Open the web app in a browser and type or speak your task. The chat interface pr
     - **Tailscale Funnel** (`tailscale`): exposes the daemon at `https://<machine>.<tailnet>.ts.net` through the signed-in `tailscaled` daemon.
     - **KISS tunnel** (`kiss-relay`): publishes the machine at a stable URL (`https://<name>.<relay-host>`) through the KISS tunnel server (`KISS_RELAY_URL`, `KISS_RELAY_NAME`, `KISS_RELAY_MODE`).
   - Copy the URL and remote password from this subpanel, or sign in from another device using the same Google or Okta account on the remote sign-in screen to receive the remote password automatically. Changing the remote password ends the other sessions that signed in with the old one (the page that changed it stays connected; pages on the machine itself and devices trusted by certificate or local token are not password sessions).
-  - **People who can sign in** (shown to the owner only): a list of further Google or Okta e-mail addresses (up to 100) that may sign in to the machine, each with its own session, chat tabs, and row in the Users subpanel. Changes take effect at once, and removing a person ends their sessions and chat tabs. Allowed users can do everything on the machine that the owner can through tasks, including reading its password and keys, but they never see the remote password, the tunnel controls, or this list, and the daemon refuses their attempts to change them.
+  - **People who can sign in** (shown to the owner only): a list of further Google or Okta e-mail addresses (up to 100) that may sign in to the machine, each with its own session, chat tabs, and row in the Users subpanel. Changes take effect at once, and removing a person ends their sessions and chat tabs. Allowed users never see the remote password, the tunnel controls, or this list, and the daemon refuses their attempts to change them.
+    - Each person who signs in has their own chats, keys, promptlets, memory, and connected apps. While in use, an allowed guest's private store lives under `~/.kiss/users/<slug>/store/`; roughly a minute after every connection, task, and command holding it ends, the store is sealed as `store.kpq` (ML-KEM-1024, AES-256-GCM, ML-DSA-87) and the plain store directory is removed (if sealing fails, the files remain open and the daemon notifies the owner). Their program home and default working folder (`~/.kiss/users/<slug>/home/work/`) are separate and are not sealed; machine-wide settings and history remain in the machine's own files.
+    - Guest programs run in an OS sandbox whose writable policy covers the guest's home, scratch directory, the selected working directory (which may be under an owner-granted `guest_dirs` folder or an eligible full-share root), and any worktree Git common directory; installed system and runtime files remain readable. Outbound HTTP/HTTPS traffic from sandboxed programs goes through a forward guard proxy that permits public addresses only, while guest connector tools enforce the same public-address rule via an in-process socket guard; `guest_tcp_ports` grants direct sandbox TCP access to extra ports (excluding blocked daemon ports; on Linux, an allowed port is reachable on any address). Guest execution requires a working sandbox — Linux with Landlock ABI 4+ (kernel 6.7+), seccomp notification, and x86_64/aarch64, or macOS with `sandbox-exec`, with a passing self-test (Windows has no guest sandbox) — and a `cryptography` build supporting ML-KEM-1024 and ML-DSA-87 for store sealing; if either is unavailable, store-backed or program-running guest actions are refused with the reason while viewing shared items still works.
+    - Nothing of one person is visible to another unless it is shared: an item's owner can use **Share** in its sidebar "…" menu to grant another allowed user **Read-only** (view, follow, and export) or **Full** (also send tasks/follow-ups, stop tasks, start chats in a shared project, and use eligible shared work folders) access. Only the owner can re-share, rename, tag, pin, star, delete, or move an item; a chat share covers its tasks, a project share covers its chats, and the history **Sharing** filter shows All, Owner, or Shared by others.
+    - This is not a VM or a separate OS account: it imposes no CPU/memory/disk quotas, has platform-specific metadata/process/signal limits (which the daemon displays to the owner in a sticky notice while other users are allowed), and protects users from each other rather than from the machine administrator, whose OS account can read the machine's key files.
+    - First-party HTTPS/WSS connections require TLS 1.3. Hybrid X25519MLKEM768 negotiation depends on the OpenSSL build and peer (OpenSSL 3.5 offers and prefers it on runtimes such as Python 3.14); where Python exposes group and suite selection (Python 3.15), KISS prefers ML-KEM-1024 groups, then X25519MLKEM768, then P-384, with `TLS_AES_256_GCM_SHA384`.
   - Each browser tab is titled `KISS Sorcar: <machine name>` so multiple servers are easy to tell apart.
 - **Per-machine ntfy.sh notifications**:
   - The daemon posts each new public tunnel URL (in any tunneling mode), followed by the machine name in parentheses, to a private per-machine ntfy.sh topic.
@@ -561,7 +572,7 @@ Every SEA folder in a scanned directory whose settings do not mark it `hidden` i
 
 #### Bundled commands
 
-Channel agents (`/slack`, `/gmail`, and others) register as slash commands, along with 35 of the 37 bundled SEAs in `src/kiss/agents/seas/` (the hidden `coding` and `sorcar` SEAs register no command, and the `base` folder holds the base classes rather than a SEA):
+Channel agents (`/slack`, `/gmail`, and others) register as slash commands, along with 36 of the 38 bundled SEAs in `src/kiss/agents/seas/` (the hidden `coding` and `sorcar` SEAs register no command, and the `base` folder holds the base classes rather than a SEA):
 
 - `/ask`: Answers a question about the current task from its persisted events. In a chat with no running task, it answers about the task a new task there would continue (the task you loaded from history, else the chat's last task).
 - `/sh`: Runs a shell command.
@@ -583,6 +594,7 @@ Channel agents (`/slack`, `/gmail`, and others) register as slash commands, alon
     - Unions tasks by ID and events by `(task_id, seq)`, carrying deletions across unless a row is younger than its deletion (since a reused ID is a new task); a key deleted again after reappearing travels with its newer deletion timestamp.
     - Stamps a task row leaving its home database with that machine's short host name in its `machine` column, keeps the existing name on rows originating from a third machine, and clears the stamp when a row returns to the machine it ran on. The Chats panel on every machine then lists synced tasks under the registered machine that ran them, while rows from unregistered hosts remain listed as local.
     - Holds back still-running tasks whose latest activity (the later of start time and newest event) is younger than 300 s on their home machine (or 24 h for rows still holding the web app's start placeholder) so they travel once finished without data loss.
+    - Sharing grants are local to each machine and are not copied by history sync: a receiving machine reconstructs each chat's owner from its first task rather than copying source grants, and merged deletions remove the corresponding stale shares and ownership records.
   - **Memory merge**:
     - Transfers memory pages only when their content hash differs.
     - Holds, on each side during the merge, the same memory lock an agent takes to write or delete a page, ensuring concurrent writes land cleanly before or after the merge.
@@ -616,6 +628,7 @@ Channel agents (`/slack`, `/gmail`, and others) register as slash commands, alon
 - `/merge`: Resolves a conflicted git merge.
 - `/task_update`: Generates a progress report on a task.
 - `/autorouter`: Routes tasks across models automatically (see [Router agents](#router-agents) above).
+- `/brautorouter`: Runs the `/autorouter` protocol on Amazon Bedrock models (Claude and OpenAI GPT).
 - `/bestrouter`: Runs the multi-model router protocol (see [Router agents](#router-agents) above).
 - `/orbestrouter`: Model router variant (see [Router agents](#router-agents) above).
 - `/ksrouter`: Separate OpenRouter router variant (see [Router agents](#router-agents) above).
@@ -659,7 +672,7 @@ Channel agents (`/slack`, `/gmail`, and others) register as slash commands, alon
     - Tasks asking only for research, ideas, or a ranking still execute the loop and rank candidates by measured dev metrics.
     - Tasks forbidding changes to the repository run the loop in a lab copy of the artifact's current files at `<scratch dir>/lab` (with its own `git init` and `create_worktree`), returning the best point as `<scratch dir>/best.patch` from `git diff --binary` for the user to apply.
   - **Metrics not given**: When the task names no metrics to optimize, the instructions have the agent search the internet for the task's most relevant metrics, ordered by importance, and aim to improve each tenfold over the state of the art, which it establishes from that research and by benchmarking publicly available implementations.
-- `/discover_viz`: Turns the persisted trajectory of a `/discover` run into one self-contained HTML animation of its Pareto frontier (`/discover_viz <task id or its first six or more characters>`; no id animates the newest `/discover` run, and the id of a task that is not itself a `/discover` run but dispatched some animates the newest of those, saying so in the tool's reply; a task that ran no discovery loop is refused with a list of recent runs):
+- `/discover_viz`: Turns the persisted trajectory of a `/discover` run started by the calling user into one self-contained HTML animation of its Pareto frontier (`/discover_viz <task id or its first six or more characters>`; no id animates the caller's newest `/discover` run, and the id of a task that is not itself a `/discover` run but dispatched some animates the newest of those, saying so in the tool's reply; a task that ran no discovery loop is refused with a list of the caller's recent runs):
   - **What the page shows**:
     - The evaluated points appear one by one, each drawn under its parent; a compose is joined to both of its points.
     - Hovering or focusing a point shows its `pareto.md` fields as a tooltip (for a point that never entered the frontier, the fields of its `explored-ideas.md` row).
@@ -711,7 +724,7 @@ Additional bundled SEA rules and registration:
   - The git-ignored `src/kiss/agents/claude_skills/` folder of the checkout, where Claude Code plugins can be dropped (`<plugin>/skills/<name>/SKILL.md`, loaded as `<plugin>:<name>`).
 - A `SKILL.md` file whose YAML frontmatter does not parse still loads without metadata, using its first paragraph as the description.
 - No skills ship with the repository itself.
-- The web app's **Skills · Extensions · Plugins** panel has three tabs. Each lists what is added, searches, adds a found item after a security check, and deletes an added one with the trash button of its row.
+- For the machine owner, the web app's **Skills · Extensions · Plugins** panel has three tabs. Each lists what is added, searches, adds a found item after a security check, and deletes an added one with the trash button of its row. These installations are machine-wide; allowed guests cannot use the panel to inspect or change them.
 - The **Skills** tab adds a skill from the [skills.sh](https://skills.sh) registry to `~/.kiss/skills`:
   - Only a skill kept in a GitHub repository can be added, and one whose name the agent already has is refused.
   - A skill may hold at most 500 files, 5 MiB in one file, and 20 MiB in all, in folders at most 32 deep, and nothing but plain files (no links, no sparse files).
@@ -731,13 +744,14 @@ Additional bundled SEA rules and registration:
 #### MCP servers
 
 - **Discovery**:
-  - Discovers server configurations from installed extensions (`~/.kiss/extensions/`), installed plugins (`~/.kiss/plugins/`), `~/.kiss/mcp.json`, `<project>/.mcp.json`, and `<project>/.kiss/mcp.json` (later sources override earlier ones).
+  - For the machine owner, discovers server configurations from installed extensions (`~/.kiss/extensions/`), installed plugins (`~/.kiss/plugins/`), `~/.kiss/mcp.json`, `<project>/.mcp.json`, and `<project>/.kiss/mcp.json` (later sources override earlier ones). An allowed guest instead loads only `mcp.json` from their private store and readable configs in their permitted working folder; the owner's installed extension and plugin servers are excluded.
   - A server entry's `includeTools` and `excludeTools` (lists of the server's tool names, as in Gemini CLI) select which of its tools the agent gets: an excluded tool is not offered, and a non-empty `includeTools` offers only the tools listed there (an omitted or empty list leaves every tool that is not excluded on offer).
 - **Authentication**:
   - Signs into remote servers that follow the MCP authorization spec (Notion, Linear, Asana, or any URL) directly from chat via the `connect_mcp_server` tool (`zoom` is also supported using a pre-registered app named by `KISS_MCP_ZOOM_CLIENT_ID`).
-  - Stores tokens under `~/.kiss/mcp_auth/`, one file per server name and URL, so a server with the same name at another URL is never handed another server's token.
+  - Guests can connect remote MCP servers at public addresses using their own credentials. For OAuth, the daemon neither opens the owner's browser nor starts a guest callback listener: the guest opens the sign-in URL on their own device, approves access, copies the complete unreachable `localhost` callback address from their browser, and pastes it into chat so the agent can call `finish_mcp_server_connect(name, callback_url=...)`.
+  - Stores tokens under `~/.kiss/mcp_auth/` for the owner (or `mcp_auth/` inside a guest's private store), one file per server name and URL, so a server with the same name at another URL is never handed another server's token.
 - **Config locking and runtime behavior**:
-  - Holds a single lock at `~/.kiss/mcp.lock` across every config edit (such as saving a signed-in server or removing one) instead of leaving a `.lock` file next to a checked-in `.mcp.json`.
+  - Holds a single lock at `~/.kiss/mcp.lock` (or `mcp.lock` inside a guest's private store) across every config edit (such as saving a signed-in server or removing one) instead of leaving a `.lock` file next to a checked-in `.mcp.json`.
   - Refuses to overwrite any file that is not valid `{"mcpServers": {...}}` JSON, preserving existing servers if a hand-edited file contains a syntax error.
   - Reads each server's tool list page by page using `tools/list` cursors.
   - Cancels an active MCP tool call immediately on the session loop when stopped by the user instead of waiting it out.
@@ -755,7 +769,7 @@ Additional bundled SEA rules and registration:
 
 #### Tricks
 
-- Loads "Tricks" (inject-instruction snippets) from `~/.kiss/MY_INJECTION.md` and the bundled `src/kiss/INJECTIONS.md`.
+- Loads "Tricks" (inject-instruction snippets) from the current user's `MY_INJECTION.md` (`~/.kiss/MY_INJECTION.md` for the owner, or inside an allowed guest's private store) and the bundled `src/kiss/INJECTIONS.md`; editing promptlets changes only that user's file.
 - The Inject panel, opened by **Inject promptlet** in the composer's `...` menu, lists, inserts, edits, and deletes promptlets.
 - A promptlet added or edited there must not be empty and cannot contain a line that is a bare `##` or starts with `## ` (the delimiter used to split sections in the file; `###` headings are allowed).
 
@@ -840,23 +854,24 @@ KISS Sorcar includes 44 third-party agents that act on messaging services, mailb
 - **On-demand connection**:
   - Every service agent carries `check_<service>_auth` and `authenticate_<service>` tools so a task can connect a service on the spot.
   - Clicking an unconnected service in the Connectors panel of the web app starts a task that runs this connection flow.
-  - Clicking a connected service opens an inline question box in the Connectors grid, under the tile's row, asking what to do with it: **Use for tasks** (for a service with a gateway mode) sets up an always-on gateway on one of its chats, so a message sent there runs as a task on this machine and the result is posted back; the tile then carries a badge, and clicking it offers **Stop channel**, which removes the gateway's scheduled job. **Disconnect** stops the channel too and forgets the sign-in stored on this machine, leaving the account at the service alone.
+  - Clicking a connected service opens an inline question box in the Connectors grid, under the tile's row, asking what to do with it: for the machine owner, **Use for tasks** (for a service with a gateway mode) sets up an always-on gateway on one of its chats, so a message sent there runs as a task on this machine and the result is posted back; the tile then carries a badge, and clicking it offers **Stop channel**, which removes the gateway's scheduled job, and **Disconnect** stops the channel too and forgets the owner's sign-in stored on this machine, leaving the account at the service alone. Allowed guests maintain their own sign-ins but cannot start or stop the machine's gateway jobs; their **Disconnect** forgets only their own sign-in.
 - **OAuth flows**:
-  - Gmail, Google Calendar, Docs, Drive, Sheets, and Chat sign in to Google directly (authorization code with PKCE and a loopback redirect) and call Google's APIs from your machine, with no broker in between. Each agent asks only for the scopes its tools need and keeps its own token: in the Muse vault on Linux, else in a file only you can read.
+  - Gmail, Google Calendar, Docs, Drive, Sheets, and Chat sign in to Google directly (authorization code with PKCE and a loopback redirect) and call Google's APIs from your machine, with no broker in between. Each agent asks only for the scopes its tools need and keeps its own token: for the owner, in the Muse vault on Linux (else in a file only you can read); for an allowed guest, in their own private store (sealed when idle).
   - Google issues tokens only to an OAuth client of a Google Cloud project, and KISS ships no verified Google app, so the first Google sign-in needs a free client of type "Desktop app" that you own. With none configured, `authenticate_<service>()` opens Google's one-page client setup, where the agent creates the client and reads its ID and secret back in your Chrome or in the Browser tab, or you copy them. One client serves all six agents; `KISS_GOOGLE_CLIENT_ID` and `KISS_GOOGLE_CLIENT_SECRET` supply one from the environment when none is saved. A "Desktop app" client you downloaded for an earlier KISS version (`credentials.json` in a Google agent's folder) is taken over, so you are not asked to create another.
   - Google Chat, the sixth Google agent, has two conditions of Google's own: the Chat API serves Google Workspace accounts only, and sending or changing anything needs a Chat app configured in the client's Cloud project (reading does not). The agent can instead act as a Chat bot from a service-account key kept locally at `$KISS_HOME/third_party_agents/googlechat/service_account.json`.
   - GitHub, Microsoft Teams, Slack, and Discord use public OAuth apps with device-code or PKCE flows and no client secret. No KISS-owned app is registered for them yet, so the sign-in asks for the client ID of an app you registered, set in `KISS_<PROVIDER>_CLIENT_ID`.
 - **Browser completion**:
+  - Automatic browser completion below applies to the machine owner. For an allowed guest, the agent supplies the sign-in URL for the guest to open on their own device (and asks for the pasted callback URL or credential as needed) without driving the owner's Chrome, default browser, or streamed Browser tab.
   - A browser sign-in (OAuth or a QR code) opens in your own browser, where you are signed in already: your Chrome when the KISS Sorcar Bridge extension is connected there ("Drive my Chrome" in Settings), else your default browser, on the machine you sit at even when the task runs on a registered machine. In your Chrome the agent completes the page itself (it picks the account and presses Allow) and asks you only to enter a password or a code on the page; in your default browser it tells you what to press. When you watch KISS only from another device (a phone or a laptop through the tunnel), the agent gives you the link to open in that device's browser; a sign-in that has to end on the daemon's machine (a `localhost` redirect, a QR code file) is shown in the streamed Browser tab instead. In the Browser tab the agent completes the page in front of you, as it does in your Chrome: it takes over the tab the page opened in, asks you only to enter a password or a code in that tab, and closes the tab when the sign-in is done (a QR code stays yours to scan). That browser gets none of the agent's cookies, and the agent's own browser gets none of the session you signed in to. The agent never asks for your password in these flows, and no sign-in tool takes a 2FA code.
   - The other connectors take a credential as a tool argument: API-key services (Brave, Notion, Telegram, and others) open the provider's developer portal, where the agent creates the token and reads it back in your Chrome or in the Browser tab, or you copy it; Email and BlueBubbles take a password, IRC an optional server password, Nextcloud Talk an app password in place of its browser sign-in, and PostgreSQL a connection URI that carries one.
 - **Linux credential isolation**:
-  - On Linux, credentials for the 24 Muse-covered connectors (the six Google agents among them) are isolated by default behind a local auth daemon that starts on demand (managed with `python -m kiss.agents.third_party_agents.muse_auth status|grant|revoke|audit|stop`).
+  - For the machine owner on Linux, credentials for the 24 Muse-covered connectors (the six Google agents among them) are isolated by default behind a local auth daemon that starts on demand (managed with `python -m kiss.agents.third_party_agents.muse_auth status|grant|revoke|audit|stop`).
   - The daemon swaps opaque surrogate tokens for real tokens at the network edge and enforces an allow/deny/ask policy with an audit log.
-  - Set `KISS_MUSE_AUTH=0` to opt out.
+  - Set `KISS_MUSE_AUTH=0` to opt out. Muse-auth is always disabled for allowed guests regardless of `KISS_MUSE_AUTH`; guest connectors keep their credentials in each guest's own private store instead.
 
 ## Models Supported
 
-KISS Sorcar ships a catalog of **1147 models** across **7 provider categories**:
+KISS Sorcar ships a catalog of **1148 models** across **7 provider categories**:
 
 - **Catalog metadata**:
   - **Built-in prices**: Standard token rates, plus `image_output_price_per_1M` for generated image tokens on image-generation models (Gemini image models bill generated image tokens well above their text output rate; models without `image_output_price_per_1M` bill image tokens at their text output rate).
@@ -895,6 +910,8 @@ KISS Sorcar ships a catalog of **1147 models** across **7 provider categories**:
 ### Cost and budget tracking
 
 A request or turn is billed in one of two ways: a call whose model adapter returns a cost (the charge an `openrouter/*` or OpenRouter decisions response reports — including upstream inference cost on BYOK requests — and the price of a `cc/*` or `codex/*` turn an API key paid for) is billed that amount, and every other call is priced from the catalog and scaled by the tier its response reports (including Bedrock regional/GovCloud multipliers, unbilled Anthropic refusals, and provider-routed deprecations such as `gemini-2.5-pro` and `gemini-2.5-flash`).
+
+- **Prompt-cache levers (`KISS_CACHE_LEVERS`)**: Six named levers control prompt-cache placement, keep-alive pings, lifetime, bulk stubbing, and summary generation (comma-separated allowlist of enabled lever names; `all`/`1`/`on`/`true`/`yes` enables every lever; `none` disables all of them to restore pre-lever requests). By default, `order` (keeps per-task prompt fields after shared system blocks and moves `AGENTS.md` into its own cached shared block), `prefix` (sends explicit prefix breakpoints for Claude via OpenRouter and GPT-5.6+ on OpenAI/OpenRouter/Bedrock, and `prompt_cache_key` for DeepSeek/Grok/Kimi/GLM via OpenRouter), and `pings` (sends keep-alive pings every 240 seconds during long tool calls to refresh the 5-minute TTL for Claude via OpenRouter, matching the Anthropic route) are **on**; `ttl` (long-lived shared-prefix cache: 1 h for Claude on the Anthropic API, Bedrock Claude 4.5+ excluding Sonnet 4.5, and API-billed Claude Code CLI, or 12 h for GPT-5.6+ on `api.openai.com` when `prefix` is also enabled, reported as `cache_write_long`), `stub` (bulk tool-output clearing on Bedrock/OpenRouter Claude and GPT-5.6+), and `summary` (writes the 10-step progress summary via a cheaper same-family small model from a step digest instead of a task-model turn; Gemini runs and models without a cheaper same-family small model keep their own `summary` tool) are **off** by default. See [src/kiss/server/README.md](src/kiss/server/README.md) for the exact route and configuration details.
 
 ### Provider errors and fallback
 

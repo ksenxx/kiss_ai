@@ -39,6 +39,7 @@ from kiss.agents.third_party_agents.muse_auth._common import (
     socket_path,
 )
 from kiss.agents.third_party_agents.muse_auth.sentinel import grant_command
+from kiss.core import user_context
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.processes import popen_process_group
 
@@ -213,10 +214,17 @@ def ensure_daemon() -> None:
 
     Raises:
         MuseAuthError: When the platform has no Unix-domain sockets
-            (the daemon's only transport), or when a compatible daemon
-            does not come up within 15s.
+            (the daemon's only transport), when a compatible daemon
+            does not come up within 15s, or when the caller runs for a
+            guest (:func:`muse_auth_enabled`: no daemon is run for a
+            guest, so every vault operation of a guest fails here).
     """
     global _verified_socket_id
+    if user_context.current() is not None:
+        raise MuseAuthError(
+            "the muse-auth daemon is the owner's: a guest's connectors keep their "
+            "credentials in the guest's own files"
+        )
     if not hasattr(socket, "AF_UNIX"):
         raise MuseAuthError(
             "the muse-auth daemon needs Unix-domain sockets, which this platform lacks; "

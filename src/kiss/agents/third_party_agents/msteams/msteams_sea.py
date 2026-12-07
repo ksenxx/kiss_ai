@@ -57,6 +57,7 @@ from kiss.agents.third_party_agents._oauth_apps import (
     missing_client_id_error,
     oauth_client_id,
 )
+from kiss.core import user_context
 from kiss.core.config import kiss_home
 
 _MSTEAMS_DIR = kiss_home() / "third_party_agents" / "msteams"
@@ -77,6 +78,18 @@ _MUSE_REQUIRED = (
     "MS Teams sign-in stores a refreshable delegated token in the Muse vault, "
     "which is disabled (KISS_MUSE_AUTH=0); enable Muse-auth to connect."
 )
+_MUSE_IS_THE_OWNERS = (
+    "MS Teams sign-in stores a refreshable delegated token in the Muse vault, "
+    "which belongs to the owner of this machine: MS Teams is not available to "
+    "a guest in this version."
+)
+
+
+def _muse_required() -> str:
+    """Return why MS Teams cannot connect while Muse-auth is off for the caller."""
+    return _MUSE_REQUIRED if user_context.current() is None else _MUSE_IS_THE_OWNERS
+
+
 _NOT_AUTHENTICATED = (
     "Not authenticated with MS Teams. Call authenticate_msteams() to sign in the "
     "way the Muse app connects: it opens https://microsoft.com/devicelogin, where "
@@ -156,6 +169,23 @@ def _raw_config() -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _sender_field(msg: dict[str, Any], field: str) -> str:
+    """Return ``msg.from.user.<field>``, or ``""`` when there is no user sender.
+
+    Graph sends ``"from": null`` for system events and ``"user": null``
+    for messages posted by an app, so neither level can be assumed.
+
+    Args:
+        msg: A Graph ``chatMessage`` object.
+        field: The user identity field (``"id"``, ``"displayName"``).
+
+    Returns:
+        The field's value, or ``""``.
+    """
+    user = (msg.get("from") or {}).get("user") or {}
+    return str(user.get(field) or "")
 
 
 class MSTeamsChannelBackend(ToolMethodBackend):
@@ -269,7 +299,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
         from kiss.agents.third_party_agents.muse_auth.client import MuseAuthError
 
         if not muse_auth_enabled():
-            self._connection_info = _MUSE_REQUIRED
+            self._connection_info = _muse_required()
             return False
         try:
             if not self._wire_muse():
@@ -300,13 +330,15 @@ class MSTeamsChannelBackend(ToolMethodBackend):
             for msg in msgs:  # pragma: no branch
                 last_modified = msg.get("lastModifiedDateTime", "")
                 new_oldest = last_modified
+                if msg.get("messageType", "message") != "message":
+                    continue  # system event: nobody to answer
                 msg_id = msg.get("id", "")
                 body = msg.get("body", {})
                 messages.append(
                     {
                         "ts": msg_id,
                         "thread_ts": msg_id,
-                        "user": msg.get("from", {}).get("user", {}).get("id", ""),
+                        "user": _sender_field(msg, "id"),
                         "text": body.get("content", ""),
                         "id": msg_id,
                         "last_modified": last_modified,
@@ -420,7 +452,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
             messages = [
                 {
                     "id": m.get("id", ""),
-                    "from": m.get("from", {}).get("user", {}).get("displayName", ""),
+                    "from": _sender_field(m, "displayName"),
                     "body": m.get("body", {}).get("content", ""),
                     "created": m.get("createdDateTime", ""),
                 }
@@ -795,7 +827,7 @@ class MSTeamsAgent(BaseChannelAgent):
             from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
             if not muse_auth_enabled():
-                return json.dumps({"ok": False, "error": _MUSE_REQUIRED})
+                return json.dumps({"ok": False, "error": _muse_required()})
             client_id = oauth_client_id("msteams")
             if not client_id:
                 return json.dumps(

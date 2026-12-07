@@ -29,6 +29,7 @@ from urllib.parse import quote, quote_plus, urlencode
 from kiss.agents.sorcar.commit_message import generate_commit_message_from_diff
 from kiss.agents.sorcar.git_worktree import (
     GitWorktreeOps,
+    _for_whoever,
     _git,
     _git_command,
     _reclaim_process_lock,
@@ -178,18 +179,22 @@ def _gh(work_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
     ``gh`` reads the repository through git, so it gets the environment
     of this daemon's own git calls: one that cannot point git at
-    another repository.
+    another repository.  For a guest of the machine it runs in the
+    guest's sandbox, like those git calls: with the sign-in ``gh`` has
+    in the guest's own home, never the owner's.
 
     Returns:
         The completed call; one that could not start (no ``gh`` on the
-        ``PATH``) or did not end within :data:`GH_TIMEOUT_SECONDS` is a
-        failed call whose error output says so.
+        ``PATH``, a guest's folder that is not one to work in) or did
+        not end within :data:`GH_TIMEOUT_SECONDS` is a failed call
+        whose error output says so.
     """
     cmd = ["gh", *args]
     _, env = _git_command((), work_path)
     try:
+        argv, env = _for_whoever(cmd, work_path, env, None)
         return subprocess.run(
-            cmd, cwd=work_path, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            argv, cwd=work_path, env=env, stdin=subprocess.DEVNULL, capture_output=True,
             text=True, errors="replace", timeout=GH_TIMEOUT_SECONDS, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

@@ -48,7 +48,7 @@ TOOLTIP = "#custom-tooltip"
 
 # The settings of the menu, top to bottom.  Machine is listed only once a
 # remote machine is registered, which no test here does.
-SETTINGS = ["status", "favorites", "cron", "date", "sea", "tag", "workdir", "group"]
+SETTINGS = ["status", "favorites", "cron", "date", "sea", "tag", "workdir", "sharing", "group"]
 
 # What the toolbar had before the menu: the flat-list switch, the folding
 # Filters panel and its chips.
@@ -509,10 +509,13 @@ def test_the_button_beside_the_search_box_opens_the_menu_under_itself(
     assert _off_screen(page, MENU) == {}
     rows = page.locator(MENU + " > .fg-row:visible")
     expect(rows.locator(".fg-row-name")).to_have_text(
-        ["Status", "Favorites", "Cron tasks", "Date", "SEA", "Tag", "Work dir", "Group by"],
+        [
+            "Status", "Favorites", "Cron tasks", "Date", "SEA", "Tag", "Work dir", "Sharing",
+            "Group by",
+        ],
     )
     expect(rows.locator(".fg-row-value")).to_have_text(
-        ["All", "All", "Hidden", "All", "All", "All", "All", "Project"],
+        ["All", "All", "Hidden", "All", "All", "All", "All", "All", "Project"],
     )
     _expect_focus(page, "row:status")
 
@@ -671,7 +674,9 @@ def test_picked_options_are_ticked_named_on_their_row_counted_and_applied(
     roles = page.evaluate(_OPTION_ROLES_JS)
     assert roles.pop("status") == ["menuitemcheckbox"]
     assert roles.pop("date") == []
-    assert set(roles) == {"favorites", "cron", "sea", "tag", "machine", "workdir", "group"}
+    assert set(roles) == {
+        "favorites", "cron", "sea", "tag", "machine", "workdir", "sharing", "group",
+    }
     assert all(found == ["menuitemradio"] for found in roles.values()), roles
     _option(page, "status", "Succeeded").click()
     assert _ticked(page, "status") == ["Running", "Errored"]
@@ -1204,7 +1209,7 @@ _LOOK_JS = """() => {
     chosen: tick(sub.querySelector('.fg-option[aria-checked="true"]')),
     other: tick(sub.querySelector('.fg-option[aria-checked="false"]')),
     line: {box: box(line), width: parseFloat(style(line).borderTopWidth)},
-    above: box(menu.querySelector('.fg-row[data-fg="workdir"]')),
+    above: box(menu.querySelector('.fg-row[data-fg="sharing"]')),
     below: box(menu.querySelector('.fg-row[data-fg="group"]')),
     dot: {
       content: style(document.getElementById('history-filter-btn'), '::after').content,
@@ -1249,8 +1254,8 @@ def test_the_menu_is_a_card_of_named_values_with_a_tick_on_the_choice(
     value at the right in a second, still readable colour, ends in a chevron
     (a 6px box with a top and a right border, turned 45 degrees) and is
     filled while its submenu is open; the chosen option carries a tick in
-    the text colour and the other option none; a hairline separates Work dir
-    from Group by; the button wears its dot.
+    the text colour and the other option none; a hairline separates Sharing,
+    the last filter, from Group by; the button wears its dot.
     """
     _seed_week(harness)
     page = windows.open().page

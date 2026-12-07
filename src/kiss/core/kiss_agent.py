@@ -606,7 +606,7 @@ def _is_context_overflow_error(e: Exception) -> bool:
     return any(phrase in error_msg for phrase in _CONTEXT_OVERFLOW_PHRASES)
 
 
-def is_content_policy_error(e: Exception) -> bool:
+def is_content_policy_error(e: BaseException) -> bool:
     """Return whether *e* is a provider error refusing the request on its content policy.
 
     Such a refusal (:data:`_CONTENT_POLICY_PHRASES`) arrives as a plain
@@ -616,7 +616,7 @@ def is_content_policy_error(e: Exception) -> bool:
     errors" on OpenAI's cybersecurity flag before failing over by hand.
 
     Args:
-        e: The exception the model call raised.
+        e: The exception the model call raised; only its text is read.
     """
     error_msg = str(e).lower()
     return any(phrase in error_msg for phrase in _CONTENT_POLICY_PHRASES)
@@ -3702,8 +3702,15 @@ class KISSAgent(Base):
         """Return the usage record of one model *response* and its token count.
 
         The record is what :attr:`last_call_usage` holds for a call;
-        its ``cost`` is in USD.  Nothing of the agent is written, so the
-        keep-alive's thread prices its pings with it too
+        its ``cost`` is in USD.  ``cache_write`` counts every token
+        written to the prompt cache; ``cache_write_long``, present when
+        above zero, is the part of them written for the provider's long
+        lifetime (an hour on Anthropic, twelve on OpenAI), which costs
+        more, so the tokens of a call can be priced again from the
+        record.  Where a provider reports a total without the split, the
+        adapter counts the unsplit tokens as long ones, the dearer kind,
+        and the record says what was priced.  Nothing of the agent is
+        written, so the keep-alive's thread prices its pings with it too
         (:meth:`_budget_allows_ping`).
         """
         counts = self.model.extract_input_output_token_counts_from_response(response)
@@ -3767,6 +3774,8 @@ class KISSAgent(Base):
             "cost": cost,
             "stop_reason": stop_reason_of(response),
         }
+        if cache_write_1h:
+            usage["cache_write_long"] = cache_write_1h
         return usage, call_tokens
 
     def _budget_allows_ping(self, pings: list[Any]) -> bool:

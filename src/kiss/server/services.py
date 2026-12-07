@@ -31,7 +31,7 @@ import threading
 import time
 from pathlib import Path
 
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 from kiss.core.processes import exited_unreaped, popen_process_group, terminate_process_group
 
 logger = logging.getLogger(__name__)
@@ -74,7 +74,7 @@ class Services:
     """Supervises the ``services.d`` executables of one daemon."""
 
     def __init__(self) -> None:
-        """Supervise the services of :func:`kiss_home` (resolved when started)."""
+        """Supervise the services of :func:`machine_home` (resolved when started)."""
         self.stopping = threading.Event()
         self.lock = threading.Lock()
         self.threads: list[threading.Thread] = []
@@ -84,7 +84,7 @@ class Services:
 
         Idempotent once services run, and a no-op after :meth:`stop`.
         """
-        home = kiss_home()
+        home = machine_home()
         with self.lock:
             if self.threads or self.stopping.is_set():
                 return

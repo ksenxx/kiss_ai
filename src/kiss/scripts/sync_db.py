@@ -9,8 +9,10 @@ Copies rows of the task table (``task_history``) and the ``events``
 table from SOURCE into TARGET, carries SOURCE's record of deleted tasks
 (``deleted_tasks``) over and applies it, then recomputes TARGET's
 per-chat summaries (``chat_summaries``) for the chats that received or
-lost tasks.  Nothing is ever written to SOURCE and no other table of
-TARGET is touched.
+lost tasks, and keeps what TARGET records of whose each chat is
+(``chat_owners``) and of what is shared (``shares``) in step with them.
+Nothing is ever written to SOURCE and no other table of TARGET is
+touched.
 
 Both SOURCE and TARGET are unix-style paths to a SQLite database file,
 optionally prefixed with ``user@host:`` when the database lives on a
@@ -124,6 +126,15 @@ from TARGET's own, now complete, ``task_history`` -- the same code
 (``kiss/agents/sorcar/chat_summary.py``) the web app runs when a task
 finishes.  TARGET's rows for chats that received nothing are left as
 they are; a TARGET from before the table existed gets no chat rows.
+
+``chat_owners`` and ``shares`` are not synced as rows either.  Whose a
+chat is follows from its tasks (the user of the first one), so a chat
+that received tasks gets its ``chat_owners`` row on TARGET by the
+daemon's own rule (``history_columns.record_chat_owners``).  What the
+users of a machine share with each other is that machine's own, like
+its projects, and never travels; only a deletion reaches it: a task or
+a chat the merge deletes takes its shares, and the chat its owner row,
+with it, as in the web app.
 
 The remote side runs this very file through ``ssh <host> python3 -c
 ...``: the script and the three files it ships along with itself (the
@@ -1009,6 +1020,7 @@ def _apply_delta(target_path: str, delta_path: str, commit: bool) -> dict[str, A
             )
             tasks_deleted, emptied_chats = _apply_deletions(conn)
             chats_refreshed = _merge_chats(conn, emptied_chats)
+            _merge_owners(conn)
             conn.execute("COMMIT" if commit else "ROLLBACK")
         except BaseException as exc:
             if conn.in_transaction:  # not after an I/O error: SQLite has rolled back by itself
@@ -1138,7 +1150,10 @@ def _apply_deletions(conn: sqlite3.Connection) -> tuple[int, list[str]]:
     seconds (the heartbeat ``running_tasks.py`` goes by).  The web app
     rewrites such a row when the task ends, and deleting it from under
     the running agent would lose what it writes next; the deletion waits
-    for the next sync.
+    for the next sync.  A share of a deleted task in full mode ends
+    what it allowed its grantee, as in the web app
+    (``carry_over_tables.end_follow_up_shares``), before the task's row
+    goes: its chat is read from that row.
 
     Args:
         conn: Target connection, its rows and deletions already merged.
@@ -1183,6 +1198,9 @@ def _apply_deletions(conn: sqlite3.Connection) -> tuple[int, list[str]]:
             " WHERE chat_id IS NOT NULL AND chat_id != ''"
         )
     ]
+    _shipped_module("carry_over_tables").end_follow_up_shares(
+        conn, "main", 's."object_id" IN (SELECT id FROM temp."_sync_doomed")'
+    )
     conn.execute(
         f'DELETE FROM main.{quote_name(EVENT_TABLE)} WHERE "task_id" IN'
         ' (SELECT id FROM temp."_sync_doomed")'
@@ -1319,17 +1337,7 @@ def _merge_chats(conn: sqlite3.Connection, emptied_chats: list[str]) -> int:
         table_columns(conn, "main", TASK_TABLE)
     ):
         return 0
-    # The target's merged rows are asked: a source from before ``parent_task_id``
-    # lacks it.  CROSS JOIN pins the loop order: one seek per delta row.
-    chat_ids = [
-        row[0]
-        for row in conn.execute(
-            f'SELECT DISTINCT t."chat_id" FROM delta.{quote_name(TASK_TABLE)} d'
-            f' CROSS JOIN main.{quote_name(TASK_TABLE)} t ON t."id" = d."id"'
-            ' WHERE t."chat_id" IS NOT NULL AND t."chat_id" != \'\''
-            ' AND (t."parent_task_id" IS NULL OR t."parent_task_id" = \'\')'
-        )
-    ]
+    chat_ids = _merged_chats(conn)
     chat_ids += [chat_id for chat_id in emptied_chats if chat_id not in chat_ids]
     # A target from before the columns existed gets them here, as the
     # daemon adds them when it opens the database.
@@ -1361,6 +1369,54 @@ def _merge_chats(conn: sqlite3.Connection, emptied_chats: list[str]) -> int:
     }
     conn.execute(f"DELETE FROM main.{chats} WHERE {deleted}")
     return len(dropped.union(chat_ids))
+
+
+def _merged_chats(conn: sqlite3.Connection) -> list[str]:
+    """Return the ids of the chats that hold a listable task the delta brought.
+
+    The target's merged rows are asked, not the delta's: a source from
+    before ``parent_task_id`` lacks the column.
+
+    Args:
+        conn: Target connection with the delta attached as ``delta``,
+            the delta's task rows merged; the target's ``task_history``
+            has ``chat_id`` and ``parent_task_id``.
+    """
+    # CROSS JOIN pins the loop order: one seek per delta row.
+    return [
+        row[0]
+        for row in conn.execute(
+            f'SELECT DISTINCT t."chat_id" FROM delta.{quote_name(TASK_TABLE)} d'
+            f' CROSS JOIN main.{quote_name(TASK_TABLE)} t ON t."id" = d."id"'
+            ' WHERE t."chat_id" IS NOT NULL AND t."chat_id" != \'\''
+            ' AND (t."parent_task_id" IS NULL OR t."parent_task_id" = \'\')'
+        )
+    ]
+
+
+def _merge_owners(conn: sqlite3.Connection) -> None:
+    """Keep what the target records of its chats' owners and shares in step with its tasks.
+
+    ``chat_owners`` says whose each chat is -- the user of its first
+    task -- and the daemon takes the table to hold a row for every
+    chat.  A chat that just received a task gets its row here by the
+    daemon's own rule (``history_columns.record_chat_owners``: the user
+    of the oldest listable task the target holds of it; a chat that has
+    a row keeps it).  A target without the table gets none: the daemon
+    that creates the table works out the row of every chat.  A task or
+    a chat the merge deleted takes its shares, and the chat its owner
+    row, with it (``carry_over_tables.forget_deleted``).
+
+    Args:
+        conn: Target connection with the delta attached as ``delta``,
+            its rows merged and its deletions carried out.
+    """
+    columns = _shipped_module("history_columns")
+    if has_table(conn, "main", columns.OWNER_TABLE) and {
+        "chat_id", "parent_task_id", "timestamp", "user"
+    } <= set(table_columns(conn, "main", TASK_TABLE)):
+        columns.record_chat_owners(conn, _merged_chats(conn))
+    _shipped_module("carry_over_tables").forget_deleted(conn)
 
 
 def _complete_tasks(

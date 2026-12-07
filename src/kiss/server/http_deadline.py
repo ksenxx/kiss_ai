@@ -13,10 +13,12 @@ ends with the daemon.
 
 :func:`opener` makes the ``urllib`` opener that the daemon asks the KISS
 tunnel server with (:mod:`kiss.server.visitor_login`,
-:mod:`kiss.server.user_chat`): its connections are made under a deadline and
-it follows no redirect.  :class:`HTTPConnection` and :class:`HTTPSConnection`
-are for a caller that picks the address to connect to itself
-(:mod:`kiss.server.link_preview`).
+:mod:`kiss.server.relay_key`, :mod:`kiss.server.user_chat`): its connections
+are made under a deadline, it follows no redirect and its TLS is that of
+every first-party connection (:func:`kiss.core.tls_certs.apply_tls_policy`).
+:func:`fetch` is one request through it.  :class:`HTTPConnection` and
+:class:`HTTPSConnection` are for a caller that picks the address to connect
+to itself (:mod:`kiss.server.link_preview`).
 """
 
 from __future__ import annotations
@@ -28,9 +30,12 @@ import ssl
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from typing import Any
+
+from kiss.core import tls_certs
 
 Connect = Callable[[tuple[str, int], float | None, tuple[str, int] | None], socket.socket]
 """What makes a connection's socket, called as ``socket.create_connection`` is."""
@@ -226,6 +231,7 @@ class _HTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(self, deadline: Deadline) -> None:
         """Remember the deadline of the one request this handler serves."""
         super().__init__()
+        tls_certs.apply_tls_policy(self._context)
         self._deadline = deadline
 
     def https_open(self, req: urllib.request.Request) -> Any:
@@ -245,9 +251,10 @@ def opener(deadline: Deadline) -> urllib.request.OpenerDirector:
     It asks through the proxies of the environment as ``urllib`` does and
     follows no redirect, which is then raised as the ``HTTPError`` it is: a
     credential the request carries goes to the server it was made for,
-    nowhere else.  The steps before a connection exists are not cut short:
-    the lookup of the name ends when the system's resolver gives up, and
-    each address is tried with the timeout the request is opened with.
+    nowhere else.  An ``https`` server is spoken to in TLS 1.3 or not at
+    all.  The steps before a connection exists are not cut short: the
+    lookup of the name ends when the system's resolver gives up, and each
+    address is tried with the timeout the request is opened with.
 
     Args:
         deadline: The deadline of the one request the opener is for.
@@ -266,3 +273,51 @@ def opener(deadline: Deadline) -> urllib.request.OpenerDirector:
     ):
         director.add_handler(handler)
     return director
+
+
+def fetch(request: urllib.request.Request, seconds: float, most: int) -> tuple[int, bytes]:
+    """Send *request* through an :func:`opener` and return the answer's status and body.
+
+    The request has *seconds* in all, however slowly the answer comes: at
+    their end, or as soon after it as its thread gets to run, the
+    :class:`Deadline` shuts the request's connection down, so that nothing
+    more is sent on it, and an answer is returned only if the deadline had
+    not expired when it had been read.  An answer with an error status is
+    returned like any other.  A connection made after the deadline's time
+    is closed unused.
+
+    Args:
+        request: The ``http(s)`` request to send.
+        seconds: The time the request has in all, and each of its steps at most.
+        most: How many bytes of the body the caller reads.
+
+    Returns:
+        The HTTP status and the first ``most + 1`` bytes of the body: one
+        byte more than *most* shows that the body is longer.
+
+    Raises:
+        OSError: The server did not answer, or not in time (``URLError``,
+            a timeout).
+        http.client.HTTPException: Its answer was no HTTP, or the URL holds
+            a character that no request line can (``InvalidURL``, raised
+            before any connection is made).
+        ValueError: A header or the URL of *request* cannot go into an
+            HTTP request, or the answer redirects to what is no URL.  A
+            request that the deadline cuts short raises one of these
+            three: what the step it was at fails with, else
+            ``TimeoutError``.
+        RuntimeError: The deadline could not be started; nothing was sent.
+    """
+    deadline = Deadline(seconds)
+    try:
+        try:
+            with opener(deadline).open(request, timeout=seconds) as response:
+                status, body = int(response.status), response.read(most + 1)
+        except urllib.error.HTTPError as refused:
+            with refused:
+                status, body = refused.code, refused.read(most + 1)
+    finally:
+        deadline.close()
+    if deadline.expired:  # the bytes that came before the cut may even parse
+        raise TimeoutError("the server did not finish its answer in time")
+    return status, body

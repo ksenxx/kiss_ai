@@ -66,6 +66,7 @@ from kiss.core.html_to_markdown import html_to_markdown
 from kiss.core.memoryfield.pages import MAX_PAGE_BYTES, MemoryDir, PageChangedError, now_iso
 from kiss.core.memoryfield.tools import GENERAL, RECALL_PAGES, MemoryTools
 from kiss.core.utils import ensure_html
+from kiss.server import access
 from kiss.server.agent_state import current_agent
 
 MIN_REPORT_CHARS = 2000
@@ -292,7 +293,7 @@ def own_pages(tools: MemoryTools, task_id: str) -> list[str]:
     Read from the pages' ``task`` frontmatter as of the last index sync,
     so a search must have run on *tools* before.
     """
-    writers = set(persistence.task_tree_ids(task_id))
+    writers = set(persistence.task_tree_ids(task_id, access.caller_rows_sql()))
     return [
         name if memory == GENERAL else f"{memory}/{name}"
         for memory, index in tools.indexes.items()
@@ -579,7 +580,9 @@ def quiz_memory() -> str:
         if not alone:
             return "Error: another /memory_quiz run is questioning this memory."
         if prefix:
-            tasks = persistence.tasks_matching(id_prefix=prefix, limit=2)
+            tasks = persistence.tasks_matching(
+                id_prefix=prefix, limit=2, own=access.caller_rows_sql(),
+            )
             # A task of another machine has its work dir, and its repository's memory, there.
             if len(tasks) != 1 or not tasks[0]["success"] or tasks[0]["machine"]:
                 return (
@@ -588,7 +591,9 @@ def quiz_memory() -> str:
                 )
         else:
             done = quizzed_tasks(root)
-            recent = persistence.reported_user_tasks(time.time() - days * 86400, MIN_REPORT_CHARS)
+            recent = persistence.reported_user_tasks(
+                time.time() - days * 86400, MIN_REPORT_CHARS, access.caller_rows_sql(),
+            )
             tasks = [task for task in recent if task["id"] not in done]
         return quiz_tasks(calls, root, tasks, limit, write, _persisted_task_id(caller))
 

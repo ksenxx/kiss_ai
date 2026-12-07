@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 
 from kiss.core.brand import render_brand
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 
 _TIP_DELIMITER = re.compile(r"^# Tip.*$", re.MULTILINE)
 
@@ -37,7 +37,7 @@ def tips_disabled() -> bool:
     The marker ``$KISS_HOME/TIPS_DISABLED`` is written by the daemon's
     ``tipsOptOut`` API, so one choice holds in every browser.
     """
-    return (kiss_home() / TIPS_OPT_OUT_MARKER).exists()
+    return (machine_home() / TIPS_OPT_OUT_MARKER).exists()
 
 
 def _bundled_tips_path() -> Path:

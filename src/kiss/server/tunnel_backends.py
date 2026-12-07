@@ -39,6 +39,10 @@ from here too: :func:`settings_status` lists the tunneling modes and names the
 one in force, :func:`set_mode` stores another one, :func:`start_login` signs
 the sheet's user in to the KISS relay (:class:`RelayLogin`) and :func:`logout`
 signs them out.
+
+A relay that has a signing key signs what it says of a sign-in, and the daemon
+holds it to the key it pinned at first use (:mod:`kiss.server.relay_key`): the
+saved login counts only while that key vouches for it (:func:`account`).
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ import platform
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -65,7 +70,8 @@ from pathlib import Path
 from typing import IO, Any
 from urllib.parse import urlsplit
 
-from kiss.core.config import kiss_home
+from kiss.core import pqc, tls_certs
+from kiss.core.config import machine_home
 from kiss.core.processes import (
     exit_status_unreaped,
     exited_unreaped,
@@ -74,6 +80,7 @@ from kiss.core.processes import (
 )
 from kiss.core.remote_password import ensure_password
 from kiss.core.user_config import load_config, save_config
+from kiss.server import relay_key
 from kiss.server.services import TIED
 
 logger = logging.getLogger(__name__)
@@ -387,7 +394,7 @@ class KissRelayTunnel(ProcessTunnel):
             return None
         command = [binary, "client", "-relay", self.relay_url]
         command += ["-local", f"http://127.0.0.1:{local_port}"]
-        command += ["-state-dir", str(kiss_home() / "relay")]
+        command += ["-state-dir", str(machine_home() / "relay")]
         command += ["-login-provider", self.login_provider]
         if self.name:
             command += ["-name", self.name]
@@ -433,7 +440,7 @@ def login_notice() -> str:
     installed daemon's standard error is appended to (``install.sh``,
     ``windows_install.py``).
     """
-    log = kiss_home() / "kiss-web-stderr.log"
+    log = machine_home() / "kiss-web-stderr.log"
     home = os.path.expanduser("~")
     if log.is_relative_to(home):  # the account name stays off the board
         log = "~" / log.relative_to(home)
@@ -460,7 +467,7 @@ def client_binary(relay_url: str) -> str | None:
     if binary is not None:
         return binary
     exe = "kiss-relay.exe" if sys.platform == "win32" else "kiss-relay"
-    path = kiss_home() / "bin" / exe
+    path = machine_home() / "bin" / exe
     if not path.is_file() and not download_client(relay_url, path):
         return None
     return str(path)
@@ -564,11 +571,20 @@ class _ClientDownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _fetch(url: str) -> bytes:
     """Return the body of *url*, validating every redirect target.
 
+    An ``https`` server is spoken to under the TLS policy of first-party
+    connections (:func:`kiss.core.tls_certs.apply_tls_policy`): TLS 1.3
+    or not at all.
+
     Raises:
         OSError: The body is longer than :data:`_CLIENT_DOWNLOAD_MAX_BYTES`.
         http.client.IncompleteRead: The connection ended before the body did.
     """
-    opener = urllib.request.build_opener(_ClientDownloadRedirectHandler())
+    opener = urllib.request.build_opener(
+        _ClientDownloadRedirectHandler(),
+        urllib.request.HTTPSHandler(
+            context=tls_certs.apply_tls_policy(ssl.create_default_context()),
+        ),
+    )
     with opener.open(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
         body: bytes = response.read(_CLIENT_DOWNLOAD_MAX_BYTES + 1)
         # A read with a limit returns what came of a body that was cut short
@@ -718,7 +734,42 @@ def _fixed_mode() -> str:
 
 def saved_login_path() -> Path:
     """Return where the relay's client saves its login: ``$KISS_HOME/relay/credentials.json``."""
-    return kiss_home() / "relay" / "credentials.json"
+    return machine_home() / "relay" / "credentials.json"
+
+
+def _stored_login() -> dict[str, Any]:
+    """Return the JSON object of the file at :func:`saved_login_path`; empty without one."""
+    try:
+        stored = json.loads(saved_login_path().read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return stored if isinstance(stored, dict) else {}
+
+
+_UNPROVEN = (
+    "The tunnel server {relay} did not sign the sign-in saved on this machine with the key "
+    "that was saved for it in {pins}.  Sign in again.  If that fails too, the kiss-relay "
+    "client on this machine is older than signed sign-ins: update the one on PATH, or delete "
+    "the one in {bin} (the current one is then downloaded), and sign in again.  If the tunnel "
+    "server's key was replaced, delete its entry in {pins} first."
+)
+
+
+def _unproven(stored: dict[str, Any]) -> str:
+    """Return why the login *stored* by the relay's client is not believed; empty when it is.
+
+    A relay whose signing key is pinned (:func:`relay_key.pinned
+    <kiss.server.relay_key.pinned>`) must have signed the login, unless
+    it is the unsigned one that was in force when the key was pinned
+    (:func:`relay_key.vouched <kiss.server.relay_key.vouched>`).  A login
+    of a relay without a pinned key is believed as it is, and so is no
+    login at all.
+    """
+    relay = str(stored.get("relay") or "").rstrip("/")
+    pin = relay_key.pinned(relay) if stored.get("token") else None
+    if pin is None or relay_key.vouched(pin, stored):
+        return ""
+    return _UNPROVEN.format(relay=relay, pins=relay_key.pins_path(), bin=machine_home() / "bin")
 
 
 def _saved_login() -> dict[str, str]:
@@ -726,25 +777,70 @@ def _saved_login() -> dict[str, str]:
 
     The ``relay``, the ``name`` it granted, the name ``requested``, the
     ``email``, the ``provider`` that vouched for it and the ``token`` of
-    the file at :func:`saved_login_path`.
+    the file at :func:`saved_login_path`.  A login that its relay's
+    pinned key does not vouch for (:func:`_unproven`) is no login.
     """
-    try:
-        saved = json.loads(saved_login_path().read_text("utf-8"))
-    except (OSError, ValueError):
-        saved = {}
-    if not isinstance(saved, dict):
-        saved = {}
+    stored = _stored_login()
+    if _unproven(stored):
+        stored = {}
     keys = ("relay", "name", "requested", "email", "provider", "token")
-    return {key: str(saved.get(key) or "") for key in keys}
+    return {key: str(stored.get(key) or "") for key in keys}
+
+
+def relay_pin(relay: str) -> relay_key.Pin | None:
+    """Return the key *relay* signs with, asking it for the key at its first use.
+
+    :func:`relay_key.learn <kiss.server.relay_key.learn>`, which pins the
+    key.  The first use of a relay is the login that its key signed
+    (:func:`_unproven_at_login`) or, for a login from before that, the
+    first sign-in of a visitor (:mod:`kiss.server.visitor_login`).  A
+    login saved for *relay* that carries no signature, made by a client
+    or at a relay from before signed answers, stays believed when the key
+    is pinned now.
+
+    Args:
+        relay: The relay's URL, without a trailing slash.
+
+    Returns:
+        The pin; ``None`` when *relay* has no signing key (an older one).
+
+    Raises:
+        OSError: *relay* could not be asked: nothing is known yet.
+    """
+    stored = _stored_login()
+    unsigned = str(stored.get("relay") or "").rstrip("/") == relay and not stored.get("sig")
+    return relay_key.learn(relay, stored if unsigned else None)
+
+
+def _unproven_at_login() -> str:
+    """Return why the login the relay's client just saved is not believed; empty when it is.
+
+    A login that carries its relay's signature is the first use of that
+    relay's key: the key is asked for and pinned now (:func:`relay_key.learn
+    <kiss.server.relay_key.learn>`), and the signature must be of it.  A
+    relay that cannot be asked this moment is asked when a visitor signs
+    in; until then its login is believed as before.  A login without a
+    signature is of a relay or a client from before signed answers:
+    nothing is asked now.
+    """
+    stored = _stored_login()
+    relay = str(stored.get("relay") or "").rstrip("/")
+    if relay and stored.get("sig"):
+        try:
+            relay_key.learn(relay)
+        except OSError as exc:  # its text names the relay and the failure, no secret
+            logger.warning("%s; it is asked again when a visitor signs in", exc)
+    return _unproven(stored)
 
 
 def account() -> str:
     """Return the account signed in to the KISS relay this installation is set up for.
 
     Its e-mail address (the granted name for a login that has none); empty
-    when nobody is signed in: there is no saved login, it holds no token, or
-    it is for another relay or another name than the settings ask for, as
-    the relay's client decides whether to log in again.  The daemon runs a
+    when nobody is signed in: there is no saved login, it holds no token, its
+    relay's pinned key does not vouch for it (:func:`_unproven`), or it is
+    for another relay or another name than the settings ask for, as the
+    relay's client decides whether to log in again.  The daemon runs a
     tunnel, of whatever mode, only while this is not empty.
     """
     url, name = _relay_address()
@@ -801,7 +897,8 @@ def settings_status() -> dict[str, Any]:
     nobody); whether a named-tunnel token is configured (``tokenSet``; the
     token itself is never told) and that tunnel's address (``tunnelUrl``);
     and the state of the login the sheet started: ``login`` (``pending``
-    while it waits for its user) and ``loginError``.
+    while it waits for its user) and ``loginError``, which also says why a
+    saved login is not believed (:func:`_unproven`).
     """
     url, name = _relay_address()
     signed_in = account()
@@ -819,7 +916,7 @@ def settings_status() -> dict[str, Any]:
         "tokenSet": bool(token),
         "tunnelUrl": tunnel_url,
         "login": "pending" if login is not None and login.pending else "",
-        "loginError": login.error if login is not None else "",
+        "loginError": (login.error if login is not None else "") or _unproven(_stored_login()),
     }
 
 
@@ -861,7 +958,7 @@ def set_mode(mode: str, token: str = "", url: str = "") -> str:
         if origin is None:
             return "The tunnel's address must be an https:// address without a path."
         fixed_token = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", "")
-        if token and fixed_token and token != fixed_token:
+        if token and fixed_token and not pqc.tokens_equal(token, fixed_token):
             return "The CLOUDFLARE_TUNNEL_TOKEN environment variable sets the tunnel's token."
         fixed_url = os.environ.get("CLOUDFLARE_TUNNEL_URL", "").rstrip("/")
         if origin and fixed_url and origin != fixed_url:
@@ -964,7 +1061,7 @@ class RelayLogin:
             return
         provider, relay_url, name = self.request
         command = [binary, "login", "-relay", relay_url, "-provider", provider]
-        command += ["-state-dir", str(kiss_home() / "relay")]
+        command += ["-state-dir", str(machine_home() / "relay")]
         if name:
             command += ["-name", name]
         try:
@@ -1018,6 +1115,8 @@ class RelayLogin:
         ``done`` starts is under way by the time the login reads as over.  A
         client that failed said why in its last line.  A cancelled login does
         neither, even when its client was approved just as it was stopped.
+        A login that its relay's pinned key does not vouch for ends with
+        the reason (:func:`_unproven_at_login`) and changes no setting.
         """
         last = ""
         assert proc.stdout is not None
@@ -1038,7 +1137,7 @@ class RelayLogin:
             elif status != 0:
                 error = last or f"The tunnel client exited with status {status}."
             else:
-                error = self._save()
+                error = _unproven_at_login() or self._save()
             if not error:
                 self._done()
         self.end(error)
@@ -1179,12 +1278,13 @@ def logout() -> None:
     token leaves this machine: ``credentials.json`` and ``frpc.toml`` of
     ``$KISS_HOME/relay`` are deleted, as ``kiss-relay logout`` does.  The
     name stays the account's at the relay and in the settings, so the next
-    sign-in asks for it again.  From here on :func:`account` is empty, so
-    the daemon stops its tunnel.
+    sign-in asks for it again, and the relay's pinned signing key stays
+    (:mod:`kiss.server.relay_key`), so the next sign-in is held to it.  From
+    here on :func:`account` is empty, so the daemon stops its tunnel.
 
     Raises:
         OSError: A file could not be deleted.
     """
     cancel_login()
     for name in ("credentials.json", "frpc.toml"):
-        (kiss_home() / "relay" / name).unlink(missing_ok=True)
+        (machine_home() / "relay" / name).unlink(missing_ok=True)

@@ -13,6 +13,11 @@ whole tool result, :class:`StreamRedactor` for the output shown while a
 command runs.  What a variable is called does not decide whether its value
 is a secret.  Only a value under 8 characters (:data:`_MIN_SECRET_CHARS`)
 and the region (:data:`_NOT_SECRET`) are left alone.
+
+The store is the caller's: the machine's for the owner, the guest's own
+inside a guest context (:mod:`kiss.core.user_context`).  The output of a
+guest's run is redacted of the machine's secrets as well: the daemon makes
+the guest's model calls with the machine's keys where the guest has none.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
+from kiss.core import user_context
 from kiss.core.locked import locked_call
 from kiss.core.user_config import _parse_env_assignment, _read_user_text, api_keys_env_path
 
@@ -122,13 +128,18 @@ class _Secrets:
         return held
 
 
-_NO_SECRETS = _Secrets("", {})
-_cache: tuple[tuple[str, int, int, int] | None, _Secrets] = (None, _NO_SECRETS)
-"""The last reading of the key store, under the state of the file it was read from."""
-_outside_store = _NO_SECRETS
-"""The secrets kept elsewhere than in the key store (:func:`add_secrets`)."""
+_stores: dict[str, tuple[tuple[int, int, int] | None, _Secrets]] = {}
+"""The last reading of each key store, by its path, under the state of the file it was read from.
+
+One entry per store (the machine's, each guest's): the runs of two users
+that take turns do not make each other's store forget what it held.
+"""
+_outside_store = _Secrets("", {})
+"""The secrets kept elsewhere than in a key store (:func:`add_secrets`)."""
+_unions: dict[str, tuple[_Secrets, _Secrets, _Secrets]] = {}
+"""By the path of a guest's store: the machine's secrets, the guest's, and the two as one."""
 _reading = threading.RLock()
-"""Held while a changed store is read and merged into :data:`_cache`.
+"""Held while a changed store is read and merged into :data:`_stores`.
 
 Reentrant for ``locked_call``: tool results are redacted on the task thread,
 where a Stop injection can land right after a plain ``with`` took the lock
@@ -138,7 +149,26 @@ later tool result of the daemon waiting on it.
 
 
 def _secrets() -> _Secrets:
-    """Return the secrets of the key store, read again only when the file has changed.
+    """Return the secrets to replace in the output of the caller's run.
+
+    Those of the caller's key store (:func:`_store_secrets`); in a guest
+    context those of the machine's store too, as one set that is built
+    again only when either store has changed.
+    """
+    path = api_keys_env_path()
+    own = _store_secrets(path)
+    if user_context.current() is None:
+        return own
+    with user_context.use(None):
+        machine = _store_secrets(api_keys_env_path())
+    held = _unions.get(str(path))
+    if held is None or held[0] is not machine or held[1] is not own:
+        held = _unions[str(path)] = (machine, own, _Secrets("", machine.names | own.names))
+    return held[2]
+
+
+def _store_secrets(path: Path) -> _Secrets:
+    """Return the secrets of the key store at *path*, read again only when the file has changed.
 
     A call costs one ``stat``.  The store is read again when its modification
     time, size or inode differs from those of the last reading (a save replaces the
@@ -153,34 +183,29 @@ def _secrets() -> _Secrets:
     each on top of what the one before has published, so neither puts back
     an older reading.
     """
-    path = api_keys_env_path()
     try:
         stat = path.stat()
-        found = (str(path), stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        found = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
     except OSError:
         found = None
-    state, known = _cache
-    if found is not None and found == state:
+    state, known = _stores.get(str(path), (None, _outside_store))
+    if found is None or found == state:
         return known
     return locked_call(_reading, _read_changed_store, path, found)
 
 
-def _read_changed_store(path: Path, found: tuple[str, int, int, int] | None) -> _Secrets:
+def _read_changed_store(path: Path, found: tuple[int, int, int]) -> _Secrets:
     """Return the secrets of the store at *path*, read again unless *found* is the cached state.
 
-    Runs under :data:`_reading`.  *found* is the state of the file now, ``None``
-    when it is missing.
+    Runs under :data:`_reading`.  *found* is the state of the file now.
     """
-    global _cache
-    state, known = _cache
-    if state is None or state[0] != str(path):
-        state, known = None, _outside_store
-    if found is not None and found != state:
+    state, known = _stores.get(str(path), (None, _outside_store))
+    if found != state:
         try:
             known = _Secrets(_read_user_text(path), known.names)
         except OSError:
             return known
-        _cache = (found, known)
+        _stores[str(path)] = (found, known)
     return known
 
 
@@ -201,17 +226,22 @@ def add_secrets(named: dict[str, str]) -> None:
 
 
 def _add_secrets_locked(named: dict[str, str]) -> None:
-    """Add the secrets of *named* to what is known; runs under :data:`_reading`."""
-    global _cache, _outside_store
-    state, known = _cache
-    added = {
+    """Add the secrets of *named* to what is known of every store; runs under :data:`_reading`."""
+    global _outside_store
+    secrets = {
         value: name
         for name, value in sorted(named.items(), reverse=True)
-        if _is_secret(name, value) and value not in known.names
+        if _is_secret(name, value)
     }
-    if added:
-        _outside_store = _Secrets("", _outside_store.names | added)
-        _cache = (state, _Secrets("", known.names | added))
+    _outside_store = _with(_outside_store, secrets)
+    for path, (state, known) in list(_stores.items()):
+        _stores[path] = (state, _with(known, secrets))
+
+
+def _with(known: _Secrets, secrets: dict[str, str]) -> _Secrets:
+    """Return *known* and the *secrets* (value to name) it does not hold; *known* when none."""
+    added = {value: name for value, name in secrets.items() if value not in known.names}
+    return _Secrets("", known.names | added) if added else known
 
 
 def redact_secrets(text: str) -> str:

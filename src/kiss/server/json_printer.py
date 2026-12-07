@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Self, TypeVar
 
 from kiss.agents.sorcar.persistence import _queue_chat_event, usage_totals_event
-from kiss.core import step_interrupt, stop_signal
+from kiss.core import step_interrupt, stop_signal, user_context
 from kiss.core.locked import locked_call
 from kiss.core.models.model import Attachment
 from kiss.core.printer import (
@@ -50,7 +50,7 @@ from kiss.core.printer import (
     truncate_result,
 )
 from kiss.core.tool_interrupt import call_without_injection
-from kiss.server import agent_state
+from kiss.server import access, agent_state
 
 logger = logging.getLogger(__name__)
 
@@ -323,9 +323,9 @@ NAMED_TAB_FIELDS = {
 """The field in which an event stamped with no tab names the chat tab it is for.
 
 A sub-agent's tab is announced under its parent's tab (``new_tab``) and
-opened and ended by its own id.  Such an event goes to the browsers of
-the named tab's user only, as an event stamped with the tab does
-(``WebPrinter.broadcast``).
+opened and ended by its own id.  Such an event goes to the browsers and
+the daemon-link peers of the named tab's user only, as an event stamped
+with the tab goes to that user's browsers (``WebPrinter.broadcast``).
 """
 
 
@@ -791,12 +791,92 @@ def name_prompts(event: dict[str, Any], prompt: object) -> dict[str, Any]:
     return event
 
 
+def owner_wrote(user: str, owner: access.Viewer) -> bool:
+    """Report whether a message that *user* sent is the owner's of this machine.
+
+    Judged as ``ServerApi.dispatch`` stamps a command (``isOwner``):
+    nobody's and the owner's own address are the owner's, a guest's of
+    this machine is not, and any other address (a user of another
+    daemon, whose link forwards their commands) only on a machine that
+    is signed in nowhere, which serves that daemon's owner.
+
+    Args:
+        user: The sender a message remembers (:func:`user_of`).
+        owner: The owner's viewer (``access.viewer_of({})``).
+    """
+    return owner.owns(user) and (not user or not owner.user or user == owner.user)
+
+
+def reaches_agent(message: object, runs_for: str, owner: access.Viewer) -> bool:
+    """Report whether the agent of a task running for *runs_for* is given *message*.
+
+    A running agent holds the keys and connectors of the user it runs
+    for, and everybody the task is shared with reads what it does.  So
+    it takes instructions from that user alone: a guest's task from
+    that guest, the owner's from the owner.  What anybody else writes
+    into the task (a user it is shared with in full) waits until the
+    task has ended and then runs as a task of their own, in their own
+    context (``TaskRunner._redispatch_leftover_prompts``).
+
+    Args:
+        message: A prompt or an answer, which remembers who sent it
+            (:func:`sent_by`); one that names nobody is the owner's.
+        runs_for: The guest the task runs for (:func:`run_user`), ``""``
+            for the owner.
+        owner: The owner's viewer (``access.viewer_of({})``).
+    """
+    sender = user_of(message)
+    return sender == runs_for or (not runs_for and owner_wrote(sender, owner))
+
+
+def heard_user(agent_user: str, owner: access.Viewer) -> str:
+    """Return the guest that a task sent by *agent_user* runs for; ``""`` for the owner.
+
+    The one user whose messages and answers the agent is given
+    (:func:`reaches_agent`).
+
+    Args:
+        agent_user: Who sent the task (``ChatSorcarAgent.user``).
+        owner: The owner's viewer (``access.viewer_of({})``).
+    """
+    return "" if owner_wrote(agent_user, owner) else agent_user
+
+
+def _answerer_locked(question_id: object) -> str | None:
+    """Under ``STATE_LOCK``: who alone can answer the pending question *question_id*.
+
+    Returns:
+        The guest the asking task runs for, ``""`` for the owner
+        (:func:`heard_user`); ``None`` when no task of this daemon waits
+        on that question.
+    """
+    for state in agent_state.agent_states.values():
+        if question_id and state.pending_ask_id == question_id and state.agent is not None:
+            return heard_user(state.agent.user, access.viewer_of({}))
+    return None
+
+
+def run_user() -> str:
+    """Return the guest the calling thread's task runs for, ``""`` for the owner."""
+    ctx = user_context.current()
+    return ctx.user if ctx else ""
+
+
+def _awaits_agent(state: agent_state.AgentState, runs_for: str, owner: access.Viewer) -> bool:
+    """Under ``STATE_LOCK``: whether a prompt the agent of *state* is given is queued."""
+    return any(reaches_agent(message, runs_for, owner) for message in state.pending_user_messages)
+
+
 def _take_pending_messages(
-    state: agent_state.AgentState,
+    state: agent_state.AgentState, runs_for: str, owner: access.Viewer,
 ) -> tuple[list[str], list[Attachment], list[str], list[str]]:
     """Under ``STATE_LOCK``: pop *state*'s queued prompts, their files and its deferred echoes.
 
-    The files of every queued message are flattened into one list:
+    Only what the agent is given is popped (:func:`reaches_agent`, for
+    a task that runs for *runs_for*): the prompts of anybody else, their
+    files and their echoes stay queued for the end of the task.
+
+    The files of every popped message are flattened into one list:
     the live agent shows them as one user message after the texts,
     which it gets as plain text (see :class:`IdentifiedPrompt`).  The
     last list names the popped prompts (:func:`prompt_ids_of`): the
@@ -808,13 +888,17 @@ def _take_pending_messages(
     under this lock only while its message waits, so none follows.
     """
     step_interrupt.withdraw()
-    queued = [str(message) for message in state.pending_user_messages]
-    read = [i for message in state.pending_user_messages for i in prompt_ids_of(message)]
-    state.pending_user_messages.clear()
-    attachments = [att for files in state.pending_user_attachments for att in files]
-    state.pending_user_attachments.clear()
-    deferred = list(state.unattributed_prompt_echoes)
-    state.unattributed_prompt_echoes.clear()
+    messages, files = state.pending_user_messages, state.pending_user_attachments
+    taken = [i for i, m in enumerate(messages) if reaches_agent(m, runs_for, owner)]
+    queued = [str(messages[i]) for i in taken]
+    read = [prompt_id for i in taken for prompt_id in prompt_ids_of(messages[i])]
+    attachments = [att for i in taken if i < len(files) for att in files[i]]
+    for i in reversed(taken):
+        del messages[i]
+        del files[i : i + 1]
+    echoes = state.unattributed_prompt_echoes
+    deferred = [echo for echo in echoes if reaches_agent(echo, runs_for, owner)]
+    echoes[:] = [echo for echo in echoes if not reaches_agent(echo, runs_for, owner)]
     return queued, attachments, deferred, read
 
 
@@ -904,6 +988,11 @@ def _nothing() -> None:
 def _the_owner(tab_id: str) -> str:
     """Whose tab *tab_id* is for a printer no tab registry was given to: the owner's."""
     return ""
+
+
+def _no_marks(tab_id: str) -> dict[str, str]:
+    """What the user of *tab_id* may do in it, for a printer no agent server was given to."""
+    return {}
 
 
 class _PrinterThreadLocal(threading.local):
@@ -1056,6 +1145,11 @@ class JsonPrinter(Printer):
         # what it sends for a tab to the browsers of that user only
         # (``WebPrinter``).
         self.tab_user: Callable[[str], str] = _the_owner
+        # What the user of a tab may do in the chat it shows: the
+        # ``access`` and ``sharedBy`` every ``status`` frame of the tab
+        # carries (:meth:`_mark_status`).  The agent server sets it
+        # (``AgentServer.tab_marks``).
+        self.tab_marks: Callable[[str], dict[str, str]] = _no_marks
         # Every printer lock is an RLock taken through ``locked_call``:
         # the runner's Stop injects KeyboardInterrupt into task threads,
         # and a plain ``with lock:`` leaks the lock when it lands right
@@ -1414,6 +1508,10 @@ class JsonPrinter(Printer):
         and a ``steer_settled`` event naming the messages read: the
         chat page takes the Delete and Force buttons off them.
 
+        The agent is given the messages of the user its task runs for
+        (:func:`reaches_agent`); anybody else's stay queued and run as
+        tasks of their senders once this one ended.
+
         Returns:
             The queued user messages, oldest first, and the files
             attached to them.  Both empty when the calling thread has
@@ -1423,7 +1521,7 @@ class JsonPrinter(Printer):
         if state is None:
             return [], []
         queued, attachments, deferred, read = locked_call(
-            agent_state.STATE_LOCK, _take_pending_messages, state,
+            agent_state.STATE_LOCK, _take_pending_messages, state, run_user(), access.viewer_of({}),
         )
         for msg in deferred:
             try:
@@ -1458,12 +1556,16 @@ class JsonPrinter(Printer):
 
         Duck-typed bridge consulted by the agent's ``finish`` guard so
         a follow-up the user typed mid-step is injected before the
-        task is allowed to end.
+        task is allowed to end.  A prompt the agent is never given
+        (:func:`reaches_agent`) does not keep the task from ending: it
+        runs afterwards.
         """
         state = agent_state.get(self._task_key())
         if state is None:
             return False
-        return bool(locked_call(agent_state.STATE_LOCK, len, state.pending_user_messages))
+        return locked_call(
+            agent_state.STATE_LOCK, _awaits_agent, state, run_user(), access.viewer_of({}),
+        )
 
     def live_worktree_branches(self) -> set[str]:
         """Return the ``kiss/wt-*`` branches owned by live agents.
@@ -1540,6 +1642,20 @@ class JsonPrinter(Printer):
         """
         targets, headless = self._fanout_plan(task_id)
         return [t for t in targets if t not in headless]
+
+    def subscriptions(self) -> list[tuple[str, str]]:
+        """Return every ``(task key, tab id)`` of a tab subscribed to a task.
+
+        What the agent server goes through when what a user may see
+        changed (``AgentServer.revoke``): a tab follows a task only
+        while its user may read it.
+        """
+        return locked_call(self._lock, self._subscription_pairs)
+
+    def _subscription_pairs(self) -> list[tuple[str, str]]:
+        """Under ``_lock``: the unexpired subscriptions, as :meth:`subscriptions` returns them."""
+        self._sweep_expired_subscribers()
+        return [(key, tab) for key, viewers in self._subscribers.items() for tab in viewers]
 
     def tasks_for_tab(self, tab_id: str) -> list[str]:
         """Return the task keys *tab_id* is currently subscribed to.
@@ -2667,6 +2783,22 @@ class JsonPrinter(Printer):
         """
         return [""]
 
+    def connected_viewers(self) -> dict[str, access.Viewer]:
+        """Return who each of :meth:`connected_users` is to the access rules.
+
+        An event that carries what only some may see (a project, the
+        project of a chat, the tags of a task) is made once per
+        connected user, for the viewer that user is, and sent with
+        :meth:`broadcast_to_user`.  A printer without clients answers
+        with the owner alone.
+
+        Returns:
+            The viewer of each connected user, under the name
+            :meth:`broadcast_to_user` takes (``""`` for the owner),
+            the owner first.
+        """
+        return {user: access.viewer_of({}, user) for user in self.connected_users()}
+
     def broadcast_to_user(self, user: str, event: dict[str, Any]) -> None:
         """Send *event*, which names no tab, to the clients of *user* only.
 
@@ -2678,6 +2810,32 @@ class JsonPrinter(Printer):
             event: The event dictionary (a ``tabs_state``).
         """
         self.broadcast(event)
+
+    def _mark_status(self, event: dict[str, Any]) -> None:
+        """Say on a ``status`` frame of a tab what the tab's user may do in its chat.
+
+        ``access`` and ``sharedBy`` (:attr:`tab_marks`), which the page
+        reads to open or close the composer of a chat that is shared
+        with its user.  A frame that carries them already keeps them.
+
+        An ``askUser`` says whose the question is, likewise: ``answerer``,
+        the one user whose answer the asking agent takes
+        (:func:`_answerer_locked`).  A page offers its answer box to
+        that user alone.
+
+        Args:
+            event: The event about to be sent; marked in place.
+        """
+        kind = event.get("type")
+        tab_id = event.get("tabId")
+        if kind == "status" and tab_id and "access" not in event:
+            event.update(self.tab_marks(tab_id))
+        elif kind == "askUser" and "answerer" not in event:
+            answerer = locked_call(
+                agent_state.STATE_LOCK, _answerer_locked, event.get("questionId"),
+            )
+            if answerer is not None:
+                event["answerer"] = answerer
 
     def broadcast(self, event: dict[str, Any]) -> None:
         """Inject the thread-local taskId, record, and persist the event.
@@ -2699,6 +2857,7 @@ class JsonPrinter(Printer):
             event: The event dictionary to broadcast.
         """
         stamp_event_ts(event)
+        self._mark_status(event)
         event.pop("recordOnly", None)
         if "tabId" in event:
             kept = self._tab_stamped_task_record(event)
@@ -2853,6 +3012,10 @@ class JsonPrinter(Printer):
                 fee = float(kwargs.get("transcription_cost") or 0.0)
             except (TypeError, ValueError):
                 fee = 0.0
+            # The part of ``cache_write`` written for the provider's long
+            # lifetime (``KISSAgent._usage_of_response``), which has a price
+            # of its own; recorded only when there is one.
+            long_lived = int(kwargs.get("cache_write_long", 0) or 0)
             self.broadcast(
                 {
                     "type": "llm_call",
@@ -2874,6 +3037,7 @@ class JsonPrinter(Printer):
                     # visible in the event log instead of inferred.
                     "stop_reason": str(kwargs.get("stop_reason") or ""),
                     **({"transcription_cost": fee} if fee > 0 else {}),
+                    **({"cache_write_long": long_lived} if long_lived > 0 else {}),
                 }
             )
             return

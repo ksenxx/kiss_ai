@@ -363,7 +363,7 @@ class TestCreateSslContext(TestCase):
 
     def test_auto_cert_covers_the_given_lan_ips(self) -> None:
         ctx = ws._create_ssl_context(lan_ips=["10.20.30.40"])
-        self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_3)
         leaf = _load(self.tmp / "tls" / tls_certs.SERVER_CERT_FILE)
         self.assertIn("10.20.30.40", _san_ips(leaf))
         leaf.verify_directly_issued_by(_load(self.tmp / "tls" / tls_certs.CA_CERT_FILE))
@@ -381,7 +381,7 @@ class TestCreateSslContext(TestCase):
         cert, key = self.tmp / "c.pem", self.tmp / "k.pem"
         _generate_self_signed_cert(cert, key)
         ctx = ws._create_ssl_context(str(cert), str(key))
-        self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_3)
         self.assertFalse((self.tmp / "tls").exists(), "no auto-generation")
         self.assertIsNone(ws._local_ca_cert_bytes())
 

@@ -62,12 +62,13 @@ from urllib.parse import urlsplit
 
 from kiss.agents.seas.recommendations.recommendations_sea import load_recommendations
 from kiss.agents.sorcar import cron_agent, machines, package_registry
-from kiss.agents.sorcar.persistence import _spend_by_day_and_model
+from kiss.agents.sorcar.persistence import _EVERY_ROW, _RowFilter, _spend_by_day_and_model
 from kiss.agents.third_party_agents.auth_status import (
     PROBE_PROCESS_TIMEOUT_SECONDS,
     disconnect,
     probe_statuses,
 )
+from kiss.core import user_context
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +153,13 @@ _apps_cache: list[dict[str, Any]] = []
 # a wall clock that steps back (an NTP correction) would keep the
 # cache fresh for the length of the step, Refresh included.
 _apps_attempted_at = -math.inf
+# The lock and the two values above are the owner's.  A guest's Connectors
+# panel shows the guest's own sign-ins (the probe reads the store of whoever
+# asks), so each guest has their own, by store: a lock, and when their last
+# probe finished and what it found.  Nobody waits for another user's probe.
+_guest_apps: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_guest_apps_locks: dict[str, threading.RLock] = {}
+_NO_GUEST_CHANNEL = "A task channel is the owner's on this machine: a guest has none to stop."
 
 
 def _epoch_ms(timestamp: Any) -> int:
@@ -220,7 +228,7 @@ def _spend_bucket(**tags: str) -> dict[str, Any]:
     return {**tags, "cost": 0.0, "tokens": 0, "tasks": 0}
 
 
-def spend_report() -> dict[str, Any]:
+def spend_report(own: _RowFilter = _EVERY_ROW) -> dict[str, Any]:
     """Return the task history's spend, by day, by model and by day and model.
 
     Sums the persisted ``cost`` and ``tokens`` columns over the same
@@ -228,6 +236,11 @@ def spend_report() -> dict[str, Any]:
     usage is already folded into their parent's totals), so the Spend
     subpanel's all-time line, daily heatmap and cost-by-model bars
     agree with each other and with the history.
+
+    Args:
+        own: Only the spend of the tasks this filter keeps: those the
+            asker started (``access.own_rows_sql``), whoever they are
+            shared with.  Every task by default.
 
     Returns:
         ``total``: all-time ``{cost, tokens, tasks}``;
@@ -242,7 +255,7 @@ def spend_report() -> dict[str, Any]:
     days: dict[str, dict[str, Any]] = {}
     by_model: dict[str, dict[str, Any]] = {}
     days_by_model: dict[str, list[dict[str, Any]]] = {}
-    for row in _spend_by_day_and_model():
+    for row in _spend_by_day_and_model(own):
         date, model = str(row["date"]), str(row["model"])
         _add_spend(total, row)
         _add_spend(days.setdefault(date, _spend_bucket(date=date)), row)
@@ -330,28 +343,47 @@ def apps_reply(refresh: bool = False) -> dict[str, Any]:
         ``apps`` are the status dicts (see
         :func:`kiss.agents.third_party_agents.auth_status.channel_status`)
         of the last successful probe (none before the first one), each
-        with its ``channel`` (see :func:`_channel_view`).
+        with its ``channel`` (see :func:`_channel_view`).  For a guest
+        (:mod:`kiss.core.user_context`) the apps are the guest's own
+        sign-ins, probed and cached apart from everybody else's, and no
+        app has a channel: the gateways are the owner's.
     """
     global _apps_cache, _apps_attempted_at
     requested_at = time.monotonic()
-    with _apps_lock:
-        age = time.monotonic() - _apps_attempted_at
+    ctx = user_context.current()
+    with _apps_lock_of(ctx):
+        if ctx is None:
+            attempted_at, cached = _apps_attempted_at, _apps_cache
+        else:
+            attempted_at, cached = _guest_apps.get(str(ctx.store), (-math.inf, []))
+        age = time.monotonic() - attempted_at
         # A probe that finished while this caller waited for the lock
         # already answers a refresh request.
-        if age >= APPS_STATUS_TTL_SECONDS or (refresh and _apps_attempted_at < requested_at):
+        if age >= APPS_STATUS_TTL_SECONDS or (refresh and attempted_at < requested_at):
             apps = probe_statuses()
-            _apps_attempted_at = time.monotonic()
+            attempted_at = time.monotonic()
             if apps:
-                _apps_cache = apps
-        channels = _channel_jobs()
+                cached = apps
+            if ctx is None:
+                _apps_attempted_at, _apps_cache = attempted_at, cached
+            else:
+                _guest_apps[str(ctx.store)] = (attempted_at, cached)
+        channels = _channel_jobs() if ctx is None else {}
         return {
             "type": "appsStatus",
             "apps": [
                 {**app, "channel": _channel_view(channels.get(app["name"], []))}
-                for app in _apps_cache
+                for app in cached
             ],
             "run": _APPS_RUN, "serial": next(_apps_serials),
         }
+
+
+def _apps_lock_of(ctx: user_context.UserContext | None) -> threading.RLock:
+    """Return the lock of the Connectors state of *ctx*'s user (``None``: the owner)."""
+    if ctx is None:
+        return _apps_lock
+    return _guest_apps_locks.setdefault(str(ctx.store), threading.RLock())
 
 
 def apps_status(refresh: bool = False) -> list[dict[str, Any]]:
@@ -370,11 +402,17 @@ def apps_status(refresh: bool = False) -> list[dict[str, Any]]:
 def _apply_app_action(action: str, name: str) -> str:
     """Stop app *name*'s task channel and, for ``disconnect``, forget its sign-in.
 
+    The task channels are the owner's gateway jobs: a guest's
+    ``disconnect`` forgets the guest's own sign-in and removes no job,
+    and a guest has no channel to stop.
+
     Returns:
         ``""`` on success, else the error text for the user.
     """
     if action not in ("stopChannel", "disconnect"):
         return f"unknown action {action!r}"
+    if user_context.current() is not None:
+        return disconnect(name) if action == "disconnect" else _NO_GUEST_CHANNEL
     # Each id once: a removal takes every job of that id.
     for job_id in dict.fromkeys(str(job["id"]) for job in _channel_jobs().get(name, [])):
         error = cron_agent.apply_job_action("remove", job_id)
@@ -416,7 +454,7 @@ def app_action(action: str, name: str) -> dict[str, Any]:
         nothing was read.
     """
     try:
-        with _apps_lock:
+        with _apps_lock_of(user_context.current()):
             error = _apply_app_action(action, name)
             reply = apps_reply(refresh=action == "disconnect")
     except Exception as exc:  # noqa: BLE001 - the page awaits the action's outcome
@@ -900,6 +938,80 @@ def named_work_dir(cmd: dict[str, Any]) -> dict[str, str]:
     return {"workDir": named} if isinstance(named, str) else {}
 
 
+def _panel_echo(cmd: dict[str, Any]) -> dict[str, Any]:
+    """Return what a reply to the subpanel command *cmd* repeats of it.
+
+    The page tells by these fields which request, row or tab a reply
+    answers: a ``cronAction``'s ``action`` and ``jobId``, a
+    ``machineAction``'s ``action`` and ``name``, an ``appAction``'s
+    ``action`` and ``app``, an ``addAllowedUser``'s ``email``, what
+    :data:`_SKILL_PANEL_ECHOES` lists for a command of the Skills panel
+    (a ``deleteSkill``'s ``workDir`` as :func:`named_work_dir` has it)
+    and the ``generation`` of a save or a search.
+    """
+    echo: dict[str, Any] = {}
+    if cmd["type"] == "cronAction":
+        echo = {"action": str(cmd.get("action") or ""), "jobId": str(cmd.get("jobId") or "")}
+    elif cmd["type"] == "machineAction":
+        echo = {"action": str(cmd.get("action") or ""), "name": str(cmd.get("name") or "")}
+    elif cmd["type"] == "appAction":
+        echo = {"action": str(cmd.get("action") or ""), "app": str(cmd.get("app") or "")}
+    elif cmd["type"] == "addAllowedUser":
+        email = cmd.get("email")
+        echo = {"email": email if isinstance(email, str) else ""}
+    elif cmd["type"] in _SKILL_PANEL_ECHOES:
+        named = ((field, cmd.get(field)) for field in _SKILL_PANEL_ECHOES[cmd["type"]])
+        echo = {field: value if isinstance(value, str) else "" for field, value in named}
+        if cmd["type"] == "deleteSkill":
+            echo.update(named_work_dir(cmd))
+    if cmd["type"] in ("cronAction", "machineAction", "searchSkills", "searchPackages"):
+        # The page is answered with the generation it stamped its save
+        # or its search with, so it tells two of them apart whatever
+        # the order of their replies (two searches may ask for the same
+        # text), also when the reply is a failure built here.  0 for
+        # none or a malformed one, as this daemon's own replies have
+        # it.  Imported here, not at the top: ``commands`` imports this
+        # module (through ``pr_flow``).
+        from kiss.server.commands import request_generation
+
+        echo["generation"] = request_generation(cmd)
+    return echo
+
+
+def refused_panel_reply(cmd: dict[str, Any], error: str) -> dict[str, Any]:
+    """Return the reply that tells the panel of the subpanel command *cmd* that it was refused.
+
+    A command of :data:`MACHINE_PANEL_REPLIES` that this daemon turns
+    down (a guest's, of a panel that is the owner's) is answered as a
+    machine that refused it is (:func:`machine_panel_reply`): with the
+    empty reply of the command's type, which names what the command
+    named and carries *error*.  The panel shows the reason where it
+    shows its list.  An ``error`` event would put it in the chat, once
+    for every panel a page loads.
+
+    A refused ``users`` reply lists nobody, and says who its receiver
+    is on this machine as every ``users`` event does: the user the
+    command was stamped with (``ServerApi.dispatch``).
+
+    Args:
+        cmd: The refused command, stamped (``user``, ``isOwner``).
+        error: The reason, as the sender reads it.
+
+    Returns:
+        The reply; the failure of an install or of a delete is also
+        its ``message``.
+    """
+    reply_type = MACHINE_PANEL_REPLIES[str(cmd["type"])]
+    reply = {
+        "type": reply_type, **_PANEL_EMPTY_FIELDS[reply_type], **_panel_echo(cmd), "error": error,
+    }
+    if reply_type == "users":
+        reply.update(me=cmd["user"], isOwner=cmd["isOwner"])
+    if "message" in reply:
+        reply["message"] = error
+    return reply
+
+
 def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     """Forward the subpanel command *cmd* to registered machine *name* and return its reply.
 
@@ -932,21 +1044,7 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         error as its ``message``.
     """
     reply_type = MACHINE_PANEL_REPLIES[str(cmd["type"])]
-    echo: dict[str, str] = {}
-    if cmd["type"] == "cronAction":
-        echo = {"action": str(cmd.get("action") or ""), "jobId": str(cmd.get("jobId") or "")}
-    elif cmd["type"] == "machineAction":
-        echo = {"action": str(cmd.get("action") or ""), "name": str(cmd.get("name") or "")}
-    elif cmd["type"] == "appAction":
-        echo = {"action": str(cmd.get("action") or ""), "app": str(cmd.get("app") or "")}
-    elif cmd["type"] == "addAllowedUser":
-        email = cmd.get("email")
-        echo = {"email": email if isinstance(email, str) else ""}
-    elif cmd["type"] in _SKILL_PANEL_ECHOES:
-        named = ((field, cmd.get(field)) for field in _SKILL_PANEL_ECHOES[cmd["type"]])
-        echo = {field: value if isinstance(value, str) else "" for field, value in named}
-        if cmd["type"] == "deleteSkill":
-            echo.update(named_work_dir(cmd))
+    echo = _panel_echo(cmd)
     refused = {**_PANEL_EMPTY_FIELDS[reply_type], **echo}
     # The machine's app probe is a subprocess of up to
     # PROBE_PROCESS_TIMEOUT_SECONDS, and its machines reply waits for its
@@ -980,20 +1078,10 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     # changed registry a machine pushes to every connection after a
     # ``machineAction`` (this link's too), which may come before the
     # action's own reply and is the action's outcome all the same.
+    # Nor the page's generation: the link stamped the command with one
+    # of its own, which the machine echoed and ``_machine_reply``
+    # dropped.
     reply.update(echo)
-    if cmd["type"] in ("cronAction", "machineAction", "searchSkills", "searchPackages"):
-        # The link stamped the command with a generation of its own,
-        # which the machine echoed and ``_machine_reply`` dropped: the
-        # page is answered with the one it stamped its save or its
-        # search with, so it tells two of them apart whatever the
-        # order of their replies (two searches may ask for the same
-        # text), also when the reply is the failure built here.  0 for
-        # none or a malformed one, as this daemon's own replies have
-        # it.  Imported here, not at the top: ``commands`` imports this
-        # module (through ``pr_flow``).
-        from kiss.server.commands import request_generation
-
-        reply["generation"] = request_generation(cmd)
     if cmd["type"] in _SKILL_PANEL_ECHOES or reply_type == "users":
         # A machine that refused the command (a daemon from before the
         # Skills subpanel, before its Extensions and Plugins tabs, or
@@ -1055,6 +1143,33 @@ def machine_task_tags_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     """
     refused = {"taskId": str(cmd.get("taskId") or "")}
     reply = _machine_reply(name, cmd, "taskTags", refused, errors=True, lane="panels")
+    return {**refused, **reply}
+
+
+def machine_shares_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
+    """Forward the share dialog's ``getShares`` / ``setShare`` *cmd* to machine *name*.
+
+    A task, a chat or a project of a registered machine is a row of
+    that machine's history database and is shared with the users of
+    that machine: its daemon keeps the shares and knows who may sign
+    in to it.  The command goes on the machine's default link lane, as
+    the CHATS-panel writes do (:func:`machine_history_write`): the
+    history refetched after a ``setShare`` sees it.
+
+    Returns:
+        The machine's ``shares`` stamped ``machine``.  When the machine
+        is not registered, unreachable, or answered with an ``error``
+        frame (a refusal, or the "Unknown command" of a daemon from
+        before sharing), a ``shares`` of the command's ``kind`` and
+        ``id`` that lists nobody, carries the ``error`` and echoes the
+        command's ``tabId`` and ``token``: the dialog shows the text.
+    """
+    refused: dict[str, Any] = {
+        "kind": str(cmd.get("kind") or ""), "id": str(cmd.get("id") or ""),
+        "shares": [], "users": [],
+        **{field: cmd[field] for field in ("tabId", "token") if field in cmd},
+    }
+    reply = _machine_reply(name, cmd, "shares", refused, errors=True)
     return {**refused, **reply}
 
 
@@ -1335,6 +1450,8 @@ MACHINE_FORWARDERS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any] | N
     "stop": machine_stop_reply,
     "getTaskTags": machine_task_tags_reply,
     "setTaskTags": machine_task_tags_reply,
+    "getShares": machine_shares_reply,
+    "setShare": machine_shares_reply,
     "getReplayImage": machine_replay_image_reply,
     "getBrandLogos": machine_brand_logos_reply,
     "getTaskEvents": machine_task_events_reply,

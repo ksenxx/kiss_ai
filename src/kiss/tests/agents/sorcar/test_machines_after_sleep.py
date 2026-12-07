@@ -167,10 +167,13 @@ def test_a_sleep_drops_the_cached_socket_and_the_back_off(remote: RemoteDaemon) 
     kept = link._ws
     assert kept is not None
     # A poll during the sleep failed and backed the machine off on
-    # another lane (the record is shared).
+    # another lane (the record is shared).  The lane has no socket yet,
+    # and the request's timeout also bounds its connect: 0.3 s let the
+    # handshake on a loaded full-suite host time out instead ("did not
+    # complete the handshake").
     panels = mach.link_for(machine, "panels")
     with pytest.raises(mach.MachineError, match="did not answer"):
-        panels.request({"type": "ping"}, "never-sent", timeout=0.3)
+        panels.request({"type": "ping"}, "never-sent", timeout=2.0)
     assert _back_off(link) > 0
 
     # Less than SLEEP_GAP is no sleep: the socket and the back-off stay.

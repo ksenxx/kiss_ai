@@ -2,10 +2,11 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Every word and symbol of the prompts the user ran, for the composer's completion.
+"""Every word and symbol of the prompts a user ran, for the composer's completion.
 
 The chat composer completes the word or symbol being typed from the
-history:
+history of whoever types: each user of the machine has an index of
+their own prompts, and nobody is offered a word another user wrote:
 
 * task prompts, all of them: the ``task_history`` rows that are not
   sub-agent tasks;
@@ -72,12 +73,15 @@ from contextlib import closing
 
 from kiss.agents.sorcar.chat_summary import NOT_SUBAGENT
 from kiss.agents.sorcar.persistence import (
+    _EVERY_ROW,
     _close_thread_db,
     _get_db,
+    _RowFilter,
     _rw_lock,
     _safe_str,
     _thread_local,
 )
+from kiss.server import access
 
 logger = logging.getLogger(__name__)
 
@@ -215,8 +219,15 @@ def _database() -> tuple[sqlite3.Connection, object]:
     return db, (_thread_local.path, _thread_local.file_id)
 
 
-def _batches(db: sqlite3.Connection, sql: str, after: int) -> Generator[list[sqlite3.Row]]:
-    """Yield the rows of *sql* past rowid *after*, :data:`_BATCH_ROWS` at a time, in any order.
+def _home(database: object, own: _RowFilter) -> object:
+    """Return what an index is of: *database*, and the rows of it that the filter *own* keeps."""
+    return database, own[0], tuple(own[1])
+
+
+def _batches(
+    db: sqlite3.Connection, sql: str, params: tuple[object, ...],
+) -> Generator[list[sqlite3.Row]]:
+    """Yield the rows of *sql* run with *params*, :data:`_BATCH_ROWS` at a time, in any order.
 
     The database's read lock is held while a batch is fetched and
     released while the caller works on it, so indexing a large history
@@ -225,7 +236,7 @@ def _batches(db: sqlite3.Connection, sql: str, after: int) -> Generator[list[sql
     whole table before it hands over the first.
     """
     with _rw_lock.read_lock():
-        cursor = db.execute(sql, (after,))
+        cursor = db.execute(sql, params)
     try:
         while True:
             with _rw_lock.read_lock():
@@ -262,15 +273,20 @@ class _Source:
         key: The column whose value no two rows of the table share.
         text: The column of the text.
         where: The SQL condition of the rows that count.
+        own: The filter that keeps the rows of the user the index is
+            for, over the table's ``user`` column
+            (``access.own_rows_sql``).
     """
 
-    def __init__(self, table: str, key: str, text: str, where: str) -> None:
+    def __init__(self, table: str, key: str, text: str, where: str, own: _RowFilter) -> None:
+        where = f"{where} {own[0]}"
+        self._own = tuple(own[1])
         self._census = (
             f"SELECT (SELECT COUNT(*) FROM {table} WHERE {where}), "
-            f"(SELECT COUNT(*) FROM {table} WHERE rowid > ?1 AND {where}), "
-            f"(SELECT {key} FROM {table} WHERE rowid = ?1 AND {where})"
+            f"(SELECT COUNT(*) FROM {table} WHERE {where} AND rowid > ?), "
+            f"(SELECT {key} FROM {table} WHERE {where} AND rowid = ?)"
         )
-        self._read = f"SELECT rowid, {key}, {text} FROM {table} WHERE rowid > ? AND {where}"
+        self._read = f"SELECT rowid, {key}, {text} FROM {table} WHERE {where} AND rowid > ?"
         self._counts: dict[str, int] = {}
         self._rows = 0
         self._mark = 0
@@ -295,14 +311,16 @@ class _Source:
                 left as they were.
         """
         with _rw_lock.read_lock():
-            total, fresh, mark_key = db.execute(self._census, (self._mark,)).fetchone()
+            total, fresh, mark_key = db.execute(
+                self._census, (*self._own, *self._own, self._mark, *self._own, self._mark),
+            ).fetchone()
         intact = total - fresh == self._rows and mark_key == self._mark_key
         if intact and not fresh:
             return {}
         rows, mark, key = (self._rows, self._mark, self._mark_key) if intact else (0, 0, None)
         found: Counter[str] = Counter()
         remembered: dict[str, tuple[str, ...]] = {}
-        with closing(_batches(db, self._read, mark)) as batches:
+        with closing(_batches(db, self._read, (*self._own, mark))) as batches:
             for batch in batches:
                 for rowid, row_key, raw in batch:
                     found.update(_text_entries(_safe_str(raw), remembered))
@@ -322,20 +340,25 @@ class _Source:
         return change
 
 
-def _new_sources() -> tuple[_Source, ...]:
-    """Return the two tables of user-typed text, nothing counted yet."""
+def _new_sources(own: _RowFilter) -> tuple[_Source, ...]:
+    """Return the two tables of user-typed text, nothing counted yet.
+
+    Args:
+        own: The filter that keeps the rows of the user the index is for.
+    """
     return (
-        _Source("task_history", key="id", text="task", where=NOT_SUBAGENT),
-        _Source("steer_inputs", key="text", text="text", where="TRUE"),
+        _Source("task_history", key="id", text="task", where=NOT_SUBAGENT, own=own),
+        _Source("steer_inputs", key="text", text="text", where="TRUE", own=own),
     )
 
 
 class _Snapshot:
-    """The entries of one database in sorted order; never changed once made.
+    """The entries of one user in one database in sorted order; never changed once made.
 
     Args:
-        home: The database the entries are of, its path and the
-            identity of the file at it; ``None`` for no database.
+        home: What the entries are of: the database (its path and the
+            identity of the file at it) and the filter that keeps the
+            user's rows; ``None`` for no database.
         entries: The entries, sorted.
         ranks: For each entry, minus the number of texts it occurs in:
             the smallest pair of rank and entry is the most frequent
@@ -407,11 +430,13 @@ class _Snapshot:
 
 
 class PromptVocabulary:
-    """The index of the history's words and symbols, kept in step with the database.
+    """The index of the words and symbols one user typed, kept in step with the database.
 
     Requests read the snapshot in hand and wake the background thread;
     that thread, one at a time, reads the database and replaces the
-    snapshot.
+    snapshot.  Which rows are the user's is said by each request (the
+    filter of ``access.own_rows_sql``): the owner's rows are all but
+    the guests', so their index starts over when a guest is added.
     """
 
     def __init__(self) -> None:
@@ -421,6 +446,9 @@ class PromptVocabulary:
         self._running = False
         self._again = False
         self._snapshot = _Snapshot(None, [], [])
+        # Whose rows the background thread reads: the filter of the
+        # request that woke it last.
+        self._own: _RowFilter = _EVERY_ROW
         # The background thread's own: the counts the snapshot is made of.
         self._sources: tuple[_Source, ...] = ()
         # Per thread: the database state at which that thread last woke
@@ -428,21 +456,26 @@ class PromptVocabulary:
         # ``data_version`` and its count of own changes).
         self._seen = threading.local()
 
-    def current(self) -> _Snapshot | None:
-        """Return the index in hand if it is of the database in use; never reads the history.
+    def current(self, own: _RowFilter = _EVERY_ROW) -> _Snapshot | None:
+        """Return the index in hand if it is of the rows *own* keeps; never reads the history.
 
         Wakes the background thread first when the index is another
-        database's, or when anything was committed since the calling
-        thread last asked.  A thread that cannot be started now is
-        started by a later call.
+        database's or of other rows, or when anything was committed
+        since the calling thread last asked.  A thread that cannot be
+        started now is started by a later call.
+
+        Args:
+            own: The filter that keeps the user's rows.
 
         Returns:
-            The index, or ``None`` while there is none of this database.
+            The index, or ``None`` while there is none of these rows of
+            this database.
 
         Raises:
             sqlite3.Error: The database could not be opened.
         """
-        db, home = _database()
+        db, database = _database()
+        home = _home(database, own)
         # Read before the wake-up: a commit landing after it changes the
         # next call's stamp, which then wakes the thread again.
         with _rw_lock.read_lock():
@@ -452,7 +485,7 @@ class PromptVocabulary:
         snapshot = self._snapshot
         if snapshot.home != home or getattr(seen, "stamp", None) != stamp:
             try:
-                self._wake()
+                self._wake(own)
             except RuntimeError:
                 logger.debug("No thread for the prompt vocabulary", exc_info=True)
             else:
@@ -462,13 +495,17 @@ class PromptVocabulary:
                 seen.stamp = stamp
         return snapshot if snapshot.home == home else None
 
-    def _wake(self) -> None:
+    def _wake(self, own: _RowFilter) -> None:
         """Have the background thread look at the database: now, or once more after its pass.
+
+        Args:
+            own: The filter that keeps the user's rows, for that look.
 
         Raises:
             RuntimeError: No thread can be started now.
         """
         with self._lock:
+            self._own = own
             if self._running:
                 self._again = True
                 return
@@ -500,13 +537,16 @@ class PromptVocabulary:
         """Bring the index up to date with the database; only the background thread calls it.
 
         Starts over when the database is not the one the index was made
-        from: its path changed, or the file at that path was replaced.
+        from (its path changed, or the file at that path was replaced)
+        and when the user's rows are others than they were.
         """
-        db, home = _database()
+        db, database = _database()
+        own = self._own
+        home = _home(database, own)
         snapshot = self._snapshot
         if snapshot.home != home:
             snapshot = _Snapshot(home, [], [])
-            self._sources = _new_sources()
+            self._sources = _new_sources(own)
         try:
             for source in self._sources:
                 snapshot = snapshot.plus(source.sync(db))
@@ -516,11 +556,21 @@ class PromptVocabulary:
             self._snapshot = snapshot
 
 
-_VOCABULARY = PromptVocabulary()
+_VOCABULARIES: dict[str, PromptVocabulary] = {}
+"""The index of each user who asked: ``""`` for the owner, else the guest's address."""
+
+_VOCABULARIES_LOCK = threading.Lock()
 
 
-def vocabulary_matches(query: str, limit: int) -> list[str]:
-    """Return the history's words and symbols that extend what *query* ends in.
+def _vocabulary(viewer: access.Viewer) -> PromptVocabulary:
+    """Return the index of *viewer*'s own prompts, made at their first request."""
+    user = "" if viewer.owner else viewer.user
+    with _VOCABULARIES_LOCK:
+        return _VOCABULARIES.setdefault(user, PromptVocabulary())
+
+
+def vocabulary_matches(query: str, limit: int, viewer: access.Viewer | None = None) -> list[str]:
+    """Return the words and symbols *viewer* typed that extend what *query* ends in.
 
     The entries that extend the whole symbol being typed
     (``os.path.jo`` gives ``os.path.join``) come before those that
@@ -536,16 +586,21 @@ def vocabulary_matches(query: str, limit: int) -> list[str]:
     Args:
         query: The composer's text; the caret is at its end.
         limit: The most entries to return.
+        viewer: Who types; the owner of the machine when not given.
+            The entries are of the prompts and messages that user
+            sent, never another user's.
 
     Returns:
         Up to *limit* entries.  Empty when the query does not end in two
         characters of a word or symbol, while the first index of this
         database is being built, and when the database cannot be opened.
     """
+    if viewer is None:
+        viewer = access.viewer_of({})
     try:
         # Asked whatever the query ends in: the index is then up to date
         # by the time a word is two characters long.
-        snapshot = _VOCABULARY.current()
+        snapshot = _vocabulary(viewer).current(access.own_rows_sql(viewer))
     except sqlite3.Error:
         logger.debug("The prompt vocabulary could not be read", exc_info=True)
         return []

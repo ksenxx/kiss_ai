@@ -17,6 +17,11 @@
 //   content.setBrowserFrames  take the JPEGs of
 //                             data_content.render_browser_frames and paint
 //                             them into the open Browser tabs.
+//   content.showPage          open a Browser tab on the page an agent
+//   content.streamFrame       shows, paint the page's next picture into
+//   content.takeInputs        it, hand over what its viewer did on the
+//   content.hidePage          picture since the last call, and close it
+//                             (remote_browser.py holds the page).
 //   content.terminalTab       tab id of the Terminal tab opened last: the
 //                             tab_id of the terminalData events that play
 //                             data.content.terminal.chunks.
@@ -31,7 +36,12 @@
   const browser = data.browser;
   const browserTabs = new Map();
   let browserCount = 0;
-  const content = {viewport: null, terminalTab: '', setBrowserFrames: setBrowserFrames};
+  // The tab of the page an agent shows ('' when none), and what its viewer
+  // did on the picture: the event of each browserInput command, in order.
+  let shown = '';
+  const inputs = [];
+  const content = {viewport: null, terminalTab: '', setBrowserFrames: setBrowserFrames,
+    showPage: showPage, streamFrame: streamFrame, takeInputs: takeInputs, hidePage: hidePage};
   daemon.content = content;
 
   // ---- the file system ---------------------------------------------------
@@ -224,29 +234,37 @@
       canGoBack: tab.index > 0, canGoForward: tab.index < tab.history.length - 1};
   }
   // browser_tab.py: the browserFrame event; browserTab.js: view.frame.
-  // No frame until the storyboard has stored the pictures.
+  function frameEvent(tab, picture) {
+    return {type: 'browserFrame', tab_id: tab.id, data: picture, width: tab.viewport.width,
+      height: tab.viewport.height};
+  }
+  // No frame until the storyboard has stored the pictures; a page an agent
+  // shows has no stored picture.
   function browserFrame(tab) {
     const picture = browser.frames[tab.history[tab.index]];
     if (!picture || !tab.viewport) return [];
-    return [{type: 'browserFrame', tab_id: tab.id, data: picture, width: tab.viewport.width,
-      height: tab.viewport.height}];
+    return [frameEvent(tab, picture)];
   }
   function setBrowserFrames(frames) {
     browser.frames = frames;
     for (const tab of browserTabs.values()) browserFrame(tab).forEach(daemon.emit);
   }
   // browser_tab.py: _open, _open_event; main.js: openBrowserTab.
-  function browserOpen(command) {
-    const name = pageNamed(browserUrl(command.url || ''));
-    if (!name) return {type: 'browserError', tab_id: '', text: 'Cannot open ' + command.url};
+  function openTab(name) {
     browserCount += 1;
     const tab = {id: 'browser__' + browserCount, history: [name], index: 0, viewport: null};
     browserTabs.set(tab.id, tab);
     const announcement = {type: 'openBrowserTab', tab_id: tab.id, url: 'about:blank', title: '',
       browser: browser.name, isDefaultBrowser: true, note: '', focus: true, popup: false,
       canGoBack: false, canGoForward: false};
-    if (command.openId) announcement.openId = command.openId;
     return [announcement, browserState(tab)];
+  }
+  function browserOpen(command) {
+    const name = pageNamed(browserUrl(command.url || ''));
+    if (!name) return {type: 'browserError', tab_id: '', text: 'Cannot open ' + command.url};
+    const events = openTab(name);
+    if (command.openId) events[0].openId = command.openId;
+    return events;
   }
   // browser_tab.py: set_viewport; browserTab.js: reportViewport.
   function browserViewport(command) {
@@ -260,6 +278,41 @@
     browserTabs.delete(command.tab_id);
   }
 
+  // ---- the page an agent shows -------------------------------------------
+  //
+  // An agent that needs the user on its web page shows it (web_use_tool.py:
+  // show_browser): the page opens as a Browser tab that every surface
+  // switches to.  The page is a real one, held by remote_browser.py: it
+  // sends the tab the page's pictures and does on the page what the tab's
+  // viewer did on the picture.
+
+  // The tab of data.browser.pages[name] opens by itself; the viewport of
+  // content.viewport is this tab's once it has reported one.
+  function showPage(name) {
+    const events = openTab(name);
+    shown = events[0].tab_id;
+    content.viewport = null;
+    events.forEach(daemon.emit);
+  }
+  // browser_tab.py: a screencast frame of the page.
+  function streamFrame(picture) {
+    daemon.emit(frameEvent(browserTabs.get(shown), picture));
+  }
+  // browser_tab.py: _input.
+  function browserInput(command) {
+    if (command.tab_id === shown) inputs.push(command.event);
+  }
+  function takeInputs() {
+    return inputs.splice(0);
+  }
+  // web_use_tool.py: show_browser(visible=False); browser_tab.py: the
+  // closeBrowserTab event; main.js: its case of handleEvent.
+  function hidePage() {
+    browserTabs.delete(shown);
+    daemon.emit({type: 'closeBrowserTab', tab_id: shown});
+    shown = '';
+  }
+
   // ---- the Terminal tab --------------------------------------------------
 
   // terminal_tab.py: open, _emit_opened; terminalTab.js: view.opened.
@@ -269,11 +322,11 @@
     return [{type: 'terminalOpened', tab_id: command.tab_id, attached: false},
       {type: 'terminalData', tab_id: command.tab_id, data: data.terminal.prompt}];
   }
-  // Keys and mouse moves reach a real page; here nothing listens.
+  // The daemon counts the frames a page has not acknowledged; here nothing does.
   function unanswered() {}
 
   const handlers = {listDir, openFile, checkPaths, gitStatus, gitLog, gitShow,
-    browserOpen, browserViewport, browserClose,
-    browserInput: unanswered, browserFrameAck: unanswered, terminalOpen};
+    browserOpen, browserViewport, browserClose, browserInput,
+    browserFrameAck: unanswered, terminalOpen};
   for (const name of Object.keys(handlers)) daemon.on(name, handlers[name]);
 })();

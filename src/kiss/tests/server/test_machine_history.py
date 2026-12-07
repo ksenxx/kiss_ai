@@ -33,7 +33,7 @@ from kiss.server import sidebar_panels
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
-from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 ID_SHARED = "c" * 32
@@ -309,13 +309,39 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
         change it has not committed (a history sync merging a delta, a CLI run), so a
         write of the machine's daemon waits for the database, as the process's writer.
         What another daemon's link asks for (``getHistory`` for the CHATS rows,
-        ``getTaskUsage`` for the spend sync) reads the last committed state and waits
-        for neither: each answers within the link's ``REQUEST_TIMEOUT`` (the link
-        raises otherwise), and the daemon keeps answering a ``ping``.
+        ``getTaskUsage`` for the spend sync, ``getShares`` for the share dialog of a
+        row) reads the last committed state and waits for neither: each answers within
+        the link's ``REQUEST_TIMEOUT`` (the link raises otherwise), and the daemon
+        keeps answering a ``ping``.
         """
-        machine = next(m for m in mach.load_machines() if m.name == "box")
-        alpha = self.remote.task_ids["chat-r/remote alpha"]
-        holder = sqlite3.connect(self.remote.home / "history.db", isolation_level=None)
+        await self._answers_while_a_write_is_stuck("box", self.remote)
+
+    async def test_a_machine_with_a_guest_answers_while_a_write_to_its_history_is_stuck(
+        self,
+    ) -> None:
+        """The same on a machine whose owner lets somebody else sign in.
+
+        The rows of its CHATS page are marked there with whose they are and who they
+        are shared with, read from ``chat_owners``, ``shares`` and the projects: reads
+        that wait for no write either.
+        """
+        shared = await asyncio.to_thread(
+            start_remote_daemon, Path(self.tmpdir) / "shared-home", password="pw-shared",
+            seed=[
+                {"chat_id": "chat-r", "task": "remote alpha"},
+                {"chat_id": "chat-shared", "task": "shared task", "task_id": ID_SHARED},
+            ],
+            config={"allowed_users": ["guest@example.org"]},
+        )
+        self.addCleanup(shared.stop)
+        await asyncio.to_thread(mach.add_machine, "shared-box", shared.url, "pw-shared")
+        await self._answers_while_a_write_is_stuck("shared-box", shared)
+
+    async def _answers_while_a_write_is_stuck(self, name: str, remote: RemoteDaemon) -> None:
+        """Check that machine *name*, daemon *remote*, answers while its daemon waits to write."""
+        machine = next(m for m in mach.load_machines() if m.name == name)
+        alpha = remote.task_ids["chat-r/remote alpha"]
+        holder = sqlite3.connect(remote.home / "history.db", isolation_level=None)
         self.addCleanup(holder.close)
         holder.execute("UPDATE task_history SET cost = 2.5 WHERE id = ?", (alpha,))
         holder.execute("BEGIN IMMEDIATE")
@@ -331,7 +357,11 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
         usage = await asyncio.to_thread(
             link.request, {"type": "getTaskUsage", "taskIds": [alpha]}, "taskUsage",
         )
+        shares = await asyncio.to_thread(
+            link.request, {"type": "getShares", "kind": "task", "id": alpha}, "shares",
+        )
         await asyncio.to_thread(link.request, {"type": "ping"}, "pong")
+        self.assertEqual((shares["shares"], shares.get("error")), ([], None))
         rows = {s["title"]: s for s in page.rows}
         self.assertEqual(set(rows), {"remote alpha", "shared task"})
         self.assertFalse(rows["remote alpha"]["is_favorite"], "the daemon's write was not stuck")
@@ -346,6 +376,29 @@ class TestMachineHistory(IsolatedAsyncioTestCase):
                 break
             await asyncio.sleep(0.1)
         self.assertEqual([s["title"] for s in page.rows if s["is_favorite"]], ["remote alpha"])
+
+    async def test_a_read_of_several_statements_leaves_no_transaction_open_when_it_fails(
+        self,
+    ) -> None:
+        """Whose a chat is and the top of a task's tree are read in a transaction of their own.
+
+        Inside another one SQLite refuses to begin it.  The read then ends what is open
+        on the thread's connection: a transaction left there would fail every later
+        ``BEGIN`` of the thread and keep a snapshot no checkpoint could pass.
+        """
+        db = th._get_db()
+        db.execute("BEGIN")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "within a transaction"):
+            th._chat_owners(["chat-local"])
+        self.assertFalse(db.in_transaction)
+        db.execute("BEGIN")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "within a transaction"):
+            th._top_level_task(ID_SHARED)
+        self.assertFalse(db.in_transaction)
+        self.assertEqual(th._chat_owners(["chat-local"]), {"chat-local": ""})
+        self.assertEqual(
+            th._top_level_task(ID_SHARED), {"id": ID_SHARED, "chat_id": "chat-shared", "user": ""},
+        )
 
     async def _write(
         self, cmd: dict[str, Any], reply_type: str = "tasks_updated",

@@ -27,6 +27,7 @@ from pathlib import Path
 
 import pytest
 
+from kiss.core import sandbox
 from kiss.tests.conftest import posix_only
 from kiss.tests.scripts.test_install_script_heartbeat import _extract_signal_helpers
 
@@ -203,6 +204,17 @@ for source_path in (peer_sync.MEMORY_DELTA_PATH, peer_sync.MERGE_PAGES_PATH):
     assert source_path.suffix == ".py", source_path
     compile(source_path.read_bytes(), str(source_path), "exec")
 assert memory_delta.merge_module().TOMBSTONES_DIR == ".tombstones"
+# The guest sandbox runs its launcher by path, as _wrap does: the compiled one runs.
+import subprocess, sys
+from kiss.core import sandbox
+assert sandbox._LAUNCHER.endswith("sandbox_exec.pyc") and Path(sandbox._LAUNCHER).is_file()
+launcher = [sys.executable, "-I", "-S", "-B", sandbox._LAUNCHER]
+run = subprocess.run(launcher, capture_output=True, text=True)
+assert run.returncode != 0 and "usage: sandbox_exec.py" in run.stderr, run.stderr
+# Where the checkout's sandbox works (its verdict is argv[1]), the installed one does too.
+if sys.argv[1] == "":
+    reason = sandbox._unavailable()
+    assert reason == "", reason
 # The Settings header shows the version and, in parentheses, the installed commit.
 commit = (Path(w.__file__).parent.parent / "core" / "_commit.txt").read_text().strip()
 assert w._read_commit() == commit != ""
@@ -236,7 +248,7 @@ print("ok", len(commands), w._read_version())
 """
     env = dict(os.environ, PYTHONPATH=str(installed_app / "src"))
     result = subprocess.run(
-        [sys.executable, "-c", probe],
+        [sys.executable, "-c", probe, sandbox.available()],
         capture_output=True,
         text=True,
         env=env,

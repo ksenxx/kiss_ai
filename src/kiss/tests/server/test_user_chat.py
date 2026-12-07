@@ -1351,7 +1351,23 @@ class TestPreviews(ChatCase):
         conversation = (await self.opened(owner, GUEST))["conversation"]
 
         # As the daemon comes, it asks no page of the machine it runs on.
+        # A thread of the daemon's looks the links up once the message is
+        # sent, with the previews the daemon holds then: so the lookup is
+        # waited for before the daemon gets previews that ask such pages.
+        # On a busy machine it had not begun yet, found the page with the
+        # new ones, and its edit came where the second message's is awaited.
+        as_it_comes = self.server.user_chat.previews
+        looked_up = threading.Event()
+
+        def previews_of_the_first(text: str) -> list[dict[str, str]]:
+            try:
+                return link_preview.LinkPreviews.previews(as_it_comes, text)
+            finally:
+                looked_up.set()
+
+        as_it_comes.previews = previews_of_the_first  # type: ignore[method-assign]
         await self.sent(owner, conversation, f"see {url}")
+        self.assertTrue(await asyncio.to_thread(looked_up.wait, EVENT_SECONDS))
         self.server.user_chat.previews = link_preview.LinkPreviews(allowed=loopback)
         second = await self.sent(owner, conversation, f"now see {url}.", clientId="c-2")
         self.assertEqual(second["previews"], [])

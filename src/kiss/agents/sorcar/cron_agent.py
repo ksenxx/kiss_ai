@@ -104,7 +104,8 @@ import yaml
 from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.sorcar.history_columns import CRON_TASK_MARKER
 from kiss.agents.sorcar.useful_tools import _popen_kwargs
-from kiss.core.config import kiss_home
+from kiss.core import guest
+from kiss.core.config import machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
 from kiss.core.processes import (
@@ -201,7 +202,7 @@ def format_schedule_time(timestamp: float) -> str:
 
 def _cron_dir() -> Path:
     """Return the cron state directory (``$KISS_HOME/cron``)."""
-    return kiss_home() / "cron"
+    return machine_home() / "cron"
 
 
 def _jobs_path() -> Path:
@@ -1673,7 +1674,7 @@ def _run_command_job(
                 env={
                     **os.environ,
                     "PATH": _command_path(),
-                    "KISS_HOME": str(kiss_home()),
+                    "KISS_HOME": str(machine_home()),
                     CRON_JOB_ENV: "1",
                     mark: "1",
                 },
@@ -2325,7 +2326,7 @@ def _daemon_home_marker() -> Path | None:
     ad-hoc runs) is nobody's brand home and takes part in no hand-over:
     ``None``.
     """
-    home = kiss_home()
+    home = machine_home()
     if home.parent != Path.home():
         return None
     return home.parent / ".kiss-web-home"
@@ -2364,7 +2365,7 @@ def adopt_previous_home_jobs(now: float | None = None) -> list[str]:
     marker = _daemon_home_marker()
     if marker is None:
         return []
-    home = kiss_home()
+    home = machine_home()
     adopted: list[str] = []
     try:
         previous = marker.read_text("utf-8").strip() if marker.is_file() else ""
@@ -3106,8 +3107,13 @@ def cron_job(
 
     Returns:
         A YAML string describing the result (created job, job list,
-        confirmation, or an ``error`` key explaining what went wrong).
+        confirmation, or an ``error`` key explaining what went wrong; the
+        latter for every action of a guest of the machine
+        (:mod:`kiss.core.guest`): the schedule is the machine's, and its
+        jobs run as the owner.
     """
+    if guest.active():
+        return _dump({"error": "Scheduled jobs are not available to a guest of this machine"})
     if action in ("create", "ensure"):
         return _dump(_create_or_ensure(
             action, name, prompt, command, schedule, deliver, model_name,

@@ -48,7 +48,7 @@ from kiss.core.models.model_info import get_available_models
 from kiss.core.secret_redaction import redact_secrets
 from kiss.core.user_config import API_KEY_ENV_VARS, get_current_api_keys, load_config, save_config
 from kiss.core.utils import finish
-from kiss.server import agent_state
+from kiss.server import access, agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.commands import _PROJECTS_PUBLISH_LOCK
 from kiss.server.json_printer import JsonPrinter
@@ -180,6 +180,34 @@ def test_a_project_is_saved_listed_pinned_and_deleted() -> None:
     assert [project["settings"] for project in listed["projects"]] == [{}]
 
 
+def test_a_project_stays_its_creators_and_what_is_shared_of_it_goes_with_it() -> None:
+    """``projects.user`` is written once; a deleted project is shared with nobody any more."""
+    ann, bob = "ann@example.org", "bob@example.org"
+    thesis = th._save_project("", "Thesis", "", {}, user=ann)
+    old = th._save_project("", "From before creators", "", {})
+    # Whoever saves it afterwards, a project is still its creator's.
+    assert th._save_project(thesis, "Thesis v2", "", None, user=bob) == thesis
+    assert th._project_owners([thesis, old, "", "gone"]) == {thesis: ann, old: ""}
+    assert th._project_owners([]) == {}
+    _, chat_id = th._add_task("chapter one", extra={"user": ann})
+    _, other_chat = th._add_task("notes", extra={"user": ann})
+    th._set_chat_project(chat_id, thesis)
+    th._set_chat_project(other_chat, old)
+    assert th._chat_projects(chat_ids=[chat_id, "no-such-chat"]) == {chat_id: thesis}
+    assert th._chat_projects(chat_ids=[]) == {}
+
+    th._add_task("a chat that happens to have the project's id", thesis, {"user": ann})
+    # Each is shared by whose it is: a project from before creators is the machine owner's.
+    anns, owners = access.Viewer(ann, False), access.Viewer("", True)
+    for sharer, kind, shared in ((anns, "project", thesis), (owners, "project", old),
+                                 (anns, "chat", thesis)):
+        assert access.set_share(sharer, kind, shared, bob, "read", [bob]) == ""
+    assert th._delete_project(thesis)
+    assert th._shares_of("project", [thesis, old]) == {old: {bob: "read"}}
+    assert th._shares_of("chat", [thesis]) == {thesis: {bob: "read"}}
+    assert th._project_owners([thesis]) == {}
+
+
 def _note_redacted(seen: list[str], text: str) -> None:
     """Record *text* as tool output would show it at this moment."""
     seen.append(redact_secrets(text))
@@ -291,6 +319,16 @@ def _projects_shown(frames: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
     return listed, of_chats
 
 
+def _marked(project: dict[str, Any]) -> dict[str, Any]:
+    """*project* as a ``projects`` event shows it to the machine's owner, who made it."""
+    return {**project, "owner": "", "access": "owner", "sharedBy": "", "sharedWith": 0}
+
+
+def _listed() -> list[dict[str, Any]]:
+    """The stored projects as a ``projects`` event lists them for the machine's owner."""
+    return [_marked(project) for project in th._list_projects()]
+
+
 def _reply_to_reader(entered: dict[str, Any]) -> bool:
     """Whether the ``_broadcast_to_conn`` just entered sends to the connection ``reader``."""
     return bool(entered["conn_id"] == "reader")
@@ -316,7 +354,7 @@ def test_a_project_list_read_before_a_change_is_not_sent_after_it() -> None:
         events.clear()
         held = Pause(AgentServer._broadcast_to_conn.__code__, _reply_to_reader)
         send_past(server, held, {"type": "getProjects", "connId": "reader"}, change)
-        assert _projects_shown(events) == (th._list_projects(), th._chat_projects()), change
+        assert _projects_shown(events) == (_listed(), th._chat_projects()), change
     assert th._list_projects() == []
 
 
@@ -468,7 +506,7 @@ def test_chats_are_put_in_projects_and_a_project_page_lists_only_its_chats() -> 
     for malformed in ({"chatId": "", "projectId": paper}, {"chatId": chat, "projectId": None}):
         assert _send(server, events, {"type": "setChatProject", **malformed}) == []
     assert _send(server, events, {"type": "getProjects", "connId": "c1"}) == [{
-        "type": "projects", "connId": "c1", "projects": th._list_projects(),
+        "type": "projects", "connId": "c1", "projects": _listed(),
         "chatProjects": {chat: paper, rowless: other}}]
     assert [(p["name"], p["isPinned"]) for p in th._list_projects()] == [
         ("Paper", False), ("Other", True)]
@@ -519,7 +557,8 @@ def test_chats_are_put_in_projects_and_a_project_page_lists_only_its_chats() -> 
 
     # Deleting a project keeps its chats, in no project.
     assert _send(server, events, {"type": "deleteProject", "projectId": paper}) == [
-        {"type": "projects", "projects": [th._get_project(other)]}]
+        {"type": "projects", "projects": _listed()}]
+    assert [project["id"] for project in th._list_projects()] == [other]
     assert th._chat_projects() == {rowless: other}
     assert len(_history(server, events)["sessions"]) == HISTORY_PAGE
 
@@ -939,7 +978,7 @@ def _sends_projects(entered: dict[str, Any]) -> bool:
 
 
 def _sends_chat_project(entered: dict[str, Any]) -> bool:
-    """Whether the ``broadcast`` just entered sends a ``chatProject``."""
+    """Whether the ``broadcast_to_user`` just entered sends a ``chatProject``."""
     return bool(entered["event"].get("type") == "chatProject")
 
 
@@ -1023,7 +1062,7 @@ class TestARunsProjectOnTheWire(TwoClientHarness):
         )
         frames = [frame for frame in reader.events if frame["type"] in ("projects", "chatProject")]
         assert list(th._chat_projects().values()) == [self.paper]
-        assert _projects_shown(frames) == (th._list_projects(), th._chat_projects())
+        assert _projects_shown(frames) == (_listed(), th._chat_projects())
 
     def test_a_stop_between_a_runs_chat_move_and_its_event_does_not_part_them(self) -> None:
         """A run stopped once its chat is moved still tells the pages of the move.
@@ -1033,7 +1072,7 @@ class TestARunsProjectOnTheWire(TwoClientHarness):
         in the project and every page showing it in none.
         """
         page = self.open_client("page")
-        with Pause(WebPrinter.broadcast.__code__, _sends_chat_project) as sending:
+        with Pause(WebPrinter.broadcast_to_user.__code__, _sends_chat_project) as sending:
             self._run_in_paper(page)
             assert sending.paused.wait(_WAIT_S), "the chat's move never reached its event"
             page.send({"type": "stop", "tabId": page.tab_id})

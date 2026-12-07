@@ -59,7 +59,7 @@ from xml.sax.saxutils import escape as xml_escape
 import yaml
 
 from kiss.agents.sorcar.useful_tools import _open_regular, _unstopped
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 
 logger = logging.getLogger(__name__)
 
@@ -332,7 +332,7 @@ def agents_user_skills_dir() -> Path:
 
 def user_skills_dir() -> Path:
     """Return the native user skills directory (``$KISS_HOME/skills``)."""
-    return kiss_home() / "skills"
+    return machine_home() / "skills"
 
 
 def _description(raw: object, body: str) -> str:
@@ -521,7 +521,7 @@ def discover_skills(work_dir: str) -> dict[str, Skill]:
     )
     # ``~/.kiss`` is the stock brand's global home, not a project
     # directory: a task working in the user's home must not load the
-    # stale skills of an install this brand's ``kiss_home()`` replaced
+    # stale skills of an install this brand's ``machine_home()`` replaced
     # over the live user skills scanned above.
     if wd.resolve() != Path.home().resolve():
         skills.update(_load_skills_dir(wd / ".kiss" / "skills", "project"))

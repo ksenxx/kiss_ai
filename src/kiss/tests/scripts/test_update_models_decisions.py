@@ -73,7 +73,7 @@ def _or_model(model_id: str, prompt: str, completion: str, **extra: Any) -> dict
 TEXT_LISTING = {
     "data": [
         _or_model("openai/gpt-4o", "0.0000025", "0.00001"),
-        _or_model("minimax/minimax-m3", "0.000001", "0.000002"),
+        _or_model("openai/o3-pro", "0.00002", "0.00008"),
         {"id": ""},
     ]
 }

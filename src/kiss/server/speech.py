@@ -94,12 +94,12 @@ def default_models_dir() -> Path:
     """Return the voice-model cache dir under the active KISS home.
 
     Resolved lazily on every call (via the repository-wide
-    :func:`kiss.core.config.kiss_home` contract) so a ``KISS_HOME``
+    :func:`kiss.core.config.machine_home` contract) so a ``KISS_HOME``
     override — profile isolation, tests — is honoured instead of
     always downloading hundreds of MB of models into the real
     ``$KISS_HOME/models``.
     """
-    return config_module.kiss_home() / "models"
+    return config_module.machine_home() / "models"
 
 
 SAMPLE_RATE = 16000
@@ -374,7 +374,7 @@ VOICE_DEBUG_KEEP = 200
 
 def voice_debug_dir() -> Path:
     """Return the folder that keeps recent wake recordings for debugging."""
-    return config_module.kiss_home() / "voice-debug"
+    return config_module.machine_home() / "voice-debug"
 
 
 def save_voice_recording(pcm: bytes, info: dict[str, Any]) -> Path | None:

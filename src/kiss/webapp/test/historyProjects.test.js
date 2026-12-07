@@ -150,12 +150,17 @@ function generation(posted) {
   return req ? req.generation : 0;
 }
 
-/** What the page sends for `limit` rows of project `id` from row `offset` on. */
-function pageRequest(posted, id, workDir, offset, limit) {
+/**
+ * What the page sends for `limit` rows of project `id` from row
+ * `offset` on, under the WORKDIR filter `workDir` and the sharing
+ * filter `scope` (default: All).
+ */
+function pageRequest(posted, id, workDir, offset, limit, scope) {
   return {
     type: 'getHistory',
     project: id,
     workDir,
+    scope: scope || '',
     offset,
     limit,
     generation: generation(posted),
@@ -478,6 +483,89 @@ test('"Pin project" and "Unpin project" of a project\u2019s menu tell the daemon
   assert.deepStrictEqual(reads('p2'), ['Pin project', 'false', false, false]);
 });
 
+test('a shared project carries the mark of a shared row; one another user shared has no pin and no Share, and read-only its header shows its chats instead of starting one', () => {
+  const ALICE = 'alice@example.com';
+  const {win, posted} = openList(
+    [
+      project('p1', 'Paper', {access: 'owner', sharedBy: '', sharedWith: 1}),
+      project('p2', 'Archive', {access: 'read', sharedBy: ALICE, sharedWith: 0}),
+      project('p3', 'Lab', {access: 'full', sharedBy: ALICE, sharedWith: 0}),
+    ],
+    {},
+  );
+  /** How project `id`'s panel reads: its header, its mark and its menu. */
+  const reads = id => {
+    const header = panelOf(win, id).querySelector('.history-project-header');
+    const mark = header.querySelector(':scope > .sidebar-item-shared');
+    return [
+      header.getAttribute('aria-label'),
+      header.dataset.tooltip,
+      mark ? mark.getAttribute('aria-label') : null,
+      Array.from(
+        header.querySelector('.history-project-actions').children,
+        el => el.getAttribute('aria-label') || el.textContent,
+      ),
+    ];
+  };
+  const byAlice = mode => 'Shared by ' + ALICE + ', ' + mode;
+  assert.deepStrictEqual(reads('p1'), [
+    'New chat in project Paper',
+    'New chat in Paper',
+    'Shared with 1 user',
+    ['Pin project', 'Project settings', 'Share', 'Shared with 1 user'],
+  ]);
+  assert.deepStrictEqual(reads('p2'), [
+    'Chats of project Archive',
+    byAlice('read-only'),
+    byAlice('read-only'),
+    ['Project settings', byAlice('read-only')],
+  ]);
+  assert.deepStrictEqual(reads('p3'), [
+    'New chat in project Lab',
+    'New chat in Lab',
+    byAlice('full access'),
+    ['Project settings', byAlice('full access')],
+  ]);
+  // The mark stands between the title and the fold button.
+  assert.deepStrictEqual(
+    Array.from(
+      panelOf(win, 'p1').querySelector('.history-project-header').children,
+      c => c.className.split(' ').pop(),
+    ).slice(1, 4),
+    ['history-project-title', 'sidebar-item-shared', 'history-project-collapse'],
+  );
+
+  // Share of the user's own project asks who the project is shared
+  // with: a project is this daemon's, so no machine is named.
+  let from = posted.length;
+  press(win, 'p1', 'sidebar-item-share');
+  const asked = plain(posted.slice(from));
+  assert.deepStrictEqual(asked, [
+    {type: 'getShares', kind: 'project', id: 'p1', token: asked[0].token},
+  ]);
+
+  // A project shared read-only takes no new chat: a click on its header
+  // unfolds it, and another folds it again.
+  const tabs = () => win._testApi.openTabs().length;
+  const before = tabs();
+  from = posted.length;
+  const archive = panelOf(win, 'p2').querySelector('.history-project-header');
+  const fold = archive.querySelector('.history-project-collapse');
+  click(win, archive);
+  assert.strictEqual(fold.getAttribute('aria-expanded'), 'true');
+  assert.deepStrictEqual(projectRequests(posted, from), [
+    pageRequest(posted, 'p2', '', 0, PAGE),
+  ]);
+  click(win, archive);
+  assert.strictEqual(fold.getAttribute('aria-expanded'), 'false');
+  assert.strictEqual(tabs(), before, 'no chat was started');
+  assert.strictEqual(byId(win, 'chat-project').value, '');
+  assert.ok(byId(win, 'sidebar').classList.contains('open'), 'the list stays');
+  // One shared in full takes a new chat, like the user's own.
+  click(win, panelOf(win, 'p3').querySelector('.history-project-header'));
+  assert.strictEqual(byId(win, 'chat-project').value, 'p3');
+});
+
 test('a pinned chat of a project and a pinned task are listed under Pinned on their own, and go back when unpinned', () => {
   // Chat c1 of Paper is pinned, and its task 10 too; so is task 12 of
   // Paper's chat c2, which is not.  Chat c5 is in no project: its two
@@ -697,6 +785,22 @@ test('a panel whose page was a full one ends with "Show more chats"; a refresh a
     sessions: rowsOf('c1', 1000, 2),
   });
   assert.strictEqual(rowCount(win, 'p1'), 0);
+
+  // So does the sharing filter (the `scope` of the request): a project
+  // with no chat that others shared says so too.
+  selectFilter(win, 'hf-workdir', '');
+  sendProjectPage(win, posted, 'p1', rowsOf('c1', 1000, 2));
+  assert.strictEqual(rowCount(win, 'p1'), 2);
+  from = posted.length;
+  pressFilterOption(win, 'sharing', 'Shared by others');
+  assert.deepStrictEqual(projectRequests(posted, from), [
+    pageRequest(posted, 'p1', '', 0, PAGE, 'shared'),
+  ]);
+  sendProjectPage(win, posted, 'p1', []);
+  assert.deepStrictEqual(shape(win), ['sep:Projects', 'project:p1{No matching chats}']);
+  pressFilterOption(win, 'sharing', 'All');
+  sendProjectPage(win, posted, 'p1', []);
+  assert.deepStrictEqual(shape(win), ['sep:Projects', 'project:p1{No chats yet}']);
 
   // The last project gone, with no task at all: nothing to list.
   send(win, {type: 'projects', projects: [], chatProjects: {}});

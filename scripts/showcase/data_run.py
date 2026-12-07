@@ -8,9 +8,12 @@
 storyboard plays one by one (``window.__daemon.run.play(index)``):
 the events of each step are what the agent's printer broadcasts, and
 ``daemon_run.js`` stamps them with the tab, the time and the task's
-start.  ``build()["stored"]`` holds the finished tasks a chat opened
-from the Chats sidebar replays, laid out in the pieces a lazy replay
-sends (``kiss.server.lazy_replay``).
+start.  ``build()["stored"]`` holds the tasks a chat opened from the
+Chats sidebar replays, finished ones and ones that still run, laid out
+in the pieces a lazy replay sends (``kiss.server.lazy_replay``).
+``build()["sequels"]`` holds the steps that a stored task waiting for
+an answer takes once it has one, which the storyboard plays one by one
+as well (``window.__daemon.run.sequel(taskId, index)``).
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from typing import Any
 
 from showcase import data_content, data_history, world
 
+from kiss.agents.seas.timeline import chart, history, timeline_sea
 from kiss.agents.sorcar.chat_summary import summarize_chat
 
 Event = dict[str, Any]
@@ -95,6 +99,7 @@ TRANSCRIPT_TYPES = frozenset({
 def _settings(
     task_id: int, chat_id: str, work_dir: str, parent: int | None = None,
     model: str = world.MODEL, budget: float = BUDGET, parallel: bool = True,
+    tool_profile: str = "full",
 ) -> Event:
     """Return the ``task_settings`` event a task starts with.
 
@@ -109,7 +114,7 @@ def _settings(
     }
     if parent is not None:
         settings["parent_task_id"] = str(parent)
-    settings["tool_profile"] = "full"
+    settings["tool_profile"] = tool_profile
     return {"type": "task_settings", "settings": settings}
 
 
@@ -140,10 +145,14 @@ def _output(text: str) -> Event:
     return {"type": "system_output", "text": text}
 
 
+def _page(url: str, title: str, lines: tuple[str, ...]) -> str:
+    """Return a web page as a web tool reads it back: its title, its address and ``lines``."""
+    return "\n".join((f"Page: {title}", f"URL: {url}", "", *lines))
+
+
 def _visit(url: str, title: str, lines: tuple[str, ...]) -> list[Event]:
     """Return a ``go_to_url`` call and the page it reads back."""
-    page = "\n".join((f"Page: {title}", f"URL: {url}", "", *lines))
-    return [_call("go_to_url", extras={"url": url}), _done("go_to_url", page)]
+    return [_call("go_to_url", extras={"url": url}), _done("go_to_url", _page(url, title, lines))]
 
 
 def _finished(summary: str, tokens: int, cost: float, steps: int) -> Event:
@@ -958,6 +967,340 @@ def _generic(row: Event) -> _Timeline:
     return line
 
 
+# ---- The marketing task of the demo: the December newsletter ----
+
+NEWSLETTER_TASK_ID = "4203"
+NEWSLETTER = f"{world.HOME}/reports/newsletter-december.html"
+SHIPPING_DEADLINES = (
+    "Order by   Service    Arrives by\n"
+    "Dec 15     Ground     Dec 23\n"
+    "Dec 19     2-day      Dec 23\n"
+    "Dec 21     Overnight  Dec 23\n"
+)
+NEWSLETTER_RESULT = (
+    "<p>The December newsletter is drafted in <code>reports/newsletter-december.html</code>, "
+    "in last month's template.</p>"
+    "<ul><li><strong>Lead:</strong> the shipping deadlines, Dec 15 for ground and Dec 21 "
+    "for overnight.</li>"
+    "<li><strong>Then:</strong> the gift guide, 12 picks under $50, and returns open until "
+    "January 31.</li>"
+    "<li><strong>Subject lines</strong> for an A/B test: <em>\u201cLast day for ground "
+    "shipping is Dec 15\u201d</em> and <em>\u201c12 gifts under $50, here by the "
+    "23rd\u201d</em>.</li></ul>"
+    "<p>It is saved as a draft; nothing was sent.</p>"
+)
+NEWSLETTER_HTML = (
+    "<h1>Get it by the 23rd</h1>\n"
+    "<p>Order by <strong>Dec 15</strong> for free ground shipping, by Dec 19 for 2-day "
+    "and by Dec 21 for overnight.</p>\n"
+    "<h2>12 gifts under $50</h2>\n"
+    "<p>Pour-over kettle $44, ceramic dripper $28, and ten more picks from the gift "
+    "guide.</p>\n"
+    "<h2>Returns until January 31</h2>\n"
+    "<p>Anything bought from November 1 can come back until January 31.</p>\n"
+)
+
+
+def _newsletter(row: Event) -> _Timeline:
+    """Return the timeline of the marketing task: the newsletter drafted from the store's facts."""
+    line = _Timeline("main", int(row["task_id"]), 0.0)
+    totals = _Totals(row)
+    line.add("start", 0.5, [_row_settings(row)])
+    line.say("thinking", 1.0, "thinking", (
+        "A holiday newsletter lives or dies by its dates. I will take the shipping cutoffs "
+        "from the carrier table the store uses, not from memory, and reuse last month's "
+        "template so the design stays the same."
+    ))
+    line.tool("facts", 2.0, 0.6, [
+        _call("Bash", description="Read the carrier cutoffs for December",
+              command="cat ~/work/storefront/docs/holiday-shipping.txt"),
+        _output(SHIPPING_DEADLINES), _done("Bash"), totals.usage(),
+    ])
+    line.tool("facts", 2.0, 1.4, [
+        *_visit("https://shop.example.com/gift-guide", "Gift guide | Storefront", (
+            "12 gifts under $50: pour-over kettle $44, ceramic dripper $28, ...",
+        )),
+        totals.usage(),
+    ])
+    line.tool("write", 3.0, 0.8, [
+        _call("Write", path=NEWSLETTER, lang="html", content=NEWSLETTER_HTML),
+        _done("Write", f"Successfully wrote {len(NEWSLETTER_HTML)} characters to {NEWSLETTER}",
+              path=NEWSLETTER),
+        totals.usage(),
+    ])
+    _row_end(line, row, totals, NEWSLETTER_RESULT, "Schedule the newsletter for Tuesday 9 am")
+    return line
+
+
+# ---- The purchasing task of the demo: two laptop docks, bought once Maya says yes ----
+
+DOCKS_TASK_ID = "4226"
+DOCKS_QUESTION = (
+    "Order 2 \u00d7 Anker 563 USB-C Dock at $159.99 each ($319.98 with free shipping) from "
+    "Best Buy, delivered to the office on Friday, paid with the company Visa ending 4821?"
+)
+DOCKS_ANSWER = "Yes, go ahead."
+# What the task says when the card's bank wants Maya herself.
+DOCKS_HANDOFF = (
+    "Example Bank wants a 6-digit code that it texts to your phone before it lets the "
+    "payment through. I am showing you my browser: type the code there, and I will finish "
+    "the order."
+)
+# The code the bank texts, which Maya types into the Browser tab.
+DOCKS_CODE = "739204"
+DOCKS_RESULT = (
+    "<p><strong>Ordered.</strong> 2 \u00d7 Anker 563 USB-C Dock, $319.98 in total, Best Buy "
+    "order <code>BBY01-806512</code>.</p>"
+    "<ul><li>Delivery: Friday to the office, 555 Market St.</li>"
+    "<li>Paid with the company Visa ending 4821, confirmed with the code you typed; the "
+    "receipt is in <code>Documents/receipts</code>.</li></ul>"
+)
+# What the docks task's row says once it has finished: told yes, it takes eight more steps.
+DOCKS_ENDED = {"tokens": 250_000, "cost": 0.79, "steps": 20, "tags": "work,shopping,browsing"}
+DOCKS_STEPS_ANSWERED = 8
+CHECKOUT_URL = "https://www.bestbuy.com/checkout/r/fast-track"
+ORDERED_URL = "https://www.bestbuy.com/checkout/r/thank-you"
+# The bank's page (``web/bank.html``) as a web tool reads it back at each of its three steps:
+# lines of the tree that ``kiss.agents.sorcar.web_use_tool`` makes of the page, the others
+# left out.
+BANK_HEADING = '  - heading "Verify this payment" [level=1]'
+BANK_HOW = (
+    "- main:",
+    BANK_HEADING,
+    "  - text: Best Buy",
+    "  - strong: $319.98",
+    "  - text: Company card ending 4821",
+    '  - heading "How should we send your code?" [level=2]',
+    '  - [1] radio "Text message to the phone ending 0121" [checked]',
+    '  - [2] radio "Email to m\u2022\u2022\u2022@northwind.dev"',
+    '  - [3] button "Send code"',
+)
+BANK_ENTER = (
+    "- main:",
+    BANK_HEADING,
+    '  - heading "Enter the 6-digit code" [level=2]',
+    "  - paragraph: We texted it to the phone ending 0121.",
+    '  - [1] textbox "6-digit code"',
+    '  - [2] button "Verify" [disabled]',
+)
+BANK_APPROVED = (
+    "- main:",
+    BANK_HEADING,
+    '  - heading "Payment approved" [level=2]',
+    "  - paragraph: $319.98 to Best Buy. Returning to the store\u2026",
+)
+
+
+def _docks(row: Event) -> _Timeline:
+    """Return the timeline of the purchasing task up to its question: three stores compared."""
+    line = _Timeline("main", int(row["task_id"]), 0.0)
+    totals = _Totals(row)
+    line.add("start", 0.5, [_row_settings(row)])
+    line.say("thinking", 1.0, "thinking", (
+        "Two docks under $180 each, at the office before Monday. Price is only half of it: "
+        "each store's delivery date decides."
+    ))
+    for url, title, lines in (
+        ("https://www.bestbuy.com/site/searchpage.jsp?st=usb-c+dock", "USB-C docks - Best Buy",
+         ("Anker 563 USB-C Dock (10-in-1) $159.99. Free delivery Fri, Dec 4",)),
+        ("https://www.amazon.com/s?k=usb-c+dock", "Amazon.com : usb-c dock",
+         ("Anker 563 USB-C Dock $164.99. Delivery Mon, Dec 7",)),
+        ("https://www.bhphotovideo.com/c/search?q=usb-c%20dock", "USB-C docks | B&H",
+         ("CalDigit TS4 $399.99", "Anker 563 USB-C Dock $169.99. Ships in 3-5 days")),
+    ):
+        line.tool("compare", 2.0, 1.2, [*_visit(url, title, lines), totals.usage()])
+    line.say("compare", 2.0, "text", (
+        "Best Buy is cheapest and the only store that delivers before Monday."
+    ))
+    totals.fill(finished=False)
+    line.add("question", 3.0, [_call("ask_user_question", extras={"question": DOCKS_QUESTION})])
+    return line
+
+
+def _docks_usage(row: Event, step: int) -> Event:
+    """Return the purchasing task's usage after ``step`` of the steps it takes once told yes.
+
+    ``row`` is its history row, whose totals are those of its question.
+    """
+    share = step / DOCKS_STEPS_ANSWERED
+    tokens, cost, steps = (
+        row[key] + (DOCKS_ENDED[key] - row[key]) * share for key in ("tokens", "cost", "steps")
+    )
+    return _usage(round(tokens), round(cost, 4), round(steps), row["max_budget"])
+
+
+def _docks_answered(row: Event) -> _Timeline:
+    """Return what the purchasing task does once it is told yes, as the steps a film plays.
+
+    It orders, the card's bank asks for a code that only Maya gets, and the
+    task shows her its browser: she types the code there, and it finishes
+    the order.  The phases are the moments the film waits for something
+    else (``demo.py``): the Browser tab opening and closing, the agent's
+    click on the page, Maya's typing, the store's confirmation.  A step's
+    ``row`` holds what changes in the task's row of the Chats sidebar
+    with it.
+
+    Args:
+        row: The task's history row, as it is while the question waits.
+    """
+    line = _Timeline("main", int(DOCKS_TASK_ID), 0.0)
+    # Its tool calls are numbered on from those of the transcript so far.
+    line.calls = _docks(row).calls
+    bank = data_content.browser_page("bank")
+    line.add("answer", 0.0, [_done("ask_user_question", DOCKS_ANSWER)], pause=500)
+    line.steps[-1]["row"] = {"awaiting_answer": False}
+    line.add("checkout", 1.0, [_call("go_to_url", extras={"url": CHECKOUT_URL})], pause=700)
+    line.add("checkout", 1.4, [
+        _done("go_to_url", _page(CHECKOUT_URL, "Checkout - Best Buy", (
+            '- heading "Review and place your order" [level=1]',
+            "- text: 2 \u00d7 Anker 563 USB-C Dock $319.98. Free delivery Fri, Dec 4",
+            "- text: Visa ending 4821",
+            '- [1] button "Place your order"',
+        ))),
+        _docks_usage(row, 1),
+    ], pause=500, fixed=True)
+    line.add("checkout", 2.0, [_call("click", extras={"element_id": "1"})], pause=800)
+    line.add("checkout", 1.8, [
+        _done("click", _page(bank["url"], bank["title"], BANK_HOW)), _docks_usage(row, 2),
+    ], pause=500, fixed=True)
+    line.say("checkout", 2.0, "text", DOCKS_HANDOFF)
+    # The call is on screen for a moment before its tab opens, as with the real tool.
+    line.add("show", 1.0, [_call("show_browser", extras={"visible": "True"})], pause=300)
+    line.add("shown", 2.5, [
+        _done("show_browser", _page(bank["url"], bank["title"], BANK_HOW)), _docks_usage(row, 3),
+    ], pause=0, fixed=True)
+    line.add("send", 2.0, [_call("click", extras={"element_id": "3"})], pause=0)
+    line.add("sent", 1.2, [
+        _done("click", _page(bank["url"], bank["title"], BANK_ENTER)), _docks_usage(row, 4),
+    ], pause=0, fixed=True)
+    line.add("wait", 2.0, [
+        _call("wait_for", extras={"text": "Payment approved", "timeout": "120"}),
+    ], pause=0)
+    line.add("approved", 20.0, [
+        _done("wait_for", _page(bank["url"], bank["title"], BANK_APPROVED)), _docks_usage(row, 5),
+    ], pause=0, fixed=True)
+    line.add("hide", 2.0, [_call("show_browser", extras={"visible": "False"})], pause=0)
+    # The headless browser opens the page the tab was on, which is still the bank's.
+    line.add("hidden", 2.5, [
+        _done("show_browser", _page(bank["url"], bank["title"], BANK_APPROVED)),
+        _docks_usage(row, 6),
+    ], pause=0, fixed=True)
+    line.add("confirm", 2.0, [_call("wait_for", extras={"text": "Your order is placed"})],
+             pause=0)
+    line.add("confirmed", 1.5, [
+        _done("wait_for", _page(ORDERED_URL, "Order confirmed - Best Buy", (
+            '- heading "Thanks, Maya. Your order is placed." [level=1]',
+            "- text: Order number BBY01-806512. Delivery Friday, Dec 4.",
+        ))),
+        _docks_usage(row, 7),
+    ], pause=0, fixed=True)
+    line.add("result", 3.0, [_finished(DOCKS_RESULT, DOCKS_ENDED["tokens"], DOCKS_ENDED["cost"],
+                                       DOCKS_ENDED["steps"])], pause=0)
+    line.add("done", 0.2, [
+        {"type": "task_done", "success": True, "startTs": "@start", "endTs": "@now",
+         "subagent": False, "cron": False},
+        {"type": "status", "running": False},
+    ], pause=0)
+    line.steps[-1]["row"] = {**DOCKS_ENDED, "awaiting_answer": False, "is_running": False}
+    return line
+
+
+# ---- /timeline of the demo: the sub-agents of the wallet task, coloured by role ----
+# The wallet task dispatched each sub-agent to a model and wrote the model at the head of
+# its task text, so the roles that /timeline names from the openings follow the models.
+
+TIMELINE_TASK_ID = 4241
+TIMELINE_CHAT_ID = "5d1f0c9a3b7e4e2a9c6b8d4f1e0a7c3b"
+WALLET_TASK_ID = "4193"
+TIMELINE_PROMPT = f"/timeline {WALLET_TASK_ID}"
+TIMELINE_SVG = f"reports/timeline-{WALLET_TASK_ID}.svg"
+BUILD, REVIEW, CHECK = "Claude build", "Astra review", "Gemini tests"
+TAGS = {
+    BUILD: f"[{world.MODEL}]", REVIEW: f"[{world.REVIEW_MODEL}]", CHECK: f"[{world.FAST_MODEL}]",
+}
+# The wallet task's sub-agents: (task text after the model tag, start and end minute, role).
+WALLET_AGENTS = (
+    ("Implement the wallet payment adapter in storefront/payments/wallet.py", 0.6, 11.0, BUILD),
+    ("Add the wallet_checkout feature flag to settings and the admin page", 0.7, 7.9, BUILD),
+    ("Write end-to-end tests for wallet checkout: success, declined, canceled", 1.0, 11.2, CHECK),
+    ("Review the wallet adapter diff for error handling and logging", 14.2, 19.6, REVIEW),
+    ("Fix the review findings: log the order id with every wallet error", 19.9, 24.7, BUILD),
+    ("Update docs/checkout.md with the wallet flow and the flag", 20.3, 23.9, CHECK),
+    ("Review the fixes in storefront/payments/wallet.py again", 24.9, 27.6, REVIEW),
+)
+MERGE_TEXT = "Resolve the merge conflict in storefront/payments/__init__.py"
+TIMELINE_ROLES = {role: [tag] for role, tag in TAGS.items()}
+
+
+def _wallet_run() -> history.Run:
+    """Return the facts of the wallet task's run the chart shows: its eight sub-agents."""
+    agents = [
+        history.Agent(history.mask(f"{TAGS[role]} {text}"), start, end, True, role)
+        for text, start, end, role in WALLET_AGENTS
+    ]
+    agents.append(history.Agent(history.mask(MERGE_TEXT), 28.1, 29.4, True, history.MERGE))
+    return history.Run(
+        WALLET_TASK_ID, 31.0, agents, queries=[9.5, 21.0], waits=[],
+        inputs=[(12.5, "Keep card payments the default.")],
+    )
+
+
+def _timeline_agents(run: history.Run) -> str:
+    """Return what the real ``timeline_agents`` tool answers for ``run``."""
+    dispatched = [agent for agent in run.agents if agent.role != history.MERGE]
+    return "\n".join([
+        f"Task {run.task_id}, {run.minutes:.0f} min. Sub-agents: {len(dispatched)}. "
+        f"{timeline_sea._marks(run)}",
+        "How the task texts of the sub-agents open, every number written as #:",
+        *timeline_sea._openings(dispatched),
+    ])
+
+
+TIMELINE_RESULT = (
+    f'<p><img src="{TIMELINE_SVG}" alt="Timeline of task {WALLET_TASK_ID}"></p>'
+    "<p>Task 4193 ran 31 minutes with 8 sub-agents. Their task texts open with the model "
+    f"each was sent to, so the roles follow the models: {BUILD} (3), {CHECK} (2) and "
+    f"{REVIEW} (2), plus one merge-conflict resolver. While it ran there were 2 task "
+    "updates or /ask questions and 1 message from you.</p>"
+)
+# The /timeline task's totals after each of its three model steps: (tokens, cost, steps).
+TIMELINE_STEPS = ((6_100, 0.0021, 1), (13_400, 0.0046, 2), (19_800, 0.0068, 3))
+TIMELINE_BUDGET = 2.0
+
+
+def _timeline() -> _Timeline:
+    """Return the timeline of the ``/timeline`` task: the agents listed, then the chart."""
+    line = _Timeline("main", TIMELINE_TASK_ID, 0.0)
+    run = _wallet_run()
+    # timeline_sea.py: TimelineSEA.settings locks the tool profile and sets the budget.
+    line.add("start", 0.3, [_settings(
+        TIMELINE_TASK_ID, TIMELINE_CHAT_ID, world.STOREFRONT, model=world.FAST_MODEL,
+        budget=TIMELINE_BUDGET, tool_profile="none",
+    )])
+    line.tool("agents", 0.8, 0.4, [
+        _call("timeline_agents", extras={"task": WALLET_TASK_ID}),
+        _done("timeline_agents", _timeline_agents(run)),
+        _usage(*TIMELINE_STEPS[0], budget=TIMELINE_BUDGET),
+    ])
+    line.tool("chart", 1.0, 0.6, [
+        _call("draw_timeline", extras={"task": WALLET_TASK_ID,
+                                       "roles": json.dumps(TIMELINE_ROLES)}),
+        _done("draw_timeline", (
+            f"Timeline written to {TIMELINE_SVG}. Bars: {BUILD} (3), {CHECK} (2), "
+            f"{REVIEW} (2), {history.MERGE} (1). {timeline_sea._marks(run)}\n"
+            f'Show it with: <img src="{TIMELINE_SVG}" alt="Timeline of task {WALLET_TASK_ID}">'
+        )),
+        _usage(*TIMELINE_STEPS[1], budget=TIMELINE_BUDGET),
+    ])
+    line.add("result", 1.2, [_finished(TIMELINE_RESULT, *TIMELINE_STEPS[2])], pause=1500)
+    line.add("done", 0.3, [
+        {"type": "task_done", "success": True, "startTs": "@start", "endTs": "@now",
+         "subagent": False, "cron": False, "chatId": TIMELINE_CHAT_ID},
+        {"type": "status", "running": False},
+    ])
+    return line
+
+
 # Lays the stored transcripts out in the pieces a lazy replay sends, with the
 # product's own planner.  A fresh process: kiss reads its home once, at import.
 _LAYOUT_SCRIPT = """
@@ -1049,34 +1392,72 @@ def _stored_tasks() -> dict[str, Event]:
     """Return every stored task, keyed by task id: the history rows' and the offsite's."""
     tasks = _offsite_tasks()
     for row in data_history.build()["rows"]:
-        build_line = _checkout if row["task_id"] == str(world.CHECKOUT_TASK_ID) else _generic
+        build_line = STORED_LINES.get(row["task_id"], _generic)
         tasks[row["task_id"]] = _task(row, build_line(row))
+    tasks[DOCKS_TASK_ID]["question"] = DOCKS_QUESTION
     return _laid_out(tasks)
 
 
-def _listing() -> dict[str, Event]:
-    """Return how the Chats sidebar lists the offsite task (the store of ``daemon_history.js``).
+# The stored tasks whose transcripts are told in full; the rest are _generic.
+STORED_LINES = {
+    str(world.CHECKOUT_TASK_ID): _checkout, NEWSLETTER_TASK_ID: _newsletter, DOCKS_TASK_ID: _docks,
+}
+
+
+def _listing(
+    task_id: int, chat_id: str, task: str, work_dir: str, model: str, ended: Event,
+    budget: float = BUDGET,
+) -> dict[str, Event]:
+    """Return how the Chats sidebar lists a live task (the store of ``daemon_history.js``).
+
+    Args:
+        task_id: The task's id.
+        chat_id: Its chat's id.
+        task: The task's text.
+        work_dir: Its work dir.
+        model: Its model.
+        ended: The fields of the row that its end changes: tags and totals.
+        budget: Its max budget.
 
     Returns:
         ``chat``: the entry of its chat; ``row``: the task's row while
         it runs; ``ended``: the fields of the row that its end changes.
     """
-    usage = _offsite_tasks()[str(world.OFFSITE_TASK_ID)]["usage"]
     return {
         "chat": {
-            "title": "", "summary": summarize_chat([world.OFFSITE_TASK]),
+            "title": "", "summary": summarize_chat([task]),
             "is_favorite": False, "is_pinned": False, "project": "",
         },
         "row": {
-            "id": world.OFFSITE_CHAT_ID, "task_id": str(world.OFFSITE_TASK_ID),
-            "title": world.OFFSITE_TASK, "has_events": True, "failed": False,
+            "id": chat_id, "task_id": str(task_id),
+            "title": task, "has_events": True, "failed": False,
             "is_running": True, "awaiting_answer": False, "tokens": 0, "cost": 0, "steps": 0,
-            "max_budget": BUDGET, "is_favorite": False, "is_pinned": False,
-            "work_dir": world.OFFSITE, "model": world.MODEL, "is_parallel": True,
+            "max_budget": budget, "is_favorite": False, "is_pinned": False,
+            "work_dir": work_dir, "model": model, "is_parallel": True,
             "is_cron": False, "endTs": 0, "tags": "", "sea": "",
         },
-        "ended": {"is_running": False, "tags": "work,research,browsing,scheduling", **usage},
+        "ended": {"is_running": False, **ended},
     }
+
+
+def _docks_row() -> Event:
+    """Return the purchasing task's history row."""
+    rows: list[Event] = data_history.build()["rows"]
+    return next(row for row in rows if row["task_id"] == DOCKS_TASK_ID)
+
+
+def _sequel(line: _Timeline) -> list[Event]:
+    """Return the steps of ``line`` as ``daemon_run.js`` plays a stored task's sequel.
+
+    Each step: its ``phase``, its ``events``, the pause a film leaves
+    after it (``pauseMs``) and the fields its task's row in the Chats
+    sidebar takes with it (``row``, None when the row stays as it is).
+    """
+    return [
+        {"phase": step["phase"], "events": step["events"], "pauseMs": step["pauseMs"],
+         "row": step.get("row")}
+        for step in line.steps
+    ]
 
 
 def build() -> dict[str, Any]:
@@ -1086,9 +1467,14 @@ def build() -> dict[str, Any]:
         ``live``: the offsite task's script (``steps``) with what the
         handlers need beside it, ``listing`` among it (``_listing``);
         ``stored``: every stored task by task id, in the pieces of a lazy
-        replay (``first``, ``outline``, ``segments``).
+        replay (``first``, ``outline``, ``segments``); ``sequels``: by task
+        id, the steps a stored task that waits for an answer takes once
+        it has one (``_sequel``).
     """
     steps = _live(_offsite())
+    usage = _offsite_tasks()[str(world.OFFSITE_TASK_ID)]["usage"]
+    timeline = _live([_timeline()])
+    tokens, cost, step_count = TIMELINE_STEPS[-1]
     return {
         "live": {
             "taskId": world.OFFSITE_TASK_ID,
@@ -1097,7 +1483,32 @@ def build() -> dict[str, Any]:
             "steps": steps, "updates": _updates(steps),
             "firstUpdateS": FIRST_UPDATE_S, "updateIntervalS": UPDATE_INTERVAL_S,
             "answer": ANSWER,
-            "listing": _listing(),
+            "listing": _listing(
+                world.OFFSITE_TASK_ID, world.OFFSITE_CHAT_ID, world.OFFSITE_TASK,
+                world.OFFSITE, world.MODEL,
+                {"tags": "work,research,browsing,scheduling", **usage},
+            ),
         },
+        # The tasks a submit of their exact text plays instead of the offsite's.
+        "scripts": {
+            TIMELINE_PROMPT: {
+                "taskId": TIMELINE_TASK_ID, "chatId": TIMELINE_CHAT_ID,
+                "workDir": world.STOREFRONT, "model": world.FAST_MODEL, "subagents": {},
+                "steps": timeline, "updates": [],
+                "firstUpdateS": FIRST_UPDATE_S, "updateIntervalS": UPDATE_INTERVAL_S,
+                "answer": "",
+                "listing": _listing(
+                    TIMELINE_TASK_ID, TIMELINE_CHAT_ID, TIMELINE_PROMPT, world.STOREFRONT,
+                    world.FAST_MODEL,
+                    {"tags": "work,coding", "tokens": tokens, "cost": cost, "steps": step_count},
+                    TIMELINE_BUDGET,
+                ),
+                "files": {f"{world.STOREFRONT}/{TIMELINE_SVG}": chart.render(_wallet_run())},
+            },
+        },
+        # The files the stored tasks wrote.
+        "files": {NEWSLETTER: NEWSLETTER_HTML},
+        # What the docks task does once it is told yes: played by the film (demo.py).
+        "sequels": {DOCKS_TASK_ID: _sequel(_docks_answered(_docks_row()))},
         "stored": _stored_tasks(),
     }

@@ -137,7 +137,10 @@ def _scrub_imported_config(service: str, expected: str | None = None) -> None:
     Completes the migration in the same command instead of leaving a
     plaintext copy behind: non-secret metadata keys (``base_url``,
     ``server``, ``application_id``, ...) survive, and the file is
-    deleted when nothing but the token was stored.
+    deleted when nothing but the token was stored.  What survives is
+    written back as stored: as text, a ``true`` or a number where LINE
+    or Zalo keep their webhook-verification key would become a string,
+    and so a key anyone can guess.
 
     The read-compare-replace cycle runs under the shared
     ``config_file_lock``, serialized against every other config writer
@@ -169,7 +172,7 @@ def _scrub_imported_config(service: str, expected: str | None = None) -> None:
             return
         if expected is not None and cfg.get(spec["key"]) != expected:
             return
-        kept = {k: str(v) for k, v in cfg.items() if k not in scrubbed and v}
+        kept = {k: v for k, v in cfg.items() if k not in scrubbed and v}
         # Raw primitives: config_file_lock is not reentrant, so the
         # locked save_json_config must not be used here.
         if kept:

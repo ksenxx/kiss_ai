@@ -116,6 +116,36 @@ _EFFORT_ENV_VAR = "CLAUDE_CODE_EFFORT_LEVEL"
 _CAPABILITIES_ENV_VAR = "CLAUDE_CODE_MODEL_CAPABILITIES"
 _NO_TRAILING_SYSTEM_MESSAGE = "-mid_conv_system"
 
+# The ``ttl`` cache lever on this route (``Config.cache_long_prefix``),
+# for a turn billed to an API key.  The CLI keeps every breakpoint for
+# the lifetime the first variable names, and the conversation's for five
+# minutes when the second one says so, which leaves the hour to its
+# system prompt: the part every task shares
+# (:func:`_shared_and_task_instruction`).  The first variable is in the
+# CLI's reference (code.claude.com/docs/en/env-vars, v2.1.242 or later).
+# The second is not: it was read from the bundle of CLI 2.1.318 and
+# measured there with cc/claude-haiku-5-5: a task wrote 8,124 tokens for
+# an hour and 1,190 for five minutes, and the next one, 330 s later, read
+# the 8,124 and wrote 1,183; without the variables it read nothing and
+# wrote 9,320 (evidence/E/cc_cli_cache_ttl_code.txt and
+# cc_prefix_ttl_*.json in
+# reports/2026-12-06-prompt-cache-levers/evidence.tar.gz).  A CLI that
+# ignores the second variable keeps the whole conversation for an hour,
+# at twice the input price for every token of it;
+# evidence/E/cc_prefix_ttl.py repeats the measurement.  A subscription
+# turn is left alone: no token of it is billed, and the CLI asks for the
+# hour by itself within the included usage (same reference,
+# ENABLE_PROMPT_CACHING_1H).
+_LONG_PREFIX_ENV = {
+    "CLAUDE_CODE_PROMPT_CACHE_TTL": "1h",
+    "CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL": "5m",
+}
+# The variables by which a user sets the CLI's cache lifetime: the lever's
+# two and ENABLE_PROMPT_CACHING_1H, which asks for the hour on the
+# conversation too.  With one of them in the environment the lever adds
+# nothing: its second variable would cut that hour to five minutes.
+_USERS_CACHE_LIFETIME_ENV = (*_LONG_PREFIX_ENV, "ENABLE_PROMPT_CACHING_1H")
+
 # The block that opens the conversation with the per-task part of the
 # system instruction (:func:`_shared_and_task_instruction`), in the tag the
 # CLI wraps its own session context in.
@@ -676,11 +706,20 @@ def _shared_and_task_instruction(system_instruction: str) -> tuple[str, str]:
     written to the cache once and read by the first turn of each task and
     sub-agent from then on, while one that ends in the work directory and
     the task's settings is written again by every task.  The text before
-    :data:`~kiss.core.models.model.SYSTEM_CACHE_BREAK` is therefore the
-    system prompt and the text after it opens the conversation
-    (:func:`_cli_input`): the split the direct Anthropic adapter makes
-    with two ``system`` blocks.  An instruction without a marker, or with
-    nothing in front of it, is all system prompt.
+    the last :data:`~kiss.core.models.model.SYSTEM_CACHE_BREAK` is
+    therefore the system prompt and the text after it opens the
+    conversation (:func:`_cli_input`): the split the direct Anthropic
+    adapter makes with ``system`` blocks.  The CLI has one breakpoint to
+    give, so the shared parts (the framework's prompt, the user's
+    standing instructions) are one system prompt.  An instruction without
+    a marker, or with nothing in front of it, is all system prompt.
+
+    With the ``order`` cache lever on (``Config.cache_prompt_order``) the
+    per-task text can end in a path, the file open in the user's editor,
+    and a file name may end in white space: the text then loses only the
+    line breaks in front of it and the one that ends its last line.  With
+    the lever off it is stripped of all white space at both ends, as it
+    was before the lever existed.
 
     Args:
         system_instruction: The turn's system instruction (``""`` without one).
@@ -688,9 +727,14 @@ def _shared_and_task_instruction(system_instruction: str) -> tuple[str, str]:
     Returns:
         ``(shared, per_task)``; ``per_task`` is ``""`` when nothing is split off.
     """
-    shared, per_task = split_system_cache_break(system_instruction)
+    from kiss.core.config import DEFAULT_CONFIG
+
+    parts, per_task = split_system_cache_break(system_instruction)
+    shared = "".join(parts)
     if not shared.strip():
         return strip_system_cache_break(system_instruction), ""
+    if DEFAULT_CONFIG.cache_prompt_order and per_task.strip():
+        return shared, per_task.lstrip("\n").removesuffix("\n")
     return shared, per_task.strip()
 
 
@@ -821,6 +865,9 @@ class ClaudeCodeModel(CLITextModel):
         self._use_subscription: bool = False
         self._api_billed: bool = False
         self._bearer_token_billed: bool = False
+        # Whether the CLI's last report said the subscription paid: the
+        # next launch's cache lever goes by it (_cli_env).
+        self._subscription_paid: bool = False
         self._api_model: str = ""
         self._request_count: int = 0
 
@@ -1025,14 +1072,27 @@ class ClaudeCodeModel(CLITextModel):
         :data:`_EFFORT_ENV_VAR`, which would otherwise outrank the flag.
         :data:`_NO_TRAILING_SYSTEM_MESSAGE` goes in front of whatever
         :data:`_CAPABILITIES_ENV_VAR` already holds, so an entry the user
-        set still has the last word.
+        set still has the last word.  With the ``ttl`` cache lever on, an
+        API-billed launch gets :data:`_LONG_PREFIX_ENV` unless the
+        environment already names a cache lifetime for the CLI
+        (:data:`_USERS_CACHE_LIFETIME_ENV`).  Who pays is known only
+        from the CLI's report (:meth:`_note_credential`), so the first
+        launch of this model goes by the prediction above and a later
+        one is left alone when the report before it named the
+        subscription.
         """
+        from kiss.core.config import DEFAULT_CONFIG
+
         env, self._use_subscription, self._api_billed = _launch_billing()
         self._bearer_token_billed = bool(env.get("ANTHROPIC_AUTH_TOKEN"))
         if self._effort_level() is not None:
             env.pop(_EFFORT_ENV_VAR, None)
         capabilities = (_NO_TRAILING_SYSTEM_MESSAGE, env.get(_CAPABILITIES_ENV_VAR))
         env[_CAPABILITIES_ENV_VAR] = ";".join(filter(None, capabilities))
+        users_own = any(name in env for name in _USERS_CACHE_LIFETIME_ENV)
+        key_pays = self._api_billed and not self._subscription_paid
+        if DEFAULT_CONFIG.cache_long_prefix and key_pays and not users_own:
+            env.update(_LONG_PREFIX_ENV)
         return env
 
     def _with_auth_hint(self, error: KISSError, result_json: dict[str, Any]) -> KISSError:
@@ -1491,7 +1551,9 @@ class ClaudeCodeModel(CLITextModel):
         replaces the launch-time reading of :meth:`_cli_env`: a key the
         settings supply is API spend with the subscription switch on,
         and a turn that fell back to the login is not.  A stream without
-        the field keeps the launch-time reading.
+        the field keeps the launch-time reading.  After an answer that
+        names the subscription the next launch gets no ``ttl`` cache
+        lever (:meth:`_cli_env`).
 
         Args:
             event: One parsed ``stream-json`` event.
@@ -1499,6 +1561,7 @@ class ClaudeCodeModel(CLITextModel):
         source = event.get("apiKeySource")
         if event.get("type") == "system" and isinstance(source, str):
             self._api_billed = source != "none" or self._bearer_token_billed
+            self._subscription_paid = not self._api_billed
 
     def extract_cost_from_response(self, response: Any) -> float | None:
         """Price the turn at the API model's rate when the API key pays.

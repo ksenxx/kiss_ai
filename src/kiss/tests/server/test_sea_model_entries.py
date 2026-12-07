@@ -123,7 +123,7 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
     assert sea.settings({"tool_profile": "shell"}) == {
         "tool_profile": "shell", "model": bestrouter_sea.SIMPLE_MODEL,
     }
-    assert bestrouter_sea.SIMPLE_MODEL == "claude-opus-5-5-high"
+    assert bestrouter_sea.SIMPLE_MODEL == "claude-opus-5-5-medium"
     assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-xhigh"
     assert bestrouter_sea.REVIEW_MODEL == "gpt-6-astra-high"
     assert bestrouter_sea.WRITER_MODEL == "gemini-4-neon-high"
@@ -132,10 +132,10 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
     assert protocol.startswith(BESTROUTER_MARKER)
     flat = " ".join(protocol.split())
     for phrase in (
-        "Use 'claude-opus-5-5-high' for simple questions and queries.",
+        "Use 'claude-opus-5-5-medium' for simple questions and queries.",
         "Use 'gemini-4-neon-high' for writing any documents, papers, reports, "
         "results which will be read by a human.",
-        "Use 'claude-fable-5-2-xhigh' model for all other complex tasks, including software "
+        "Use 'claude-fable-5-2-xhigh' model for all other tasks, including software "
         "development and analysis.",
         "Call `set_model(\"gemini-4-neon-high\")` before you write the final "
         "summary.",
@@ -230,16 +230,19 @@ class SeaModelEntriesTest(DaemonRunApiHarness):
     def _models_event(self) -> dict[str, Any]:
         events: list[dict[str, Any]] = []
         vs = self.server._agent_server
-        original = vs.printer.broadcast
+        original = vs.printer.broadcast_to_user
 
-        def capture(event: dict[str, Any]) -> None:
+        def capture(user: str, event: dict[str, Any]) -> None:
+            # A list no connection asked for is the owner's pages' alone:
+            # it holds the keys of the machine's custom models.
+            assert user == "", user
             events.append(event)
 
-        vs.printer.broadcast = capture  # type: ignore[method-assign]
+        vs.printer.broadcast_to_user = capture  # type: ignore[method-assign]
         try:
             vs._get_models()
         finally:
-            vs.printer.broadcast = original  # type: ignore[method-assign]
+            vs.printer.broadcast_to_user = original  # type: ignore[method-assign]
         models = [e for e in events if e.get("type") == "models"]
         assert len(models) == 1, events
         return models[0]
@@ -357,7 +360,7 @@ class SeaModelEntriesTest(DaemonRunApiHarness):
         assert run["system_prompt"].startswith("<identity>"), run["system_prompt"][:200]
         assert BESTROUTER_MARKER in run["system_prompt"]
         primary = bestrouter_sea.PRIMARY_MODEL
-        assert f"Use '{primary}' model for all other complex tasks" in run["system_prompt"]
+        assert f"Use '{primary}' model for all other tasks" in run["system_prompt"]
         assert AUTOROUTER_MARKER not in run["system_prompt"]
         assert "say hello" in run["prompt"]
 

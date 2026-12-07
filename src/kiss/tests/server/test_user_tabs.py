@@ -9,7 +9,8 @@ The daemon of ``users_harness`` runs its tasks on the stand-in model of
 in a KISS directory of the test's own.  The owner's pages get in with the
 remote password or from the machine itself, a guest's with the session
 token of a user the owner allowed.  Every check is on what a page's socket
-is sent, or on the registry file.
+is sent, or on the registry file; two tests also ask the daemon whether it
+is done with a connection that left.
 
 Not reached here, nor by any test of a daemon:
 
@@ -31,21 +32,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from kiss.agents.sorcar import persistence
 from kiss.core.user_config import save_config
+from kiss.server import access
 from kiss.server.tab_registry import _MAX_NOTED, _MAX_TABS
+from kiss.server.users import OWNER_ONLY
+from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 from kiss.tests.server.parallel_agent_harness import STANDIN_MODEL
 from kiss.tests.server.test_task_user_attribution import (
     TaskUsersCase,
     no_task_runs,
     stored_events,
+    task_users,
 )
 from kiss.tests.server.test_visitor_login import PASSWORD
-from kiss.tests.server.users_harness import EVENT_SECONDS, GUEST, OWNER, Page
+from kiss.tests.server.users_harness import EVENT_SECONDS, GUEST, OWNER, Page, needs_sandbox
 
 # A file sent with a task: a note that reads "Mind the gate."
 NOTE = {"name": "note.txt", "mimeType": "text/plain", "data": "TWluZCB0aGUgZ2F0ZS4="}
@@ -185,6 +193,13 @@ class TestUserTabs(TaskUsersCase):
         await guest.socket.close()
         await here.users((OWNER, True), (GUEST, False))
 
+    async def program_left(self, program: Page) -> None:
+        """Close *program*, the one connection of a program, and wait until the daemon is done."""
+        await program.socket.close()
+        async with asyncio.timeout(EVENT_SECONDS):
+            while self.server._printer._local_clients:
+                await asyncio.sleep(0.02)
+
     async def test_a_page_is_told_the_tabs_of_its_user_alone(self) -> None:
         """Opening, closing and connecting: the pages of a user mirror that user's tabs."""
         owner = await self.open_page(PASSWORD)
@@ -200,9 +215,11 @@ class TestUserTabs(TaskUsersCase):
         sent = await heard(guest, "tabs_state", acks=["g1"])
         self.assertEqual((tabs_told(sent), last_tabs(sent)), ({"tab-g"}, ["tab-g"]))
         self.assertEqual(self.stored_tabs(), [("tab-o", "", ""), ("tab-g", GUEST, "")])
-        # A tab id is one tab, its maker's: the owner's open of the guest's tab changes nothing.
+        # A tab id is one tab, its maker's: the owner's open of the guest's tab is refused,
+        # which the page that named the tab is told, and changes nothing.
         await owner.send("openTab", tabId="tab-g", title="Fence", ack="o2")
-        self.assertEqual(tabs_told(await heard_so_far(owner)), set())
+        refusal = {"type": "error", "text": access.NO_ACCESS, "tabId": "tab-g"}
+        self.assertEqual(unstamped((await heard_so_far(owner))[:-1]), [refusal])
         # A program opens a tab and asks for no answer: the owner's pages show it.
         await owners[2].send("openTab", tabId="tab-api")
         for page in owners:
@@ -225,13 +242,15 @@ class TestUserTabs(TaskUsersCase):
             self.assertEqual(last_tabs(sent), ["tab-o", "tab-api"])
         self.assertEqual(self.stored_tabs(), [stored[0], stored[2]])
 
+    @needs_sandbox
     async def test_two_users_have_a_tab_each_on_one_chat(self) -> None:
-        """A chat two users have open: neither closes the other's tab, both see what runs there."""
+        """A chat shared in full: neither user closes the other's tab, both see what runs there."""
         owner = await self.open_page(PASSWORD)
         guest = await self.guest_page(owner)
         await self._run(owner, "tab-o", "Paint the fence. HOLD")
         await asyncio.to_thread(self.model.holding.wait, 60)
         chat = self.stored_tabs()[0][2]
+        await self._share(owner, "chat", chat, GUEST, "full")
 
         # The guest opens the chat while its task runs: a tab of their own, on the live task.
         await guest.send("resumeSession", tabId="tab-g", chatId=chat)
@@ -268,6 +287,7 @@ class TestUserTabs(TaskUsersCase):
         self.assertEqual(self.stored_tabs(), [("tab-g", GUEST, chat), ("tab-o2", "", chat)])
         self.assertEqual(tabs_told(await heard_so_far(guest)), {"tab-g"})
 
+    @needs_sandbox
     async def test_the_events_of_a_tab_stay_with_its_user(self) -> None:
         """Tasks of two users at once, a sub-agent's tab, and a tab closed while its task runs."""
         owner = await self.open_page(PASSWORD)
@@ -305,6 +325,123 @@ class TestUserTabs(TaskUsersCase):
         await self._tasks_ended()
         self.assertEqual(tabs_told(await heard_so_far(owner)), {"tab-o"})
 
+        # An agent of the guest's task dispatches a sub-task: its tab is the guest's, whose
+        # page is sent what the sub-task does, and the owner's page none of it.
+        await heard_so_far(guest)
+        self.model.holding.clear()
+        self.model.released.clear()
+        await self._run(guest, "tab-g3", "Rake the leaves. HOLD")
+        parent = await guest.event("prompt", tabId="tab-g3", early=None)
+        await asyncio.to_thread(self.model.holding.wait, 60)
+        await self._run(
+            agent, "api-sub-g", "Bag the leaves.",
+            parentTaskId=parent["taskId"], parentTabId="tab-g3",
+        )
+        await agent.event("status", running=False, tabId="api-sub-g")
+        # So is one that names no tab above it: its end is told in no tab that nobody made.
+        await self._run(agent, "api-sub-g2", "Tie the bags.", parentTaskId=parent["taskId"])
+        await agent.event("subagentDone", tab_id="api-sub-g2")
+        self.model.released.set()
+        theirs = await heard(guest, "status", running=False, tabId="tab-g3")
+        self.assertEqual(tabs_told(theirs), {"tab-g3", "api-sub-g", "api-sub-g2"})
+        self.assertEqual(tabs_told(await heard_so_far(owner)), {"tab-o"})
+
+    @needs_sandbox
+    async def test_a_sub_agent_takes_no_tab_of_another_user(self) -> None:
+        """An agent's dispatch names the task above its run: the run, and its tab, are that user's.
+
+        The tab the dispatch named used to say first whose the run was: a run under one
+        guest's task that named a tab of another guest ran for that guest, in their tab.
+        And the tab of a run for the owner was nobody's, so a run under a guest's task that
+        named it took it, with what the owner's run sent there from then on.
+        """
+        other = "other@example.net"
+        owner = await self.open_page(PASSWORD)
+        await owner.send("setAllowedUsers", emails=[GUEST, other])
+        await owner.event("tunnelStatus", allowedUsers=sorted([GUEST, other]))
+        guest = await self.open_page((await self.sign_in_as(GUEST))["password"], "203.0.113.50")
+        second = await self.open_page((await self.sign_in_as(other))["password"], "203.0.113.51")
+        tasks = {"tab-o": "Paint the fence. HOLD", "tab-g": "Rake the leaves. HOLD"}
+        parents = {}
+        for page, tab in ((owner, "tab-o"), (guest, "tab-g")):
+            await self._run(page, tab, tasks[tab])
+            parents[tab] = (await page.event("prompt", tabId=tab, early=None))["taskId"]
+        await second.send("stop", tabId="tab-s")
+        await heard_so_far(second)
+        # An agent of the owner's task dispatches a sub-task, in a tab of its own.
+        agent = await self.open_client()
+        tasks["api-own"] = "Sort the nails. HOLD"
+        await self._run(
+            agent, "api-own", tasks["api-own"], parentTaskId=parents["tab-o"], parentTabId="tab-o",
+        )
+        await agent.event("prompt", tabId="api-own", early=None)
+        # No run under the guest's task takes that tab or the other guest's, and none under
+        # the owner's task a guest's.
+        program = await self.open_client()
+        refused = {}
+        for tab, above in (("api-own", "tab-g"), ("tab-s", "tab-g"), ("tab-s", "tab-o")):
+            await self._run(program, tab, f"Bag what {above} left.", parentTaskId=parents[above])
+            told = await heard_so_far(program)
+            refused[tab, above] = [event["text"] for event in told if event["type"] == "error"]
+        self.assertEqual(refused, dict.fromkeys(refused, [access.NO_ACCESS]))
+        await self._tasks_ended()
+        self.assertEqual(sorted(task_users()), sorted(tasks.values()))
+        # What the owner's sub-task sent after that is the owner's still, and no guest's.
+        own = await heard_so_far(owner)
+        self.assertEqual(tabs_told(own), {"tab-o", "api-own"})
+        self.assertIn(("result", "api-own"), [(event["type"], event.get("tabId")) for event in own])
+        self.assertEqual(tabs_told(await heard_so_far(guest)), {"tab-g"})
+        self.assertNotIn("Bag what", json.dumps(await heard_so_far(second)))
+
+    @needs_sandbox
+    async def test_a_program_takes_none_of_the_owners_room(self) -> None:
+        """The tab of a program that acts for the owner is the owner's, whatever room is left.
+
+        It was noted as a page's is.  So a page of the owner had room for a tab less for
+        every tab a program showed or came back to, and once the owner's pages showed as
+        many tabs as the daemon keeps for a user, the tab of an agent's dispatch was
+        nobody's, from its start or from when it lost its connection: a run under a guest's
+        task that named it took it.
+        """
+        owner = await self.open_page(PASSWORD)
+        guest = await self.guest_page(owner)
+        parents = {}
+        for page, tab in ((owner, "tab-o"), (guest, "tab-g")):
+            await self._run(page, tab, f"Rake the leaves of {tab}. HOLD")
+            parents[tab] = (await page.event("prompt", tabId=tab, early=None))["taskId"]
+        # A program shows a tab, loses its connection and comes back to the tab.  The owner's
+        # page names as many tabs as the daemon keeps for a user all the same.
+        agent = await self.open_client()
+        await agent.send("stop", tabId="api-view")
+        await heard_so_far(agent)
+        await self.program_left(agent)
+        agent = await self.open_client()
+        await agent.send("stop", tabId="api-view")
+        await heard_so_far(agent)
+        for number in range(_MAX_NOTED):
+            await owner.send("stop", tabId=f"view-{number}")
+        told = await heard_so_far(owner)
+        self.assertEqual([event for event in told if event["type"] == "error"], [])
+        # The owner has no room left.  The tab of an agent's dispatch is the owner's all the
+        # same, and stays it when the dispatch loses its connection: no run under the guest's
+        # task takes it, with what the dispatch still sends there.
+        await self._run(
+            agent, "api-own", "Sort the nails. HOLD",
+            parentTaskId=parents["tab-o"], parentTabId="tab-o",
+        )
+        await agent.event("prompt", tabId="api-own", early=None)
+        await self.program_left(agent)
+        program = await self.open_client()
+        await self._run(program, "api-own", "Bag the leaves.", parentTaskId=parents["tab-g"])
+        told = await heard_so_far(program)
+        refused = [event["text"] for event in told if event["type"] == "error"]
+        self.assertEqual(refused, [access.NO_ACCESS])
+        await self._tasks_ended()
+        own = await heard_so_far(owner)
+        self.assertIn(("result", "api-own"), [(event["type"], event.get("tabId")) for event in own])
+        self.assertEqual(tabs_told(await heard_so_far(guest)), {"tab-g"})
+
+    @needs_sandbox
     async def test_the_tabs_of_both_users_survive_a_restart(self) -> None:
         """After a restart each user's page gets its own tabs back, and its own transcript."""
         owner = await self.open_page(PASSWORD)
@@ -350,6 +487,7 @@ class TestUserTabs(TaskUsersCase):
             [row, {**row, "tabId": "tab-o", "title": "Gate"}],
         )
 
+    @needs_sandbox
     async def test_a_removed_guest_loses_their_tabs(self) -> None:
         """Taken off the allowed users, a guest has no tab left; a task of theirs runs on."""
         owner = await self.open_page(PASSWORD)
@@ -446,6 +584,10 @@ class TestUserTabs(TaskUsersCase):
         await self._run(owner, "tab-o", "Paint the fence.")
         await owner.event("status", running=False, tabId="tab-o")
         chat = self.stored_tabs()[0][2]
+        # The guest may read the chat, which the history holds: the share outlives the daemon.
+        await owner.send("setAllowedUsers", emails=[GUEST])
+        await owner.event("tunnelStatus", allowedUsers=[GUEST])
+        await self._share(owner, "chat", chat, GUEST, "read")
         # The daemon starts again, its registry file lost.
         await self._tasks_ended()
         await self.server.stop_async()
@@ -476,6 +618,7 @@ class TestUserTabs(TaskUsersCase):
             self.assertEqual(await self.ready(page, (tab, chat)), [])
         self.assertEqual(self.stored_tabs(), [])
 
+    @needs_sandbox
     async def test_a_closed_tab_stays_its_guests_for_so_many_tabs(self) -> None:
         """A task goes on in a tab its guest closed: its events are the guest's, up to a limit.
 
@@ -500,54 +643,144 @@ class TestUserTabs(TaskUsersCase):
         self.assertEqual(tabs_told(await heard_so_far(owner)), {"tab-a"})
         self.assertEqual(tabs_told(await heard_so_far(guest)) & {"tab-a", "tab-b"}, {"tab-b"})
 
-    async def test_two_users_have_a_tab_each_on_a_chat_of_a_machine(self) -> None:
-        """A chat of a registered machine: neither user closes the other's tab, both see it run."""
+    async def turned_down(self, page: Page, kind: str, tab: str) -> str:
+        """Have *page* send the command *kind* for the tab *tab*; return what it is refused with."""
+        await page.send(kind, tabId=tab)
+        return str((await page.event("error", tabId=tab))["text"])
+
+    async def test_the_tabs_a_page_named_make_room_once_it_left(self) -> None:
+        """Pages come and go: the tabs they named that the daemon lists nowhere make room.
+
+        A page names the tab it starts with before the daemon lists it, and most are never
+        listed.  Each used to stay an open one of its user's until the daemon started again,
+        whether or not its page was still there, and a user with :data:`_MAX_NOTED` of them
+        was refused the next tab they named: the owner as much as a guest.
+        """
+        owner = await self.open_page(PASSWORD)
+        guest = await self.guest_page(owner)
+        visits, each = 4, _MAX_NOTED // 4
+        for visit in range(visits):
+            await guest.users((OWNER, True), (GUEST, True))
+            for number in range(each):
+                await owner.send("stop", tabId=f"view-{visit}-{number}")
+            await heard_so_far(owner)
+            # The page leaves.  The daemon is done with it once its user is online no more.
+            await owner.socket.close()
+            await guest.users((OWNER, False), (GUEST, True))
+            owner = await self.open_page(PASSWORD)
+        first, second, third, last = "view-0-0", "view-0-1", "view-0-2", f"view-3-{each - 1}"
+        # The tabs of the pages that left are still the owner's: no guest names one ...
+        for tab in (first, second, third, last):
+            self.assertEqual(await self.turned_down(guest, "closeTab", tab), access.NO_ACCESS)
+        # ... and one that the owner's next page names again is as open as it ever was.
+        await owner.send("stop", tabId=second)
+        # The owner, who named as many tabs as the daemon keeps for a user, has room for two
+        # more: the oldest tabs of the pages that left make it.
+        await owner.send("stop", tabId="one-more")
+        await owner.send("openTab", tabId="and-another", ack="o1")
+        self.assertEqual(
+            last_tabs(await heard(owner, "tabs_state", acks=["o1"])), ["and-another"],
+        )
+        # What made room is nobody's, and so the guest's who names it now.  The tab the owner
+        # named again made none, old as it is, nor did the newest.
+        for tab in (first, third):
+            await guest.send("openTab", tabId=tab, ack=f"g-{tab}")
+            listed = last_tabs(await heard(guest, "tabs_state", acks=[f"g-{tab}"]))
+        self.assertEqual(listed, [first, third])
+        for tab in (second, last):
+            self.assertEqual(await self.turned_down(guest, "closeTab", tab), access.NO_ACCESS)
+        # Another daemon's link names tabs too, those of that daemon's pages that ask
+        # something of this machine, and shows none: it is sent no copy of a task's events.
+        # It stays for as long as both daemons run, and what it named makes room all the same.
+        link = await self.open_page(PASSWORD, link=True)
+        for number in range(_MAX_NOTED):
+            await link.send("stop", tabId=f"asked-{number}")
+        self.assertEqual([e for e in await heard_so_far(link) if e["type"] == "error"], [])
+        await owner.send("openTab", tabId="yet-another", ack="o2")
+        self.assertEqual(
+            last_tabs(await heard(owner, "tabs_state", acks=["o2"])),
+            ["and-another", "yet-another"],
+        )
+        # What the link named is the owner's while the owner has room for it: the newest is.
+        newest = f"asked-{_MAX_NOTED - 1}"
+        self.assertEqual(await self.turned_down(guest, "closeTab", newest), access.NO_ACCESS)
+
+    async def test_a_page_that_leaves_while_no_thread_can_start_leaves_no_tab_open(self) -> None:
+        """A guest's page ends while the machine can start no thread: its tab is closed anyway.
+
+        The end of a guest's connection hands the guest's store back on a worker thread.  It
+        did so before anything else, and a worker that could not start ended the teardown
+        there: the tab the page had named stayed open, and its user online, until the daemon
+        started again.
+        """
+        if not thread_start_can_be_starved():
+            pytest.skip("RLIMIT_NPROC cannot starve Thread.start on this host")
+        owner = await self.open_page(PASSWORD)
+        guest = await self.guest_page(owner)
+        await guest.send("stop", tabId="view")
+        await heard_so_far(guest)
+        loop, released = asyncio.get_running_loop(), threading.Event()
+        self.addCleanup(released.set)
+        with nproc_limit_lowered_to_one():
+            # Every worker the daemon has waits here, until one more is needed and cannot start.
+            try:
+                for _ in range(64):
+                    loop.run_in_executor(None, released.wait)
+                pytest.skip("the daemon has every worker it may have: none is left to start")
+            except RuntimeError:
+                pass
+            await guest.socket.close()
+            # The daemon is done with the page once it counts no page of the guest's.  Its own
+            # count is asked, not a page: a roster that a page is sent may be an older one.
+            async with asyncio.timeout(EVENT_SECONDS):
+                while self.server._users.connections(GUEST):
+                    await asyncio.sleep(0.02)
+        released.set()
+        # The guest comes back and names as many tabs as the daemon keeps for a user, and one
+        # more: the tab of the page that left makes room for it.
+        again = await self.open_page(guest.credential)
+        for number in range(_MAX_NOTED - 1):
+            await again.send("stop", tabId=f"more-{number}")
+        await again.send("openTab", tabId="one-more", ack="g1")
+        self.assertEqual(last_tabs(await heard(again, "tabs_state", acks=["g1"])), ["one-more"])
+
+    async def test_a_chat_of_a_machine_is_opened_by_the_owner_alone(self) -> None:
+        """A chat of a registered machine: the owner's tabs on it, and a guest who names it."""
         owner = await self.open_page(PASSWORD)
         guest = await self.guest_page(owner)
         remote = await self.box(owner)
-        elsewhere = f"peer {GUEST}"  # the guest's tabs, in the registry of the machine
         # Whose tab a tab is, is not a page's to say: the owner's stays the owner's on the machine.
         await self.run_on_box(owner, "tab-o", "Shear the sheep.", tabUser=GUEST)
         await owner.event("status", running=False, tabId="tab-o")
         ((tab, user, chat),) = registry_rows(remote.home / "tabs.json")
         self.assertEqual((tab, user), ("tab-o", ""))
 
-        # The guest opens the machine's chat: a tab of their own, here and on the machine.
+        # A registered machine is the owner's to use.  A guest who names it, to open its chat
+        # or to start a task there, is refused, and has no tab on the machine.
+        await guest.send("openTab", tabId="tab-g", ack="g1")
+        await guest.event("tabs_state", acks=["g1"])
         await guest.send(
             "resumeSession", tabId="tab-g", machine="box", chatId=chat, title="Shear the sheep.",
         )
-        opened = await heard(guest, "task_events", tabId="tab-g")
-        self.assertEqual(tabs_told(opened), {"tab-g"})
+        refusal = {"type": "error", "text": OWNER_ONLY, "tabId": "tab-g"}
+        self.assertEqual(unstamped([await guest.event("error")]), [refusal])
+        await self.run_on_box(guest, "tab-g", "The goats too.")
+        self.assertEqual(
+            unstamped([await guest.event("error")]), [{**refusal, "code": "prompt_refused"}],
+        )
         self.assertEqual(self.stored_tabs(), [("tab-o", "", ""), ("tab-g", GUEST, "")])
-        self.assertEqual(
-            registry_rows(remote.home / "tabs.json"),
-            [("tab-o", "", chat), ("tab-g", elsewhere, chat)],
-        )
+        self.assertEqual(registry_rows(remote.home / "tabs.json"), [("tab-o", "", chat)])
 
-        # A task either of them starts there shows in the other's tab, under its own text.
-        for sender, tab, viewer, viewing, task in (
-            (guest, "tab-g", owner, "tab-o", "The goats too."),
-            (owner, "tab-o", guest, "tab-g", "And the hens."),
-        ):
-            await self.run_on_box(sender, tab, task)
-            shown = await heard(viewer, "status", running=False, tabId=viewing)
-            self.assertEqual(tabs_told(shown), {viewing})
-            self.assertEqual(headings(shown)[:2], [("setTaskText", task), ("clear", None)])
-            self.assertIn("result", [event["type"] for event in shown])
-            self.assertEqual(
-                tabs_told(await heard(sender, "status", running=False, tabId=tab)), {tab},
-            )
-
-        # One tab per chat for each user: the guest's other tab on the chat replaces the guest's.
-        await guest.send("resumeSession", tabId="tab-g2", machine="box", chatId=chat)
-        moved = await heard(guest, "task_events", tabId="tab-g2")
-        self.assertEqual(last_tabs(moved), ["tab-g2"])
-        self.assertEqual(self.stored_tabs(), [("tab-o", "", ""), ("tab-g2", GUEST, "")])
-        self.assertEqual(
-            registry_rows(remote.home / "tabs.json"),
-            [("tab-o", "", chat), ("tab-g2", elsewhere, chat)],
-        )
-        self.assertEqual(tabs_told(await heard_so_far(owner)), {"tab-o"})
+        # One tab per chat for each user: the owner's other tab on the chat replaces the owner's.
+        await owner.send("resumeSession", tabId="tab-o2", machine="box", chatId=chat)
+        moved = await heard(owner, "task_events", tabId="tab-o2")
+        self.assertEqual(last_tabs(moved), ["tab-o2"])
+        self.assertEqual(self.stored_tabs(), [("tab-g", GUEST, ""), ("tab-o2", "", "")])
+        self.assertEqual(registry_rows(remote.home / "tabs.json"), [("tab-o2", "", chat)])
+        # The guest's pages were sent nothing of the machine's chat.
+        sent = await heard_so_far(guest)
+        self.assertEqual(tabs_told(sent), {"tab-g"})
+        self.assertNotIn("sheep", json.dumps(sent))
 
     async def told_on_connecting(self, credential: str) -> list[dict[str, Any]]:
         """Return what a page that gets in with *credential* and shows no tab is sent at first."""
@@ -556,61 +789,64 @@ class TestUserTabs(TaskUsersCase):
         return await heard(page, "tabMachines") + await heard_so_far(page)
 
     async def test_the_machine_of_a_tab_is_told_to_its_user(self) -> None:
-        """A tab on a registered machine: its binding, task and sub-agent are its user's alone."""
+        """A tab on a registered machine: its binding, task and sub-agent are its user's alone.
+
+        That user is the owner: a registered machine is the owner's to use.
+        """
         owner = await self.open_page(PASSWORD)
         guest = await self.guest_page(owner)
         await self.box(owner)
-        await self.run_on_box(guest, "tab-box", "Have a sub-agent shear the sheep. DELEGATE")
-        # The sub-agent of the machine's task: its tab hangs under the guest's.
-        theirs = await heard(guest, "new_tab", parent_tab_id="tab-box")
+        await self.run_on_box(owner, "tab-box", "Have a sub-agent shear the sheep. DELEGATE")
+        # The sub-agent of the machine's task: its tab hangs under the owner's.
+        theirs = await heard(owner, "new_tab", parent_tab_id="tab-box")
         self.assertIn(machine_of("tab-box", "box"), unstamped(theirs))
         task = theirs[-1]["task_id"]
         sub = f"tab-box__sub_{task}"
         await asyncio.to_thread(self.model.holding.wait, 60)
         # A page that connects is told the machines of its user's tabs and the sub-agents there.
-        told = await self.told_on_connecting(guest.credential)
+        told = await self.told_on_connecting(PASSWORD)
         self.assertEqual(machines_told(told), {"tab-box": "box"})
         self.assertIn("new_tab", [event["type"] for event in told])
         self.assertEqual(tabs_told(told), {"tab-box"})
-        self.assertEqual(tabs_told(await self.told_on_connecting(PASSWORD)), set())
+        self.assertEqual(tabs_told(await self.told_on_connecting(guest.credential)), set())
         # One that connects showing the tab is replayed it, with the sub-agent that runs under
-        # it: the sub-agent's tab is on the machine too, which the guest's pages are told.
-        device = await self.open_page(guest.credential, "203.0.113.64")
+        # it: the sub-agent's tab is on the machine too, which the owner's pages are told.
+        device = await self.open_page(PASSWORD, "203.0.113.64")
         await device.send("ready", tabId="tab-box", restoredTabs=[])
         self.assertEqual(tabs_told(await heard(device, "openSubagentTab", tab_id=sub)), {"tab-box"})
-        theirs += await heard(guest, "tabMachine", tabId=sub)
+        theirs += await heard(owner, "tabMachine", tabId=sub)
         self.assertEqual(unstamped(theirs[-1:]), [machine_of(sub, "box")])
-        # The guest's page opens the sub-agent's tab, as a page does when it is told of one.
-        await guest.send("resumeSession", tabId=sub, taskId=task, lazy=True)
-        opened = await heard(guest, "task_events", tabId=sub)
+        # The owner's page opens the sub-agent's tab, as a page does when it is told of one.
+        await owner.send("resumeSession", tabId=sub, taskId=task, lazy=True)
+        opened = await heard(owner, "task_events", tabId=sub)
         self.assertIn(machine_of(sub, "box"), unstamped(opened))
 
         # The sub-agent ends, and its tab with it; then the task.
         self.model.released.set()
-        ended = await heard(guest, "status", running=False, tabId="tab-box")
+        ended = await heard(owner, "status", running=False, tabId="tab-box")
         self.assertIn(machine_of(sub, ""), unstamped(ended))
         self.assertEqual(tabs_told(theirs + opened + ended), {"tab-box"})
-        self.assertEqual(tabs_told(await heard_so_far(owner)), set())
+        self.assertEqual(tabs_told(await heard_so_far(guest)), set())
         # The sub-agent ended, and then the tab was closed: a page that was away is told the end
         # of the sub-agent's tab when the tab is its user's, by the stream and after it.
         for closed in (False, True):
             if closed:
-                await guest.send("closeTab", tabId="tab-box", ack="g1")
-                await guest.event("tabs_state", acks=["g1"])
-            told = await self.told_on_connecting(guest.credential)
+                await owner.send("closeTab", tabId="tab-box", ack="o1")
+                await owner.event("tabs_state", acks=["o1"])
+            told = await self.told_on_connecting(PASSWORD)
             self.assertEqual(machines_told(told), {} if closed else {"tab-box": "box"})
             self.assertIn("subagentDone", [event["type"] for event in told])
             self.assertEqual(tabs_told(told), {"tab-box"})
-            self.assertEqual(tabs_told(await self.told_on_connecting(PASSWORD)), set())
+            self.assertEqual(tabs_told(await self.told_on_connecting(guest.credential)), set())
 
-        # A tab closed while a sub-agent runs under it: the sub-agent's tab ends, for the guest.
+        # A tab closed while a sub-agent runs under it: the sub-agent's tab ends, for the owner.
         self.model.holding.clear()
         self.model.released.clear()
-        await self.run_on_box(guest, "tab-pen", "Have a sub-agent shear the goats. DELEGATE")
-        penned = await heard(guest, "new_tab", parent_tab_id="tab-pen")
+        await self.run_on_box(owner, "tab-pen", "Have a sub-agent shear the goats. DELEGATE")
+        penned = await heard(owner, "new_tab", parent_tab_id="tab-pen")
         await asyncio.to_thread(self.model.holding.wait, 60)
-        await guest.send("closeTab", tabId="tab-pen", ack="g2")
-        left = await heard(guest, "subagentDone")
+        await owner.send("closeTab", tabId="tab-pen", ack="o2")
+        left = await heard(owner, "subagentDone")
         self.assertEqual(left[-1]["tab_id"], f"tab-pen__sub_{penned[-1]['task_id']}")
-        self.assertEqual(tabs_told(penned + left + await heard_so_far(guest)), {"tab-pen"})
-        self.assertEqual(tabs_told(await heard_so_far(owner)), set())
+        self.assertEqual(tabs_told(penned + left + await heard_so_far(owner)), {"tab-pen"})
+        self.assertEqual(tabs_told(await heard_so_far(guest)), set())

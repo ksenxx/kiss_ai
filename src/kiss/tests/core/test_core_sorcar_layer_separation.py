@@ -32,6 +32,7 @@ import textwrap
 from pathlib import Path
 
 import kiss
+from kiss.tests.conftest import IS_WINDOWS
 
 # Located via the installed ``kiss`` package rather than ``__file__`` so
 # the paths stay correct no matter where this test module lives.
@@ -137,6 +138,10 @@ def test_every_core_module_imports_without_touching_agents() -> None:
     """
     modules = _core_module_names()
     assert "kiss.core.printer" in modules, "core module discovery is broken"
+    if IS_WINDOWS:
+        # The sandbox launcher is a program of Linux and macOS (it imports ``fcntl`` and
+        # ``termios``); ``kiss.core.sandbox`` starts it only where there is a sandbox.
+        modules.remove("kiss.core.sandbox_exec")
 
     result = _run_isolated(
         _BLOCK_AGENTS,

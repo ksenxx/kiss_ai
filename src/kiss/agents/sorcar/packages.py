@@ -70,7 +70,7 @@ from kiss.agents.sorcar.skills import (
     collapse_whitespace,
     parse_frontmatter,
 )
-from kiss.core.config import kiss_home
+from kiss.core.config import machine_home
 
 logger = logging.getLogger(__name__)
 
@@ -245,7 +245,7 @@ def packages_dir(kind: str) -> Path:
     Returns:
         ``$KISS_HOME/extensions`` or ``$KISS_HOME/plugins``.
     """
-    return kiss_home() / _FOLDERS[kind]
+    return machine_home() / _FOLDERS[kind]
 
 
 def _is_part_file(path: Path) -> bool:
